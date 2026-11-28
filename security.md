@@ -209,6 +209,14 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Replaced full-slice `json.Unmarshal` with streaming `decodeConfigJSON` + O(depth) `skipJSONValue`, stripping UTF-8 BOM, strictly requiring `version == 1`, rejecting trailing data, rejecting `>5000` overrides on save with an error, validating persisted `Source`/`ID` byte-for-byte via `validateJobKeyComponent`, clearing `configWarnings` after a clean save, and failing fast on explicit `--config` load errors.
 - **Regression Tests:** Updated `TestConfigSaveLoadRoundTripAndSanitization`, `TestBubbleTeaSettingsPersistenceCorruptGuardAndReload` (including quit-before-cmd-starts `CloseAndFlush`), and `TestConfigUnixPermissionsSymlinkFIFOAndWorldWritableGuards` (`config_test.go`, `config_unix_test.go`).
 
+### SEC-22: ConfigStore High-Water Generation Guard, Failed-Flush Retry/Exit Code & Duplicate-Key Warning (2026-11-28)
+- **Risk:** (1) `Flush` popped `pendingData` before disk I/O while `Enqueue` only checked `lastSavedGen`/`pendingGen`, allowing a lower generation enqueued during an in-flight write to overwrite a newer generation; (2) when an async `Flush` failed before exit, `CloseAndFlush` saw `!hasPending` and returned `nil`, and `run()` ignored deferred flush failures in its exit status; (3) `isIgnorableDirSyncErr` masked `EBADF`, and duplicate `(source, id)` entries in hand-edited JSON were silently overwritten without warning.
+- **Fix:**
+  - Added monotonic `highWaterGen` guard in `ConfigStore.Enqueue` plus `curGen <= lastSavedGen` guard in `flushLocked`, and retained `failedGen`/`failedData` on write failure so `CloseAndFlush` retries once on shutdown and returns any remaining unpersisted error (`config.go`).
+  - Changed `run() (exitCode int)` (`main.go`) so deferred `CloseAndFlush()` errors set `exitCode = 1` when exiting cleanly.
+  - Removed `unix.EBADF` from `isIgnorableDirSyncErr` (`config_unix.go`) and emitted a non-fatal warning on duplicate `(source, id)` keys during `decodeConfigJSON` (`config.go`).
+- **Regression Tests:** Extended `TestBubbleTeaSettingsPersistenceCorruptGuardAndReload` with high-water generation guard, failed-flush retry/propagation, and duplicate-key warning checks (`config_test.go`).
+
 ---
 
 ## 3. Verification Gate

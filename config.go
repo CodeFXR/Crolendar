@@ -49,9 +49,12 @@ type ConfigStore struct {
 	ioMu sync.Mutex // serializes disk I/O
 	mu   sync.Mutex // guards pending/generation state below
 
+	highWaterGen uint64
 	hasPending   bool
 	pendingGen   uint64
 	pendingData  map[JobKey]JobOverride
+	failedGen    uint64
+	failedData   map[JobKey]JobOverride
 	lastSavedGen uint64
 	lastErrGen   uint64
 	lastErr      error
@@ -95,40 +98,49 @@ func (s *ConfigStore) Save(overrides map[JobKey]JobOverride) error {
 }
 
 // Enqueue records a newer override snapshot synchronously before an async
-// Bubble Tea command is dispatched. It never blocks on disk I/O.
+// Bubble Tea command is dispatched. It never blocks on disk I/O, and rejects
+// any generation <= the highest generation already accepted (even while a
+// higher generation is currently in-flight on disk).
 func (s *ConfigStore) Enqueue(gen uint64, overrides map[JobKey]JobOverride) {
-	if s == nil {
+	if s == nil || gen == 0 {
 		return
 	}
 	snap := cloneOverrides(overrides)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if gen <= s.lastSavedGen || (s.hasPending && gen < s.pendingGen) {
+	if gen <= s.highWaterGen {
 		return
 	}
+	s.highWaterGen = gen
 	s.pendingGen = gen
 	s.pendingData = snap
 	s.hasPending = true
+	s.failedGen = 0
+	s.failedData = nil
 }
 
 // Flush persists all enqueued overrides in order and returns the outcome for gen
-// (or the latest flushed error when gen == 0).
+// (or the latest unpersisted error when gen == 0).
 func (s *ConfigStore) Flush(gen uint64) error {
 	if s == nil {
 		return nil
 	}
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
+	return s.flushLocked(gen)
+}
 
-	var latestErr error
+func (s *ConfigStore) flushLocked(gen uint64) error {
 	for {
 		s.mu.Lock()
 		if !s.hasPending {
 			var err error
-			if gen != 0 && s.lastErrGen == gen {
+			if gen != 0 {
+				if s.lastErrGen == gen {
+					err = s.lastErr
+				}
+			} else if s.lastErr != nil && s.lastErrGen > s.lastSavedGen {
 				err = s.lastErr
-			} else if gen == 0 {
-				err = latestErr
 			}
 			s.mu.Unlock()
 			return err
@@ -137,6 +149,10 @@ func (s *ConfigStore) Flush(gen uint64) error {
 		curData := s.pendingData
 		s.hasPending = false
 		s.pendingData = nil
+		if curGen <= s.lastSavedGen {
+			s.mu.Unlock()
+			continue
+		}
 		s.mu.Unlock()
 
 		err := SaveConfig(s.path, curData)
@@ -145,7 +161,10 @@ func (s *ConfigStore) Flush(gen uint64) error {
 		if err != nil {
 			s.lastErrGen = curGen
 			s.lastErr = err
-			latestErr = err
+			if !s.hasPending && curGen > s.lastSavedGen {
+				s.failedGen = curGen
+				s.failedData = curData
+			}
 		} else {
 			if curGen > s.lastSavedGen {
 				s.lastSavedGen = curGen
@@ -154,7 +173,10 @@ func (s *ConfigStore) Flush(gen uint64) error {
 				s.lastErr = nil
 				s.lastErrGen = 0
 			}
-			latestErr = nil
+			if s.failedGen <= curGen {
+				s.failedGen = 0
+				s.failedData = nil
+			}
 		}
 		s.mu.Unlock()
 	}
@@ -169,10 +191,31 @@ func (s *ConfigStore) SaveSerialized(gen uint64, overrides map[JobKey]JobOverrid
 	return s.Flush(gen)
 }
 
-// CloseAndFlush blocks until any in-flight save finishes and synchronously writes
-// any still-pending enqueued edit before process exit.
+// CloseAndFlush blocks until any in-flight save finishes, flushes any pending
+// enqueued edit, and retries once if the latest edit previously failed on disk.
+// Any remaining unpersisted save error is returned so shutdown can report it.
 func (s *ConfigStore) CloseAndFlush() error {
-	return s.Flush(0)
+	if s == nil {
+		return nil
+	}
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+
+	if err := s.flushLocked(0); err != nil {
+		s.mu.Lock()
+		if !s.hasPending && s.failedData != nil && s.failedGen > s.lastSavedGen {
+			s.pendingGen = s.failedGen
+			s.pendingData = s.failedData
+			s.hasPending = true
+			s.failedGen = 0
+			s.failedData = nil
+			s.mu.Unlock()
+			return s.flushLocked(0)
+		}
+		s.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // ResolveConfigPath resolves the config file path using an explicit override or
@@ -386,7 +429,11 @@ func decodeConfigJSON(data []byte) (map[JobKey]JobOverride, []string, error) {
 					continue
 				}
 
-				overrides[JobKey{Source: entry.Source, ID: entry.ID}] = JobOverride{
+				jobKey := JobKey{Source: entry.Source, ID: entry.ID}
+				if _, exists := overrides[jobKey]; exists {
+					addWarn(fmt.Sprintf("config entry %d (%s/%s): duplicate key; keeping latest", processed, sanitizeText(entry.Source), sanitizeText(entry.ID)))
+				}
+				overrides[jobKey] = JobOverride{
 					Alias:    alias,
 					HasAlias: hasAlias,
 					Color:    color,

@@ -394,4 +394,76 @@ func TestBubbleTeaSettingsPersistenceCorruptGuardAndReload(t *testing.T) {
 	if _, _, err := raceStore.Load(); err != nil {
 		t.Fatalf("concurrent saves left unreadable config: %v", err)
 	}
+
+	// 5. High-water generation guard: Enqueue(lowerGen) after Enqueue(higherGen) (even before
+	// higherGen finishes flushing) must never overwrite the higher generation.
+	hwPath := filepath.Join(dir, "highwater.json")
+	hwStore, err := NewConfigStore(hwPath)
+	if err != nil {
+		t.Fatalf("NewConfigStore highwater failed: %v", err)
+	}
+	hwStore.Enqueue(10, map[JobKey]JobOverride{
+		{Source: "cron", ID: "k"}: {Alias: "Gen10", HasAlias: true, Color: "#101010"},
+	})
+	hwStore.Enqueue(4, map[JobKey]JobOverride{
+		{Source: "cron", ID: "k"}: {Alias: "StaleGen4", HasAlias: true, Color: "#040404"},
+	})
+	if err := hwStore.CloseAndFlush(); err != nil {
+		t.Fatalf("highwater CloseAndFlush failed: %v", err)
+	}
+	hwLoaded, _, err := hwStore.Load()
+	if err != nil || hwLoaded[JobKey{Source: "cron", ID: "k"}].Alias != "Gen10" {
+		t.Fatalf("expected Gen10 preserved over StaleGen4, got %+v err=%v", hwLoaded, err)
+	}
+
+	// 6. Failed async Flush retains the unpersisted snapshot so CloseAndFlush retries and
+	// propagates failure if still unpersistable, or recovers if the obstacle clears.
+	failDir := filepath.Join(dir, "fail_retry")
+	if err := os.Mkdir(failDir, 0o700); err != nil {
+		t.Fatalf("mkdir failDir failed: %v", err)
+	}
+	failPath := filepath.Join(failDir, "config.json")
+	// Place a directory at failPath so SaveConfig fails.
+	if err := os.Mkdir(failPath, 0o700); err != nil {
+		t.Fatalf("mkdir obstacle failed: %v", err)
+	}
+	failStore, err := NewConfigStore(failPath)
+	if err != nil {
+		t.Fatalf("NewConfigStore failStore failed: %v", err)
+	}
+	failStore.Enqueue(1, map[JobKey]JobOverride{
+		{Source: "cron", ID: "k"}: {Alias: "Recovered", HasAlias: true, Color: "#224466"},
+	})
+	if err := failStore.Flush(1); err == nil {
+		t.Fatalf("expected initial Flush to fail with directory obstacle")
+	}
+	// While obstacle remains, CloseAndFlush MUST still return an error (not silent nil).
+	if err := failStore.CloseAndFlush(); err == nil {
+		t.Fatalf("expected CloseAndFlush to propagate unpersisted failure")
+	}
+	// Remove obstacle: a subsequent CloseAndFlush retries and recovers the retained edit.
+	if err := os.Remove(failPath); err != nil {
+		t.Fatalf("remove obstacle failed: %v", err)
+	}
+	if err := failStore.CloseAndFlush(); err != nil {
+		t.Fatalf("expected CloseAndFlush retry to recover once obstacle cleared, got %v", err)
+	}
+	recLoaded, _, err := failStore.Load()
+	if err != nil || recLoaded[JobKey{Source: "cron", ID: "k"}].Alias != "Recovered" {
+		t.Fatalf("expected recovered edit on disk, got %+v err=%v", recLoaded, err)
+	}
+
+	// 7. Duplicate keys in hand-edited JSON emit a non-fatal warning while keeping latest.
+	dupPath := filepath.Join(dir, "dup.json")
+	dupJSON := `{"version":1,"overrides":[{"source":"cron","id":"k","alias":"First"},{"source":"cron","id":"k","alias":"Second"}]}`
+	if err := os.WriteFile(dupPath, []byte(dupJSON), 0o600); err != nil {
+		t.Fatalf("write dup.json failed: %v", err)
+	}
+	dupLoaded, dupWarns, err := LoadConfig(dupPath)
+	if err != nil {
+		t.Fatalf("LoadConfig dup.json failed: %v", err)
+	}
+	if dupLoaded[JobKey{Source: "cron", ID: "k"}].Alias != "Second" || len(dupWarns) != 1 || !strings.Contains(dupWarns[0], "duplicate key") {
+		t.Fatalf("expected duplicate key warning and latest value Second, got map=%+v warns=%v", dupLoaded, dupWarns)
+	}
 }

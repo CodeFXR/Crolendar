@@ -833,7 +833,7 @@ func (m model) View() string {
 	return lipgloss.JoinVertical(lipgloss.Left, body, m.renderFooter())
 }
 
-func run() int {
+func run() (exitCode int) {
 	demo := flag.Bool("demo", false, "Populate UI with sample scheduled jobs")
 	crontabPath := flag.String("crontab", "", "Read user-format crontab file path (5 fields, read-only; not /etc/crontab)")
 	configPath := flag.String("config", "", "Path to config JSON file (default: $XDG_CONFIG_HOME/crolendar/config.json)")
@@ -890,6 +890,9 @@ func run() int {
 		if configStore != nil {
 			if err := configStore.CloseAndFlush(); err != nil {
 				fmt.Fprintf(os.Stderr, "crolendar config save error: %v\n", err)
+				if exitCode == 0 {
+					exitCode = 1
+				}
 			}
 		}
 	}()
