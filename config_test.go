@@ -55,8 +55,15 @@ func TestResolveConfigPathXDGAndValidation(t *testing.T) {
 	}
 }
 
-func TestConfigSaveLoadRoundTripAndSanitization(t *testing.T) {
+func privateTempDir(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
+	_ = os.Chmod(dir, 0o700)
+	return dir
+}
+
+func TestConfigSaveLoadRoundTripAndSanitization(t *testing.T) {
+	dir := privateTempDir(t)
 	cfgPath := filepath.Join(dir, "crolendar", "config.json")
 
 	// Missing file returns empty map without error.
@@ -230,7 +237,7 @@ func TestConfigSaveLoadRoundTripAndSanitization(t *testing.T) {
 }
 
 func TestBubbleTeaSettingsPersistenceCorruptGuardAndReload(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	cfgPath := filepath.Join(dir, "crolendar", "config.json")
 	store, err := NewConfigStore(cfgPath)
 	if err != nil {

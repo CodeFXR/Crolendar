@@ -151,14 +151,24 @@ func readSystemCrontab(ctx context.Context) (string, error) {
 
 // isNoCrontabStderr matches standard "empty/no user crontab" stderr output from
 // Vixie/cronie/BSD ("no crontab for <user>") and BusyBox/Alpine
-// ("crontab: can't open '<user>': no such file or directory"), while preserving
+// ("crontab: can't open '<user>': no such file or directory" with a bare
+// username and no path separator), while preserving unrelated missing-file,
 // permission, suid, and execution errors as real failures.
 func isNoCrontabStderr(lowerStderr string) bool {
 	if strings.Contains(lowerStderr, "no crontab for") {
 		return true
 	}
-	if strings.Contains(lowerStderr, "can't open") && strings.Contains(lowerStderr, "no such file or directory") {
-		return true
+	const prefix = "crontab: can't open '"
+	const suffix = "': no such file or directory"
+	idx := strings.Index(lowerStderr, prefix)
+	if idx >= 0 {
+		rest := lowerStderr[idx+len(prefix):]
+		if end := strings.Index(rest, suffix); end > 0 {
+			name := rest[:end]
+			if !strings.ContainsAny(name, "/\\ \t\r\n") {
+				return true
+			}
+		}
 	}
 	return false
 }

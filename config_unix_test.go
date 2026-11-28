@@ -11,7 +11,7 @@ import (
 )
 
 func TestConfigUnixPermissionsSymlinkFIFOAndWorldWritableGuards(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	cfgDir := filepath.Join(dir, "crolendar")
 	cfgPath := filepath.Join(cfgDir, "config.json")
 
@@ -66,23 +66,27 @@ func TestConfigUnixPermissionsSymlinkFIFOAndWorldWritableGuards(t *testing.T) {
 		t.Fatalf("restore 0600 failed: %v", err)
 	}
 
-	// 2b. Reject group-writable (0720) and world-writable (0777) config directories on both load and save.
-	if err := os.Chmod(cfgDir, 0o720); err != nil {
-		t.Fatalf("chmod dir 0720 failed: %v", err)
+	// 2b. Group-writable (0770) same-primary-group directory (e.g., Debian/Ubuntu UPG umask 0002)
+	// loads with a non-fatal warning and allows saving a strict 0600 file; world-writable (0777)
+	// config directories are strictly refused on both load and save.
+	if err := os.Chmod(cfgDir, 0o770); err != nil {
+		t.Fatalf("chmod dir 0770 failed: %v", err)
 	}
-	if _, _, err := LoadConfig(cfgPath); err == nil || !strings.Contains(err.Error(), "writable") {
-		t.Fatalf("expected group-writable config dir to be rejected on load, got %v", err)
+	if _, warns, err := LoadConfig(cfgPath); err != nil || len(warns) == 0 || !strings.Contains(warns[0], "group-writable") {
+		t.Fatalf("expected 0770 same-group config dir to load with group-writable warning, got warns=%v err=%v", warns, err)
 	}
-	if err := SaveConfig(cfgPath, map[JobKey]JobOverride{}); err == nil || !strings.Contains(err.Error(), "writable") {
-		t.Fatalf("expected group-writable config dir to be rejected on save, got %v", err)
+	if err := SaveConfig(cfgPath, map[JobKey]JobOverride{
+		{Source: "cron", ID: "j1"}: {Alias: "Safe", HasAlias: true, Color: "#0052D4"},
+	}); err != nil {
+		t.Fatalf("expected 0770 same-group config dir to allow saving strict 0600 file, got %v", err)
 	}
 	if err := os.Chmod(cfgDir, 0o777); err != nil {
 		t.Fatalf("chmod dir 0777 failed: %v", err)
 	}
-	if _, _, err := LoadConfig(cfgPath); err == nil || !strings.Contains(err.Error(), "writable") {
+	if _, _, err := LoadConfig(cfgPath); err == nil || !strings.Contains(err.Error(), "world-writable") {
 		t.Fatalf("expected world-writable config dir to be rejected on load, got %v", err)
 	}
-	if err := SaveConfig(cfgPath, map[JobKey]JobOverride{}); err == nil || !strings.Contains(err.Error(), "writable") {
+	if err := SaveConfig(cfgPath, map[JobKey]JobOverride{}); err == nil || !strings.Contains(err.Error(), "world-writable") {
 		t.Fatalf("expected world-writable config dir to be rejected on save, got %v", err)
 	}
 	if err := os.Chmod(cfgDir, 0o700); err != nil {

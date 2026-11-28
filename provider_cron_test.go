@@ -532,6 +532,9 @@ func TestHardeningTimeoutWarningCapNilCtxAndDense2000Render(t *testing.T) {
 	for _, realErr := range []string{
 		"crontab: must be suid to work properly",
 		"crontab: can't open 'root': permission denied",
+		"crontab: can't open '/etc/cron.allow': no such file or directory",
+		"can't open '/var/spool/cron': no such file or directory",
+		"crontab: can't open '': no such file or directory",
 		"crontab: unknown error",
 	} {
 		if isNoCrontabStderr(realErr) {

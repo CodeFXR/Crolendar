@@ -9,59 +9,59 @@ import (
 	"path/filepath"
 )
 
-func openConfigFileReadOnly(path string) (*os.File, error) {
+func openConfigFileReadOnly(path string) (*os.File, []string, error) {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 
 	dirInfo, err := os.Lstat(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, os.ErrNotExist
+			return nil, nil, os.ErrNotExist
 		}
-		return nil, fmt.Errorf("cannot inspect config directory: %w", err)
+		return nil, nil, fmt.Errorf("cannot inspect config directory: %w", err)
 	}
 	if !dirInfo.Mode().IsDir() {
-		return nil, errors.New("refusing symlinked or non-directory config parent")
+		return nil, nil, errors.New("refusing symlinked or non-directory config parent")
 	}
 
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, os.ErrNotExist
+			return nil, nil, os.ErrNotExist
 		}
-		return nil, fmt.Errorf("cannot open config directory root: %w", err)
+		return nil, nil, fmt.Errorf("cannot open config directory root: %w", err)
 	}
 	defer root.Close()
 
 	linfo, err := root.Lstat(base)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, os.ErrNotExist
+			return nil, nil, os.ErrNotExist
 		}
-		return nil, fmt.Errorf("cannot inspect config file: %w", err)
+		return nil, nil, fmt.Errorf("cannot inspect config file: %w", err)
 	}
 	if !linfo.Mode().IsRegular() {
-		return nil, errors.New("config path must be a regular file")
+		return nil, nil, errors.New("config path must be a regular file")
 	}
 
 	f, err := root.Open(base)
 	if err != nil {
-		return nil, fmt.Errorf("cannot open config file: %w", err)
+		return nil, nil, fmt.Errorf("cannot open config file: %w", err)
 	}
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("cannot stat config file: %w", err)
+		return nil, nil, fmt.Errorf("cannot stat config file: %w", err)
 	}
 	if !info.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, errors.New("config path must be a regular file")
+		return nil, nil, errors.New("config path must be a regular file")
 	}
 	if info.Size() > maxConfigBytes {
 		_ = f.Close()
-		return nil, fmt.Errorf("config file exceeds %d byte limit", maxConfigBytes)
+		return nil, nil, fmt.Errorf("config file exceeds %d byte limit", maxConfigBytes)
 	}
-	return f, nil
+	return f, nil, nil
 }
 
 func writeConfigFileAtomic(path string, data []byte) error {

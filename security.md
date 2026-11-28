@@ -225,6 +225,14 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Clarified `openPrivateConfigDir` errors (`config_unix.go`) to instruct users to use a private `0700` directory owned by their user, and added Arch Linux (`archlinux` `.pkg.tar.zst`) to `.goreleaser.yaml`.
 - **Regression Tests:** Updated `TestHardeningTimeoutWarningCapNilCtxAndDense2000Render` and `BenchmarkDense2000AgendaAndWeek` (`provider_cron_test.go`).
 
+### SEC-24: Workflow Supply-Chain Pinning, CI Release Snapshot Gate, UPG Dir Compatibility & Narrow BusyBox Match (2026-11-28)
+- **Risk / Gap:** (1) `.github/workflows/ci.yml` and `.github/workflows/release.yml` used floating major action tags and `"~> v2"` GoReleaser, persisted `GITHUB_TOKEN` credentials in `.git/config` before running tests in `release.yml`, and did not validate `.goreleaser.yaml` or build snapshots in CI; (2) refusing same-primary-group `0770`/`0775` config parent directories broke Debian/Ubuntu UPG `umask 0002` setups and Go 1.25 sandbox `t.TempDir()` runs; (3) `isNoCrontabStderr` matched any `can't open` + `no such file or directory`, which could mask unrelated missing-path errors.
+- **Fix:**
+  - Pinned all GitHub Actions in `.github/workflows/ci.yml` and `.github/workflows/release.yml` to immutable 40-char commit SHAs (`checkout@v7.0.1`, `setup-go@v7.1.0`, `goreleaser-action@v7.3.0`), pinned GoReleaser to exact `v2.20.3`, set `persist-credentials: false`, enforced `permissions: {}` at top level, split `release.yml` into read-only `verify` (checking `origin/main` ancestry, `gofmt`, 3-OS `go vet`, `-race` tests, zero-emoji, `goreleaser check`) + write-scoped `release`, and added `goreleaser check` + `release --snapshot --clean` + `sha256sum -c checksums.txt` to `ci.yml`.
+  - Updated `openPrivateConfigDir` (`config_unix.go`) to strictly refuse foreign-owned, world-writable (`0o002`), and foreign-group-writable directories while allowing same-primary-group `0770`/`0775` directories with a non-fatal load warning (keeping strict `0o022` refusal on config files themselves), and added `privateTempDir` (`0700`) in tests.
+  - Narrowed `isNoCrontabStderr` (`provider_cron.go`) to BusyBox's exact `crontab: can't open '<bare-user>': no such file or directory` diagnostic with no path separator.
+- **Regression Tests:** Updated `TestHardeningTimeoutWarningCapNilCtxAndDense2000Render`, `TestConfigSaveLoadRoundTripAndSanitization`, `TestBubbleTeaSettingsPersistenceCorruptGuardAndReload`, and `TestConfigUnixPermissionsSymlinkFIFOAndWorldWritableGuards` (`provider_cron_test.go`, `config_test.go`, `config_unix_test.go`).
+
 ---
 
 ## 3. Verification Gate

@@ -315,7 +315,7 @@ func LoadConfig(path string) (map[JobKey]JobOverride, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	f, err := openConfigFileReadOnly(cleanPath)
+	f, dirWarns, err := openConfigFileReadOnly(cleanPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return make(map[JobKey]JobOverride), nil, nil
@@ -334,10 +334,17 @@ func LoadConfig(path string) (map[JobKey]JobOverride, []string, error) {
 	// Strip optional UTF-8 BOM before checking/decoding JSON.
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	if len(bytes.TrimSpace(data)) == 0 {
-		return make(map[JobKey]JobOverride), nil, nil
+		return make(map[JobKey]JobOverride), dirWarns, nil
 	}
 
-	return decodeConfigJSON(data)
+	overrides, parseWarns, err := decodeConfigJSON(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(dirWarns) > 0 {
+		parseWarns = sanitizeAndCapWarnings(append(dirWarns, parseWarns...))
+	}
+	return overrides, parseWarns, nil
 }
 
 func decodeConfigJSON(data []byte) (map[JobKey]JobOverride, []string, error) {

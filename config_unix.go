@@ -11,91 +11,103 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func openPrivateConfigDir(dir string) (int, error) {
+func openPrivateConfigDir(dir string) (int, bool, error) {
 	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return -1, os.ErrNotExist
+			return -1, false, os.ErrNotExist
 		}
 		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-			return -1, errors.New("refusing symlinked or non-directory config parent")
+			return -1, false, errors.New("refusing symlinked or non-directory config parent")
 		}
-		return -1, fmt.Errorf("cannot open config directory: %w", err)
+		return -1, false, fmt.Errorf("cannot open config directory: %w", err)
 	}
 
 	var st unix.Stat_t
 	if err := unix.Fstat(dirFD, &st); err != nil {
 		_ = unix.Close(dirFD)
-		return -1, fmt.Errorf("cannot stat config directory: %w", err)
+		return -1, false, fmt.Errorf("cannot stat config directory: %w", err)
 	}
 	mode := uint32(st.Mode)
 	if mode&unix.S_IFMT != unix.S_IFDIR {
 		_ = unix.Close(dirFD)
-		return -1, errors.New("config parent is not a directory")
+		return -1, false, errors.New("config parent is not a directory")
 	}
 	euid := uint32(os.Geteuid())
 	if st.Uid != euid {
 		_ = unix.Close(dirFD)
-		return -1, errors.New("refusing config directory not owned by current user (use a private 0700 directory owned by your user)")
+		return -1, false, errors.New("refusing config directory not owned by current user (use a private 0700 directory owned by your user)")
 	}
-	if mode&0o022 != 0 {
+	if mode&0o002 != 0 {
 		_ = unix.Close(dirFD)
-		return -1, errors.New("refusing group- or world-writable config directory (use a private 0700 directory owned by your user)")
+		return -1, false, errors.New("refusing world-writable config directory (use a private 0700 directory owned by your user)")
 	}
-	return dirFD, nil
+	groupWritable := false
+	if mode&0o020 != 0 {
+		if st.Gid != uint32(os.Getegid()) {
+			_ = unix.Close(dirFD)
+			return -1, false, errors.New("refusing group-writable config directory owned by another group (use a private 0700 directory)")
+		}
+		groupWritable = true
+	}
+	return dirFD, groupWritable, nil
 }
 
-func openConfigFileReadOnly(path string) (*os.File, error) {
+func openConfigFileReadOnly(path string) (*os.File, []string, error) {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 
-	dirFD, err := openPrivateConfigDir(dir)
+	dirFD, groupWritable, err := openPrivateConfigDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer unix.Close(dirFD)
 
 	fd, err := unix.Openat(dirFD, base, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return nil, os.ErrNotExist
+			return nil, nil, os.ErrNotExist
 		}
 		if errors.Is(err, unix.ELOOP) {
-			return nil, errors.New("refusing symlinked config file")
+			return nil, nil, errors.New("refusing symlinked config file")
 		}
-		return nil, fmt.Errorf("cannot open config file: %w", err)
+		return nil, nil, fmt.Errorf("cannot open config file: %w", err)
 	}
 
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		_ = unix.Close(fd)
-		return nil, fmt.Errorf("cannot stat config file: %w", err)
+		return nil, nil, fmt.Errorf("cannot stat config file: %w", err)
 	}
 	mode := uint32(st.Mode)
 	if mode&unix.S_IFMT != unix.S_IFREG {
 		_ = unix.Close(fd)
-		return nil, errors.New("config path must be a regular file")
+		return nil, nil, errors.New("config path must be a regular file")
 	}
 	euid := uint32(os.Geteuid())
 	if st.Uid != euid {
 		_ = unix.Close(fd)
-		return nil, errors.New("refusing config file not owned by current user")
+		return nil, nil, errors.New("refusing config file not owned by current user")
 	}
 	if mode&0o022 != 0 {
 		_ = unix.Close(fd)
-		return nil, errors.New("refusing group- or world-writable config file")
+		return nil, nil, errors.New("refusing group- or world-writable config file")
 	}
 	if st.Size > maxConfigBytes {
 		_ = unix.Close(fd)
-		return nil, fmt.Errorf("config file exceeds %d byte limit", maxConfigBytes)
+		return nil, nil, fmt.Errorf("config file exceeds %d byte limit", maxConfigBytes)
 	}
 
 	f := os.NewFile(uintptr(fd), path)
 	if f == nil {
 		_ = unix.Close(fd)
-		return nil, errors.New("cannot wrap config file descriptor")
+		return nil, nil, errors.New("cannot wrap config file descriptor")
 	}
-	return f, nil
+	var warns []string
+	if groupWritable {
+		warns = append(warns, "config directory is group-writable; recommend chmod 0700")
+	}
+	return f, warns, nil
 }
 
 func checkTargetRegularOrAbsentAt(dirFD int, base string, euid uint32) error {
@@ -124,12 +136,12 @@ func writeConfigFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 
-	dirFD, err := openPrivateConfigDir(dir)
+	dirFD, _, err := openPrivateConfigDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
 			return fmt.Errorf("cannot create config directory: %w", mkErr)
 		}
-		dirFD, err = openPrivateConfigDir(dir)
+		dirFD, _, err = openPrivateConfigDir(dir)
 	}
 	if err != nil {
 		return err
