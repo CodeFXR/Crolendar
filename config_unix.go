@@ -114,6 +114,9 @@ func checkTargetRegularOrAbsentAt(dirFD int, base string, euid uint32) error {
 	if st.Uid != euid {
 		return errors.New("refusing to overwrite config file not owned by current user")
 	}
+	if mode&0o022 != 0 {
+		return errors.New("refusing to overwrite group- or world-writable config file")
+	}
 	return nil
 }
 

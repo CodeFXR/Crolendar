@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,17 +134,19 @@ func TestConfigSaveLoadRoundTripAndSanitization(t *testing.T) {
 		t.Fatalf("expected hand-edited alias with normalized #AABBCC, got %+v", j2)
 	}
 
-	// Reject malformed JSON, root null, root array, missing/zero/unsupported version, trailing garbage, and >1 MiB file.
+	// Reject malformed JSON, root null, root array, missing/zero/unsupported version, duplicate root keys, trailing garbage, and >1 MiB file.
 	for name, content := range map[string]string{
-		"corrupt.json":     `{"version": 1, "overrides": [`,
-		"null.json":        `null`,
-		"array.json":       `[]`,
-		"missing_ver.json": `{"overrides": []}`,
-		"zero_ver.json":    `{"version": 0, "overrides": []}`,
-		"future_ver.json":  `{"version": 99, "overrides": []}`,
-		"neg_ver.json":     `{"version": -1, "overrides": []}`,
-		"trailing.json":    `{"version": 1, "overrides": []} trailing`,
-		"oversized.json":   strings.Repeat(" ", maxConfigBytes+10),
+		"corrupt.json":       `{"version": 1, "overrides": [`,
+		"null.json":          `null`,
+		"array.json":         `[]`,
+		"missing_ver.json":   `{"overrides": []}`,
+		"zero_ver.json":      `{"version": 0, "overrides": []}`,
+		"future_ver.json":    `{"version": 99, "overrides": []}`,
+		"neg_ver.json":       `{"version": -1, "overrides": []}`,
+		"dup_overrides.json": `{"version": 1, "overrides": [], "overrides": []}`,
+		"dup_version.json":   `{"version": 1, "version": 1, "overrides": []}`,
+		"trailing.json":      `{"version": 1, "overrides": []} trailing`,
+		"oversized.json":     strings.Repeat(" ", maxConfigBytes+10),
 	} {
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
@@ -177,6 +180,12 @@ func TestConfigSaveLoadRoundTripAndSanitization(t *testing.T) {
 	}
 	if err := SaveConfig(filepath.Join(dir, "toomany.json"), tooManyExact); err == nil {
 		t.Fatalf("expected SaveConfig to reject > %d overrides", maxConfigOverrides)
+	}
+	// SaveConfig refuses invalid Source/ID keys rather than silently dropping them.
+	if err := SaveConfig(filepath.Join(dir, "badkey.json"), map[JobKey]JobOverride{
+		{Source: "cron", ID: "bad\nkey"}: {Alias: "X", HasAlias: true, Color: "#111111"},
+	}); err == nil {
+		t.Fatalf("expected SaveConfig to reject invalid key with control character")
 	}
 
 	// Streaming cap handles large empty-object arrays in bounded memory and still validates version.
@@ -395,25 +404,71 @@ func TestBubbleTeaSettingsPersistenceCorruptGuardAndReload(t *testing.T) {
 		t.Fatalf("concurrent saves left unreadable config: %v", err)
 	}
 
-	// 5. High-water generation guard: Enqueue(lowerGen) after Enqueue(higherGen) (even before
-	// higherGen finishes flushing) must never overwrite the higher generation.
-	hwPath := filepath.Join(dir, "highwater.json")
-	hwStore, err := NewConfigStore(hwPath)
-	if err != nil {
-		t.Fatalf("NewConfigStore highwater failed: %v", err)
-	}
-	hwStore.Enqueue(10, map[JobKey]JobOverride{
-		{Source: "cron", ID: "k"}: {Alias: "Gen10", HasAlias: true, Color: "#101010"},
-	})
-	hwStore.Enqueue(4, map[JobKey]JobOverride{
-		{Source: "cron", ID: "k"}: {Alias: "StaleGen4", HasAlias: true, Color: "#040404"},
-	})
-	if err := hwStore.CloseAndFlush(); err != nil {
-		t.Fatalf("highwater CloseAndFlush failed: %v", err)
-	}
-	hwLoaded, _, err := hwStore.Load()
-	if err != nil || hwLoaded[JobKey{Source: "cron", ID: "k"}].Alias != "Gen10" {
-		t.Fatalf("expected Gen10 preserved over StaleGen4, got %+v err=%v", hwLoaded, err)
+	// 5. High-water generation guard (deterministic in-flight interleaving):
+	// Gen 10 is popped by Flush (hasPending == false) and paused mid-I/O while stale Gen 4
+	// is enqueued. Both when Gen 10 succeeds AND when Gen 10 fails, stale Gen 4 must NEVER
+	// be written.
+	for _, failHighGen := range []bool{false, true} {
+		hwPath := filepath.Join(dir, "highwater_inflight.json")
+		_ = os.Remove(hwPath)
+		hwStore, err := NewConfigStore(hwPath)
+		if err != nil {
+			t.Fatalf("NewConfigStore highwater failed: %v", err)
+		}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var muCalls sync.Mutex
+		var writtenAliases []string
+		firstCall := true
+		hwStore.saveFn = func(path string, overrides map[JobKey]JobOverride) error {
+			muCalls.Lock()
+			isFirst := firstCall
+			firstCall = false
+			writtenAliases = append(writtenAliases, overrides[JobKey{Source: "cron", ID: "k"}].Alias)
+			muCalls.Unlock()
+			if isFirst {
+				close(entered)
+				<-release
+				if failHighGen {
+					return errors.New("simulated transient write failure")
+				}
+			}
+			return SaveConfig(path, overrides)
+		}
+
+		hwStore.Enqueue(10, map[JobKey]JobOverride{
+			{Source: "cron", ID: "k"}: {Alias: "Gen10", HasAlias: true, Color: "#101010"},
+		})
+		flushDone := make(chan error, 1)
+		go func() {
+			flushDone <- hwStore.Flush(10)
+		}()
+		<-entered // Gen 10 has been popped (hasPending == false) and is in-flight in saveFn.
+		hwStore.Enqueue(4, map[JobKey]JobOverride{
+			{Source: "cron", ID: "k"}: {Alias: "StaleGen4", HasAlias: true, Color: "#040404"},
+		})
+		close(release)
+		flushErr := <-flushDone
+		if failHighGen && flushErr == nil {
+			t.Fatalf("expected simulated failure on Gen10")
+		}
+		if !failHighGen && flushErr != nil {
+			t.Fatalf("unexpected flush error on Gen10: %v", flushErr)
+		}
+		if err := hwStore.CloseAndFlush(); err != nil {
+			t.Fatalf("highwater CloseAndFlush (failHighGen=%v) failed: %v", failHighGen, err)
+		}
+		muCalls.Lock()
+		for _, a := range writtenAliases {
+			if a == "StaleGen4" {
+				t.Fatalf("stale Gen4 was written during/after in-flight Gen10 (failHighGen=%v): %v", failHighGen, writtenAliases)
+			}
+		}
+		muCalls.Unlock()
+		hwLoaded, _, err := hwStore.Load()
+		if err != nil || hwLoaded[JobKey{Source: "cron", ID: "k"}].Alias != "Gen10" {
+			t.Fatalf("expected Gen10 persisted (failHighGen=%v), got %+v err=%v", failHighGen, hwLoaded, err)
+		}
 	}
 
 	// 6. Failed async Flush retains the unpersisted snapshot so CloseAndFlush retries and

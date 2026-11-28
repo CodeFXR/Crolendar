@@ -44,7 +44,8 @@ type configOverrideEntry struct {
 // Flush/CloseAndFlush guarantee durability even if the user quits immediately
 // after saving or Bubble Tea exits with an error.
 type ConfigStore struct {
-	path string
+	path   string
+	saveFn func(path string, overrides map[JobKey]JobOverride) error
 
 	ioMu sync.Mutex // serializes disk I/O
 	mu   sync.Mutex // guards pending/generation state below
@@ -66,7 +67,7 @@ func NewConfigStore(path string) (*ConfigStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ConfigStore{path: clean}, nil
+	return &ConfigStore{path: clean, saveFn: SaveConfig}, nil
 }
 
 // Path returns the resolved absolute config file path.
@@ -155,7 +156,11 @@ func (s *ConfigStore) flushLocked(gen uint64) error {
 		}
 		s.mu.Unlock()
 
-		err := SaveConfig(s.path, curData)
+		save := s.saveFn
+		if save == nil {
+			save = SaveConfig
+		}
+		err := save(s.path, curData)
 
 		s.mu.Lock()
 		if err != nil {
@@ -347,8 +352,11 @@ func decodeConfigJSON(data []byte) (map[JobKey]JobOverride, []string, error) {
 	}
 
 	hasVersion := false
+	hasOverrides := false
 	versionVal := 0
 	overrides := make(map[JobKey]JobOverride)
+	processed := 0
+	capWarned := false
 	var warnings []string
 	suppressed := 0
 	addWarn := func(msg string) {
@@ -371,12 +379,19 @@ func decodeConfigJSON(data []byte) (map[JobKey]JobOverride, []string, error) {
 
 		switch key {
 		case "version":
+			if hasVersion {
+				return nil, nil, errors.New("invalid config JSON: duplicate version key")
+			}
 			if err := dec.Decode(&versionVal); err != nil {
 				return nil, nil, fmt.Errorf("invalid config version field: %w", err)
 			}
 			hasVersion = true
 
 		case "overrides":
+			if hasOverrides {
+				return nil, nil, errors.New("invalid config JSON: duplicate overrides key")
+			}
+			hasOverrides = true
 			arrTok, err := dec.Token()
 			if err != nil {
 				return nil, nil, fmt.Errorf("invalid config overrides field: %w", err)
@@ -389,8 +404,6 @@ func decodeConfigJSON(data []byte) (map[JobKey]JobOverride, []string, error) {
 				return nil, nil, errors.New("invalid config JSON: overrides must be an array")
 			}
 
-			processed := 0
-			capWarned := false
 			for dec.More() {
 				if processed >= maxConfigOverrides {
 					if !capWarned {
@@ -516,7 +529,7 @@ func SaveConfig(path string, overrides map[JobKey]JobOverride) error {
 	entries := make([]configOverrideEntry, 0, len(overrides))
 	for key, ov := range overrides {
 		if !validateJobKeyComponent(key.Source) || !validateJobKeyComponent(key.ID) {
-			continue
+			return errors.New("cannot persist override with invalid source or id key")
 		}
 		alias := trimToRunes(sanitizeText(ov.Alias), maxAliasRunes)
 		hasAlias := ov.HasAlias || alias != ""

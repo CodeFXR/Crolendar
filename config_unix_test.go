@@ -43,18 +43,24 @@ func TestConfigUnixPermissionsSymlinkFIFOAndWorldWritableGuards(t *testing.T) {
 		t.Fatalf("expected only config.json with no leftover temp files, got %v", entries)
 	}
 
-	// 2. Reject group-writable (0620) and world-writable (0666) config files on load.
+	// 2. Reject group-writable (0620) and world-writable (0666) config files on both load and save.
 	if err := os.Chmod(cfgPath, 0o620); err != nil {
 		t.Fatalf("chmod 0620 failed: %v", err)
 	}
 	if _, _, err := LoadConfig(cfgPath); err == nil || !strings.Contains(err.Error(), "writable") {
-		t.Fatalf("expected group-writable config file to be rejected, got %v", err)
+		t.Fatalf("expected group-writable config file to be rejected on load, got %v", err)
+	}
+	if err := SaveConfig(cfgPath, map[JobKey]JobOverride{}); err == nil || !strings.Contains(err.Error(), "writable") {
+		t.Fatalf("expected group-writable config file to be rejected on save, got %v", err)
 	}
 	if err := os.Chmod(cfgPath, 0o666); err != nil {
 		t.Fatalf("chmod 0666 failed: %v", err)
 	}
 	if _, _, err := LoadConfig(cfgPath); err == nil || !strings.Contains(err.Error(), "writable") {
-		t.Fatalf("expected world-writable config file to be rejected, got %v", err)
+		t.Fatalf("expected world-writable config file to be rejected on load, got %v", err)
+	}
+	if err := SaveConfig(cfgPath, map[JobKey]JobOverride{}); err == nil || !strings.Contains(err.Error(), "writable") {
+		t.Fatalf("expected world-writable config file to be rejected on save, got %v", err)
 	}
 	if err := os.Chmod(cfgPath, 0o600); err != nil {
 		t.Fatalf("restore 0600 failed: %v", err)

@@ -214,8 +214,8 @@ This document records all security vulnerabilities and functional/layout bugs id
 - **Fix:**
   - Added monotonic `highWaterGen` guard in `ConfigStore.Enqueue` plus `curGen <= lastSavedGen` guard in `flushLocked`, and retained `failedGen`/`failedData` on write failure so `CloseAndFlush` retries once on shutdown and returns any remaining unpersisted error (`config.go`).
   - Changed `run() (exitCode int)` (`main.go`) so deferred `CloseAndFlush()` errors set `exitCode = 1` when exiting cleanly.
-  - Removed `unix.EBADF` from `isIgnorableDirSyncErr` (`config_unix.go`) and emitted a non-fatal warning on duplicate `(source, id)` keys during `decodeConfigJSON` (`config.go`).
-- **Regression Tests:** Extended `TestBubbleTeaSettingsPersistenceCorruptGuardAndReload` with high-water generation guard, failed-flush retry/propagation, and duplicate-key warning checks (`config_test.go`).
+  - Removed `unix.EBADF` from `isIgnorableDirSyncErr` (`config_unix.go`), rejected duplicate `"version"`/`"overrides"` root keys and invalid save keys explicitly (`config.go`), and enforced `mode&0o022 == 0` on existing target files during Unix writes (`config_unix.go`), plus emitted a non-fatal warning on duplicate `(source, id)` keys during `decodeConfigJSON`.
+- **Regression Tests:** Extended `TestBubbleTeaSettingsPersistenceCorruptGuardAndReload` (including deterministic in-flight high-water generation interleaving for both success and failure paths, failed-flush retry/propagation, and duplicate-key warning), `TestConfigSaveLoadRoundTripAndSanitization`, and `TestConfigUnixPermissionsSymlinkFIFOAndWorldWritableGuards` (`config_test.go`, `config_unix_test.go`).
 
 ---
 
