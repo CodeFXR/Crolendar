@@ -11,7 +11,7 @@ import (
 )
 
 func TestParseSystemdCalendarExpressionsAndSemantics(t *testing.T) {
-	// 1. Shorthands and canonical expressions.
+	// 1. Shorthands (standalone and with explicit timezones, including hyphenated IANA zones).
 	daily, warn, err := parseSystemdCalendar("daily")
 	if err != nil || warn != "" {
 		t.Fatalf("expected daily valid, got warn=%q err=%v", warn, err)
@@ -23,8 +23,22 @@ func TestParseSystemdCalendarExpressionsAndSemantics(t *testing.T) {
 		t.Fatalf("unexpected daily occurrences: %v", occs)
 	}
 
-	// 2. Systemd DOW + DOM is strictly AND (unlike Vixie cron's OR).
-	// Feb 2026: 13th is a Friday; Mon *-*-13 must have 0 matches in Feb 2026, Fri *-*-13 has 1.
+	dailyUTC, warn, err := parseSystemdCalendar("daily UTC")
+	if err != nil || warn != "" || dailyUTC.loc != time.UTC || dailyUTC.tzName != "UTC" {
+		t.Fatalf("expected daily UTC valid, got loc=%v tz=%q warn=%q err=%v", dailyUTC.loc, dailyUTC.tzName, warn, err)
+	}
+	if _, err := time.LoadLocation("America/Port-au-Prince"); err == nil {
+		dailyPAP, warn, err := parseSystemdCalendar("daily America/Port-au-Prince")
+		if err != nil || warn != "" || dailyPAP.tzName != "America/Port-au-Prince" {
+			t.Fatalf("expected daily America/Port-au-Prince valid, got tz=%q warn=%q err=%v", dailyPAP.tzName, warn, err)
+		}
+		monPAP, warn, err := parseSystemdCalendar("Mon America/Port-au-Prince")
+		if err != nil || warn != "" || monPAP.tzName != "America/Port-au-Prince" {
+			t.Fatalf("expected Mon America/Port-au-Prince valid (hyphenated TZ not misparsed as date), got tz=%q warn=%q err=%v", monPAP.tzName, warn, err)
+		}
+	}
+
+	// 2. Systemd DOW + DOM is strictly AND (unlike Vixie cron's OR), and Mon..Sun weekday-only works.
 	mon13, _, err := parseSystemdCalendar("Mon *-*-13 00:00:00 UTC")
 	if err != nil {
 		t.Fatalf("parse Mon *-*-13 failed: %v", err)
@@ -41,62 +55,167 @@ func TestParseSystemdCalendarExpressionsAndSemantics(t *testing.T) {
 	if got := fri13.occurrences(febStart, febEnd); len(got) != 1 || got[0].Day() != 13 {
 		t.Fatalf("expected 1 occurrence on Fri Feb 13 2026, got %v", got)
 	}
-
-	// 3. Tilde reverse day-of-month (~01 = last day of month; Mon *-*-~07..~01 = last Monday).
-	lastDay, _, err := parseSystemdCalendar("*-*-~01 23:30:00 UTC")
+	allWeek, _, err := parseSystemdCalendar("Mon..Sun")
 	if err != nil {
-		t.Fatalf("parse *-*-~01 failed: %v", err)
+		t.Fatalf("expected Mon..Sun valid, got %v", err)
 	}
-	// Feb 2028 is a leap year (29 days); Feb 2026 has 28 days.
+	allWeek.loc = time.UTC
+	if got := allWeek.occurrences(day, day.Add(7*24*time.Hour)); len(got) != 7 {
+		t.Fatalf("expected 7 daily occurrences for Mon..Sun, got %d", len(got))
+	}
+
+	// 3. Real systemd.time(7) tilde reverse day-of-month syntax: `~` replaces `-` before day.
+	lastDay, _, err := parseSystemdCalendar("*-*~01 23:30:00 UTC")
+	if err != nil {
+		t.Fatalf("parse *-*~01 failed: %v", err)
+	}
 	if got := lastDay.occurrences(time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)); len(got) != 1 || got[0].Day() != 28 {
-		t.Fatalf("expected Feb 28 2026 for *-*-~01, got %v", got)
+		t.Fatalf("expected Feb 28 2026 for *-*~01, got %v", got)
 	}
 	if got := lastDay.occurrences(time.Date(2028, 2, 1, 0, 0, 0, 0, time.UTC), time.Date(2028, 3, 1, 0, 0, 0, 0, time.UTC)); len(got) != 1 || got[0].Day() != 29 {
-		t.Fatalf("expected Feb 29 2028 for *-*-~01, got %v", got)
+		t.Fatalf("expected Feb 29 2028 for *-*~01, got %v", got)
 	}
-	lastMon, _, err := parseSystemdCalendar("Mon *-*-~07..~01 09:00:00 UTC")
+	// MM~DD shorthand (`02~01` -> last day of February).
+	mmTilde, _, err := parseSystemdCalendar("02~01 UTC")
 	if err != nil {
-		t.Fatalf("parse last Monday failed: %v", err)
+		t.Fatalf("parse 02~01 UTC failed: %v", err)
 	}
-	// Last Monday of Nov 2026 is Nov 30.
+	if got := mmTilde.occurrences(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2029, 1, 1, 0, 0, 0, 0, time.UTC)); len(got) != 2 || got[0].Day() != 28 || got[1].Day() != 29 {
+		t.Fatalf("expected Feb 28 2027 and Feb 29 2028 for 02~01, got %v", got)
+	}
+	// Last Monday of Nov 2026 is Nov 30 (`Mon *-*~01..07`).
+	lastMon, _, err := parseSystemdCalendar("Mon *-*~01..07 09:00:00 UTC")
+	if err != nil {
+		t.Fatalf("parse Mon *-*~01..07 failed: %v", err)
+	}
 	if got := lastMon.occurrences(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); len(got) != 1 || got[0].Day() != 30 {
 		t.Fatalf("expected Nov 30 2026 as last Monday, got %v", got)
 	}
-
-	// 4. Explicit year range + step, DOW wrap (Fri..Mon), fractional seconds, and timezone warning.
-	yrSpec, _, err := parseSystemdCalendar("2026..2028/2-01-01 00:00:00.500 UTC")
+	// Reverse step direction: `*-02~07/2` in Feb 2027 (28 days) -> Feb 22, 24, 26, 28 (offsets 7, 5, 3, 1).
+	revStep, _, err := parseSystemdCalendar("*-02~07/2 00:00:00 UTC")
 	if err != nil {
-		t.Fatalf("parse year range failed: %v", err)
+		t.Fatalf("parse *-02~07/2 failed: %v", err)
 	}
-	yrOccs := yrSpec.occurrences(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
-	if len(yrOccs) != 2 || yrOccs[0].Year() != 2026 || yrOccs[1].Year() != 2028 {
-		t.Fatalf("expected 2026 and 2028 only, got %v", yrOccs)
+	feb27Start := time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)
+	feb27End := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
+	gotRev := revStep.occurrences(feb27Start, feb27End)
+	wantDays := []int{22, 24, 26, 28}
+	if len(gotRev) != len(wantDays) {
+		t.Fatalf("expected %v for *-02~07/2 in Feb 2027, got %v", wantDays, gotRev)
 	}
-
-	wrapDOW, _, err := parseSystemdCalendar("Fri..Mon *-*-* 08:00:00 UTC")
+	for i, wd := range wantDays {
+		if gotRev[i].Day() != wd {
+			t.Fatalf("expected day %d at index %d for *-02~07/2, got %v", wd, i, gotRev[i])
+		}
+	}
+	// `*-02~07/1` in Feb 2027 -> last 7 days (Feb 22..28), NOT days 1..22.
+	revStep1, _, err := parseSystemdCalendar("*-02~07/1 00:00:00 UTC")
 	if err != nil {
-		t.Fatalf("parse Fri..Mon failed: %v", err)
+		t.Fatalf("parse *-02~07/1 failed: %v", err)
 	}
-	// Week starting Sun 2026-11-29..Sat 2026-12-05: Sun, Mon, Fri, Sat = 4 days.
-	if got := wrapDOW.occurrences(time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)); len(got) != 4 {
-		t.Fatalf("expected 4 days for Fri..Mon in a week, got %d (%v)", len(got), got)
+	gotRev1 := revStep1.occurrences(feb27Start, feb27End)
+	if len(gotRev1) != 7 || gotRev1[0].Day() != 22 || gotRev1[6].Day() != 28 {
+		t.Fatalf("expected Feb 22..28 for *-02~07/1, got %v", gotRev1)
+	}
+	// `*-02~01..04/2` in Feb 2027 -> offsets 1, 3 -> Feb 26 and Feb 28 (verified against systemd 262).
+	revRangeStep, _, err := parseSystemdCalendar("*-02~01..04/2 00:00:00 UTC")
+	if err != nil {
+		t.Fatalf("parse *-02~01..04/2 failed: %v", err)
+	}
+	gotRangeRev := revRangeStep.occurrences(feb27Start, feb27End)
+	if len(gotRangeRev) != 2 || gotRangeRev[0].Day() != 26 || gotRangeRev[1].Day() != 28 {
+		t.Fatalf("expected Feb 26 & 28 for *-02~01..04/2, got %v", gotRangeRev)
 	}
 
+	// 4. Two-digit years, exact 1970..2199 bounds, and O(1) sparse year jumping beyond 10 years.
+	y26, _, err := parseSystemdCalendar("26-01-01 00:00:00 UTC")
+	if err != nil || !y26.matchesYear(2026) || y26.matchesYear(1926) {
+		t.Fatalf("expected 26-01-01 -> 2026, err=%v", err)
+	}
+	y70, _, err := parseSystemdCalendar("70-01-01 00:00:00 UTC")
+	if err != nil || !y70.matchesYear(1970) {
+		t.Fatalf("expected 70-01-01 -> 1970, err=%v", err)
+	}
+	farFuture, _, err := parseSystemdCalendar("2050-01-01 00:00:00 UTC")
+	if err != nil {
+		t.Fatalf("parse 2050-01-01 failed: %v", err)
+	}
+	qStart := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	qEnd := time.Date(2051, 1, 1, 0, 0, 0, 0, time.UTC)
+	farOccs := farFuture.occurrences(qStart, qEnd)
+	if len(farOccs) != 1 || farOccs[0].Year() != 2050 || !farFuture.hasOccurrenceIn(qStart, qEnd) {
+		t.Fatalf("expected sparse year jump to find 2050-01-01, got %v", farOccs)
+	}
+
+	// 5. Fractional seconds and fractional steps (microsecond exactness).
+	fracSingle, _, err := parseSystemdCalendar("2026..2028/2-01-01 00:00:00.500 UTC")
+	if err != nil {
+		t.Fatalf("parse fractional single failed: %v", err)
+	}
+	yrOccs := fracSingle.occurrences(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
+	if len(yrOccs) != 2 || yrOccs[0].Year() != 2026 || yrOccs[0].Nanosecond() != 500_000_000 || yrOccs[1].Year() != 2028 {
+		t.Fatalf("expected 2026.500 and 2028.500, got %v", yrOccs)
+	}
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if fracSingle.hasOccurrenceIn(t0, t0.Add(250*time.Millisecond)) {
+		t.Fatalf("expected [00.000, 00.250) NOT to match 00.500")
+	}
+	if !fracSingle.hasOccurrenceIn(t0.Add(250*time.Millisecond), t0.Add(750*time.Millisecond)) {
+		t.Fatalf("expected [00.250, 00.750) to match 00.500")
+	}
+
+	// Verified against systemd 262: `00:00:23.5/3.2` -> 23.5, 26.7, 29.9, 33.1, ...
+	fracStep, _, err := parseSystemdCalendar("2026-05-01 00:00:23.5/3.2 UTC")
+	if err != nil {
+		t.Fatalf("parse 23.5/3.2 failed: %v", err)
+	}
+	mStart := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	fOccs := fracStep.occurrences(mStart, mStart.Add(35*time.Second))
+	wantOffsets := []time.Duration{
+		23500 * time.Millisecond,
+		26700 * time.Millisecond,
+		29900 * time.Millisecond,
+		33100 * time.Millisecond,
+	}
+	if len(fOccs) != len(wantOffsets) {
+		t.Fatalf("expected 4 occurrences for 23.5/3.2 in [0,35s), got %v", fOccs)
+	}
+	for i, d := range wantOffsets {
+		if !fOccs[i].Equal(mStart.Add(d)) {
+			t.Fatalf("mismatch at index %d: got %v want %v", i, fOccs[i], mStart.Add(d))
+		}
+	}
+
+	// 6. Unknown plausible TZ falls back to Local with warning; invalid trailing tokens fail.
 	badTZ, tzWarn, err := parseSystemdCalendar("*-*-* 00:00:00 Mars/Olympus")
 	if err != nil || !strings.Contains(tzWarn, "unknown timezone") || badTZ.loc != time.Local {
 		t.Fatalf("expected invalid TZ fallback to Local with warning, got warn=%q loc=%v err=%v", tzWarn, badTZ.loc, err)
 	}
 
-	// 5. Reject impossible/malformed specs and step overflow cleanly.
+	// 7. Reject malformed specs, non-systemd tilde placement, reversed DOW/DOM, oversized DoS inputs.
+	manyYears := strings.Repeat("2026,", maxCalendarFieldParts+1) + "2027-01-01 00:00:00"
+	hugeExpr := "*-*-* " + strings.Repeat("00,", 200) + "00:00:00"
 	for _, bad := range []string{
 		"",
 		"not-a-calendar",
+		"daily 12:00",
+		"daily Mon",
+		"*-*-~01 00:00:00",
+		"*-02~07..01 00:00:00",
+		"*-02~00 00:00:00",
+		"Sun..Mon *-*-* 00:00:00",
+		"Fri..Mon *-*-* 00:00:00",
+		"1969-12-31 00:00:00",
+		"2200-01-01 00:00:00",
 		"*-*-* 25:00:00",
 		"*-*-* 00:60:00",
+		"*-*-* 00:00:00.abc",
+		"*-*-* 00:00:.500",
 		"*-*-* 00:00:00/999999999999999999999",
 		"2028..2026-01-01 00:00:00",
-		"*-*-~00 00:00:00",
 		"*-*-* 00:00:00 UTC extra",
+		manyYears,
+		hugeExpr,
 	} {
 		if _, _, err := parseSystemdCalendar(bad); err == nil {
 			t.Fatalf("expected parseSystemdCalendar(%q) to fail", bad)
@@ -157,7 +276,8 @@ func TestSystemdDSTEarlierFoldAndEquivalenceMatrix(t *testing.T) {
 		t.Fatalf("expected systemd hasOccurrenceIn to perform 0 allocations, got %v", allocs)
 	}
 
-	// Permanent equivalence matrix (Muse Q-2 pattern): hasOccurrenceIn == (len(occurrences) > 0).
+	// Permanent equivalence matrix: hasOccurrenceIn == (len(occurrences) > 0)
+	// across DST transitions, real tilde reverse days, and fractional second steps.
 	exprs := []string{
 		"*-*-* 00:00:00",
 		"*-*-* 01:30:00",
@@ -165,9 +285,10 @@ func TestSystemdDSTEarlierFoldAndEquivalenceMatrix(t *testing.T) {
 		"*-*-* 02:30:00",
 		"*-*-* 01:45:00",
 		"Mon..Fri *-*-* 09:05/20:00",
-		"Mon *-*-~07..~01 00:00:00",
+		"Mon *-*~01..07 00:00:00",
 		"*-02-29 00:00:00",
 		"*-*-* *:00/15:00",
+		"*-*-* 01:30:23.5/10.5",
 	}
 	zones := []string{"UTC", "America/Denver", "America/New_York", "Australia/Lord_Howe", "Pacific/Kiritimati"}
 	anchors := [][3]int{
@@ -229,22 +350,47 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 		t.Fatalf("expected silent skip when not booted with systemd, got items=%d err=%v", len(items), err)
 	}
 
-	// 2. Explicit mode surfaces clear error when systemctl missing.
+	// 2. Narrowed unavailable classifier: D-Bus AccessDenied / PermissionDenied is NEVER silently skipped!
+	autoAccessDenied := NewSystemdProvider(SystemdScopeAuto, false)
+	autoAccessDenied.runCmd = func(ctx context.Context, args ...string) (string, string, error) {
+		return "", "org.freedesktop.DBus.Error.AccessDenied: Rejected send message", errors.New("exit status 1")
+	}
+	if _, _, err := autoAccessDenied.LoadWithWarnings(context.Background()); err == nil || !strings.Contains(err.Error(), "accessdenied") {
+		t.Fatalf("expected D-Bus AccessDenied to surface as real error even in auto mode, got %v", err)
+	}
+
+	// Partial real error in auto mode (user works, system fails with AccessDenied) MUST surface as warning.
+	partialAutoErr := NewSystemdProvider(SystemdScopeAuto, false)
+	partialAutoErr.runCmd = func(ctx context.Context, args ...string) (string, string, error) {
+		if args[0] == "--user" {
+			return "[]", "", nil
+		}
+		return "", "org.freedesktop.DBus.Error.AccessDenied: policy blocked", errors.New("exit status 1")
+	}
+	if _, warns, err := partialAutoErr.LoadWithWarnings(context.Background()); err != nil || len(warns) == 0 {
+		t.Fatalf("expected real system-scope error in auto mode to surface as warning, got warns=%v err=%v", warns, err)
+	}
+
+	// 3. Explicit mode surfaces clear error when systemctl missing.
 	explicitMissing := NewSystemdProvider(SystemdScopeUser, true)
 	explicitMissing.runCmd = autoMissing.runCmd
 	if _, _, err := explicitMissing.LoadWithWarnings(context.Background()); err == nil || !strings.Contains(err.Error(), "systemctl command not found") {
 		t.Fatalf("expected explicit mode to surface missing systemctl error, got %v", err)
 	}
 
-	// 3. Full user + system scope load with:
-	//    - colliding unit name in user & system scopes (`systemd-tmpfiles-clean.timer`) -> distinct IDs!
+	// 4. Full user + system scope load covering:
+	//    - colliding unit name in user & system scopes (`systemd-tmpfiles-clean.timer`) -> distinct IDs
 	//    - calendar timer (multiple OnCalendar lines)
-	//    - monotonic timer with `next` microsecond timestamp
-	//    - inactive timer with `next: null` (Settings-only)
-	//    - hostile unit name (`--evil-flag`, ANSI/slash) rejected before reaching `systemctl show`
+	//    - combined OnCalendar + OnBootSec monotonic timer (includes monotonic next elapse!)
+	//    - inactive calendar timer (`next: null`) -> Settings-only, ZERO occurrences!
+	//    - truncated >32 OnCalendar entries -> explicit warning
+	//    - 255-byte unit name -> systemdJobID stays <= maxJobKeyBytes (256)
+	//    - hostile unit names (`--evil-flag`, slash) rejected before reaching `systemctl show`
 	//    - unparseable OnCalendar falls back to `next` with warning
 	nextTS := time.Date(2026, 12, 1, 14, 30, 0, 0, time.UTC)
 	nextMicros := nextTS.UnixMicro()
+	monoExtraTS := time.Date(2026, 12, 2, 15, 45, 0, 0, time.UTC)
+	longUnit := strings.Repeat("a", 249) + ".timer" // 255 bytes ("system:" + 255 = 262 > 256!)
 
 	var showArgsSeen [][]string
 	p := NewSystemdProvider(SystemdScopeAuto, false)
@@ -254,15 +400,18 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 				return fmt.Sprintf(`[
 					{"next":%d,"unit":"backup.timer","activates":"backup.service"},
 					{"next":%d,"unit":"systemd-tmpfiles-clean.timer","activates":"systemd-tmpfiles-clean.service"},
-					{"next":null,"unit":"boot-once.timer","activates":"boot-once.service"},
+					{"next":null,"unit":"stopped-cal.timer","activates":"stopped-cal.service"},
+					{"next":%d,"unit":"combo.timer","activates":"combo.service"},
 					{"next":%d,"unit":"--flag-injection.timer","activates":"evil.service"},
 					{"next":%d,"unit":"bad/path.timer","activates":"evil.service"}
-				]`, nextMicros, nextMicros, nextMicros, nextMicros), "", nil
+				]`, nextMicros, nextMicros, monoExtraTS.UnixMicro(), nextMicros, nextMicros), "", nil
 			}
 			return fmt.Sprintf(`[
 				{"next":%d,"unit":"systemd-tmpfiles-clean.timer","activates":"systemd-tmpfiles-clean.service"},
-				{"next":%d,"unit":"weird-spec.timer","activates":"weird-spec.service"}
-			]`, nextMicros, nextMicros), "", nil
+				{"next":%d,"unit":"weird-spec.timer","activates":"weird-spec.service"},
+				{"next":%d,"unit":"many-cal.timer","activates":"many-cal.service"},
+				{"next":%d,"unit":%q,"activates":"long.service"}
+			]`, nextMicros, nextMicros, nextMicros, nextMicros, longUnit), "", nil
 		}
 		if len(args) >= 2 && args[1] == "show" {
 			showArgsSeen = append(showArgsSeen, append([]string(nil), args...))
@@ -270,22 +419,43 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 				return strings.Join([]string{
 					"Id=backup.timer",
 					"Description=User Backup",
+					"ActiveState=active",
 					"TimersCalendar={ OnCalendar=Mon..Fri *-*-* 09:00:00 UTC ; next_elapse=Mon }",
 					"TimersCalendar={ OnCalendar=Sat *-*-* 12:00:00 UTC ; next_elapse=Sat }",
 					"",
 					"Id=systemd-tmpfiles-clean.timer",
+					"ActiveState=active",
 					"TimersMonotonic={ OnUnitActiveUSec=1d ; next_elapse=1d }",
 					"",
-					"Id=boot-once.timer",
-					"TimersMonotonic={ OnBootUSec=1min ; next_elapse=n/a }",
+					"Id=stopped-cal.timer",
+					"ActiveState=inactive",
+					"TimersCalendar={ OnCalendar=*-*-* 08:00:00 UTC ; next_elapse=n/a }",
+					"",
+					"Id=combo.timer",
+					"ActiveState=active",
+					"TimersCalendar={ OnCalendar=*-*-* 04:00:00 UTC ; next_elapse=04:00 }",
+					"TimersMonotonic={ OnBootUSec=15min ; next_elapse=15min }",
 				}, "\n"), "", nil
+			}
+			var manyLines []string
+			manyLines = append(manyLines, "Id=many-cal.timer", "ActiveState=active")
+			for i := 0; i < maxCalendarExprsPerTimer+3; i++ {
+				manyLines = append(manyLines, fmt.Sprintf("TimersCalendar={ OnCalendar=*-*-* 00:%02d:00 UTC ; next_elapse=00:00 }", i%60))
 			}
 			return strings.Join([]string{
 				"Id=systemd-tmpfiles-clean.timer",
+				"ActiveState=active",
 				"TimersCalendar={ OnCalendar=*-*-* 03:00:00 UTC ; next_elapse=03:00 }",
 				"",
 				"Id=weird-spec.timer",
+				"ActiveState=active",
 				"TimersCalendar={ OnCalendar=not-valid-syntax ; next_elapse=n/a }",
+				"",
+				strings.Join(manyLines, "\n"),
+				"",
+				"Id=" + longUnit,
+				"ActiveState=active",
+				"TimersCalendar={ OnCalendar=daily UTC ; next_elapse=00:00 }",
 			}, "\n"), "", nil
 		}
 		return "", "", fmt.Errorf("unexpected args: %v", args)
@@ -295,11 +465,18 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 	if len(res.Statuses) != 1 || res.Statuses[0].Err != nil {
 		t.Fatalf("expected clean systemd load, got statuses=%+v", res.Statuses)
 	}
-	if len(res.Jobs) != 5 {
-		t.Fatalf("expected 5 valid timers across user+system (2 hostile rejected), got %d (%+v)", len(res.Jobs), res.Jobs)
+	if len(res.Jobs) != 8 {
+		t.Fatalf("expected 8 valid timers across user+system (2 hostile rejected), got %d", len(res.Jobs))
 	}
-	if len(res.Statuses[0].Warnings) < 3 {
-		t.Fatalf("expected warnings for 2 invalid unit names + 1 unparseable OnCalendar, got %v", res.Statuses[0].Warnings)
+
+	hasTruncWarn := false
+	for _, w := range res.Statuses[0].Warnings {
+		if strings.Contains(w, "truncated 3 additional OnCalendar") {
+			hasTruncWarn = true
+		}
+	}
+	if !hasTruncWarn {
+		t.Fatalf("expected explicit truncation warning for >32 OnCalendar entries, got %v", res.Statuses[0].Warnings)
 	}
 
 	// Verify NO hostile unit name reached `systemctl show` and `--` separator was always passed.
@@ -323,6 +500,9 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 		if j.Source != "systemd" {
 			t.Fatalf("expected source systemd, got %q", j.Source)
 		}
+		if !validateJobKeyComponent(j.ID) {
+			t.Fatalf("job ID %q (len=%d) failed config.go validateJobKeyComponent", j.ID, len(j.ID))
+		}
 		byID[j.ID] = j
 	}
 	if _, ok := byID["user:systemd-tmpfiles-clean.timer"]; !ok {
@@ -331,29 +511,103 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 	if _, ok := byID["system:systemd-tmpfiles-clean.timer"]; !ok {
 		t.Fatalf("missing system:systemd-tmpfiles-clean.timer")
 	}
+
 	// Multi-OnCalendar backup.timer fires Mon..Fri 09:00 UTC AND Sat 12:00 UTC.
 	bJob := byID["user:backup.timer"]
 	satStart := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	if !bJob.HasOccurrenceInRange(satStart, satStart.Add(time.Hour)) {
 		t.Fatalf("expected backup.timer secondary OnCalendar (Sat 12:00 UTC) to match")
 	}
+
+	// Combined OnCalendar + OnBootSec timer matches BOTH calendar 04:00 UTC AND monotonic next elapse 15:45 UTC.
+	cJob := byID["user:combo.timer"]
+	calWin := time.Date(2026, 12, 2, 4, 0, 0, 0, time.UTC)
+	if !cJob.HasOccurrenceInRange(calWin, calWin.Add(time.Minute)) {
+		t.Fatalf("expected combo.timer calendar occurrence at 04:00 UTC")
+	}
+	if !cJob.HasOccurrenceInRange(monoExtraTS, monoExtraTS.Add(time.Minute)) {
+		t.Fatalf("expected combo.timer monotonic next elapse at 15:45 UTC")
+	}
+	comboDayOccs := cJob.OccurrencesInRange(time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC))
+	if len(comboDayOccs) != 2 || !comboDayOccs[0].Equal(calWin) || !comboDayOccs[1].Equal(monoExtraTS) {
+		t.Fatalf("expected combo.timer to yield both calendar and monotonic occurrences in order, got %v", comboDayOccs)
+	}
+
+	// Inactive calendar timer (`next: null`) MUST have zero occurrences and `(inactive)` label!
+	inactCal := byID["user:stopped-cal.timer"]
+	if !strings.Contains(inactCal.ScheduleLabel, "(inactive)") {
+		t.Fatalf("expected stopped-cal.timer label to indicate inactive, got %q", inactCal.ScheduleLabel)
+	}
+	if inactCal.HasOccurrenceInRange(nextTS.Add(-48*time.Hour), nextTS.Add(48*time.Hour)) || len(inactCal.OccurrencesInRange(nextTS.Add(-48*time.Hour), nextTS.Add(48*time.Hour))) != 0 {
+		t.Fatalf("expected inactive calendar timer to produce 0 occurrences")
+	}
+
 	// Monotonic timer projects its exact `next` timestamp.
 	mJob := byID["user:systemd-tmpfiles-clean.timer"]
 	if !mJob.HasOccurrenceInRange(nextTS, nextTS.Add(time.Minute)) || mJob.HasOccurrenceInRange(nextTS.Add(time.Hour), nextTS.Add(2*time.Hour)) {
 		t.Fatalf("expected monotonic timer to match only its exact next timestamp")
 	}
+
 	// Unparseable calendar spec falls back to `next` timestamp.
 	wJob := byID["system:weird-spec.timer"]
 	if !wJob.HasOccurrenceInRange(nextTS, nextTS.Add(time.Minute)) {
 		t.Fatalf("expected unparseable calendar timer to fall back to next timestamp")
 	}
-	// Inactive timer has no occurrences.
-	inact := byID["user:boot-once.timer"]
-	if inact.HasOccurrenceInRange(nextTS.Add(-24*time.Hour), nextTS.Add(24*time.Hour)) {
-		t.Fatalf("expected inactive timer to have zero occurrences")
+
+	// 5. Pre-v245 old-systemd fallback when `list-timers --output=json` is unsupported.
+	legacyP := NewSystemdProvider(SystemdScopeSystem, false)
+	legacyP.runCmd = func(ctx context.Context, args ...string) (string, string, error) {
+		if len(args) >= 2 && args[1] == "list-timers" {
+			return "", "systemctl: unrecognized option '--output=json'", errors.New("exit status 1")
+		}
+		if len(args) >= 2 && args[1] == "list-units" {
+			return "logrotate.timer loaded active waiting Daily rotation\ndisabled.timer loaded inactive dead Disabled timer\n", "", nil
+		}
+		if len(args) >= 2 && args[1] == "show" {
+			return strings.Join([]string{
+				"Id=logrotate.timer",
+				"ActiveState=active",
+				"TimersCalendar={ OnCalendar=daily UTC ; next_elapse=n/a }",
+				"",
+				"Id=disabled.timer",
+				"ActiveState=inactive",
+				"TimersCalendar={ OnCalendar=daily UTC ; next_elapse=n/a }",
+			}, "\n"), "", nil
+		}
+		return "", "", fmt.Errorf("unexpected legacy args: %v", args)
+	}
+	legItems, legWarns, legErr := legacyP.LoadWithWarnings(context.Background())
+	if legErr != nil || len(legWarns) != 0 || len(legItems) != 2 {
+		t.Fatalf("expected clean legacy fallback load of 2 timers, got items=%d warns=%v err=%v", len(legItems), legWarns, legErr)
+	}
+	dStart := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if !legItems[0].HasOccurrenceInRange(dStart, dStart.Add(24*time.Hour)) {
+		t.Fatalf("expected active legacy timer logrotate.timer to produce occurrences")
+	}
+	if legItems[1].HasOccurrenceInRange(dStart, dStart.Add(24*time.Hour)) {
+		t.Fatalf("expected inactive legacy timer disabled.timer to produce 0 occurrences")
 	}
 
-	// 4. CLI buildProviders scope matrix.
+	// 6. Memory-bounded streaming merge across 32 high-frequency specs stops strictly at maxOccurrencesPerQuery.
+	specEverySec, _, err := parseSystemdCalendar("*-*-* *:*:* UTC")
+	if err != nil {
+		t.Fatalf("parse *:*:* failed: %v", err)
+	}
+	specs32 := make([]systemdCalendarSpec, maxCalendarExprsPerTimer)
+	for i := range specs32 {
+		specs32[i] = specEverySec
+	}
+	merged := mergeSystemdOccurrences(specs32, nil, dStart, dStart.Add(48*time.Hour))
+	if len(merged) != maxOccurrencesPerQuery {
+		t.Fatalf("expected merged occurrences capped at %d, got %d", maxOccurrencesPerQuery, len(merged))
+	}
+	for i := 1; i < len(merged); i++ {
+		if !merged[i-1].Before(merged[i]) {
+			t.Fatalf("expected strictly increasing deduplicated merged timestamps at %d", i)
+		}
+	}
+
+	// 7. CLI buildProviders scope matrix.
 	if _, err := buildProviders("", "bogus"); err == nil {
 		t.Fatalf("expected invalid --systemd scope to fail")
 	}

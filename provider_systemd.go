@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,9 +24,14 @@ const (
 	maxSystemdTimers         = 2000
 	maxSystemdWarnings       = 20
 	maxSystemdShowBatch      = 200
-	maxSystemdSearchDays     = 3660 // 10 years, matching CronProvider
+	maxSystemdSearchDays     = 3660 // 10 years of evaluated days (sparse years/months jump in O(1))
 	maxCalendarExprsPerTimer = 32
-	maxSystemdYear           = 9999
+	maxCalendarExprLen       = 512
+	maxCalendarFieldParts    = 64
+	minSystemdYear           = 1970
+	maxSystemdYear           = 2199 // systemd.time(7) CALENDAR_YEAR_MAX
+	usecPerSecond            = 1_000_000
+	usecPerMinute            = 60 * usecPerSecond
 )
 
 // SystemdScope controls which systemd manager scopes SystemdProvider queries.
@@ -59,8 +66,8 @@ func ParseSystemdScope(raw string) (SystemdScope, error) {
 type systemctlRunner func(ctx context.Context, args ...string) (stdout, stderr string, err error)
 
 // SystemdProvider implements read-only JobProvider and WarningProvider for
-// local systemd timers via `systemctl list-timers --all --output=json` and
-// batched `systemctl show` queries.
+// local systemd timers via `systemctl list-timers --all --output=json` (with
+// pre-v245 fallback to `list-units --type=timer`) and batched `systemctl show`.
 type SystemdProvider struct {
 	Scope    SystemdScope
 	Explicit bool
@@ -118,7 +125,8 @@ func (p *SystemdProvider) LoadWithWarnings(ctx context.Context) ([]JobItem, []st
 		}
 	}
 
-	var firstErr error
+	var firstRealErr error
+	var firstUnavailErr error
 	succeededScopes := 0
 	unavailableScopes := 0
 
@@ -133,11 +141,11 @@ func (p *SystemdProvider) LoadWithWarnings(ctx context.Context) ([]JobItem, []st
 		if err != nil {
 			if unavail {
 				unavailableScopes++
-				if p.Explicit && firstErr == nil {
-					firstErr = err
+				if firstUnavailErr == nil {
+					firstUnavailErr = err
 				}
-			} else if firstErr == nil {
-				firstErr = err
+			} else if firstRealErr == nil {
+				firstRealErr = err
 			}
 			continue
 		}
@@ -153,18 +161,25 @@ func (p *SystemdProvider) LoadWithWarnings(ctx context.Context) ([]JobItem, []st
 		if suppressed > 0 {
 			warnings = append(warnings, formatSuppressedWarnings(suppressed))
 		}
-		if firstErr != nil {
-			return nil, warnings, firstErr
+		if firstRealErr != nil {
+			return nil, warnings, firstRealErr
+		}
+		if p.Explicit && firstUnavailErr != nil {
+			return nil, warnings, firstUnavailErr
 		}
 		// Auto mode with all scopes unavailable (e.g., Alpine, Void, containers, macOS, Windows):
 		// silently return zero jobs and nil error.
 		if unavailableScopes == len(scopes) && !p.Explicit {
 			return nil, warnings, nil
 		}
-	} else if firstErr != nil && p.Explicit {
-		// When explicitly asking for "all" and one scope failed with a real error
-		// (or unavailable), surface it as a warning while keeping the loaded scope's jobs.
-		addWarn(sanitizeText(firstErr.Error()))
+	} else {
+		// Always surface real operational errors (even in auto mode) if the other scope worked.
+		if firstRealErr != nil {
+			addWarn(sanitizeText(firstRealErr.Error()))
+		} else if p.Explicit && firstUnavailErr != nil {
+			// In explicit mode (e.g., --systemd=all), surface an unavailable scope as a warning.
+			addWarn(sanitizeText(firstUnavailErr.Error()))
+		}
 	}
 
 	if suppressed > 0 {
@@ -192,6 +207,7 @@ func runSystemctlCommand(ctx context.Context, args ...string) (string, string, e
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, "systemctl", args...)
+	cmd.WaitDelay = 2 * time.Second
 	var stdout, stderr limitedBuffer
 	stdout.limit = maxSystemdBytes + 1
 	stderr.limit = 64 * 1024
@@ -218,14 +234,19 @@ func isSystemdUnavailable(err error, lowerStderr string) bool {
 	if errors.Is(err, exec.ErrNotFound) {
 		return true
 	}
+	// Never treat explicit permission/authorization denials as "systemd unavailable".
+	if strings.Contains(lowerStderr, "access denied") || strings.Contains(lowerStderr, "permission denied") {
+		return false
+	}
 	indicators := []string{
 		"system has not been booted with systemd",
 		"failed to connect to bus",
 		"failed to connect to user scope bus",
+		"failed to connect to system scope bus",
 		"failed to get d-bus connection",
 		"no medium found",
 		"transport endpoint is not connected",
-		"dbus",
+		"can't operate. failed to connect",
 	}
 	for _, ind := range indicators {
 		if strings.Contains(lowerStderr, ind) {
@@ -233,6 +254,19 @@ func isSystemdUnavailable(err error, lowerStderr string) bool {
 		}
 	}
 	return false
+}
+
+func isUnsupportedJSONOutputErr(lowerStderr string) bool {
+	hasOptErr := strings.Contains(lowerStderr, "unrecognized option") ||
+		strings.Contains(lowerStderr, "unknown option") ||
+		strings.Contains(lowerStderr, "invalid option")
+	if !hasOptErr {
+		return false
+	}
+	return strings.Contains(lowerStderr, "--output") ||
+		strings.Contains(lowerStderr, "output") ||
+		strings.Contains(lowerStderr, "json") ||
+		strings.Contains(lowerStderr, "'o'")
 }
 
 type systemdListTimerEntry struct {
@@ -245,11 +279,15 @@ type systemdListTimerEntry struct {
 }
 
 type systemdUnitProps struct {
-	ID              string
-	Description     string
-	Unit            string
-	TimersCalendar  []string
-	TimersMonotonic []string
+	ID                     string
+	Description            string
+	Unit                   string
+	ActiveState            string
+	NextElapseUSecRealtime string
+	TimersCalendar         []string
+	TimersMonotonic        []string
+	TruncatedCalendar      int
+	TruncatedMonotonic     int
 }
 
 func loadSystemdScope(ctx context.Context, runner systemctlRunner, scope string, budget int) ([]JobItem, []string, bool, error) {
@@ -257,6 +295,12 @@ func loadSystemdScope(ctx context.Context, runner systemctlRunner, scope string,
 		return nil, nil, false, nil
 	}
 	scopeFlag := "--" + scope
+	fromLegacyList := false
+
+	var validEntries []systemdListTimerEntry
+	var unitNames []string
+	var warnings []string
+
 	stdout, stderr, err := runner(ctx, scopeFlag, "list-timers", "--all", "--output=json", "--no-pager")
 	if err != nil {
 		lowerErr := strings.ToLower(strings.TrimSpace(stderr))
@@ -269,24 +313,45 @@ func loadSystemdScope(ctx context.Context, runner systemctlRunner, scope string,
 			}
 			return nil, nil, true, fmt.Errorf("systemd %s scope unavailable", scope)
 		}
-		if lowerErr != "" {
-			return nil, nil, false, fmt.Errorf("systemctl %s list-timers failed: %s", scope, sanitizeText(lowerErr))
+		if isUnsupportedJSONOutputErr(lowerErr) {
+			// Fallback for pre-v245 systemd (e.g. RHEL 8 / Debian 10) lacking list-timers --output=json.
+			fromLegacyList = true
+			legOut, legErr, lerr := runner(ctx, scopeFlag, "list-units", "--type=timer", "--all", "--plain", "--no-legend", "--no-pager")
+			if lerr != nil {
+				lowLeg := strings.ToLower(strings.TrimSpace(legErr))
+				if isSystemdUnavailable(lerr, lowLeg) {
+					return nil, nil, true, fmt.Errorf("systemd %s scope unavailable: %s", scope, sanitizeText(lowLeg))
+				}
+				if lowLeg != "" {
+					return nil, nil, false, fmt.Errorf("systemctl %s list-units failed: %s", scope, sanitizeText(lowLeg))
+				}
+				return nil, nil, false, fmt.Errorf("systemctl %s list-units failed: %w", scope, lerr)
+			}
+			if len(legOut) > maxSystemdBytes {
+				return nil, nil, false, fmt.Errorf("systemctl %s output exceeds %d byte limit", scope, maxSystemdBytes)
+			}
+			validEntries, unitNames, warnings = parseLegacyTimerUnitList(legOut, scope, budget)
+		} else {
+			if lowerErr != "" {
+				return nil, nil, false, fmt.Errorf("systemctl %s list-timers failed: %s", scope, sanitizeText(lowerErr))
+			}
+			return nil, nil, false, fmt.Errorf("systemctl %s list-timers failed: %w", scope, err)
 		}
-		return nil, nil, false, fmt.Errorf("systemctl %s list-timers failed: %w", scope, err)
+	} else {
+		trimmed := strings.TrimSpace(stdout)
+		if trimmed == "" || trimmed == "[]" {
+			return nil, nil, false, nil
+		}
+		if len(stdout) > maxSystemdBytes {
+			return nil, nil, false, fmt.Errorf("systemctl %s output exceeds %d byte limit", scope, maxSystemdBytes)
+		}
+
+		validEntries, unitNames, warnings, err = decodeSystemdListTimersJSON([]byte(trimmed), scope, budget)
+		if err != nil {
+			return nil, nil, false, err
+		}
 	}
 
-	trimmed := strings.TrimSpace(stdout)
-	if trimmed == "" || trimmed == "[]" {
-		return nil, nil, false, nil
-	}
-	if len(stdout) > maxSystemdBytes {
-		return nil, nil, false, fmt.Errorf("systemctl %s output exceeds %d byte limit", scope, maxSystemdBytes)
-	}
-
-	validEntries, unitNames, warnings, err := decodeSystemdListTimersJSON([]byte(trimmed), scope, budget)
-	if err != nil {
-		return nil, nil, false, err
-	}
 	if len(validEntries) == 0 {
 		return nil, warnings, false, nil
 	}
@@ -303,7 +368,7 @@ func loadSystemdScope(ctx context.Context, runner systemctlRunner, scope string,
 			end = len(unitNames)
 		}
 		args := make([]string, 0, 5+(end-start))
-		args = append(args, scopeFlag, "show", "--property=Id,Description,TimersCalendar,TimersMonotonic,Unit", "--no-pager", "--")
+		args = append(args, scopeFlag, "show", "--property=Id,Description,TimersCalendar,TimersMonotonic,ActiveState,NextElapseUSecRealtime,Unit", "--no-pager", "--")
 		args = append(args, unitNames[start:end]...)
 
 		showOut, showErr, err := runner(ctx, args...)
@@ -324,11 +389,45 @@ func loadSystemdScope(ctx context.Context, runner systemctlRunner, scope string,
 	items := make([]JobItem, 0, len(validEntries))
 	for _, entry := range validEntries {
 		pr := propsByUnit[entry.Unit]
-		item, itemWarns := buildSystemdJobItem(scope, entry, pr)
+		item, itemWarns := buildSystemdJobItem(scope, entry, pr, fromLegacyList)
 		warnings = append(warnings, itemWarns...)
 		items = append(items, item)
 	}
 	return items, warnings, false, nil
+}
+
+func parseLegacyTimerUnitList(raw, scope string, budget int) ([]systemdListTimerEntry, []string, []string) {
+	var validEntries []systemdListTimerEntry
+	var unitNames []string
+	var warnings []string
+	seenUnits := make(map[string]struct{})
+	capWarned := false
+
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		unit := fields[0]
+		if !isValidSystemdUnitName(unit) {
+			warnings = append(warnings, fmt.Sprintf("systemd %s: skipped invalid timer unit name", scope))
+			continue
+		}
+		if _, dup := seenUnits[unit]; dup {
+			continue
+		}
+		if len(validEntries) >= budget {
+			if !capWarned {
+				warnings = append(warnings, fmt.Sprintf("systemd %s timer cap reached; remaining timers ignored", scope))
+				capWarned = true
+			}
+			break
+		}
+		seenUnits[unit] = struct{}{}
+		validEntries = append(validEntries, systemdListTimerEntry{Unit: unit})
+		unitNames = append(unitNames, unit)
+	}
+	return validEntries, unitNames, warnings
 }
 
 func decodeSystemdListTimersJSON(data []byte, scope string, budget int) ([]systemdListTimerEntry, []string, []string, error) {
@@ -395,6 +494,35 @@ func isValidSystemdUnitName(name string) bool {
 	return true
 }
 
+// systemdJobID guarantees the persisted JobItem.ID always satisfies config.go's
+// maxJobKeyBytes (256-byte) invariant even for 250..256-byte systemd unit names.
+func systemdJobID(scope, unit string) string {
+	raw := scope + ":" + unit
+	if len(raw) <= maxJobKeyBytes {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	hashPrefix := hex.EncodeToString(sum[:12]) // 24 hex chars
+	prefix := scope + ":" + hashPrefix + ":"
+	rem := maxJobKeyBytes - len(prefix)
+	if rem <= 0 {
+		return prefix[:maxJobKeyBytes]
+	}
+	// Truncate unit cleanly on UTF-8 rune boundaries.
+	cut := unit
+	if len(cut) > rem {
+		n := 0
+		for i := range cut {
+			if i > rem {
+				break
+			}
+			n = i
+		}
+		cut = cut[:n]
+	}
+	return prefix + cut
+}
+
 func parseSystemctlShowOutput(raw string) map[string]systemdUnitProps {
 	out := make(map[string]systemdUnitProps)
 	blocks := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n\n")
@@ -416,13 +544,25 @@ func parseSystemctlShowOutput(raw string) map[string]systemdUnitProps {
 				pr.Description = strings.TrimSpace(v)
 			case "Unit":
 				pr.Unit = strings.TrimSpace(v)
+			case "ActiveState":
+				pr.ActiveState = strings.TrimSpace(v)
+			case "NextElapseUSecRealtime":
+				pr.NextElapseUSecRealtime = strings.TrimSpace(v)
 			case "TimersCalendar":
-				if expr := extractTimersCalendarExpr(v); expr != "" && len(pr.TimersCalendar) < maxCalendarExprsPerTimer {
-					pr.TimersCalendar = append(pr.TimersCalendar, expr)
+				if expr := extractTimersCalendarExpr(v); expr != "" {
+					if len(pr.TimersCalendar) < maxCalendarExprsPerTimer {
+						pr.TimersCalendar = append(pr.TimersCalendar, expr)
+					} else {
+						pr.TruncatedCalendar++
+					}
 				}
 			case "TimersMonotonic":
-				if spec := extractTimersMonotonicSpec(v); spec != "" && len(pr.TimersMonotonic) < maxCalendarExprsPerTimer {
-					pr.TimersMonotonic = append(pr.TimersMonotonic, spec)
+				if spec := extractTimersMonotonicSpec(v); spec != "" {
+					if len(pr.TimersMonotonic) < maxCalendarExprsPerTimer {
+						pr.TimersMonotonic = append(pr.TimersMonotonic, spec)
+					} else {
+						pr.TruncatedMonotonic++
+					}
 				}
 			}
 		}
@@ -475,7 +615,26 @@ func extractTimersMonotonicSpec(val string) string {
 	return ""
 }
 
-func buildSystemdJobItem(scope string, entry systemdListTimerEntry, pr systemdUnitProps) (JobItem, []string) {
+func parseSystemdShowTimestamp(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "n/a" || raw == "infinity" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		"Mon 2006-01-02 15:04:05 MST",
+		"Mon 2006-01-02 15:04:05.999999 MST",
+		"2006-01-02 15:04:05 MST",
+		time.RFC3339,
+	}
+	for _, layout := range layouts {
+		if ts, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
+			return ts, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func buildSystemdJobItem(scope string, entry systemdListTimerEntry, pr systemdUnitProps, fromLegacyList bool) (JobItem, []string) {
 	var warnings []string
 
 	var nextTime time.Time
@@ -483,6 +642,26 @@ func buildSystemdJobItem(scope string, entry systemdListTimerEntry, pr systemdUn
 	if entry.Next != nil && *entry.Next > 0 {
 		nextTime = time.UnixMicro(*entry.Next)
 		hasNext = true
+	} else if fromLegacyList && pr.NextElapseUSecRealtime != "" {
+		if ts, ok := parseSystemdShowTimestamp(pr.NextElapseUSecRealtime); ok {
+			nextTime = ts
+			hasNext = true
+		}
+	}
+
+	// Determine whether systemd actually has this timer active/armed.
+	// With JSON list-timers, `next: null` means the timer is inactive/stopped/elapsed.
+	// With pre-v245 legacy list-units fallback, `ActiveState == "active"` governs.
+	isActive := hasNext
+	if fromLegacyList {
+		isActive = pr.ActiveState == "active" || hasNext
+	}
+
+	if pr.TruncatedCalendar > 0 {
+		warnings = append(warnings, fmt.Sprintf("%s:%s: truncated %d additional OnCalendar entries beyond cap (%d)", scope, sanitizeText(entry.Unit), pr.TruncatedCalendar, maxCalendarExprsPerTimer))
+	}
+	if pr.TruncatedMonotonic > 0 {
+		warnings = append(warnings, fmt.Sprintf("%s:%s: truncated %d additional monotonic entries beyond cap (%d)", scope, sanitizeText(entry.Unit), pr.TruncatedMonotonic, maxCalendarExprsPerTimer))
 	}
 
 	var specs []systemdCalendarSpec
@@ -509,14 +688,26 @@ func buildSystemdJobItem(scope string, entry systemdListTimerEntry, pr systemdUn
 		title = "systemd.timer"
 	}
 
+	hasMonotonic := len(pr.TimersMonotonic) > 0
 	schedLabel := scope
 	switch {
-	case len(parsedLabels) == 1:
-		schedLabel = fmt.Sprintf("%s · %s", scope, parsedLabels[0])
-	case len(parsedLabels) > 1:
-		schedLabel = fmt.Sprintf("%s · %s (+%d)", scope, parsedLabels[0], len(parsedLabels)-1)
-	case len(pr.TimersMonotonic) > 0:
+	case len(parsedLabels) > 0:
+		base := parsedLabels[0]
+		if len(parsedLabels) > 1 {
+			base = fmt.Sprintf("%s (+%d)", base, len(parsedLabels)-1)
+		}
+		if hasMonotonic {
+			base = fmt.Sprintf("%s + monotonic", base)
+		}
+		if !isActive {
+			schedLabel = fmt.Sprintf("%s · %s (inactive)", scope, base)
+		} else {
+			schedLabel = fmt.Sprintf("%s · %s", scope, base)
+		}
+	case hasMonotonic:
 		if hasNext {
+			schedLabel = fmt.Sprintf("%s · monotonic (%s)", scope, sanitizeText(pr.TimersMonotonic[0]))
+		} else if isActive {
 			schedLabel = fmt.Sprintf("%s · monotonic (%s)", scope, sanitizeText(pr.TimersMonotonic[0]))
 		} else {
 			schedLabel = fmt.Sprintf("%s · monotonic (%s, inactive)", scope, sanitizeText(pr.TimersMonotonic[0]))
@@ -528,7 +719,7 @@ func buildSystemdJobItem(scope string, entry systemdListTimerEntry, pr systemdUn
 	}
 
 	item := JobItem{
-		ID:            fmt.Sprintf("%s:%s", scope, entry.Unit),
+		ID:            systemdJobID(scope, entry.Unit),
 		Title:         title,
 		Source:        "systemd",
 		TimeZone:      tzName,
@@ -536,9 +727,21 @@ func buildSystemdJobItem(scope string, entry systemdListTimerEntry, pr systemdUn
 		Color:         defaultSystemdColor,
 	}
 
+	if !isActive {
+		// Inactive / stopped / elapsed timer: visible in Settings only, never plotted as active.
+		item.HasOccurrenceInRange = func(start, end time.Time) bool { return false }
+		item.OccurrencesInRange = func(start, end time.Time) []time.Time { return nil }
+		return item, warnings
+	}
+
 	if len(specs) > 0 {
 		copied := append([]systemdCalendarSpec(nil), specs...)
+		includeExtraNext := hasMonotonic && hasNext
+		nt := nextTime
 		item.HasOccurrenceInRange = func(start, end time.Time) bool {
+			if includeExtraNext && !nt.Before(start) && nt.Before(end) {
+				return true
+			}
 			for i := range copied {
 				if copied[i].hasOccurrenceIn(start, end) {
 					return true
@@ -547,10 +750,14 @@ func buildSystemdJobItem(scope string, entry systemdListTimerEntry, pr systemdUn
 			return false
 		}
 		item.OccurrencesInRange = func(start, end time.Time) []time.Time {
-			if len(copied) == 1 {
+			var extra []time.Time
+			if includeExtraNext && !nt.Before(start) && nt.Before(end) {
+				extra = []time.Time{nt}
+			}
+			if len(copied) == 1 && len(extra) == 0 {
 				return copied[0].occurrences(start, end)
 			}
-			return mergeSystemdOccurrences(copied, start, end)
+			return mergeSystemdOccurrences(copied, extra, start, end)
 		}
 		return item, warnings
 	}
@@ -569,63 +776,184 @@ func buildSystemdJobItem(scope string, entry systemdListTimerEntry, pr systemdUn
 		return item, warnings
 	}
 
-	// Inactive / boot-only timer with no future elapse: visible in Settings only.
 	item.HasOccurrenceInRange = func(start, end time.Time) bool { return false }
 	item.OccurrencesInRange = func(start, end time.Time) []time.Time { return nil }
 	return item, warnings
 }
 
-func mergeSystemdOccurrences(specs []systemdCalendarSpec, start, end time.Time) []time.Time {
-	var merged []time.Time
+// mergeSystemdOccurrences performs a memory-bounded k-way streaming merge across
+// multiple OnCalendar specs (and any extra monotonic next-run timestamp). It never
+// allocates more than O(len(specs) + maxOccurrencesPerQuery) timestamps.
+func mergeSystemdOccurrences(specs []systemdCalendarSpec, extra []time.Time, start, end time.Time) []time.Time {
+	if !start.Before(end) {
+		return nil
+	}
+	cursors := make([]*systemdSpecCursor, 0, len(specs))
+	heads := make([]time.Time, 0, len(specs))
+	active := make([]bool, 0, len(specs))
+
 	for i := range specs {
-		merged = append(merged, specs[i].occurrences(start, end)...)
-	}
-	if len(merged) <= 1 {
-		return merged
-	}
-	sort.Slice(merged, func(i, j int) bool {
-		return merged[i].Before(merged[j])
-	})
-	dedup := merged[:0]
-	for _, ts := range merged {
-		if len(dedup) > 0 && dedup[len(dedup)-1].Equal(ts) {
-			continue
+		c := newSystemdSpecCursor(&specs[i], start, end)
+		ts, ok := c.next()
+		if ok {
+			cursors = append(cursors, c)
+			heads = append(heads, ts)
+			active = append(active, true)
 		}
-		dedup = append(dedup, ts)
-		if len(dedup) >= maxOccurrencesPerQuery {
+	}
+
+	var extraCopy []time.Time
+	if len(extra) > 0 {
+		for _, ts := range extra {
+			if !ts.Before(start) && ts.Before(end) {
+				extraCopy = append(extraCopy, ts)
+			}
+		}
+		if len(extraCopy) > 1 {
+			sort.Slice(extraCopy, func(i, j int) bool { return extraCopy[i].Before(extraCopy[j]) })
+		}
+	}
+	extraIdx := 0
+
+	var out []time.Time
+	for len(out) < maxOccurrencesPerQuery {
+		bestIdx := -1
+		var best time.Time
+		bestIsExtra := false
+
+		for i := range cursors {
+			if !active[i] {
+				continue
+			}
+			if bestIdx == -1 || heads[i].Before(best) {
+				bestIdx = i
+				best = heads[i]
+			}
+		}
+		if extraIdx < len(extraCopy) {
+			if bestIdx == -1 || extraCopy[extraIdx].Before(best) {
+				best = extraCopy[extraIdx]
+				bestIsExtra = true
+			}
+		}
+		if bestIdx == -1 && !bestIsExtra {
 			break
 		}
+
+		if len(out) == 0 || !out[len(out)-1].Equal(best) {
+			out = append(out, best)
+		}
+
+		// Advance every source currently equal to best in lockstep so overlapping
+		// specs deduplicate in O(len(specs)) per emitted timestamp rather than O(len(specs)^2).
+		for extraIdx < len(extraCopy) && extraCopy[extraIdx].Equal(best) {
+			extraIdx++
+		}
+		for i := range cursors {
+			if !active[i] || !heads[i].Equal(best) {
+				continue
+			}
+			ts, ok := cursors[i].next()
+			if ok {
+				heads[i] = ts
+			} else {
+				active[i] = false
+			}
+		}
 	}
-	return dedup
+	return out
 }
 
-type intStepRange struct {
-	start int
-	end   int
-	step  int
+type usecStepRange struct {
+	start int64 // microseconds in [0, 59_999_999]
+	end   int64 // microseconds in [start, 59_999_999]
+	step  int64 // microseconds >= 1
 }
 
-func (r intStepRange) matches(v int) bool {
-	if v < r.start || v > r.end {
-		return false
+func (r usecStepRange) firstIn(lo, hi int64) (int64, bool) {
+	if lo < r.start {
+		lo = r.start
 	}
-	if r.step <= 1 {
-		return true
+	if hi > r.end {
+		hi = r.end
 	}
-	return (v-r.start)%r.step == 0
+	if lo > hi {
+		return 0, false
+	}
+	if lo == r.start {
+		return r.start, true
+	}
+	k := (lo - r.start + r.step - 1) / r.step
+	first := r.start + k*r.step
+	if first > hi {
+		return 0, false
+	}
+	return first, true
 }
 
 type systemdCalendarSpec struct {
-	yearRanges []intStepRange // empty means wildcard *
-	month      uint16         // bits 1..12
-	dom        uint32         // bits 1..31 (1 = first day of month)
-	domRev     uint32         // bits 1..31 (1 = last day of month, ~01)
-	dow        uint8          // bits 0..6 (Sun=0..Sat=6)
-	hour       uint32         // bits 0..23
-	minute     uint64         // bits 0..59
-	second     uint64         // bits 0..59
-	loc        *time.Location
-	tzName     string
+	yearBits      [4]uint64       // bits 0..229 represent years 1970..2199
+	hasYearFilter bool            // false means wildcard * (all years 1970..2199)
+	month         uint16          // bits 1..12
+	dom           uint32          // bits 1..31 (1 = first day of month)
+	domRev        uint32          // bits 1..31 (1 = last day of month, ~01)
+	dow           uint8           // bits 0..6 (Go time.Weekday: Sun=0..Sat=6)
+	hour          uint32          // bits 0..23
+	minute        uint64          // bits 0..59
+	second        uint64          // bits 0..59 (used when len(secFrac) == 0)
+	secFrac       []usecStepRange // non-empty when fractional seconds/steps are used
+	loc           *time.Location
+	tzName        string
+}
+
+func (s *systemdCalendarSpec) matchesYear(y int) bool {
+	if y < minSystemdYear || y > maxSystemdYear {
+		return false
+	}
+	if !s.hasYearFilter {
+		return true
+	}
+	off := uint(y - minSystemdYear)
+	return (s.yearBits[off/64] & (1 << (off % 64))) != 0
+}
+
+func (s *systemdCalendarSpec) nextMatchingYear(from int) (int, bool) {
+	if from < minSystemdYear {
+		from = minSystemdYear
+	}
+	if from > maxSystemdYear {
+		return 0, false
+	}
+	if !s.hasYearFilter {
+		return from, true
+	}
+	for off := uint(from - minSystemdYear); off <= uint(maxSystemdYear-minSystemdYear); {
+		wordIdx := off / 64
+		bitIdx := off % 64
+		word := s.yearBits[wordIdx] >> bitIdx
+		if word != 0 {
+			found := int(off) + bits.TrailingZeros64(word) + minSystemdYear
+			if found <= maxSystemdYear {
+				return found, true
+			}
+			return 0, false
+		}
+		off = (wordIdx + 1) * 64
+	}
+	return 0, false
+}
+
+var systemdShorthands = map[string]string{
+	"minutely":      "*-*-* *:*:00",
+	"hourly":        "*-*-* *:00:00",
+	"daily":         "*-*-* 00:00:00",
+	"monthly":       "*-*-01 00:00:00",
+	"weekly":        "Mon *-*-* 00:00:00",
+	"yearly":        "*-01-01 00:00:00",
+	"annually":      "*-01-01 00:00:00",
+	"quarterly":     "*-01,04,07,10-01 00:00:00",
+	"semiannually":  "*-01,07-01 00:00:00",
+	"semi-annually": "*-01,07-01 00:00:00",
 }
 
 func parseSystemdCalendar(raw string) (systemdCalendarSpec, string, error) {
@@ -633,30 +961,26 @@ func parseSystemdCalendar(raw string) (systemdCalendarSpec, string, error) {
 	if expr == "" {
 		return systemdCalendarSpec{}, "", errors.New("empty OnCalendar expression")
 	}
-
-	// Expand systemd.time(7) shorthands before tokenizing.
-	switch strings.ToLower(expr) {
-	case "minutely":
-		expr = "*-*-* *:*:00"
-	case "hourly":
-		expr = "*-*-* *:00:00"
-	case "daily":
-		expr = "*-*-* 00:00:00"
-	case "monthly":
-		expr = "*-*-01 00:00:00"
-	case "weekly":
-		expr = "Mon *-*-* 00:00:00"
-	case "yearly", "annually":
-		expr = "*-01-01 00:00:00"
-	case "quarterly":
-		expr = "*-01,04,07,10-01 00:00:00"
-	case "semiannually", "semi-annually":
-		expr = "*-01,07-01 00:00:00"
+	if len(expr) > maxCalendarExprLen {
+		return systemdCalendarSpec{}, "", fmt.Errorf("OnCalendar expression exceeds %d-byte limit", maxCalendarExprLen)
 	}
 
 	fields := strings.Fields(expr)
 	if len(fields) == 0 || len(fields) > 4 {
 		return systemdCalendarSpec{}, "", fmt.Errorf("expected 1-4 tokens, got %d", len(fields))
+	}
+
+	// Expand systemd.time(7) shorthands, preserving an optional trailing timezone
+	// (e.g., `daily UTC`, `weekly Pacific/Auckland`, `daily America/Port-au-Prince`).
+	if expanded, ok := systemdShorthands[strings.ToLower(fields[0])]; ok {
+		if len(fields) > 2 {
+			return systemdCalendarSpec{}, "", fmt.Errorf("unexpected tokens after shorthand %q", fields[0])
+		}
+		expFields := strings.Fields(expanded)
+		if len(fields) == 2 {
+			expFields = append(expFields, fields[1])
+		}
+		fields = expFields
 	}
 
 	spec := systemdCalendarSpec{
@@ -670,21 +994,25 @@ func parseSystemdCalendar(raw string) (systemdCalendarSpec, string, error) {
 	}
 
 	idx := 0
-	// Optional DayOfWeek token (contains letters, no '-', no ':').
+	hasDOW := false
+	hasDate := false
+	hasTime := false
+
+	// Optional DayOfWeek token.
 	if idx < len(fields) && isSystemdDOWToken(fields[idx]) {
 		dowMask, err := parseSystemdDOW(fields[idx])
 		if err != nil {
 			return systemdCalendarSpec{}, "", err
 		}
 		spec.dow = dowMask
+		hasDOW = true
 		idx++
 	}
 
-	hasDate := false
-	hasTime := false
-
-	// Optional Date token (contains '-').
-	if idx < len(fields) && strings.Contains(fields[idx], "-") {
+	// Optional Date token (numeric/wildcard characters only, containing '-' or '~').
+	// Restricting to date characters prevents hyphenated IANA zones like
+	// `America/Port-au-Prince` or `Etc/GMT-5` from being misclassified as dates.
+	if idx < len(fields) && isSystemdDateToken(fields[idx]) {
 		if err := parseSystemdDateToken(fields[idx], &spec); err != nil {
 			return systemdCalendarSpec{}, "", err
 		}
@@ -692,8 +1020,8 @@ func parseSystemdCalendar(raw string) (systemdCalendarSpec, string, error) {
 		idx++
 	}
 
-	// Optional Time token (contains ':').
-	if idx < len(fields) && strings.Contains(fields[idx], ":") {
+	// Optional Time token (numeric/wildcard characters only, containing ':').
+	if idx < len(fields) && isSystemdTimeToken(fields[idx]) {
 		if err := parseSystemdTimeToken(fields[idx], &spec); err != nil {
 			return systemdCalendarSpec{}, "", err
 		}
@@ -701,8 +1029,8 @@ func parseSystemdCalendar(raw string) (systemdCalendarSpec, string, error) {
 		idx++
 	}
 
-	if !hasDate && !hasTime && spec.dow == 0x7F {
-		return systemdCalendarSpec{}, "", errors.New("missing date or time component")
+	if !hasDOW && !hasDate && !hasTime {
+		return systemdCalendarSpec{}, "", errors.New("missing weekday, date, or time component")
 	}
 
 	var warn string
@@ -717,6 +1045,10 @@ func parseSystemdCalendar(raw string) (systemdCalendarSpec, string, error) {
 			spec.loc = loaded
 			spec.tzName = tzTok
 		} else {
+			// Reject tokens that are obviously non-timezone expressions (e.g., `daily 12:00` or `daily Mon`).
+			if !isPlausibleTimezoneToken(tzTok) {
+				return systemdCalendarSpec{}, "", fmt.Errorf("invalid timezone or trailing token %q", tzTok)
+			}
 			warn = fmt.Sprintf("unknown timezone %q; falling back to local time", sanitizeText(tzTok))
 			spec.loc = time.Local
 		}
@@ -729,21 +1061,91 @@ func parseSystemdCalendar(raw string) (systemdCalendarSpec, string, error) {
 	return spec, warn, nil
 }
 
-var systemdDOWMap = map[string]int{
-	"sun": 0, "sunday": 0,
-	"mon": 1, "monday": 1,
-	"tue": 2, "tuesday": 2,
-	"wed": 3, "wednesday": 3,
-	"thu": 4, "thursday": 4,
-	"fri": 5, "friday": 5,
-	"sat": 6, "saturday": 6,
+func isPlausibleTimezoneToken(tok string) bool {
+	if tok == "" || len(tok) > 64 {
+		return false
+	}
+	if _, isDOW := systemdDOWMap[strings.ToLower(tok)]; isDOW {
+		return false
+	}
+	first := tok[0]
+	if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')) {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '/' || c == '_' || c == '-' || c == '+'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isSystemdDateToken(tok string) bool {
+	if !strings.ContainsAny(tok, "-~") {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		ok := (c >= '0' && c <= '9') || c == '*' || c == ',' || c == '.' || c == '/' || c == '-' || c == '~'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isSystemdTimeToken(tok string) bool {
+	if !strings.Contains(tok, ":") {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		ok := (c >= '0' && c <= '9') || c == '*' || c == ',' || c == '.' || c == '/' || c == ':'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// systemd weekday order is Mon(0)..Sun(6) for range validation (e.g. Mon..Sun valid,
+// Sun..Mon and Fri..Mon rejected per systemd.time(7)).
+type systemdWeekdayInfo struct {
+	order int // 0=Mon..6=Sun
+	goDay int // 0=Sun..6=Sat (Go time.Weekday)
+}
+
+var systemdDOWMap = map[string]systemdWeekdayInfo{
+	"mon": {0, int(time.Monday)}, "monday": {0, int(time.Monday)},
+	"tue": {1, int(time.Tuesday)}, "tuesday": {1, int(time.Tuesday)},
+	"wed": {2, int(time.Wednesday)}, "wednesday": {2, int(time.Wednesday)},
+	"thu": {3, int(time.Thursday)}, "thursday": {3, int(time.Thursday)},
+	"fri": {4, int(time.Friday)}, "friday": {4, int(time.Friday)},
+	"sat": {5, int(time.Saturday)}, "saturday": {5, int(time.Saturday)},
+	"sun": {6, int(time.Sunday)}, "sunday": {6, int(time.Sunday)},
+}
+
+var systemdOrderToGoDay = [7]int{
+	int(time.Monday),
+	int(time.Tuesday),
+	int(time.Wednesday),
+	int(time.Thursday),
+	int(time.Friday),
+	int(time.Saturday),
+	int(time.Sunday),
 }
 
 func isSystemdDOWToken(tok string) bool {
-	if strings.ContainsAny(tok, "-:") {
+	if strings.ContainsAny(tok, "-:~") {
 		return false
 	}
 	parts := strings.Split(tok, ",")
+	if len(parts) > maxCalendarFieldParts {
+		return false
+	}
 	for _, p := range parts {
 		if p == "" {
 			return false
@@ -765,8 +1167,12 @@ func isSystemdDOWToken(tok string) bool {
 }
 
 func parseSystemdDOW(tok string) (uint8, error) {
+	parts := strings.Split(tok, ",")
+	if len(parts) > maxCalendarFieldParts {
+		return 0, fmt.Errorf("weekday list exceeds %d elements", maxCalendarFieldParts)
+	}
 	var mask uint8
-	for _, part := range strings.Split(tok, ",") {
+	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			return 0, errors.New("empty weekday item")
@@ -774,23 +1180,18 @@ func parseSystemdDOW(tok string) (uint8, error) {
 		if a, b, ok := strings.Cut(part, ".."); ok {
 			s, okA := systemdDOWMap[strings.ToLower(a)]
 			e, okB := systemdDOWMap[strings.ToLower(b)]
-			if !okA || !okB {
+			if !okA || !okB || s.order > e.order {
 				return 0, fmt.Errorf("invalid weekday range %q", part)
 			}
-			cur := s
-			for {
-				mask |= 1 << uint(cur)
-				if cur == e {
-					break
-				}
-				cur = (cur + 1) % 7
+			for cur := s.order; cur <= e.order; cur++ {
+				mask |= 1 << uint(systemdOrderToGoDay[cur])
 			}
 		} else {
 			d, okD := systemdDOWMap[strings.ToLower(part)]
 			if !okD {
 				return 0, fmt.Errorf("invalid weekday %q", part)
 			}
-			mask |= 1 << uint(d)
+			mask |= 1 << uint(d.goDay)
 		}
 	}
 	if mask == 0 {
@@ -800,24 +1201,45 @@ func parseSystemdDOW(tok string) (uint8, error) {
 }
 
 func parseSystemdDateToken(tok string, spec *systemdCalendarSpec) error {
-	// Reject fractional or malformed dates; accept YYYY-MM-DD or MM-DD.
-	parts := strings.Split(tok, "-")
 	var yStr, mStr, dStr string
-	switch len(parts) {
-	case 3:
-		yStr, mStr, dStr = parts[0], parts[1], parts[2]
-	case 2:
-		yStr, mStr, dStr = "*", parts[0], parts[1]
-	default:
-		return fmt.Errorf("invalid date component %q", tok)
+	reverseDOM := false
+
+	if strings.Contains(tok, "~") {
+		// systemd.time(7): `~` replaces `-` before the day component
+		// (e.g., `*-*~01`, `*-02~03`, `2026-02~01`, `02~01`).
+		prefix, revDay, _ := strings.Cut(tok, "~")
+		if revDay == "" || strings.ContainsAny(revDay, "~-") {
+			return fmt.Errorf("invalid reverse-day date component %q", tok)
+		}
+		prefixParts := strings.Split(prefix, "-")
+		switch len(prefixParts) {
+		case 2:
+			yStr, mStr, dStr = prefixParts[0], prefixParts[1], revDay
+		case 1:
+			yStr, mStr, dStr = "*", prefixParts[0], revDay
+		default:
+			return fmt.Errorf("invalid reverse-day date component %q", tok)
+		}
+		reverseDOM = true
+	} else {
+		parts := strings.Split(tok, "-")
+		switch len(parts) {
+		case 3:
+			yStr, mStr, dStr = parts[0], parts[1], parts[2]
+		case 2:
+			yStr, mStr, dStr = "*", parts[0], parts[1]
+		default:
+			return fmt.Errorf("invalid date component %q", tok)
+		}
 	}
 
 	if yStr != "*" {
-		yr, err := parseSystemdYearField(yStr)
+		bits, err := parseSystemdYearField(yStr)
 		if err != nil {
 			return fmt.Errorf("year: %w", err)
 		}
-		spec.yearRanges = yr
+		spec.yearBits = bits
+		spec.hasYearFilter = true
 	}
 
 	mMask, err := parseSystemdBitField(mStr, 1, 12)
@@ -826,12 +1248,21 @@ func parseSystemdDateToken(tok string, spec *systemdCalendarSpec) error {
 	}
 	spec.month = uint16(mMask)
 
-	domMask, domRevMask, err := parseSystemdDOMField(dStr)
-	if err != nil {
-		return fmt.Errorf("day: %w", err)
+	if reverseDOM {
+		revMask, err := parseSystemdRevDOMField(dStr)
+		if err != nil {
+			return fmt.Errorf("day: %w", err)
+		}
+		spec.dom = 0
+		spec.domRev = revMask
+	} else {
+		domMask, err := parseSystemdBitField(dStr, 1, 31)
+		if err != nil {
+			return fmt.Errorf("day: %w", err)
+		}
+		spec.dom = uint32(domMask)
+		spec.domRev = 0
 	}
-	spec.dom = domMask
-	spec.domRev = domRevMask
 	return nil
 }
 
@@ -849,142 +1280,308 @@ func parseSystemdTimeToken(tok string, spec *systemdCalendarSpec) error {
 		return fmt.Errorf("minute: %w", err)
 	}
 	var secMask uint64 = 1 << 0
+	var secFrac []usecStepRange
 	if len(parts) == 3 {
 		secStr := parts[2]
-		// Strip optional fractional seconds (e.g., 00.500000 -> 00) only when it's a single decimal, not "..".
-		if !strings.Contains(secStr, "..") && strings.Contains(secStr, ".") {
-			secStr, _, _ = strings.Cut(secStr, ".")
-		}
-		secMask, err = parseSystemdBitField(secStr, 0, 59)
-		if err != nil {
-			return fmt.Errorf("second: %w", err)
+		if hasFractionalDot(secStr) {
+			secFrac, err = parseSystemdFractionalSecondField(secStr)
+			if err != nil {
+				return fmt.Errorf("second: %w", err)
+			}
+			secMask = 0
+		} else {
+			secMask, err = parseSystemdBitField(secStr, 0, 59)
+			if err != nil {
+				return fmt.Errorf("second: %w", err)
+			}
 		}
 	}
 	spec.hour = uint32(hMask)
 	spec.minute = minMask
 	spec.second = secMask
+	spec.secFrac = secFrac
 	return nil
 }
 
-func parseSystemdYearField(field string) ([]intStepRange, error) {
-	var ranges []intStepRange
-	for _, part := range strings.Split(field, ",") {
+// hasFractionalDot reports whether s contains a decimal point '.' that is not part of a '..' range.
+func hasFractionalDot(s string) bool {
+	return strings.Contains(strings.ReplaceAll(s, "..", ""), ".")
+}
+
+func parseSystemdFractionalSecondField(field string) ([]usecStepRange, error) {
+	parts := strings.Split(field, ",")
+	if len(parts) > maxCalendarFieldParts {
+		return nil, fmt.Errorf("second list exceeds %d elements", maxCalendarFieldParts)
+	}
+	ranges := make([]usecStepRange, 0, len(parts))
+	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
-			return nil, errors.New("empty year element")
+			return nil, errors.New("empty second element")
 		}
 		base, stepStr, hasStep := strings.Cut(part, "/")
-		step := 1
+		step := int64(usecPerSecond)
 		if hasStep {
-			s, err := strconv.Atoi(stepStr)
-			if err != nil || s <= 0 || s > maxSystemdYear {
-				return nil, fmt.Errorf("invalid year step %q", stepStr)
+			s, err := parseSystemdUsecValue(stepStr, 1, usecPerMinute)
+			if err != nil {
+				return nil, fmt.Errorf("invalid second step %q", stepStr)
 			}
 			step = s
 		}
+
+		var startVal, endVal int64
 		if base == "*" {
-			ranges = append(ranges, intStepRange{start: 1970, end: maxSystemdYear, step: step})
-			continue
-		}
-		if a, b, ok := strings.Cut(base, ".."); ok {
-			sv, errA := strconv.Atoi(a)
-			ev, errB := strconv.Atoi(b)
-			if errA != nil || errB != nil || sv < 1970 || ev > maxSystemdYear || sv > ev {
-				return nil, fmt.Errorf("invalid year range %q", base)
+			startVal, endVal = 0, usecPerMinute-1
+		} else if a, b, ok := strings.Cut(base, ".."); ok {
+			sv, errA := parseSystemdUsecValue(a, 0, usecPerMinute-1)
+			ev, errB := parseSystemdUsecValue(b, 0, usecPerMinute-1)
+			if errA != nil || errB != nil || sv > ev {
+				return nil, fmt.Errorf("invalid second range %q", base)
 			}
-			ranges = append(ranges, intStepRange{start: sv, end: ev, step: step})
+			startVal, endVal = sv, ev
 		} else {
-			v, err := strconv.Atoi(base)
-			if err != nil || v < 1970 || v > maxSystemdYear {
-				return nil, fmt.Errorf("invalid year %q", base)
+			v, err := parseSystemdUsecValue(base, 0, usecPerMinute-1)
+			if err != nil {
+				return nil, fmt.Errorf("invalid second value %q", base)
 			}
-			end := v
+			startVal = v
 			if hasStep {
-				end = maxSystemdYear
+				endVal = usecPerMinute - 1
+			} else {
+				endVal = v
 			}
-			ranges = append(ranges, intStepRange{start: v, end: end, step: step})
 		}
+		ranges = append(ranges, usecStepRange{start: startVal, end: endVal, step: step})
 	}
 	if len(ranges) == 0 {
-		return nil, errors.New("empty year field")
+		return nil, errors.New("empty second field")
 	}
 	return ranges, nil
 }
 
-func parseSystemdDOMField(field string) (uint32, uint32, error) {
-	var fwd, rev uint32
-	for _, part := range strings.Split(field, ",") {
+// parseSystemdUsecValue parses a non-negative decimal seconds string (0..59 or 0..60 for step)
+// with up to 6 fractional digits (extra trailing digits truncated per systemd.time(7) rounding?
+// We strictly accept 1..9 ASCII digits and round to nearest microsecond, rejecting non-digits).
+func parseSystemdUsecValue(raw string, minUsec, maxUsec int64) (int64, error) {
+	if raw == "" {
+		return 0, errors.New("empty decimal")
+	}
+	wholeStr, fracStr, hasDot := strings.Cut(raw, ".")
+	if wholeStr == "" || (hasDot && (fracStr == "" || strings.Contains(fracStr, "."))) {
+		return 0, fmt.Errorf("malformed decimal %q", raw)
+	}
+	if !isAllASCIIDigits(wholeStr) || (hasDot && !isAllASCIIDigits(fracStr)) {
+		return 0, fmt.Errorf("non-digit in decimal %q", raw)
+	}
+	whole, err := strconv.ParseInt(wholeStr, 10, 64)
+	if err != nil || whole < 0 || whole > 60 {
+		return 0, fmt.Errorf("out-of-range seconds %q", raw)
+	}
+	var fracUsec int64
+	if hasDot {
+		if len(fracStr) > 9 {
+			return 0, fmt.Errorf("excessive fractional precision %q", raw)
+		}
+		// Scale to 6 microsecond digits (truncating sub-microsecond digits if >6).
+		padded := fracStr
+		if len(padded) < 6 {
+			padded += strings.Repeat("0", 6-len(padded))
+		} else if len(padded) > 6 {
+			padded = padded[:6]
+		}
+		fv, err := strconv.ParseInt(padded, 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		fracUsec = fv
+	}
+	total := whole*usecPerSecond + fracUsec
+	if total < minUsec || total > maxUsec {
+		return 0, fmt.Errorf("seconds value %q out of range", raw)
+	}
+	return total, nil
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseSystemdYearNumber(raw string) (int, error) {
+	if !isAllASCIIDigits(raw) {
+		return 0, fmt.Errorf("invalid year %q", raw)
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid year %q", raw)
+	}
+	// systemd.time(7): 2-digit years < 70 map to 2000+y; 70..99 map to 1900+y.
+	if len(raw) <= 2 {
+		if v < 70 {
+			v += 2000
+		} else {
+			v += 1900
+		}
+	}
+	if v < minSystemdYear || v > maxSystemdYear {
+		return 0, fmt.Errorf("year %d out of range (%d..%d)", v, minSystemdYear, maxSystemdYear)
+	}
+	return v, nil
+}
+
+func parseSystemdYearField(field string) ([4]uint64, error) {
+	parts := strings.Split(field, ",")
+	if len(parts) > maxCalendarFieldParts {
+		return [4]uint64{}, fmt.Errorf("year list exceeds %d elements", maxCalendarFieldParts)
+	}
+	var out [4]uint64
+	anySet := false
+	setYear := func(y int) {
+		off := uint(y - minSystemdYear)
+		out[off/64] |= 1 << (off % 64)
+		anySet = true
+	}
+
+	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
-			return 0, 0, errors.New("empty day element")
+			return [4]uint64{}, errors.New("empty year element")
 		}
-		if strings.HasPrefix(part, "~") {
-			// Tilde syntax counts backward from month end (~01 = last day).
-			base, stepStr, hasStep := strings.Cut(part, "/")
-			step := 1
+		base, stepStr, hasStep := strings.Cut(part, "/")
+		step := 1
+		if hasStep {
+			if !isAllASCIIDigits(stepStr) {
+				return [4]uint64{}, fmt.Errorf("invalid year step %q", stepStr)
+			}
+			s, err := strconv.Atoi(stepStr)
+			if err != nil || s <= 0 || s > (maxSystemdYear-minSystemdYear+1) {
+				return [4]uint64{}, fmt.Errorf("invalid year step %q", stepStr)
+			}
+			step = s
+		}
+		var startVal, endVal int
+		if base == "*" {
+			startVal, endVal = minSystemdYear, maxSystemdYear
+		} else if a, b, ok := strings.Cut(base, ".."); ok {
+			sv, errA := parseSystemdYearNumber(a)
+			ev, errB := parseSystemdYearNumber(b)
+			if errA != nil || errB != nil || sv > ev {
+				return [4]uint64{}, fmt.Errorf("invalid year range %q", base)
+			}
+			startVal, endVal = sv, ev
+		} else {
+			v, err := parseSystemdYearNumber(base)
+			if err != nil {
+				return [4]uint64{}, err
+			}
+			startVal = v
 			if hasStep {
-				s, err := strconv.Atoi(stepStr)
-				if err != nil || s <= 0 || s > 31 {
-					return 0, 0, fmt.Errorf("invalid day step %q", stepStr)
-				}
-				step = s
-			}
-			if a, b, ok := strings.Cut(base, ".."); ok {
-				a = strings.TrimPrefix(a, "~")
-				b = strings.TrimPrefix(b, "~")
-				sv, errA := strconv.Atoi(a)
-				ev, errB := strconv.Atoi(b)
-				if errA != nil || errB != nil || sv < 1 || sv > 31 || ev < 1 || ev > 31 {
-					return 0, 0, fmt.Errorf("invalid reverse day range %q", part)
-				}
-				lo, hi := sv, ev
-				if lo > hi {
-					// systemd allows both ~07..~01 (descending offset) and ~01..~07.
-					lo, hi = ev, sv
-				}
-				for v := lo; v <= hi; {
-					rev |= 1 << uint(v)
-					if step > hi-v {
-						break
-					}
-					v += step
-				}
+				endVal = maxSystemdYear
 			} else {
-				v, err := strconv.Atoi(strings.TrimPrefix(base, "~"))
-				if err != nil || v < 1 || v > 31 {
-					return 0, 0, fmt.Errorf("invalid reverse day %q", part)
+				endVal = v
+			}
+		}
+		for y := startVal; y <= endVal; {
+			setYear(y)
+			if step > endVal-y {
+				break
+			}
+			y += step
+		}
+	}
+	if !anySet {
+		return [4]uint64{}, errors.New("empty year field")
+	}
+	return out, nil
+}
+
+// parseSystemdRevDOMField parses the day list after `~` per systemd.time(7):
+//   - `~01` -> last day of month (offset 1)
+//   - `~01..03[/step]` -> offsets lo, lo+step, ... <= hi (strictly requires 1 <= lo <= hi <= 31)
+//   - `~07/2` -> single start offset stepping chronologically forward toward month end:
+//     offsets v, v-step, ... >= 1 (e.g., ~07/2 -> 7, 5, 3, 1 -> last 7 days stepping by 2).
+func parseSystemdRevDOMField(field string) (uint32, error) {
+	parts := strings.Split(field, ",")
+	if len(parts) > maxCalendarFieldParts {
+		return 0, fmt.Errorf("day list exceeds %d elements", maxCalendarFieldParts)
+	}
+	var rev uint32
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return 0, errors.New("empty day element")
+		}
+		base, stepStr, hasStep := strings.Cut(part, "/")
+		step := 1
+		if hasStep {
+			if !isAllASCIIDigits(stepStr) {
+				return 0, fmt.Errorf("invalid day step %q", stepStr)
+			}
+			s, err := strconv.Atoi(stepStr)
+			if err != nil || s <= 0 || s > 31 {
+				return 0, fmt.Errorf("invalid day step %q", stepStr)
+			}
+			step = s
+		}
+		if a, b, ok := strings.Cut(base, ".."); ok {
+			if !isAllASCIIDigits(a) || !isAllASCIIDigits(b) {
+				return 0, fmt.Errorf("invalid reverse day range %q", part)
+			}
+			sv, errA := strconv.Atoi(a)
+			ev, errB := strconv.Atoi(b)
+			if errA != nil || errB != nil || sv < 1 || ev > 31 || sv > ev {
+				return 0, fmt.Errorf("invalid reverse day range %q", part)
+			}
+			for v := sv; v <= ev; {
+				rev |= 1 << uint(v)
+				if step > ev-v {
+					break
 				}
-				end := v
-				if hasStep {
-					end = 31
-				}
-				for cur := v; cur <= end; {
+				v += step
+			}
+		} else {
+			if !isAllASCIIDigits(base) {
+				return 0, fmt.Errorf("invalid reverse day %q", part)
+			}
+			v, err := strconv.Atoi(base)
+			if err != nil || v < 1 || v > 31 {
+				return 0, fmt.Errorf("invalid reverse day %q", part)
+			}
+			if !hasStep {
+				rev |= 1 << uint(v)
+			} else {
+				// Step downward in reverse-offset (chronologically forward toward month-end ~01).
+				for cur := v; cur >= 1; {
 					rev |= 1 << uint(cur)
-					if step > end-cur {
+					if step >= cur {
 						break
 					}
-					cur += step
+					cur -= step
 				}
 			}
-			continue
 		}
-
-		m, err := parseSystemdBitField(part, 1, 31)
-		if err != nil {
-			return 0, 0, err
-		}
-		fwd |= uint32(m)
 	}
-	if fwd == 0 && rev == 0 {
-		return 0, 0, errors.New("empty day mask")
+	if rev == 0 {
+		return 0, errors.New("empty reverse day mask")
 	}
-	return fwd, rev, nil
+	return rev, nil
 }
 
 func parseSystemdBitField(field string, minVal, maxVal int) (uint64, error) {
+	parts := strings.Split(field, ",")
+	if len(parts) > maxCalendarFieldParts {
+		return 0, fmt.Errorf("field list exceeds %d elements", maxCalendarFieldParts)
+	}
 	var mask uint64
 	maxStep := maxVal - minVal + 1
-	for _, part := range strings.Split(field, ",") {
+	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			return 0, errors.New("empty element")
@@ -992,6 +1589,9 @@ func parseSystemdBitField(field string, minVal, maxVal int) (uint64, error) {
 		base, stepStr, hasStep := strings.Cut(part, "/")
 		step := 1
 		if hasStep {
+			if !isAllASCIIDigits(stepStr) {
+				return 0, fmt.Errorf("invalid step %q", stepStr)
+			}
 			s, err := strconv.Atoi(stepStr)
 			if err != nil || s <= 0 || s > maxStep {
 				return 0, fmt.Errorf("invalid step %q", stepStr)
@@ -1003,6 +1603,9 @@ func parseSystemdBitField(field string, minVal, maxVal int) (uint64, error) {
 		if base == "*" {
 			startVal, endVal = minVal, maxVal
 		} else if a, b, ok := strings.Cut(base, ".."); ok {
+			if !isAllASCIIDigits(a) || !isAllASCIIDigits(b) {
+				return 0, fmt.Errorf("invalid range %q", base)
+			}
 			sv, errA := strconv.Atoi(a)
 			ev, errB := strconv.Atoi(b)
 			if errA != nil || errB != nil || sv < minVal || ev > maxVal || sv > ev {
@@ -1010,6 +1613,9 @@ func parseSystemdBitField(field string, minVal, maxVal int) (uint64, error) {
 			}
 			startVal, endVal = sv, ev
 		} else {
+			if !isAllASCIIDigits(base) {
+				return 0, fmt.Errorf("invalid value %q", base)
+			}
 			v, err := strconv.Atoi(base)
 			if err != nil || v < minVal || v > maxVal {
 				return 0, fmt.Errorf("invalid value %q", base)
@@ -1036,33 +1642,22 @@ func parseSystemdBitField(field string, minVal, maxVal int) (uint64, error) {
 	return mask, nil
 }
 
-func (s systemdCalendarSpec) matchesDate(t time.Time) bool {
-	if len(s.yearRanges) > 0 {
-		y := t.Year()
-		matched := false
-		for _, r := range s.yearRanges {
-			if r.matches(y) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
+func (s *systemdCalendarSpec) matchesCivilDay(y int, m time.Month, d int, wd time.Weekday) bool {
+	if !s.matchesYear(y) {
+		return false
 	}
-	if (s.month & (1 << uint(t.Month()))) == 0 {
+	if (s.month & (1 << uint(m))) == 0 {
 		return false
 	}
 	// Systemd always ANDs weekday with date (unlike Vixie cron's OR semantics).
-	if (s.dow & (1 << uint(t.Weekday()))) == 0 {
+	if (s.dow & (1 << uint(wd))) == 0 {
 		return false
 	}
-	d := t.Day()
 	if (s.dom & (1 << uint(d))) != 0 {
 		return true
 	}
 	if s.domRev != 0 {
-		dim := systemdDaysInMonth(t.Year(), t.Month())
+		dim := systemdDaysInMonth(y, m)
 		revIdx := dim - d + 1
 		if revIdx >= 1 && revIdx <= 31 && (s.domRev&(1<<uint(revIdx))) != 0 {
 			return true
@@ -1075,11 +1670,11 @@ func systemdDaysInMonth(y int, m time.Month) int {
 	return time.Date(y, m+1, 0, 0, 0, 0, 0, time.UTC).Day()
 }
 
-// earlierWallSecond resolves wall time (y, m, d, h, min, sec) in loc.
+// earlierWallTime resolves wall time (y, m, d, h, min, sec, nsec) in loc.
 // Returns (_, false) for nonexistent spring-forward DST gap times, and explicitly
 // resolves ambiguous fall-back times to the earlier fold regardless of time.Date's choice.
-func earlierWallSecond(y int, m time.Month, d, h, min, sec int, loc *time.Location) (time.Time, bool) {
-	ts := time.Date(y, m, d, h, min, sec, 0, loc)
+func earlierWallTime(y int, m time.Month, d, h, min, sec, nsec int, loc *time.Location) (time.Time, bool) {
+	ts := time.Date(y, m, d, h, min, sec, nsec, loc)
 	if ts.Year() != y || ts.Month() != m || ts.Day() != d || ts.Hour() != h || ts.Minute() != min || ts.Second() != sec {
 		return time.Time{}, false
 	}
@@ -1098,145 +1693,380 @@ func earlierWallSecond(y int, m time.Month, d, h, min, sec int, loc *time.Locati
 	return ts, true
 }
 
-func (s systemdCalendarSpec) hasOccurrenceIn(start, end time.Time) bool {
-	if !start.Before(end) {
+// minuteUsecBounds computes the inclusive microsecond range [loUsec, hiUsec] within
+// the minute starting at minuteBase that satisfies start <= minuteBase + u*us < end.
+func minuteUsecBounds(minuteBase, start, end time.Time) (int64, int64, bool) {
+	var loUsec int64
+	if start.After(minuteBase) {
+		diff := start.Sub(minuteBase)
+		if diff >= time.Minute {
+			return 0, 0, false
+		}
+		// Smallest u >= 0 such that u*1000 >= diff.
+		loUsec = (int64(diff) + 999) / 1000
+	}
+	hiUsec := int64(usecPerMinute - 1)
+	minuteEnd := minuteBase.Add(time.Minute)
+	if end.Before(minuteEnd) {
+		diff := end.Sub(minuteBase)
+		if diff <= 0 {
+			return 0, 0, false
+		}
+		// Largest u such that u*1000 < diff -> u <= (diff - 1) / 1000.
+		hiUsec = (int64(diff) - 1) / 1000
+	}
+	if loUsec > hiUsec || loUsec >= usecPerMinute || hiUsec < 0 {
+		return 0, 0, false
+	}
+	return loUsec, hiUsec, true
+}
+
+func (s *systemdCalendarSpec) hasMatchInMinute(minuteBase, start, end time.Time) bool {
+	loUsec, hiUsec, ok := minuteUsecBounds(minuteBase, start, end)
+	if !ok {
 		return false
 	}
-	loc := s.loc
-	if loc == nil {
-		loc = time.Local
-	}
-	sLoc := start.In(loc)
-
-	// Zero-allocation fast path for sLoc's own hour.
-	if s.matchesDate(sLoc) {
-		sh := sLoc.Hour()
-		if (s.hour & (1 << uint(sh))) != 0 {
-			sy, sm, sd := sLoc.Date()
-			if sLoc.Nanosecond() == 0 && (s.minute&(1<<uint(sLoc.Minute()))) != 0 && (s.second&(1<<uint(sLoc.Second()))) != 0 {
-				if ts, ok := earlierWallSecond(sy, sm, sd, sh, sLoc.Minute(), sLoc.Second(), loc); ok && ts.Equal(sLoc) {
-					return true
-				}
-			}
-			mMask := s.minute
-			if sLoc.Minute() > 0 {
-				mMask &^= (uint64(1) << uint(sLoc.Minute())) - 1
-			}
-			for mMask != 0 {
-				min := bits.TrailingZeros64(mMask)
-				mMask &^= 1 << uint(min)
-				sMask := s.second
-				if min == sLoc.Minute() && sLoc.Second() > 0 {
-					sMask &^= (uint64(1) << uint(sLoc.Second())) - 1
-				}
-				for sMask != 0 {
-					sec := bits.TrailingZeros64(sMask)
-					sMask &^= 1 << uint(sec)
-					ts, ok := earlierWallSecond(sy, sm, sd, sh, min, sec, loc)
-					if !ok {
-						continue
-					}
-					if !ts.Before(start) && ts.Before(end) {
-						return true
-					}
-				}
-			}
+	if len(s.secFrac) == 0 {
+		loSec := (loUsec + usecPerSecond - 1) / usecPerSecond
+		hiSec := hiUsec / usecPerSecond
+		if loSec > hiSec || loSec > 59 || hiSec < 0 {
+			return false
 		}
-	}
-
-	eLoc := end.In(loc)
-	sy, sm, sd := sLoc.Date()
-	ey, em, ed := eLoc.Date()
-	if sy == ey && sm == em && sd == ed && sLoc.Hour() == eLoc.Hour() {
-		return false
-	}
-
-	curDay := time.Date(sy, sm, sd, 0, 0, 0, 0, loc)
-	endDay := time.Date(ey, em, ed, 0, 0, 0, 0, loc)
-
-	for days := 0; !curDay.After(endDay) && days < maxSystemdSearchDays; days++ {
-		if s.matchesDate(curDay) {
-			y, m, d := curDay.Date()
-			hMask := s.hour
-			if y == sy && m == sm && d == sd && sLoc.Hour() > 0 {
-				hMask &^= (uint32(1) << uint(sLoc.Hour())) - 1
-			}
-			if y == ey && m == em && d == ed && eLoc.Hour() < 23 {
-				hMask &= (uint32(1) << uint(eLoc.Hour()+1)) - 1
-			}
-			for hMask != 0 {
-				h := bits.TrailingZeros32(hMask)
-				hMask &^= 1 << uint(h)
-				for mMask := s.minute; mMask != 0; {
-					min := bits.TrailingZeros64(mMask)
-					mMask &^= 1 << uint(min)
-					for sMask := s.second; sMask != 0; {
-						sec := bits.TrailingZeros64(sMask)
-						sMask &^= 1 << uint(sec)
-						ts, ok := earlierWallSecond(y, m, d, h, min, sec, loc)
-						if !ok {
-							continue
-						}
-						if !ts.Before(start) && ts.Before(end) {
-							return true
-						}
-					}
-				}
-			}
+		mask := s.second
+		if loSec > 0 {
+			mask &^= (uint64(1) << uint(loSec)) - 1
 		}
-		if curDay.Equal(endDay) {
-			break
+		if hiSec < 59 {
+			mask &= (uint64(1) << uint(hiSec+1)) - 1
 		}
-		curDay = curDay.AddDate(0, 0, 1)
+		return mask != 0
+	}
+	for i := range s.secFrac {
+		if _, matched := s.secFrac[i].firstIn(loUsec, hiUsec); matched {
+			return true
+		}
 	}
 	return false
 }
 
-func (s systemdCalendarSpec) occurrences(start, end time.Time) []time.Time {
+// nextMatchingCivilDay advances civilDate (UTC midnight) to the next civil date <= endCivil
+// that matches s, jumping non-matching years and months in O(1) while bounding evaluated days.
+func (s *systemdCalendarSpec) nextMatchingCivilDay(curCivil, endCivil time.Time, evalDays *int) (time.Time, bool) {
+	for !curCivil.After(endCivil) {
+		y, m, d := curCivil.Date()
+		if !s.matchesYear(y) {
+			ny, ok := s.nextMatchingYear(y + 1)
+			if !ok {
+				return time.Time{}, false
+			}
+			curCivil = time.Date(ny, time.January, 1, 0, 0, 0, 0, time.UTC)
+			continue
+		}
+		if (s.month & (1 << uint(m))) == 0 {
+			rem := s.month >> uint(m+1)
+			if rem != 0 {
+				nm := int(m) + 1 + bits.TrailingZeros16(rem)
+				curCivil = time.Date(y, time.Month(nm), 1, 0, 0, 0, 0, time.UTC)
+			} else {
+				ny, ok := s.nextMatchingYear(y + 1)
+				if !ok {
+					return time.Time{}, false
+				}
+				curCivil = time.Date(ny, time.January, 1, 0, 0, 0, 0, time.UTC)
+			}
+			continue
+		}
+		if *evalDays >= maxSystemdSearchDays {
+			return time.Time{}, false
+		}
+		*evalDays++
+		if s.matchesCivilDay(y, m, d, curCivil.Weekday()) {
+			return curCivil, true
+		}
+		curCivil = curCivil.AddDate(0, 0, 1)
+	}
+	return time.Time{}, false
+}
+
+func clampHourMaskForDay(hMask uint32, y int, m time.Month, d int, sy int, sm time.Month, sd, sh int, ey int, em time.Month, ed, eh int) uint32 {
+	// Keep a 1-hour DST safety margin around start/end boundaries while still skipping
+	// up to 22 irrelevant hours on single-hour queries.
+	if y == sy && m == sm && d == sd && sh > 1 {
+		hMask &^= (uint32(1) << uint(sh-1)) - 1
+	}
+	if y == ey && m == em && d == ed && eh < 22 {
+		hMask &= (uint32(1) << uint(eh+2)) - 1
+	}
+	return hMask
+}
+
+func (s *systemdCalendarSpec) hasOccurrenceIn(start, end time.Time) bool {
 	if !start.Before(end) {
-		return nil
+		return false
 	}
 	loc := s.loc
 	if loc == nil {
 		loc = time.Local
 	}
 	sLoc := start.In(loc)
-	eLoc := end.In(loc)
-	curDay := time.Date(sLoc.Year(), sLoc.Month(), sLoc.Day(), 0, 0, 0, 0, loc)
-	endDay := time.Date(eLoc.Year(), eLoc.Month(), eLoc.Day(), 0, 0, 0, 0, loc)
+	sy, sm, sd := sLoc.Date()
+	sh := sLoc.Hour()
 
-	var out []time.Time
-	for days := 0; !curDay.After(endDay) && days < maxSystemdSearchDays; days++ {
-		if s.matchesDate(curDay) {
-			y, m, d := curDay.Date()
-			for hMask := s.hour; hMask != 0; {
-				h := bits.TrailingZeros32(hMask)
-				hMask &^= 1 << uint(h)
-				for mMask := s.minute; mMask != 0; {
-					min := bits.TrailingZeros64(mMask)
-					mMask &^= 1 << uint(min)
-					for sMask := s.second; sMask != 0; {
-						sec := bits.TrailingZeros64(sMask)
-						sMask &^= 1 << uint(sec)
-						ts, ok := earlierWallSecond(y, m, d, h, min, sec, loc)
-						if !ok {
-							continue
-						}
-						if ts.Before(start) || !ts.Before(end) {
-							continue
-						}
-						out = append(out, ts)
-						if len(out) >= maxOccurrencesPerQuery {
-							return out
-						}
-					}
+	// Zero-allocation fast path for sLoc's own hour (covers hourly Week/Day grid slots).
+	if s.matchesCivilDay(sy, sm, sd, sLoc.Weekday()) && (s.hour&(1<<uint(sh))) != 0 {
+		mMask := s.minute
+		if sLoc.Minute() > 0 {
+			mMask &^= (uint64(1) << uint(sLoc.Minute())) - 1
+		}
+		for mMask != 0 {
+			min := bits.TrailingZeros64(mMask)
+			mMask &^= 1 << uint(min)
+			minuteBase, ok := earlierWallTime(sy, sm, sd, sh, min, 0, 0, loc)
+			if !ok {
+				continue
+			}
+			if !minuteBase.Before(end) {
+				break
+			}
+			if s.hasMatchInMinute(minuteBase, start, end) {
+				return true
+			}
+		}
+	}
+
+	eLoc := end.In(loc)
+	ey, em, ed := eLoc.Date()
+	eh := eLoc.Hour()
+	if sy == ey && sm == em && sd == ed && sh == eh {
+		return false
+	}
+
+	curCivil := time.Date(sy, sm, sd, 0, 0, 0, 0, time.UTC)
+	endCivil := time.Date(ey, em, ed, 0, 0, 0, 0, time.UTC)
+	evalDays := 0
+
+	for !curCivil.After(endCivil) {
+		day, ok := s.nextMatchingCivilDay(curCivil, endCivil, &evalDays)
+		if !ok {
+			return false
+		}
+		y, m, d := day.Date()
+		hMask := clampHourMaskForDay(s.hour, y, m, d, sy, sm, sd, sh, ey, em, ed, eh)
+		for hMask != 0 {
+			h := bits.TrailingZeros32(hMask)
+			hMask &^= 1 << uint(h)
+			for mMask := s.minute; mMask != 0; {
+				min := bits.TrailingZeros64(mMask)
+				mMask &^= 1 << uint(min)
+				minuteBase, ok := earlierWallTime(y, m, d, h, min, 0, 0, loc)
+				if !ok {
+					continue
+				}
+				if s.hasMatchInMinute(minuteBase, start, end) {
+					return true
 				}
 			}
 		}
-		if curDay.Equal(endDay) {
+		curCivil = day.AddDate(0, 0, 1)
+	}
+	return false
+}
+
+// systemdSpecCursor streams occurrences for a single systemdCalendarSpec in strictly
+// chronological order using O(len(secFrac)) memory (O(1) for whole-second schedules).
+type systemdSpecCursor struct {
+	spec     *systemdCalendarSpec
+	loc      *time.Location
+	start    time.Time
+	end      time.Time
+	sy, ey   int
+	sm, em   time.Month
+	sd, ed   int
+	sh, eh   int
+	curCivil time.Time
+	endCivil time.Time
+	evalDays int
+
+	inDay      bool
+	dayY       int
+	dayM       time.Month
+	dayD       int
+	hMask      uint32
+	curH       int
+	mMask      uint64
+	minuteBase time.Time
+
+	// Whole-second iteration state within current minute.
+	sMask uint64
+
+	// Fractional-second iteration state within current minute.
+	fracActive bool
+	fracLo     int64
+	fracHi     int64
+	fracNext   []int64
+	fracLast   int64
+}
+
+func newSystemdSpecCursor(spec *systemdCalendarSpec, start, end time.Time) *systemdSpecCursor {
+	loc := spec.loc
+	if loc == nil {
+		loc = time.Local
+	}
+	sLoc := start.In(loc)
+	eLoc := end.In(loc)
+	sy, sm, sd := sLoc.Date()
+	ey, em, ed := eLoc.Date()
+	c := &systemdSpecCursor{
+		spec:     spec,
+		loc:      loc,
+		start:    start,
+		end:      end,
+		sy:       sy,
+		sm:       sm,
+		sd:       sd,
+		sh:       sLoc.Hour(),
+		ey:       ey,
+		em:       em,
+		ed:       ed,
+		eh:       eLoc.Hour(),
+		curCivil: time.Date(sy, sm, sd, 0, 0, 0, 0, time.UTC),
+		endCivil: time.Date(ey, em, ed, 0, 0, 0, 0, time.UTC),
+		fracLast: -1,
+	}
+	if len(spec.secFrac) > 0 {
+		c.fracNext = make([]int64, len(spec.secFrac))
+	}
+	return c
+}
+
+func (c *systemdSpecCursor) next() (time.Time, bool) {
+	if !c.start.Before(c.end) {
+		return time.Time{}, false
+	}
+	for {
+		// 1. Emit next whole second in current minute.
+		if c.sMask != 0 {
+			sec := bits.TrailingZeros64(c.sMask)
+			c.sMask &^= 1 << uint(sec)
+			return c.minuteBase.Add(time.Duration(sec) * time.Second), true
+		}
+
+		// 2. Emit next fractional microsecond in current minute (k-way merge across secFrac).
+		if c.fracActive {
+			bestIdx := -1
+			var bestUsec int64
+			for i, u := range c.fracNext {
+				if u < 0 {
+					continue
+				}
+				if bestIdx == -1 || u < bestUsec {
+					bestIdx = i
+					bestUsec = u
+				}
+			}
+			if bestIdx == -1 {
+				c.fracActive = false
+			} else {
+				// Advance every range currently at bestUsec to deduplicate overlapping terms.
+				for i := range c.fracNext {
+					if c.fracNext[i] == bestUsec {
+						r := c.spec.secFrac[i]
+						nxt := bestUsec + r.step
+						if nxt > c.fracHi || nxt > r.end {
+							c.fracNext[i] = -1
+						} else {
+							c.fracNext[i] = nxt
+						}
+					}
+				}
+				if bestUsec != c.fracLast {
+					c.fracLast = bestUsec
+					return c.minuteBase.Add(time.Duration(bestUsec) * time.Microsecond), true
+				}
+				continue
+			}
+		}
+
+		// 3. Advance to next minute in current hour.
+		if c.mMask != 0 {
+			min := bits.TrailingZeros64(c.mMask)
+			c.mMask &^= 1 << uint(min)
+			mb, ok := earlierWallTime(c.dayY, c.dayM, c.dayD, c.curH, min, 0, 0, c.loc)
+			if !ok {
+				continue
+			}
+			loUsec, hiUsec, ok := minuteUsecBounds(mb, c.start, c.end)
+			if !ok {
+				continue
+			}
+			c.minuteBase = mb
+			if len(c.spec.secFrac) == 0 {
+				loSec := (loUsec + usecPerSecond - 1) / usecPerSecond
+				hiSec := hiUsec / usecPerSecond
+				if loSec > hiSec || loSec > 59 || hiSec < 0 {
+					continue
+				}
+				mask := c.spec.second
+				if loSec > 0 {
+					mask &^= (uint64(1) << uint(loSec)) - 1
+				}
+				if hiSec < 59 {
+					mask &= (uint64(1) << uint(hiSec+1)) - 1
+				}
+				c.sMask = mask
+			} else {
+				c.fracLo = loUsec
+				c.fracHi = hiUsec
+				c.fracLast = -1
+				any := false
+				for i := range c.spec.secFrac {
+					if first, matched := c.spec.secFrac[i].firstIn(loUsec, hiUsec); matched {
+						c.fracNext[i] = first
+						any = true
+					} else {
+						c.fracNext[i] = -1
+					}
+				}
+				c.fracActive = any
+			}
+			continue
+		}
+
+		// 4. Advance to next hour in current day.
+		if c.hMask != 0 {
+			c.curH = bits.TrailingZeros32(c.hMask)
+			c.hMask &^= 1 << uint(c.curH)
+			c.mMask = c.spec.minute
+			continue
+		}
+
+		// 5. Advance to next matching civil day.
+		if c.inDay {
+			c.curCivil = time.Date(c.dayY, c.dayM, c.dayD, 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
+			c.inDay = false
+		}
+		day, ok := c.spec.nextMatchingCivilDay(c.curCivil, c.endCivil, &c.evalDays)
+		if !ok {
+			return time.Time{}, false
+		}
+		c.dayY, c.dayM, c.dayD = day.Date()
+		c.inDay = true
+		c.hMask = clampHourMaskForDay(c.spec.hour, c.dayY, c.dayM, c.dayD, c.sy, c.sm, c.sd, c.sh, c.ey, c.em, c.ed, c.eh)
+	}
+}
+
+func (s *systemdCalendarSpec) occurrences(start, end time.Time) []time.Time {
+	if !start.Before(end) {
+		return nil
+	}
+	c := newSystemdSpecCursor(s, start, end)
+	var out []time.Time
+	for len(out) < maxOccurrencesPerQuery {
+		ts, ok := c.next()
+		if !ok {
 			break
 		}
-		curDay = curDay.AddDate(0, 0, 1)
+		out = append(out, ts)
 	}
 	return out
 }

@@ -863,6 +863,11 @@ func run() (exitCode int) {
 		return 0
 	}
 
+	if _, err := ParseSystemdScope(*systemdScope); err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
+		return 1
+	}
+
 	appCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
