@@ -217,6 +217,14 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Removed `unix.EBADF` from `isIgnorableDirSyncErr` (`config_unix.go`), rejected duplicate `"version"`/`"overrides"` root keys and invalid save keys explicitly (`config.go`), and enforced `mode&0o022 == 0` on existing target files during Unix writes (`config_unix.go`), plus emitted a non-fatal warning on duplicate `(source, id)` keys during `decodeConfigJSON`.
 - **Regression Tests:** Extended `TestBubbleTeaSettingsPersistenceCorruptGuardAndReload` (including deterministic in-flight high-water generation interleaving for both success and failure paths, failed-flush retry/propagation, and duplicate-key warning), `TestConfigSaveLoadRoundTripAndSanitization`, and `TestConfigUnixPermissionsSymlinkFIFOAndWorldWritableGuards` (`config_test.go`, `config_unix_test.go`).
 
+### SEC-23: Container-Audit Fixes — BusyBox Empty Crontab, Bounded Week/Day Slot Memory & Actionable Config-Dir Error (2026-11-28)
+- **Risk / Gap:** External container testing across Fedora, Debian, Alpine, and Ubuntu surfaced: (1) BusyBox `crontab -l` on Alpine exits 1 with `can't open '<user>': No such file or directory` when empty, which was surfaced as a red error instead of an empty crontab; (2) rendering 1,500 dense jobs in Week view allocated ~40 MiB of redundant `JobItem` copies across 168 hour slices even though each hour cell displays at most 2 titles plus `"+N more"`; (3) passing `--config /tmp/...` as non-root rejected root-owned `/tmp` without telling the user to use a private `0700` directory.
+- **Fix:**
+  - Added `isNoCrontabStderr` (`provider_cron.go`) recognizing both Vixie/cronie (`no crontab for`) and BusyBox/Alpine (`can't open` + `no such file or directory`) while still surfacing `must be suid` and `permission denied` as real errors.
+  - Refactored hour-grid indexing around a shared `visitHourGrid` helper (`types.go`) and added bounded `hourSlotSummary` (`first [2]JobItem`, `count int`) used by `ui_week.go` and `ui_day.go`, eliminating per-cell `[]JobItem` slice allocations.
+  - Clarified `openPrivateConfigDir` errors (`config_unix.go`) to instruct users to use a private `0700` directory owned by their user, and added Arch Linux (`archlinux` `.pkg.tar.zst`) to `.goreleaser.yaml`.
+- **Regression Tests:** Updated `TestHardeningTimeoutWarningCapNilCtxAndDense2000Render` and `BenchmarkDense2000AgendaAndWeek` (`provider_cron_test.go`).
+
 ---
 
 ## 3. Verification Gate

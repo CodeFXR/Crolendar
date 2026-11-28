@@ -36,11 +36,11 @@ func openPrivateConfigDir(dir string) (int, error) {
 	euid := uint32(os.Geteuid())
 	if st.Uid != euid {
 		_ = unix.Close(dirFD)
-		return -1, errors.New("refusing config directory not owned by current user")
+		return -1, errors.New("refusing config directory not owned by current user (use a private 0700 directory owned by your user)")
 	}
 	if mode&0o022 != 0 {
 		_ = unix.Close(dirFD)
-		return -1, errors.New("refusing group- or world-writable config directory")
+		return -1, errors.New("refusing group- or world-writable config directory (use a private 0700 directory owned by your user)")
 	}
 	return dirFD, nil
 }

@@ -31,7 +31,7 @@ func renderWeekView(m model, availWidth int) (string, string) {
 	startOfWeek := m.cursor.AddDate(0, 0, -int(m.cursor.Weekday()))
 	now := time.Now()
 	mins := now.Minute()
-	weekGrid := indexWeekJobs(m.jobs, startOfWeek)
+	weekSlots := indexWeekHourSlots(m.jobs, startOfWeek)
 
 	// 1. Sticky 3-line header row
 	headerCorner := lipgloss.NewStyle().
@@ -122,21 +122,19 @@ func renderWeekView(m model, availWidth int) (string, string) {
 				BorderForeground(borderGray)
 
 			_, validWallHour := wallHourTime(date, h)
-			var jobs []JobItem
+			var slot hourSlotSummary
 			if validWallHour {
-				for _, j := range weekGrid[d][h] {
-					jobs = append(jobs, m.effectiveJob(j))
-				}
+				slot = weekSlots[d][h]
 			}
 
-			line1, line2 := formatHourSlotLines(jobs, w, false)
+			line1, line2 := formatHourSlotSummary(slot, m.effectiveJob, w, false)
 
 			if isCurrentHour {
 				nowLine := renderNowIndicatorLine(w)
-				if mins < 15 || len(jobs) >= 2 {
+				if mins < 15 || slot.count >= 2 {
 					cellStyle = cellStyle.BorderTopForeground(purple)
 				} else if mins < 45 {
-					if len(jobs) == 0 {
+					if slot.count == 0 {
 						line1 = nowLine
 					} else {
 						line2 = nowLine
@@ -189,15 +187,30 @@ func renderNowIndicatorLine(w int) string {
 }
 
 func formatHourSlotLines(jobs []JobItem, width int, includeSchedule bool) (string, string) {
+	var slot hourSlotSummary
+	slot.count = len(jobs)
+	if len(jobs) > 0 {
+		slot.first[0] = jobs[0]
+	}
+	if len(jobs) > 1 {
+		slot.first[1] = jobs[1]
+	}
+	return formatHourSlotSummary(slot, nil, width, includeSchedule)
+}
+
+func formatHourSlotSummary(slot hourSlotSummary, resolve func(JobItem) JobItem, width int, includeSchedule bool) (string, string) {
 	if width <= 0 {
 		return "", ""
 	}
 	blank := strings.Repeat(" ", width)
-	if len(jobs) == 0 {
+	if slot.count == 0 {
 		return blank, blank
 	}
 
 	renderJobLine := func(j JobItem) string {
+		if resolve != nil {
+			j = resolve(j)
+		}
 		text := j.DisplayName()
 		if includeSchedule {
 			if src := j.DisplaySource(); src != "" {
@@ -221,12 +234,12 @@ func formatHourSlotLines(jobs []JobItem, width int, includeSchedule bool) (strin
 			Render(clipped)
 	}
 
-	line1 := renderJobLine(jobs[0])
+	line1 := renderJobLine(slot.first[0])
 	line2 := blank
-	if len(jobs) == 2 {
-		line2 = renderJobLine(jobs[1])
-	} else if len(jobs) > 2 {
-		moreTxt := truncateWidth(fmt.Sprintf("+%d more", len(jobs)-1), width)
+	if slot.count == 2 {
+		line2 = renderJobLine(slot.first[1])
+	} else if slot.count > 2 {
+		moreTxt := truncateWidth(fmt.Sprintf("+%d more", slot.count-1), width)
 		line2 = lipgloss.NewStyle().Width(width).Foreground(mutedGray).Render(moreTxt)
 	}
 	return line1, line2

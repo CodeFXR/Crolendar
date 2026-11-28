@@ -513,9 +513,30 @@ func TestHardeningTimeoutWarningCapNilCtxAndDense2000Render(t *testing.T) {
 	}
 	dStart := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	dGrid := indexDayJobs(denseJobs, dStart, 42)
-	wGrid := indexWeekJobs(denseJobs, dStart)
-	if len(dGrid[41]) != maxCrontabJobs || len(wGrid[6][23]) != maxCrontabJobs {
-		t.Fatalf("expected all %d dense jobs indexed on day 42 and week day 6 h23", maxCrontabJobs)
+	wSlots := indexWeekHourSlots(denseJobs, dStart)
+	dSlots := indexDayHourSlots(denseJobs, dStart)
+	if len(dGrid[41]) != maxCrontabJobs || wSlots[6][23].count != maxCrontabJobs || dSlots[23].count != maxCrontabJobs {
+		t.Fatalf("expected all %d dense jobs indexed on day 42, week day 6 h23, and day h23", maxCrontabJobs)
+	}
+	if wSlots[0][0].first[0].ID != denseJobs[0].ID || wSlots[0][0].first[1].ID != denseJobs[1].ID {
+		t.Fatalf("expected bounded hourSlotSummary to keep first two matching jobs in order")
+	}
+
+	// 5. Empty crontab stderr detection covers Vixie/cronie and BusyBox/Alpine without masking real errors.
+	if !isNoCrontabStderr("no crontab for testuser") {
+		t.Fatalf("expected Vixie/cronie empty crontab stderr recognized")
+	}
+	if !isNoCrontabStderr("crontab: can't open 'root': no such file or directory") {
+		t.Fatalf("expected BusyBox/Alpine empty crontab stderr recognized")
+	}
+	for _, realErr := range []string{
+		"crontab: must be suid to work properly",
+		"crontab: can't open 'root': permission denied",
+		"crontab: unknown error",
+	} {
+		if isNoCrontabStderr(realErr) {
+			t.Fatalf("expected %q NOT to be masked as empty crontab", realErr)
+		}
 	}
 	everyMinSched, err := parseCronExpression("* * * * *")
 	if err != nil {
@@ -541,7 +562,7 @@ func BenchmarkDense2000AgendaAndWeek(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = indexDayJobs(denseJobs, dStart, 42)
-		_ = indexWeekJobs(denseJobs, dStart)
+		_ = indexWeekHourSlots(denseJobs, dStart)
 	}
 }
 

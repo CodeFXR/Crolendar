@@ -43,7 +43,7 @@ func renderDayView(m model, availWidth int) (string, string) {
 
 	header := lipgloss.JoinHorizontal(lipgloss.Top, timeHeader, gridHeader)
 
-	hourGrid := indexDayHourJobs(m.jobs, m.cursor)
+	hourSlots := indexDayHourSlots(m.jobs, m.cursor)
 
 	var hours []string
 	var bars []string
@@ -67,19 +67,15 @@ func renderDayView(m model, availWidth int) (string, string) {
 			Border(lipgloss.NormalBorder(), true, false, false, false).
 			BorderForeground(borderGray)
 
-		var jobs []JobItem
-		for _, j := range hourGrid[h] {
-			jobs = append(jobs, m.effectiveJob(j))
-		}
-
-		line1, line2 := formatHourSlotLines(jobs, barWidth, true)
+		slot := hourSlots[h]
+		line1, line2 := formatHourSlotSummary(slot, m.effectiveJob, barWidth, true)
 
 		if isToday && h == now.Hour() {
 			nowLine := renderNowIndicatorLine(barWidth)
-			if mins < 15 || len(jobs) >= 2 {
+			if mins < 15 || slot.count >= 2 {
 				barStyle = barStyle.BorderTopForeground(purple)
 			} else if mins < 45 {
-				if len(jobs) == 0 {
+				if slot.count == 0 {
 					line1 = nowLine
 				} else {
 					line2 = nowLine

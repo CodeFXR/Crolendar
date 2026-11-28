@@ -36,7 +36,7 @@ crolendar/
 ├── go.sum                # Cryptographic checksums of Go dependencies
 ├── crolendar.png         # Project icon asset
 ├── LICENSE               # MIT license
-├── .goreleaser.yaml      # GoReleaser v2 cross-platform archive & Linux (.rpm/.deb/.apk) packaging
+├── .goreleaser.yaml      # GoReleaser v2 cross-platform archive & Linux (.rpm/.deb/.apk/.pkg.tar.zst) packaging
 ├── .github/workflows/    # GitHub Actions CI (ci.yml) and tag-gated GoReleaser workflow (release.yml)
 ├── README.md             # Public repository landing README
 ├── crolendar.md          # Current architecture, tree, controls, and roadmap (this file)

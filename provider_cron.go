@@ -135,7 +135,7 @@ func readSystemCrontab(ctx context.Context) (string, error) {
 			return "", errors.New("crontab command not found")
 		}
 		errMsg := strings.ToLower(strings.TrimSpace(stderr.String()))
-		if strings.Contains(errMsg, "no crontab for") {
+		if isNoCrontabStderr(errMsg) {
 			return "", nil
 		}
 		if errMsg != "" {
@@ -147,6 +147,20 @@ func readSystemCrontab(ctx context.Context) (string, error) {
 		return "", errors.New("crontab output exceeds 1 MiB limit")
 	}
 	return stdout.String(), nil
+}
+
+// isNoCrontabStderr matches standard "empty/no user crontab" stderr output from
+// Vixie/cronie/BSD ("no crontab for <user>") and BusyBox/Alpine
+// ("crontab: can't open '<user>': no such file or directory"), while preserving
+// permission, suid, and execution errors as real failures.
+func isNoCrontabStderr(lowerStderr string) bool {
+	if strings.Contains(lowerStderr, "no crontab for") {
+		return true
+	}
+	if strings.Contains(lowerStderr, "can't open") && strings.Contains(lowerStderr, "no such file or directory") {
+		return true
+	}
+	return false
 }
 
 type limitedBuffer struct {

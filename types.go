@@ -409,10 +409,18 @@ func buildHourSpans(start time.Time, numDays int) ([]time.Time, [][24]hourSpan) 
 	return dayDates, spans
 }
 
+// hourSlotSummary stores the bounded visual summary of an hour cell (at most 2
+// displayed jobs plus total count), eliminating O(jobs * 168) slice allocations
+// when rendering dense crontabs in Week and Day views.
+type hourSlotSummary struct {
+	first [2]JobItem
+	count int
+}
+
 // markSpanOverlap records job across only the hour cells actually overlapped by [occ, occ+dur),
 // avoiding an O(numDays * 24) scan per occurrence.
 func markSpanOverlap(
-	grid [][24][]JobItem,
+	record func(d, h int, job JobItem),
 	seen [][24]bool,
 	dayDates []time.Time,
 	spans [][24]hourSpan,
@@ -449,14 +457,14 @@ func markSpanOverlap(
 			}
 			if !seen[d][h] && occurrenceOverlaps(occ, dur, sp.start, sp.end) {
 				seen[d][h] = true
-				grid[d][h] = append(grid[d][h], job)
+				record(d, h, job)
 			}
 		}
 	}
 }
 
 func indexRangeJobHours(
-	grid [][24][]JobItem,
+	record func(d, h int, job JobItem),
 	seen [][24]bool,
 	dayDates []time.Time,
 	spans [][24]hourSpan,
@@ -476,18 +484,18 @@ func indexRangeJobHours(
 			for d := 0; d < numDays; d++ {
 				if sameDay(localOcc, dayDates[d]) && hIdx >= 0 && hIdx < 24 && !seen[d][hIdx] {
 					seen[d][hIdx] = true
-					grid[d][hIdx] = append(grid[d][hIdx], job)
+					record(d, hIdx, job)
 					break
 				}
 			}
 			continue
 		}
-		markSpanOverlap(grid, seen, dayDates, spans, numDays, loc, occ, dur, job)
+		markSpanOverlap(record, seen, dayDates, spans, numDays, loc, occ, dur, job)
 	}
 }
 
 func indexLegacyJobHours(
-	grid [][24][]JobItem,
+	record func(d, h int, job JobItem),
 	seen [][24]bool,
 	dayDates []time.Time,
 	spans [][24]hourSpan,
@@ -501,7 +509,7 @@ func indexLegacyJobHours(
 		if job.MatchesDay != nil {
 			for d := 0; d < numDays; d++ {
 				if job.matchesViewerDay(dayDates[d], start.AddDate(0, 0, d+1), jobLoc) {
-					grid[d][0] = append(grid[d][0], job)
+					record(d, 0, job)
 				}
 			}
 		}
@@ -534,29 +542,19 @@ func indexLegacyJobHours(
 				if dur <= time.Hour {
 					if d >= 0 && !seen[d][h] {
 						seen[d][h] = true
-						grid[d][h] = append(grid[d][h], job)
+						record(d, h, job)
 					}
 					break
 				}
-				markSpanOverlap(grid, seen, dayDates, spans, numDays, loc, slot, dur, job)
+				markSpanOverlap(record, seen, dayDates, spans, numDays, loc, slot, dur, job)
 			}
 		}
 	}
 }
 
-// indexHourGrid pre-computes a [numDays][24] hour grid over [startDay, startDay+numDays).
-//
-// Invariants:
-//  1. Bucketing & Display: All grid columns and hourly slots are indexed in the viewer's location.
-//  2. Matcher Evaluation: Legacy MatchesHour/MatchesDay predicates evaluate instants converted to job.Location().
-//  3. Range & Duration: OccurrencesInRange runs once per job across [start-clampedDuration, end) capped at maxOccurrencesPerQuery.
-func indexHourGrid(jobs []JobItem, startDay time.Time, numDays int) [][24][]JobItem {
-	if numDays <= 0 {
-		return nil
-	}
-	grid := make([][24][]JobItem, numDays)
-	if len(jobs) == 0 {
-		return grid
+func visitHourGrid(jobs []JobItem, startDay time.Time, numDays int, record func(d, h int, job JobItem)) {
+	if numDays <= 0 || len(jobs) == 0 {
+		return
 	}
 	loc := startDay.Location()
 	if loc == nil {
@@ -572,7 +570,7 @@ func indexHourGrid(jobs []JobItem, startDay time.Time, numDays int) [][24][]JobI
 				for h := 0; h < 24; h++ {
 					sp := spans[d][h]
 					if sp.ok && job.HasOccurrenceInRange(sp.start, sp.end) {
-						grid[d][h] = append(grid[d][h], job)
+						record(d, h, job)
 					}
 				}
 			}
@@ -580,12 +578,58 @@ func indexHourGrid(jobs []JobItem, startDay time.Time, numDays int) [][24][]JobI
 		}
 		seen := make([][24]bool, numDays)
 		if job.OccurrencesInRange != nil {
-			indexRangeJobHours(grid, seen, dayDates, spans, start, end, numDays, loc, job)
+			indexRangeJobHours(record, seen, dayDates, spans, start, end, numDays, loc, job)
 			continue
 		}
-		indexLegacyJobHours(grid, seen, dayDates, spans, start, numDays, loc, job)
+		indexLegacyJobHours(record, seen, dayDates, spans, start, numDays, loc, job)
 	}
+}
+
+// indexHourGrid pre-computes a [numDays][24] hour grid over [startDay, startDay+numDays).
+//
+// Invariants:
+//  1. Bucketing & Display: All grid columns and hourly slots are indexed in the viewer's location.
+//  2. Matcher Evaluation: Legacy MatchesHour/MatchesDay predicates evaluate instants converted to job.Location().
+//  3. Range & Duration: OccurrencesInRange runs once per job across [start-clampedDuration, end) capped at maxOccurrencesPerQuery.
+func indexHourGrid(jobs []JobItem, startDay time.Time, numDays int) [][24][]JobItem {
+	if numDays <= 0 {
+		return nil
+	}
+	grid := make([][24][]JobItem, numDays)
+	visitHourGrid(jobs, startDay, numDays, func(d, h int, job JobItem) {
+		grid[d][h] = append(grid[d][h], job)
+	})
 	return grid
+}
+
+// indexWeekHourSlots pre-computes bounded 7x24 hour summaries for Week rendering
+// without copying all matching JobItems into every cell slice.
+func indexWeekHourSlots(jobs []JobItem, weekStart time.Time) [7][24]hourSlotSummary {
+	var slots [7][24]hourSlotSummary
+	visitHourGrid(jobs, weekStart, 7, func(d, h int, job JobItem) {
+		s := &slots[d][h]
+		if s.count < 2 {
+			s.first[s.count] = job
+		}
+		s.count++
+	})
+	return slots
+}
+
+// indexDayHourSlots pre-computes bounded 24-hour summaries for Day rendering.
+func indexDayHourSlots(jobs []JobItem, day time.Time) [24]hourSlotSummary {
+	var slots [24]hourSlotSummary
+	visitHourGrid(jobs, day, 1, func(d, h int, job JobItem) {
+		if d != 0 {
+			return
+		}
+		s := &slots[h]
+		if s.count < 2 {
+			s.first[s.count] = job
+		}
+		s.count++
+	})
+	return slots
 }
 
 // indexWeekJobs pre-computes a 7x24 hour grid for the week starting at weekStart
