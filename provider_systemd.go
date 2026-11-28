@@ -14,8 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -72,6 +72,10 @@ type SystemdProvider struct {
 	Scope    SystemdScope
 	Explicit bool
 	runCmd   systemctlRunner
+
+	mu            sync.Mutex
+	everSucceeded bool
+	lastScopeJobs map[string][]JobItem
 }
 
 // NewSystemdProvider constructs a read-only systemd timer provider.
@@ -114,6 +118,16 @@ func (p *SystemdProvider) LoadWithWarnings(ctx context.Context) ([]JobItem, []st
 		runner = runSystemctlCommand
 	}
 
+	p.mu.Lock()
+	prevEverSucceeded := p.everSucceeded
+	prevScopeSnapshot := make(map[string][]JobItem, len(p.lastScopeJobs))
+	for k, v := range p.lastScopeJobs {
+		if len(v) > 0 {
+			prevScopeSnapshot[k] = append([]JobItem(nil), v...)
+		}
+	}
+	p.mu.Unlock()
+
 	var jobs []JobItem
 	var warnings []string
 	suppressed := 0
@@ -127,8 +141,11 @@ func (p *SystemdProvider) LoadWithWarnings(ctx context.Context) ([]JobItem, []st
 
 	var firstRealErr error
 	var firstUnavailErr error
+	warnedRealErr := false
+	warnedUnavailErr := false
 	succeededScopes := 0
 	unavailableScopes := 0
+	updatedScopes := make(map[string][]JobItem, len(scopes))
 
 	for _, sc := range scopes {
 		if ctx.Err() != nil {
@@ -147,14 +164,45 @@ func (p *SystemdProvider) LoadWithWarnings(ctx context.Context) ([]JobItem, []st
 			} else if firstRealErr == nil {
 				firstRealErr = err
 			}
+			// Preserve last-known timers for this scope if it previously succeeded,
+			// so a transient per-scope failure never silently wipes healthy timers.
+			if cached := prevScopeSnapshot[sc]; len(cached) > 0 {
+				rem := maxSystemdTimers - len(jobs)
+				if rem > 0 {
+					if len(cached) > rem {
+						jobs = append(jobs, cached[:rem]...)
+					} else {
+						jobs = append(jobs, cached...)
+					}
+				}
+				addWarn(fmt.Sprintf("systemd %s reload failed (showing last known timers): %s", sc, sanitizeText(err.Error())))
+				if unavail {
+					warnedUnavailErr = true
+				} else {
+					warnedRealErr = true
+				}
+			}
 			continue
 		}
 		succeededScopes++
+		updatedScopes[sc] = append([]JobItem(nil), scJobs...)
 		jobs = append(jobs, scJobs...)
 		if len(jobs) >= maxSystemdTimers {
 			addWarn(fmt.Sprintf("systemd timer cap (%d) reached; remaining timers ignored", maxSystemdTimers))
 			break
 		}
+	}
+
+	if succeededScopes > 0 {
+		p.mu.Lock()
+		p.everSucceeded = true
+		if p.lastScopeJobs == nil {
+			p.lastScopeJobs = make(map[string][]JobItem, len(updatedScopes))
+		}
+		for sc, scJobs := range updatedScopes {
+			p.lastScopeJobs[sc] = scJobs
+		}
+		p.mu.Unlock()
 	}
 
 	if succeededScopes == 0 {
@@ -164,19 +212,21 @@ func (p *SystemdProvider) LoadWithWarnings(ctx context.Context) ([]JobItem, []st
 		if firstRealErr != nil {
 			return nil, warnings, firstRealErr
 		}
-		if p.Explicit && firstUnavailErr != nil {
+		if (p.Explicit || prevEverSucceeded) && firstUnavailErr != nil {
+			// If systemd previously loaded on this host and is now transiently unavailable,
+			// surface the error so mergeReloadJobs retains last-known timers instead of wiping them.
 			return nil, warnings, firstUnavailErr
 		}
-		// Auto mode with all scopes unavailable (e.g., Alpine, Void, containers, macOS, Windows):
-		// silently return zero jobs and nil error.
+		// Auto mode with all scopes unavailable on first load (e.g., Alpine, Void, containers,
+		// macOS, Windows): silently return zero jobs and nil error.
 		if unavailableScopes == len(scopes) && !p.Explicit {
 			return nil, warnings, nil
 		}
 	} else {
 		// Always surface real operational errors (even in auto mode) if the other scope worked.
-		if firstRealErr != nil {
+		if firstRealErr != nil && !warnedRealErr {
 			addWarn(sanitizeText(firstRealErr.Error()))
-		} else if p.Explicit && firstUnavailErr != nil {
+		} else if p.Explicit && firstUnavailErr != nil && !warnedUnavailErr {
 			// In explicit mode (e.g., --systemd=all), surface an unavailable scope as a warning.
 			addWarn(sanitizeText(firstUnavailErr.Error()))
 		}
@@ -486,12 +536,17 @@ func decodeSystemdListTimersJSON(data []byte, scope string, budget int) ([]syste
 	return validEntries, unitNames, warnings, nil
 }
 
+// isValidSystemdUnitName enforces systemd.unit(5)'s valid unit name grammar:
+// ASCII [A-Za-z0-9:._@\-], length 1..255, no leading '-', and not '.' or '..'.
 func isValidSystemdUnitName(name string) bool {
-	if name == "" || len(name) > 256 || strings.HasPrefix(name, "-") || !utf8.ValidString(name) {
+	if name == "" || len(name) > 255 || name == "." || name == ".." || name[0] == '-' {
 		return false
 	}
-	for _, r := range name {
-		if r == 0 || r <= 0x20 || r == 0x7f || isBlockedControlRune(r) || r == '/' {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == ':' || c == '.' || c == '_' || c == '@' || c == '\\' || c == '-'
+		if !ok {
 			return false
 		}
 	}
@@ -693,6 +748,7 @@ func buildSystemdJobItem(scope string, entry systemdListTimerEntry, pr systemdUn
 	}
 
 	hasMonotonic := len(pr.TimersMonotonic) > 0
+	armedNoNext := pr.ActiveState == "active" && !hasNext
 	schedLabel := scope
 	switch {
 	case len(parsedLabels) > 0:
@@ -704,22 +760,30 @@ func buildSystemdJobItem(scope string, entry systemdListTimerEntry, pr systemdUn
 			base = fmt.Sprintf("%s + monotonic", base)
 		}
 		if !isActive {
-			schedLabel = fmt.Sprintf("%s · %s (inactive)", scope, base)
+			if armedNoNext {
+				schedLabel = fmt.Sprintf("%s · %s (no next run)", scope, base)
+			} else {
+				schedLabel = fmt.Sprintf("%s · %s (inactive)", scope, base)
+			}
 		} else {
 			schedLabel = fmt.Sprintf("%s · %s", scope, base)
 		}
 	case hasMonotonic:
 		if hasNext {
 			schedLabel = fmt.Sprintf("%s · monotonic (%s)", scope, sanitizeText(pr.TimersMonotonic[0]))
-		} else if isActive {
-			schedLabel = fmt.Sprintf("%s · monotonic (%s)", scope, sanitizeText(pr.TimersMonotonic[0]))
+		} else if armedNoNext {
+			schedLabel = fmt.Sprintf("%s · monotonic (%s, no next run yet)", scope, sanitizeText(pr.TimersMonotonic[0]))
 		} else {
 			schedLabel = fmt.Sprintf("%s · monotonic (%s, inactive)", scope, sanitizeText(pr.TimersMonotonic[0]))
 		}
 	case hasNext:
 		schedLabel = fmt.Sprintf("%s · next %s", scope, nextTime.In(time.Local).Format("Mon 15:04"))
 	default:
-		schedLabel = fmt.Sprintf("%s · inactive", scope)
+		if armedNoNext {
+			schedLabel = fmt.Sprintf("%s · no next run", scope)
+		} else {
+			schedLabel = fmt.Sprintf("%s · inactive", scope)
+		}
 	}
 
 	item := JobItem{
@@ -1335,6 +1399,9 @@ func parseSystemdFractionalSecondField(field string) ([]usecStepRange, error) {
 
 		var startVal, endVal int64
 		if base == "*" {
+			if hasStep {
+				return nil, fmt.Errorf("wildcard repetition %q is invalid in systemd.time(7)", part)
+			}
 			startVal, endVal = 0, usecPerMinute-1
 		} else if a, b, ok := strings.Cut(base, ".."); ok {
 			sv, errA := parseSystemdUsecValue(a, 0, usecPerMinute-1)
@@ -1477,6 +1544,9 @@ func parseSystemdYearField(field string) ([4]uint64, error) {
 		}
 		var startVal, endVal int
 		if base == "*" {
+			if hasStep {
+				return [4]uint64{}, fmt.Errorf("wildcard repetition %q is invalid in systemd.time(7)", part)
+			}
 			startVal, endVal = minSystemdYear, maxSystemdYear
 		} else if a, b, ok := strings.Cut(base, ".."); ok {
 			sv, errA := parseSystemdYearNumber(a)
@@ -1614,6 +1684,9 @@ func parseSystemdBitField(field string, minVal, maxVal int) (uint64, error) {
 
 		var startVal, endVal int
 		if base == "*" {
+			if hasStep {
+				return 0, fmt.Errorf("wildcard repetition %q is invalid in systemd.time(7)", part)
+			}
 			startVal, endVal = minVal, maxVal
 		} else if a, b, ok := strings.Cut(base, ".."); ok {
 			if !isAllASCIIDigits(a) || !isAllASCIIDigits(b) {

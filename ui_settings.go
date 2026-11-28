@@ -126,8 +126,16 @@ func renderSettingsView(m model, availWidth, bodyHeight int) string {
 			aliasVal := truncateWidth(alias, maxLineWidth-13)
 			if m.settingsState == 1 {
 				aliasVal = m.input.View()
-			} else if m.settingsState == 2 && m.settingsDraftAlias != "" {
-				aliasVal = truncateWidth(m.settingsDraftAlias, maxLineWidth-13)
+			} else if m.settingsState == 2 {
+				if m.settingsDraftAlias != "" {
+					aliasVal = truncateWidth(m.settingsDraftAlias, maxLineWidth-13)
+				} else {
+					fallbackTitle := sanitizeText(m.jobs[i].Title)
+					if fallbackTitle == "" {
+						fallbackTitle = "Untitled Job"
+					}
+					aliasVal = truncateWidth(fallbackTitle+" (default)", maxLineWidth-13)
+				}
 			}
 			itemLines = append(itemLines, detailStyle.Render(ansi.Truncate(fmt.Sprintf("Alias: %s", aliasVal), maxLineWidth-6, "")))
 

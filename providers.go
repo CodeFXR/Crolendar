@@ -113,7 +113,7 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 					s.busy.Store(false)
 					ch <- out
 				}()
-				out = loadSingleProviderSafe(pCtx, s, nameCh)
+				out = loadSingleProviderSafe(pCtx, s, idx, nameCh)
 			}()
 
 			select {
@@ -237,8 +237,8 @@ func sanitizeAndCapWarnings(raw []string) []string {
 	return out
 }
 
-func loadSingleProviderSafe(ctx context.Context, s *providerSlot, nameCh chan<- string) (out singleProviderOutcome) {
-	out.name = "provider"
+func loadSingleProviderSafe(ctx context.Context, s *providerSlot, idx int, nameCh chan<- string) (out singleProviderOutcome) {
+	out.name = s.fallbackName(idx)
 	defer func() {
 		if r := recover(); r != nil {
 			out.items = nil

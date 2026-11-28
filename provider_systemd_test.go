@@ -223,6 +223,13 @@ func TestParseSystemdCalendarExpressionsAndSemantics(t *testing.T) {
 		"*-*-* 00:60:00",
 		"*-*-* 00:00:00.abc",
 		"*-*-* 00:00:.500",
+		"*/2-01-01 00:00:00",
+		"*-*/2-01 00:00:00",
+		"*-*-*/2 00:00:00",
+		"*-*-* */4:30:00",
+		"*-*-* *:*/15:00",
+		"*-*-* *:*:*/30",
+		"*-*-* *:*:*/0.5",
 		"*-*-* 00:00:00/999999999999999999999",
 		"2028..2026-01-01 00:00:00",
 		"*-*-* 00:00:00 UTC extra",
@@ -635,5 +642,128 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 	}
 	if ps, err := buildProviders("", "off"); err != nil || len(ps) != 1 {
 		t.Fatalf("expected --systemd=off to disable systemd, got len=%d err=%v", len(ps), err)
+	}
+}
+
+func TestSystemdPartialScopeReloadArmedLabelAndStrictUnitNames(t *testing.T) {
+	// 1. Strict systemd.unit(5) unit-name charset validation.
+	for _, valid := range []string{
+		"logrotate.timer",
+		"backup@daily.timer",
+		`mnt-data\x2d1.timer`,
+		"a_b:c-1.timer",
+		strings.Repeat("a", 249) + ".timer", // 255 bytes
+	} {
+		if !isValidSystemdUnitName(valid) {
+			t.Fatalf("expected valid unit name %q", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		".",
+		"..",
+		"-leading.timer",
+		"bad/slash.timer",
+		"has space.timer",
+		"semi;colon.timer",
+		"quote\"unit.timer",
+		"unicode-é.timer",
+		strings.Repeat("a", 256), // > 255
+	} {
+		if isValidSystemdUnitName(invalid) {
+			t.Fatalf("expected invalid unit name %q to be rejected", invalid)
+		}
+	}
+
+	// 2. Armed-but-never-run monotonic timer (`ActiveState=active`, `next: null`)
+	// gets "no next run yet" label (not "inactive") and zero occurrences.
+	armedItem, _ := buildSystemdJobItem(
+		"system",
+		systemdListTimerEntry{Unit: "armed-mono.timer", Next: nil},
+		systemdUnitProps{
+			ID:              "armed-mono.timer",
+			ActiveState:     "active",
+			TimersMonotonic: []string{"UnitActive 1h"},
+		},
+		false,
+	)
+	if !strings.Contains(armedItem.ScheduleLabel, "no next run yet") {
+		t.Fatalf("expected armed monotonic timer label 'no next run yet', got %q", armedItem.ScheduleLabel)
+	}
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if armedItem.HasOccurrenceInRange(now, now.Add(24*time.Hour)) {
+		t.Fatalf("expected armed monotonic timer with next:null to have 0 occurrences")
+	}
+
+	// 3. Partial scope reload & total transient outage after initial success preserve last-known jobs.
+	phase := 1
+	nextMicros := now.Add(2 * time.Hour).UnixMicro()
+	p := NewSystemdProvider(SystemdScopeAuto, false)
+	p.runCmd = func(ctx context.Context, args ...string) (string, string, error) {
+		scope := args[0]
+		verb := args[1]
+		switch phase {
+		case 1:
+			if verb == "list-timers" {
+				if scope == "--user" {
+					return fmt.Sprintf(`[{"next":%d,"unit":"user-a.timer"}]`, nextMicros), "", nil
+				}
+				return fmt.Sprintf(`[{"next":%d,"unit":"sys-a.timer"}]`, nextMicros), "", nil
+			}
+			if scope == "--user" {
+				return "Id=user-a.timer\nActiveState=active\nTimersCalendar={ OnCalendar=daily UTC ; next_elapse=00:00 }\n", "", nil
+			}
+			return "Id=sys-a.timer\nActiveState=active\nTimersCalendar={ OnCalendar=daily UTC ; next_elapse=00:00 }\n", "", nil
+		case 2:
+			// User scope updates cleanly; system scope transiently fails.
+			if scope == "--system" {
+				return "", "Failed to connect to system scope bus: transport endpoint is not connected", errors.New("exit status 1")
+			}
+			if verb == "list-timers" {
+				return fmt.Sprintf(`[{"next":%d,"unit":"user-b.timer"}]`, nextMicros), "", nil
+			}
+			return "Id=user-b.timer\nActiveState=active\nTimersCalendar={ OnCalendar=daily UTC ; next_elapse=00:00 }\n", "", nil
+		default:
+			// Both scopes transiently unavailable after previously succeeding.
+			return "", "Failed to connect to bus: no medium found", errors.New("exit status 1")
+		}
+	}
+
+	// Phase 1: healthy user + system load.
+	items1, warns1, err1 := p.LoadWithWarnings(context.Background())
+	if err1 != nil || len(warns1) != 0 || len(items1) != 2 {
+		t.Fatalf("phase 1 failed: items=%d warns=%v err=%v", len(items1), warns1, err1)
+	}
+
+	// Phase 2: user updates to user-b.timer, system fails -> must preserve sys-a.timer + emit warning!
+	phase = 2
+	items2, warns2, err2 := p.LoadWithWarnings(context.Background())
+	if err2 != nil {
+		t.Fatalf("phase 2 unexpected error: %v", err2)
+	}
+	if len(items2) != 2 {
+		t.Fatalf("expected 2 timers (fresh user-b + preserved sys-a), got %d (%+v)", len(items2), items2)
+	}
+	foundUserB, foundSysA := false, false
+	for _, it := range items2 {
+		if it.ID == "user:user-b.timer" {
+			foundUserB = true
+		}
+		if it.ID == "system:sys-a.timer" {
+			foundSysA = true
+		}
+	}
+	if !foundUserB || !foundSysA {
+		t.Fatalf("expected user-b and preserved sys-a, got %+v", items2)
+	}
+	if len(warns2) == 0 || !strings.Contains(warns2[0], "showing last known timers") {
+		t.Fatalf("expected reload warning for failed system scope, got %v", warns2)
+	}
+
+	// Phase 3: both scopes transiently unavailable after prior success -> must return err so mergeReloadJobs retains jobs.
+	phase = 3
+	_, _, err3 := p.LoadWithWarnings(context.Background())
+	if err3 == nil {
+		t.Fatalf("expected non-nil error when previously working auto systemd becomes transiently unavailable")
 	}
 }

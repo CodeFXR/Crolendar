@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strings"
@@ -700,5 +701,121 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 	eff := mDup.effectiveJob(mDup.jobs[2])
 	if eff.DisplayName() != "Updated Upstream Title" || eff.Color != "#445566" {
 		t.Fatalf("expected cleared alias to stay cleared after color-only edit so upstream title flows through, got %+v", eff)
+	}
+}
+
+type flakyNameProvider struct {
+	panicName bool
+}
+
+func (f *flakyNameProvider) Name() string {
+	if f.panicName {
+		panic("boom in Name()")
+	}
+	return "flaky"
+}
+
+func (f *flakyNameProvider) Load(ctx context.Context) ([]JobItem, error) {
+	return []JobItem{{ID: "f1", Title: "Flaky Job"}}, nil
+}
+
+func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *testing.T) {
+	// 1. Settings cursor tracks selected JobKey across reloads (browsing and editing),
+	//    untouched color does not pin stale provider color, and cleared alias renders (default) in step 2.
+	m := newModel([]JobItem{
+		{ID: "j1", Source: "cron", Title: "Job One", Color: "#111111"},
+		{ID: "j2", Source: "systemd", Title: "Job Two", Alias: "Old Alias", Color: "#222222"},
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 26})
+	m = next.(model)
+	m = m.switchView(viewSettings, false)
+	m.focusGrid = true
+	m.settingsCursor = 1 // selects ("systemd", "j2")
+
+	// Reload prepends two new jobs while browsing -> cursor must track ("systemd", "j2") to index 3.
+	next, _ = m.Update(providersLoadedMsg{
+		gen: m.loadGen,
+		result: ProviderLoadResult{
+			Jobs: []JobItem{
+				{ID: "j0a", Source: "cron", Title: "Prepended A", Color: "#AAAAAA"},
+				{ID: "j0b", Source: "cron", Title: "Prepended B", Color: "#BBBBBB"},
+				{ID: "j1", Source: "cron", Title: "Job One", Color: "#111111"},
+				{ID: "j2", Source: "systemd", Title: "Job Two", Alias: "Old Alias", Color: "#222222"},
+			},
+		},
+	})
+	m = next.(model)
+	if m.settingsCursor != 3 || m.jobs[m.settingsCursor].ID != "j2" {
+		t.Fatalf("expected settingsCursor to follow j2 to index 3, got idx=%d", m.settingsCursor)
+	}
+
+	// Enter edit on j2, clear alias -> step 2 must show "(default)" instead of stale "Old Alias".
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(model)
+	m.input.SetValue("")
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(model)
+	if m.settingsState != 2 {
+		t.Fatalf("expected settingsState 2, got %d", m.settingsState)
+	}
+	step2Plain := ansi.Strip(m.View())
+	if !strings.Contains(step2Plain, "Job Two (default)") {
+		t.Fatalf("expected cleared alias in step 2 to show default title, got:\n%s", step2Plain)
+	}
+
+	// While in step 2 with untouched color, reload reorders j2 to index 0 and changes its provider color to #33AA33.
+	// Cursor must re-pin to index 0, and untouched color input must refresh to #33AA33.
+	next, _ = m.Update(providersLoadedMsg{
+		gen: m.loadGen,
+		result: ProviderLoadResult{
+			Jobs: []JobItem{
+				{ID: "j2", Source: "systemd", Title: "Job Two", Alias: "Old Alias", Color: "#33AA33"},
+				{ID: "j1", Source: "cron", Title: "Job One", Color: "#111111"},
+			},
+		},
+	})
+	m = next.(model)
+	if m.settingsCursor != 0 || m.jobs[m.settingsCursor].ID != "j2" {
+		t.Fatalf("expected editing cursor to re-pin to j2 at index 0, got idx=%d", m.settingsCursor)
+	}
+	if m.input.Value() != "#33AA33" {
+		t.Fatalf("expected untouched color draft to refresh to #33AA33, got %q", m.input.Value())
+	}
+
+	// Save without modifying color -> override must NOT pin Color, so future upstream color updates flow through.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(model)
+	ov, ok := m.overrides[JobKey{Source: "systemd", ID: "j2"}]
+	if !ok || !ov.HasAlias || ov.Alias != "" || ov.Color != "" {
+		t.Fatalf("expected alias-clear override with empty Color (unpinned), got ok=%v ov=%+v", ok, ov)
+	}
+	m.jobs[0].Color = "#9900FF"
+	if gotColor := m.effectiveJob(m.jobs[0]).DisplayColor(); gotColor != "#9900FF" {
+		t.Fatalf("expected unpinned color to follow upstream #9900FF, got %q", gotColor)
+	}
+
+	// 2. ProviderLoader Name() panic on reload preserves lastName so mergeReloadJobs retains prior jobs.
+	fp := &flakyNameProvider{}
+	loader := NewProviderLoader([]JobProvider{fp})
+	res1 := loader.Load(context.Background())
+	if len(res1.Jobs) != 1 || res1.Statuses[0].Name != "flaky" {
+		t.Fatalf("initial flaky load failed: %+v", res1)
+	}
+	fp.panicName = true
+	res2 := loader.Load(context.Background())
+	if len(res2.Statuses) != 1 || res2.Statuses[0].Name != "flaky" || res2.Statuses[0].Err == nil {
+		t.Fatalf("expected panic in Name() to preserve fallback name 'flaky', got %+v", res2.Statuses)
+	}
+	merged := mergeReloadJobs(res1.Jobs, res2)
+	if len(merged) != 1 || merged[0].ID != "f1" {
+		t.Fatalf("expected mergeReloadJobs to retain prior job on Name() panic, got %+v", merged)
+	}
+
+	// 3. Footer width never exceeds m.width even at tight widths.
+	for _, w := range []int{20, 44, 80, 120} {
+		m.width = w
+		if got := lipgloss.Width(m.renderFooter()); got > w {
+			t.Fatalf("renderFooter width=%d exceeded terminal width=%d", got, w)
+		}
 	}
 }

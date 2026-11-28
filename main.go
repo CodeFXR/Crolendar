@@ -56,6 +56,7 @@ type model struct {
 	settingsCursor       int
 	settingsEditKey      JobKey
 	settingsInitialAlias string
+	settingsInitialColor string
 	settingsDraftAlias   string
 	settingsError        string
 	settingsNotice       string
@@ -190,12 +191,22 @@ func (m model) effectiveJob(j JobItem) JobItem {
 }
 
 func (m model) findJobByKey(key JobKey) (JobItem, bool) {
-	for _, j := range m.jobs {
-		if j.HasStableKey() && j.Key() == key {
-			return j, true
-		}
+	if idx, ok := m.findJobIndexByKey(key); ok {
+		return m.jobs[idx], true
 	}
 	return JobItem{}, false
+}
+
+func (m model) findJobIndexByKey(key JobKey) (int, bool) {
+	if key.ID == "" {
+		return -1, false
+	}
+	for i, j := range m.jobs {
+		if j.HasStableKey() && j.Key() == key {
+			return i, true
+		}
+	}
+	return -1, false
 }
 
 func (m model) hasDuplicateKey(key JobKey) bool {
@@ -319,6 +330,7 @@ func (m model) switchView(next sessionState, scrollToNow bool) model {
 	m.settingsState = 0
 	m.settingsEditKey = JobKey{}
 	m.settingsInitialAlias = ""
+	m.settingsInitialColor = ""
 	m.settingsDraftAlias = ""
 	m.settingsError = ""
 	m.settingsNotice = ""
@@ -350,24 +362,60 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.gen < m.loadGen {
 			return m, nil
 		}
+		var prevSelectedKey JobKey
+		if len(m.jobs) > 0 {
+			idx := clampInt(m.settingsCursor, 0, len(m.jobs)-1)
+			if m.jobs[idx].HasStableKey() {
+				prevSelectedKey = m.jobs[idx].Key()
+			}
+		}
+
 		m.loading = false
 		m.providerStatuses = msg.result.Statuses
 		// Preserve last-known jobs per failed provider source while applying fresh jobs from healthy providers.
 		m.jobs = mergeReloadJobs(m.jobs, msg.result)
+
 		if len(m.jobs) == 0 {
 			m.settingsCursor = 0
-		} else {
-			m.settingsCursor = clampInt(m.settingsCursor, 0, len(m.jobs)-1)
-		}
-		if m.settingsState != 0 {
-			if _, ok := m.findJobByKey(m.settingsEditKey); !ok {
+		} else if m.settingsState != 0 {
+			if idx, ok := m.findJobIndexByKey(m.settingsEditKey); ok {
+				m.settingsCursor = idx
+				// If the user is in step 2 (color edit) and hasn't modified the prefilled color
+				// or saved a color override yet, keep the input aligned with any fresh provider color.
+				if m.settingsState == 2 {
+					ov, hadOv := m.overrides[m.settingsEditKey]
+					if (!hadOv || ov.Color == "") && m.input.Value() == m.settingsInitialColor {
+						freshColor := m.effectiveJob(m.jobs[idx]).DisplayColor()
+						if freshColor != m.settingsInitialColor {
+							m.settingsInitialColor = freshColor
+							m.input.SetValue(freshColor)
+							m.input.CursorEnd()
+						}
+					}
+				}
+			} else {
+				m.settingsCursor = clampInt(m.settingsCursor, 0, len(m.jobs)-1)
 				m.settingsState = 0
 				m.settingsEditKey = JobKey{}
 				m.settingsInitialAlias = ""
+				m.settingsInitialColor = ""
 				m.settingsDraftAlias = ""
 				m.settingsError = "Job removed during refresh"
 				m.input.Blur()
 			}
+		} else if idx, ok := m.findJobIndexByKey(prevSelectedKey); ok {
+			m.settingsCursor = idx
+		} else {
+			m.settingsCursor = clampInt(m.settingsCursor, 0, len(m.jobs)-1)
+		}
+		if len(m.jobs) == 0 && m.settingsState != 0 {
+			m.settingsState = 0
+			m.settingsEditKey = JobKey{}
+			m.settingsInitialAlias = ""
+			m.settingsInitialColor = ""
+			m.settingsDraftAlias = ""
+			m.settingsError = "Job removed during refresh"
+			m.input.Blur()
 		}
 		m = updateViewContent(m)
 		return m, nil
@@ -492,6 +540,7 @@ func (m model) handleSettingsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.settingsState = 0
 		m.settingsEditKey = JobKey{}
 		m.settingsInitialAlias = ""
+		m.settingsInitialColor = ""
 		m.settingsDraftAlias = ""
 		m.settingsError = ""
 		m.input.Blur()
@@ -504,6 +553,7 @@ func (m model) handleSettingsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.settingsState = 0
 			m.settingsEditKey = JobKey{}
 			m.settingsInitialAlias = ""
+			m.settingsInitialColor = ""
 			m.settingsDraftAlias = ""
 			m.settingsError = "Job no longer available"
 			m.input.Blur()
@@ -512,9 +562,10 @@ func (m model) handleSettingsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		job := m.effectiveJob(rawJob)
 		if m.settingsState == 1 {
 			m.settingsDraftAlias = sanitizeText(m.input.Value())
+			m.settingsInitialColor = job.DisplayColor()
 			m.settingsError = ""
 			m.settingsState = 2
-			m.input.SetValue(job.DisplayColor())
+			m.input.SetValue(m.settingsInitialColor)
 			m.input.CursorEnd()
 			return m, nil
 		}
@@ -543,13 +594,26 @@ func (m model) handleSettingsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				hasAlias = sanitizeText(rawJob.Alias) != ""
 				aliasVal = ""
 			}
-			m.overrides[m.settingsEditKey] = JobOverride{
-				Alias:    aliasVal,
-				HasAlias: hasAlias,
-				Color:    hex,
+			colorVal := hex
+			if hex == m.settingsInitialColor {
+				if hadPrev {
+					colorVal = prevOv.Color
+				} else {
+					colorVal = ""
+				}
+			}
+			if !hasAlias && colorVal == "" {
+				delete(m.overrides, m.settingsEditKey)
+			} else {
+				m.overrides[m.settingsEditKey] = JobOverride{
+					Alias:    aliasVal,
+					HasAlias: hasAlias,
+					Color:    colorVal,
+				}
 			}
 			m.settingsEditKey = JobKey{}
 			m.settingsInitialAlias = ""
+			m.settingsInitialColor = ""
 			m.settingsDraftAlias = ""
 			m.settingsError = ""
 			m.settingsState = 0
@@ -774,7 +838,7 @@ func (m model) renderFooter() string {
 	remWidth := contentWidth - lipgloss.Width(prefix)
 	var line string
 	if remWidth <= 0 {
-		line = prefix
+		line = ansi.Truncate(prefix, contentWidth, "")
 	} else if statusNote != "" {
 		renderedNote := truncateWidth(statusNote, remWidth)
 		if statusIsErr {
@@ -852,8 +916,8 @@ func buildProviders(crontabPath, systemdRaw string) ([]JobProvider, error) {
 
 func run() (exitCode int) {
 	demo := flag.Bool("demo", false, "Populate UI with sample scheduled jobs")
-	crontabPath := flag.String("crontab", "", "Read user-format crontab file path (5 fields, read-only; not /etc/crontab)")
-	systemdScope := flag.String("systemd", "", "systemd timers scope: auto, all, user, system, or off (default: auto)")
+	crontabPath := flag.String("crontab", "", "Read user-format crontab file path (5 fields, read-only; focuses on cron unless --systemd is also set)")
+	systemdScope := flag.String("systemd", "", "systemd timers scope: auto, all, user, system, or off (default: auto when --crontab is unset)")
 	configPath := flag.String("config", "", "Path to config JSON file (default: $XDG_CONFIG_HOME/crolendar/config.json)")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
