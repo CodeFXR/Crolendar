@@ -186,6 +186,16 @@ func TestParseSystemdCalendarExpressionsAndSemantics(t *testing.T) {
 		}
 	}
 
+	// Verified against systemd 262: 7-digit fraction `.1234567` rounds half-up to `.123457`.
+	fracRound, _, err := parseSystemdCalendar("2026-05-01 00:00:00.1234567 UTC")
+	if err != nil {
+		t.Fatalf("parse .1234567 failed: %v", err)
+	}
+	rOccs := fracRound.occurrences(mStart, mStart.Add(time.Second))
+	if len(rOccs) != 1 || rOccs[0].Nanosecond() != 123_457_000 {
+		t.Fatalf("expected .1234567 to round half-up to 123457us, got %v", rOccs)
+	}
+
 	// 6. Unknown plausible TZ falls back to Local with warning; invalid trailing tokens fail.
 	badTZ, tzWarn, err := parseSystemdCalendar("*-*-* 00:00:00 Mars/Olympus")
 	if err != nil || !strings.Contains(tzWarn, "unknown timezone") || badTZ.loc != time.Local {
@@ -203,6 +213,8 @@ func TestParseSystemdCalendarExpressionsAndSemantics(t *testing.T) {
 		"*-*-~01 00:00:00",
 		"*-02~07..01 00:00:00",
 		"*-02~00 00:00:00",
+		"*-*~29 00:00:00",
+		"*-*~01/2 00:00:00",
 		"Sun..Mon *-*-* 00:00:00",
 		"Fri..Mon *-*-* 00:00:00",
 		"1969-12-31 00:00:00",
@@ -571,6 +583,7 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 				"",
 				"Id=disabled.timer",
 				"ActiveState=inactive",
+				"NextElapseUSecRealtime=Tue 2026-12-01 05:00:00 UTC",
 				"TimersCalendar={ OnCalendar=daily UTC ; next_elapse=n/a }",
 			}, "\n"), "", nil
 		}

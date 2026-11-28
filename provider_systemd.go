@@ -373,12 +373,16 @@ func loadSystemdScope(ctx context.Context, runner systemctlRunner, scope string,
 
 		showOut, showErr, err := runner(ctx, args...)
 		if err != nil {
-			// Non-fatal fallback: keep list-timers entries using their `next` timestamp.
+			// Non-fatal fallback: keep list-timers entries (using next-run when available).
 			errTxt := sanitizeText(strings.TrimSpace(showErr))
 			if errTxt == "" {
 				errTxt = sanitizeText(err.Error())
 			}
-			warnings = append(warnings, fmt.Sprintf("systemd %s show failed (using next-run fallback): %s", scope, errTxt))
+			if fromLegacyList {
+				warnings = append(warnings, fmt.Sprintf("systemd %s show failed (schedule details unavailable): %s", scope, errTxt))
+			} else {
+				warnings = append(warnings, fmt.Sprintf("systemd %s show failed (using next-run fallback): %s", scope, errTxt))
+			}
 			break
 		}
 		for id, pr := range parseSystemctlShowOutput(showOut) {
@@ -651,10 +655,10 @@ func buildSystemdJobItem(scope string, entry systemdListTimerEntry, pr systemdUn
 
 	// Determine whether systemd actually has this timer active/armed.
 	// With JSON list-timers, `next: null` means the timer is inactive/stopped/elapsed.
-	// With pre-v245 legacy list-units fallback, `ActiveState == "active"` governs.
+	// With pre-v245 legacy list-units fallback, `ActiveState == "active"` governs strictly.
 	isActive := hasNext
 	if fromLegacyList {
-		isActive = pr.ActiveState == "active" || hasNext
+		isActive = pr.ActiveState == "active"
 	}
 
 	if pr.TruncatedCalendar > 0 {
@@ -1382,16 +1386,21 @@ func parseSystemdUsecValue(raw string, minUsec, maxUsec int64) (int64, error) {
 		if len(fracStr) > 9 {
 			return 0, fmt.Errorf("excessive fractional precision %q", raw)
 		}
-		// Scale to 6 microsecond digits (truncating sub-microsecond digits if >6).
+		// Scale to 6 microsecond digits, rounding half-up per systemd.time(7).
 		padded := fracStr
+		roundUp := false
 		if len(padded) < 6 {
 			padded += strings.Repeat("0", 6-len(padded))
 		} else if len(padded) > 6 {
+			roundUp = padded[6] >= '5'
 			padded = padded[:6]
 		}
 		fv, err := strconv.ParseInt(padded, 10, 64)
 		if err != nil {
 			return 0, err
+		}
+		if roundUp {
+			fv++
 		}
 		fracUsec = fv
 	}
@@ -1503,10 +1512,11 @@ func parseSystemdYearField(field string) ([4]uint64, error) {
 }
 
 // parseSystemdRevDOMField parses the day list after `~` per systemd.time(7):
+//   - Valid EOM offsets are 1..28 (systemd rejects 29..31 so dates exist in every month).
 //   - `~01` -> last day of month (offset 1)
-//   - `~01..03[/step]` -> offsets lo, lo+step, ... <= hi (strictly requires 1 <= lo <= hi <= 31)
+//   - `~01..03[/step]` -> offsets lo, lo+step, ... <= hi (strictly requires 1 <= lo <= hi <= 28)
 //   - `~07/2` -> single start offset stepping chronologically forward toward month end:
-//     offsets v, v-step, ... >= 1 (e.g., ~07/2 -> 7, 5, 3, 1 -> last 7 days stepping by 2).
+//     offsets v, v-step, ... >= 1 (e.g., ~07/2 -> 7, 5, 3, 1; rejects non-repeating step >= v).
 func parseSystemdRevDOMField(field string) (uint32, error) {
 	parts := strings.Split(field, ",")
 	if len(parts) > maxCalendarFieldParts {
@@ -1525,7 +1535,7 @@ func parseSystemdRevDOMField(field string) (uint32, error) {
 				return 0, fmt.Errorf("invalid day step %q", stepStr)
 			}
 			s, err := strconv.Atoi(stepStr)
-			if err != nil || s <= 0 || s > 31 {
+			if err != nil || s <= 0 || s > 28 {
 				return 0, fmt.Errorf("invalid day step %q", stepStr)
 			}
 			step = s
@@ -1536,7 +1546,7 @@ func parseSystemdRevDOMField(field string) (uint32, error) {
 			}
 			sv, errA := strconv.Atoi(a)
 			ev, errB := strconv.Atoi(b)
-			if errA != nil || errB != nil || sv < 1 || ev > 31 || sv > ev {
+			if errA != nil || errB != nil || sv < 1 || ev > 28 || sv > ev {
 				return 0, fmt.Errorf("invalid reverse day range %q", part)
 			}
 			for v := sv; v <= ev; {
@@ -1551,12 +1561,15 @@ func parseSystemdRevDOMField(field string) (uint32, error) {
 				return 0, fmt.Errorf("invalid reverse day %q", part)
 			}
 			v, err := strconv.Atoi(base)
-			if err != nil || v < 1 || v > 31 {
+			if err != nil || v < 1 || v > 28 {
 				return 0, fmt.Errorf("invalid reverse day %q", part)
 			}
 			if !hasStep {
 				rev |= 1 << uint(v)
 			} else {
+				if step >= v {
+					return 0, fmt.Errorf("reverse day step %d cannot repeat from ~%02d", step, v)
+				}
 				// Step downward in reverse-offset (chronologically forward toward month-end ~01).
 				for cur := v; cur >= 1; {
 					rev |= 1 << uint(cur)
