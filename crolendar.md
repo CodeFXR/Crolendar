@@ -23,6 +23,8 @@ crolendar/
 ├── provider_cron_other.go     # Non-Unix regular-file open helper for cross-platform builds
 ├── provider_cron_test.go      # Cron parser, Vixie DOM/DOW, DST, warning-cap, 2000-job perf, and reload tests
 ├── provider_cron_unix_test.go # Unix FIFO and concurrent FIFO-swap TOCTOU regression tests
+├── provider_systemd.go        # Read-only systemd timers adapter (systemctl JSON + batched show + OnCalendar parser)
+├── provider_systemd_test.go   # Systemd OnCalendar, tilde ~DOM, DST equivalence matrix, scope & security tests
 ├── styles.go             # Centralized Lipgloss color palette and shared component styles
 ├── utils.go              # Terminal escape sanitization, UTF-8 width truncation, hex color validation, DST spans
 ├── ui_sidebar.go         # Left navigation sidebar with logo, view list, and focus indicator
@@ -51,7 +53,7 @@ crolendar/
 - `newModelWithProviders(jobs []JobItem, providers []JobProvider)` initializes the Bubble Tea `model` with `viewAgenda`, `time.Now()` cursor, inline `textinput.Model`, and async `LoadProviders` commands tracked by a generation counter (`loadGen`) to discard stale refreshes.
 - `layoutDimensions()` reserves 2 lines for the bottom status/keybinding footer and `sidebarFullWidth` (`21` columns: 20 content + 1 border) for the left sidebar.
 - Terminals smaller than `44x14` (`minTermWidth x minTermHeight`) render a centered resize notice instead of clipping or panicking.
-- `main()` supports `--crontab <path>` (read-only crontab file), `--config <path>` (override XDG config JSON path), `--demo` (in-memory sample fixtures; skips disk config unless `--config` is explicitly provided), and `--version` (`crolendar <version>`). By default `./crolendar` loads the current user's crontab via `CronProvider` (`crontab -l`) in read-only mode and persists job display overrides (Alias, Color) under `$XDG_CONFIG_HOME/crolendar/config.json` (fallback: `os.UserConfigDir()/crolendar/config.json`).
+- `main()` supports `--crontab <path>` (read-only crontab file), `--systemd <auto|all|user|system|off>` (read-only systemd timers scope; default `auto` silently skips on non-systemd distros and omits when `--crontab` is set unless explicit), `--config <path>` (override XDG config JSON path), `--demo` (in-memory sample fixtures; skips disk config unless `--config` is explicitly provided), and `--version` (`crolendar <version>`). By default `./crolendar` loads local cron (`crontab -l`) and systemd timers (`systemctl list-timers --all --output=json`) in read-only mode and persists job display overrides (Alias, Color) under `$XDG_CONFIG_HOME/crolendar/config.json`.
 
 ### 2.2 Provider-Agnostic View Model (`types.go`)
 All UI views consume `JobItem` and `JobProvider` rather than cron-specific structs:
@@ -114,7 +116,7 @@ go build -o crolendar .
 - Implemented adapters:
   1. **Local Cron (Complete):** Pure-Go POSIX/Vixie user-crontab parser (`provider_cron.go`) supporting `crontab -l` and `--crontab <path>` (user 5-field format only, not `/etc/crontab` 6-field system format; regular files only with `1 MiB` / `2000` job caps; `CRON_TZ` schedule timezone while `TZ` remains child-env only; Vixie DOM/DOW OR/AND semantics; `%` stdin splitting and `\%` unescaping; malformed line warnings).
      - **Documented cron semantics:** Nonexistent spring-forward DST wall minutes are skipped (cronie may catch up late after the jump); fall-back repeated minutes emit once on the first fold; `@reboot` entries appear in Settings only (no calendar date); IDs are content-addressed (`cron-<sha256>` + `#N`), so editing a command/schedule generates a new ID.
-  2. **systemd Timers (Next):** Parse `systemctl list-timers --all --output=json` (user and system scopes).
+  2. **systemd Timers (Complete):** Pure-Go `systemd.time(7)` `OnCalendar` parser + batched `systemctl show` + `systemctl list-timers --all --output=json` (`provider_systemd.go`) supporting `user` and `system` scopes (`user:<unit>` / `system:<unit>` stable IDs, shorthands, `~` reverse days-from-month-end, multi-`OnCalendar`, monotonic `next`-elapse fallback, explicit earlier-fold DST, zero-alloc `HasOccurrenceInRange`, and silent auto-skip on non-systemd distros like Alpine/Void/containers/macOS/Windows).
   3. **Kubernetes CronJobs (Planned):** Read-only cluster/context CronJob schedule visualization (`kubectl` or `client-go`) with namespace filtering.
 - Remaining Phase 2 UI: source-filter toggles and per-provider status summary.
 

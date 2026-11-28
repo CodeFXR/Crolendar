@@ -233,6 +233,13 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Narrowed `isNoCrontabStderr` (`provider_cron.go`) to BusyBox's exact `crontab: can't open '<bare-user>': no such file or directory` diagnostic with no path separator.
 - **Regression Tests:** Updated `TestHardeningTimeoutWarningCapNilCtxAndDense2000Render`, `TestConfigSaveLoadRoundTripAndSanitization`, `TestBubbleTeaSettingsPersistenceCorruptGuardAndReload`, and `TestConfigUnixPermissionsSymlinkFIFOAndWorldWritableGuards` (`provider_cron_test.go`, `config_test.go`, `config_unix_test.go`).
 
+### SEC-25: Read-Only systemd Timers Provider Hardening (2026-11-28)
+- **Risk:** Querying `systemctl` for user/system timers introduces flag/argument injection via crafted unit names in `systemctl show`, unbounded stdout/JSON memory growth, N+1 subprocess storms, false errors on non-systemd distros (Alpine, Void, Gentoo OpenRC, containers, macOS, Windows), DST fold ambiguity, and `hasOccurrenceIn` vs `occurrences` drift.
+- **Fix:**
+  - Implemented `SystemdProvider` (`provider_systemd.go`) using PATH-based `exec.CommandContext(ctx, "systemctl", ...)` (NixOS-safe, zero `sh -c`), `limitedBuffer` (`2 MiB` stdout / `64 KiB` stderr), streaming `decodeSystemdListTimersJSON` capped at `2000` timers, strict `isValidSystemdUnitName` rejecting leading `-` / slashes / control runes, `"--"` separator before chunked (`200`-unit) `systemctl show` calls, `32`-expression per-timer cap, and `20`-warning cap.
+  - Added pure-Go `systemd.time(7)` `OnCalendar` parser with strict AND DOW/DOM semantics, `~` reverse month-end days, explicit earlier-fold DST via `earlierWallSecond`, zero-allocation `HasOccurrenceInRange` fast path, monotonic `next` fallback, stable `user:<unit>` / `system:<unit>` IDs, and silent auto-skip when systemd is unavailable unless explicitly requested via `--systemd`.
+- **Regression Tests:** `TestParseSystemdCalendarExpressionsAndSemantics`, `TestSystemdDSTEarlierFoldAndEquivalenceMatrix` (permanent fast-path equivalence matrix + 0-alloc check), `TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow` (`provider_systemd_test.go`).
+
 ---
 
 ## 3. Verification Gate

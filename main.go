@@ -833,9 +833,27 @@ func (m model) View() string {
 	return lipgloss.JoinVertical(lipgloss.Left, body, m.renderFooter())
 }
 
+func buildProviders(crontabPath, systemdRaw string) ([]JobProvider, error) {
+	explicitSystemd := strings.TrimSpace(systemdRaw) != ""
+	scope, err := ParseSystemdScope(systemdRaw)
+	if err != nil {
+		return nil, err
+	}
+	providers := []JobProvider{NewCronProvider(crontabPath)}
+	if scope != SystemdScopeOff {
+		if explicitSystemd {
+			providers = append(providers, NewSystemdProvider(scope, scope != SystemdScopeAuto))
+		} else if strings.TrimSpace(crontabPath) == "" {
+			providers = append(providers, NewSystemdProvider(SystemdScopeAuto, false))
+		}
+	}
+	return providers, nil
+}
+
 func run() (exitCode int) {
 	demo := flag.Bool("demo", false, "Populate UI with sample scheduled jobs")
 	crontabPath := flag.String("crontab", "", "Read user-format crontab file path (5 fields, read-only; not /etc/crontab)")
+	systemdScope := flag.String("systemd", "", "systemd timers scope: auto, all, user, system, or off (default: auto)")
 	configPath := flag.String("config", "", "Path to config JSON file (default: $XDG_CONFIG_HOME/crolendar/config.json)")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
@@ -852,7 +870,11 @@ func run() (exitCode int) {
 	if *demo {
 		m = newModel(demoJobs())
 	} else {
-		providers := []JobProvider{NewCronProvider(*crontabPath)}
+		providers, err := buildProviders(*crontabPath, *systemdScope)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
+			return 1
+		}
 		m = newModelWithContext(appCtx, nil, providers)
 	}
 
