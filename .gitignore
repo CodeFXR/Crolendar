@@ -1,4 +1,5 @@
-# Compiled binary and test coverage artifacts
+# Compiled binary, release dist, and test coverage artifacts
 /crolendar
+/dist/
 *.out
 *.test

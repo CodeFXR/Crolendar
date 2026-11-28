@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet across platforms
+        run: |
+          go vet ./...
+          GOOS=windows go vet ./...
+          GOOS=darwin go vet ./...
+
+      - name: Run race-enabled test suite
+        run: go test -count=1 -race -v ./...
+
+      - name: Cross-compile binaries
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /dev/null .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o /dev/null .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /dev/null .
+
+      - name: Check zero-emoji policy
+        run: |
+          python3 -c '
+          import glob, re, sys
+          pat = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+          hits = []
+          for f in sorted(glob.glob("*.go") + glob.glob("*.md")):
+              if f == "ui_test.go":
+                  continue
+              for i, line in enumerate(open(f, encoding="utf-8"), 1):
+                  if pat.search(line):
+                      hits.append(f"{f}:{i}:{line.strip()}")
+          if hits:
+              print("\n".join(hits))
+              sys.exit(1)
+          '
