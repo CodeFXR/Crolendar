@@ -318,7 +318,7 @@ func LoadConfig(path string) (map[JobKey]JobOverride, []string, error) {
 	f, dirWarns, err := openConfigFileReadOnly(cleanPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return make(map[JobKey]JobOverride), nil, nil
+			return make(map[JobKey]JobOverride), dirWarns, nil
 		}
 		return nil, nil, err
 	}

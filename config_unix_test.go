@@ -72,6 +72,10 @@ func TestConfigUnixPermissionsSymlinkFIFOAndWorldWritableGuards(t *testing.T) {
 	if err := os.Chmod(cfgDir, 0o770); err != nil {
 		t.Fatalf("chmod dir 0770 failed: %v", err)
 	}
+	// First-run missing config file inside a 0770 same-group dir still surfaces the UPG warning.
+	if _, warns, err := LoadConfig(filepath.Join(cfgDir, "missing.json")); err != nil || len(warns) == 0 || !strings.Contains(warns[0], "group-writable") {
+		t.Fatalf("expected missing config in 0770 same-group dir to surface group-writable warning, got warns=%v err=%v", warns, err)
+	}
 	if _, warns, err := LoadConfig(cfgPath); err != nil || len(warns) == 0 || !strings.Contains(warns[0], "group-writable") {
 		t.Fatalf("expected 0770 same-group config dir to load with group-writable warning, got warns=%v err=%v", warns, err)
 	}

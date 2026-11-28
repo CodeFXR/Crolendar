@@ -63,10 +63,15 @@ func openConfigFileReadOnly(path string) (*os.File, []string, error) {
 	}
 	defer unix.Close(dirFD)
 
+	var warns []string
+	if groupWritable {
+		warns = append(warns, "config directory is group-writable; recommend chmod 0700")
+	}
+
 	fd, err := unix.Openat(dirFD, base, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return nil, nil, os.ErrNotExist
+			return nil, warns, os.ErrNotExist
 		}
 		if errors.Is(err, unix.ELOOP) {
 			return nil, nil, errors.New("refusing symlinked config file")
@@ -102,10 +107,6 @@ func openConfigFileReadOnly(path string) (*os.File, []string, error) {
 	if f == nil {
 		_ = unix.Close(fd)
 		return nil, nil, errors.New("cannot wrap config file descriptor")
-	}
-	var warns []string
-	if groupWritable {
-		warns = append(warns, "config directory is group-writable; recommend chmod 0700")
 	}
 	return f, warns, nil
 }

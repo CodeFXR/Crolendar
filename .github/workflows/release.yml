@@ -13,16 +13,17 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout
+      - name: Checkout verified commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify tag is reachable from main
+      - name: Verify tag commit is reachable from main
         run: |
-          git fetch --no-tags origin main
-          git merge-base --is-ancestor HEAD origin/main
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "${GITHUB_SHA}" FETCH_HEAD
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -77,11 +78,20 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout
+      - name: Checkout verified commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Confirm tag still points to verified commit
+        run: |
+          tag_commit=$(git rev-parse "refs/tags/${GITHUB_REF_NAME}^{commit}")
+          if [ "$tag_commit" != "${GITHUB_SHA}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} moved from ${GITHUB_SHA} to ${tag_commit}; aborting release."
+            exit 1
+          fi
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
