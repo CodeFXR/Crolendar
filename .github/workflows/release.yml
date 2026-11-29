@@ -51,15 +51,17 @@ jobs:
       - name: Check zero-emoji policy
         run: |
           python3 -c '
-          import glob, re, sys
+          import pathlib, re, sys
           pat = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
           hits = []
-          for f in sorted(glob.glob("*.go") + glob.glob("*.md")):
-              if f == "ui_test.go":
-                  continue
-              for i, line in enumerate(open(f, encoding="utf-8"), 1):
-                  if pat.search(line):
-                      hits.append(f"{f}:{i}:{line.strip()}")
+          for ext in ("*.go", "*.md"):
+              for p in sorted(pathlib.Path(".").rglob(ext)):
+                  rel = p.as_posix()
+                  if rel == "internal/tui/ui_test.go" or ".git/" in rel:
+                      continue
+                  for i, line in enumerate(p.open(encoding="utf-8"), 1):
+                      if pat.search(line):
+                          hits.append(f"{rel}:{i}:{line.strip()}")
           if hits:
               print("\n".join(hits))
               sys.exit(1)

@@ -1,7 +1,6 @@
-package main
+package core
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -9,8 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
-	tea "github.com/charmbracelet/bubbletea"
 )
 
 func TestResolveConfigPathXDGAndValidation(t *testing.T) {
@@ -236,142 +233,10 @@ func TestConfigSaveLoadRoundTripAndSanitization(t *testing.T) {
 	}
 }
 
-func TestBubbleTeaSettingsPersistenceCorruptGuardAndReload(t *testing.T) {
+func TestConfigStoreConcurrencyGenerationRetryAndDuplicates(t *testing.T) {
 	dir := privateTempDir(t)
-	cfgPath := filepath.Join(dir, "crolendar", "config.json")
-	store, err := NewConfigStore(cfgPath)
-	if err != nil {
-		t.Fatalf("NewConfigStore failed: %v", err)
-	}
 
-	prov := stubProvider{
-		name: "cron",
-		items: []JobItem{
-			{ID: "cron-job1", Title: "/usr/local/bin/backup.sh", ScheduleLabel: "0 2 * * *", Color: "#0052D4"},
-		},
-	}
-
-	// 1. Start model, load provider, edit Alias + Color in Settings, persist to disk.
-	m := newModelWithProviders(nil, []JobProvider{prov})
-	m.attachConfigStore(store)
-	m.width, m.height, m.ready = 100, 30, true
-
-	loadedMsg := loadProvidersCmd(context.Background(), m.providerLoader, m.loadGen)()
-	next, _ := m.Update(loadedMsg)
-	m = next.(model)
-
-	m = m.switchView(viewSettings, false)
-	m.focusGrid = true
-	// Enter -> edit Alias
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	m.input.SetValue("Nightly Backup")
-	// Enter -> move to Color
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	m.input.SetValue("#12ab34")
-	// Enter -> save & dispatch async ConfigStore command
-	next, saveCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	if saveCmd == nil {
-		t.Fatalf("expected saveConfigCmd to be returned when ConfigStore is attached")
-	}
-	savedMsg := saveCmd()
-	next, _ = m.Update(savedMsg)
-	m = next.(model)
-	if m.settingsError != "" || m.settingsNotice != "Saved settings" || len(m.configWarnings) != 0 {
-		t.Fatalf("expected clean Saved settings notice and cleared warnings, got err=%q notice=%q warns=%v", m.settingsError, m.settingsNotice, m.configWarnings)
-	}
-
-	// 1b. Quit-before-cmd-starts durability: save in Settings, DO NOT execute saveCmd
-	// (simulating immediate quit before Bubble Tea starts the command goroutine), then
-	// CloseAndFlush() must synchronously persist the enqueued edit to disk.
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	m.input.SetValue("Immediate Quit Save")
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	m.input.SetValue("#654321")
-	next, unrunCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	if unrunCmd == nil {
-		t.Fatalf("expected save cmd")
-	}
-	// Intentionally skip running unrunCmd; simulate process shutdown calling CloseAndFlush().
-	if err := store.CloseAndFlush(); err != nil {
-		t.Fatalf("CloseAndFlush failed: %v", err)
-	}
-	flushedData, _, err := store.Load()
-	if err != nil {
-		t.Fatalf("Load after CloseAndFlush failed: %v", err)
-	}
-	if got := flushedData[JobKey{Source: "cron", ID: "cron-job1"}]; got.Alias != "Immediate Quit Save" || got.Color != "#654321" {
-		t.Fatalf("expected CloseAndFlush to persist unrun enqueued edit, got %+v", got)
-	}
-
-	// 2. Restart a brand-new model pointing at the same ConfigStore and reload provider:
-	// persisted Alias and Color must apply automatically after provider load.
-	store2, err := NewConfigStore(cfgPath)
-	if err != nil {
-		t.Fatalf("second NewConfigStore failed: %v", err)
-	}
-	m2 := newModelWithProviders(nil, []JobProvider{prov})
-	m2.attachConfigStore(store2)
-	loadedMsg2 := loadProvidersCmd(context.Background(), m2.providerLoader, m2.loadGen)()
-	next2, _ := m2.Update(loadedMsg2)
-	m2 = next2.(model)
-
-	eff := m2.effectiveJob(m2.jobs[0])
-	if eff.DisplayName() != "Immediate Quit Save" || eff.DisplayColor() != "#654321" {
-		t.Fatalf("expected persisted Alias/Color after restart+reload, got name=%q color=%q", eff.DisplayName(), eff.DisplayColor())
-	}
-
-	// 3. Corrupt config on startup must NOT be overwritten when user saves in Settings.
-	corruptPath := filepath.Join(dir, "corrupt.json")
-	corruptContent := `{"version": 1, "overrides": [broken`
-	if err := os.WriteFile(corruptPath, []byte(corruptContent), 0o600); err != nil {
-		t.Fatalf("write corrupt.json failed: %v", err)
-	}
-	corruptStore, err := NewConfigStore(corruptPath)
-	if err != nil {
-		t.Fatalf("NewConfigStore corrupt failed: %v", err)
-	}
-	mc := newModelWithProviders(nil, []JobProvider{prov})
-	mc.attachConfigStore(corruptStore)
-	if !mc.configLoadFailed || mc.configErr == "" {
-		t.Fatalf("expected configLoadFailed=true on corrupt JSON")
-	}
-	mc.width, mc.height, mc.ready = 100, 30, true
-	loadedCorrupt := loadProvidersCmd(context.Background(), mc.providerLoader, mc.loadGen)()
-	nextC, _ := mc.Update(loadedCorrupt)
-	mc = nextC.(model)
-	mc = mc.switchView(viewSettings, false)
-	mc.focusGrid = true
-	// Footer and Settings view both surface the config error without panic.
-	if view := renderSettingsView(mc, 79, 28); !strings.Contains(view, "config error:") {
-		t.Fatalf("expected Settings banner to show config error, got:\n%s", view)
-	}
-	if footer := mc.renderFooter(); !strings.Contains(footer, "config error:") {
-		t.Fatalf("expected footer to show config error, got:\n%s", footer)
-	}
-	// Editing updates in memory ONLY and preserves corrupt.json intact.
-	nextC, _ = mc.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	mc = nextC.(model)
-	mc.input.SetValue("Temp Edit")
-	nextC, _ = mc.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	mc = nextC.(model)
-	mc.input.SetValue("#abcdef")
-	nextC, cmdC := mc.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	mc = nextC.(model)
-	if cmdC != nil {
-		t.Fatalf("expected nil saveCmd when configLoadFailed is true")
-	}
-	afterCorrupt, _ := os.ReadFile(corruptPath)
-	if string(afterCorrupt) != corruptContent {
-		t.Fatalf("corrupt config file was overwritten: got %q", string(afterCorrupt))
-	}
-
-	// 4. SaveSerialized drops stale generations and stays race-free under concurrent calls.
+	// 1. SaveSerialized drops stale generations and stays race-free under concurrent calls.
 	racePath := filepath.Join(dir, "race.json")
 	raceStore, err := NewConfigStore(racePath)
 	if err != nil {

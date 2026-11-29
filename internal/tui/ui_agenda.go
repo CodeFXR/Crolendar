@@ -1,22 +1,24 @@
-package main
+package tui
 
 import (
 	"fmt"
 	"strings"
 	"time"
 
+	"crolendar/internal/core"
+
 	"github.com/charmbracelet/lipgloss"
 )
 
-func renderAgendaView(m model, availWidth, bodyHeight int) string {
+func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 	now := time.Now()
-	loc := m.cursor.Location()
+	loc := m.view.cursor.Location()
 	if loc == nil {
 		loc = time.Local
 	}
-	first := time.Date(m.cursor.Year(), m.cursor.Month(), 1, 0, 0, 0, 0, loc)
+	first := time.Date(m.view.cursor.Year(), m.view.cursor.Month(), 1, 0, 0, 0, 0, loc)
 	startDate := first.AddDate(0, 0, -int(first.Weekday()))
-	dayGrid := indexDayJobs(m.jobs, startDate, 42)
+	dayGrid := core.IndexDayJobs(m.app.Jobs, startDate, 42)
 
 	cellWidth := availWidth / 7
 	if cellWidth < 3 {
@@ -37,7 +39,7 @@ func renderAgendaView(m model, availWidth, bodyHeight int) string {
 		Width(availWidth).
 		PaddingTop(titlePaddingTop).
 		PaddingBottom(titlePaddingBottom).
-		Render(m.cursor.Format("January 2006"))
+		Render(m.view.cursor.Format("January 2006"))
 
 	headerStyle := lipgloss.NewStyle().
 		Width(cellWidth).
@@ -59,26 +61,26 @@ func renderAgendaView(m model, availWidth, bodyHeight int) string {
 
 	var rows []string
 	var currentRow []string
-	var selectedJobs []JobItem
+	var selectedJobs []core.JobItem
 	foundSelected := false
 	for i := 0; i < 42; i++ {
 		curr := startDate.AddDate(0, 0, i)
 		style := lipgloss.NewStyle().Width(cellWidth).Align(lipgloss.Center)
 
-		if curr.Month() != m.cursor.Month() {
+		if curr.Month() != m.view.cursor.Month() {
 			style = style.Foreground(mutedGray)
 		} else {
 			style = style.Foreground(softWhite)
 		}
-		if sameDay(curr, now) {
+		if core.SameDay(curr, now) {
 			style = style.Foreground(purple).Bold(true)
 		}
-		if sameDay(curr, m.cursor) {
+		if core.SameDay(curr, m.view.cursor) {
 			style = style.Background(blue).Foreground(white).Bold(true)
 		}
 
 		dayJobs := dayGrid[i]
-		if sameDay(curr, m.cursor) {
+		if core.SameDay(curr, m.view.cursor) {
 			selectedJobs = dayJobs
 			foundSelected = true
 		}
@@ -92,8 +94,8 @@ func renderAgendaView(m model, availWidth, bodyHeight int) string {
 			dotLine := " "
 			dotColor := mutedGray
 			if len(dayJobs) > 0 {
-				firstJob := m.effectiveJob(dayJobs[0])
-				dotColor = firstJob.LipglossColor()
+				firstJob := m.app.EffectiveJob(dayJobs[0])
+				dotColor = jobLipglossColor(firstJob)
 				dots := len(dayJobs)
 				if dots > 3 {
 					dots = 3
@@ -139,9 +141,9 @@ func renderAgendaView(m model, availWidth, bodyHeight int) string {
 	}
 
 	if !foundSelected {
-		selectedJobs = JobsForDay(m.jobs, m.cursor)
+		selectedJobs = core.JobsForDay(m.app.Jobs, m.view.cursor)
 	}
-	dayHeading := fmt.Sprintf("%s  (%s)", m.cursor.Format("Monday, Jan 02"), formatDayCountLabel(len(selectedJobs)))
+	dayHeading := fmt.Sprintf("%s  (%s)", m.view.cursor.Format("Monday, Jan 02"), core.FormatDayCountLabel(len(selectedJobs)))
 	dayHeader := lipgloss.NewStyle().
 		Width(availWidth).
 		Align(lipgloss.Center).
@@ -176,8 +178,8 @@ func renderAgendaView(m model, availWidth, bodyHeight int) string {
 			maxLineWidth = 8
 		}
 		for i := 0; i < limit; i++ {
-			j := m.effectiveJob(selectedJobs[i])
-			swatch := lipgloss.NewStyle().Foreground(j.LipglossColor()).Render("■")
+			j := m.app.EffectiveJob(selectedJobs[i])
+			swatch := lipgloss.NewStyle().Foreground(jobLipglossColor(j)).Render("■")
 			meta := j.DisplaySchedule()
 			if src := j.DisplaySource(); src != "" {
 				meta = fmt.Sprintf("[%s] %s", src, meta)

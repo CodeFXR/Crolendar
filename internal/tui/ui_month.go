@@ -1,27 +1,29 @@
-package main
+package tui
 
 import (
 	"fmt"
 	"strings"
 	"time"
 
+	"crolendar/internal/core"
+
 	"github.com/charmbracelet/lipgloss"
 )
 
-func renderMonthView(m model, availWidth, bodyHeight int) string {
+func renderMonthView(m Model, availWidth, bodyHeight int) string {
 	now := time.Now()
-	loc := m.cursor.Location()
+	loc := m.view.cursor.Location()
 	if loc == nil {
 		loc = time.Local
 	}
-	first := time.Date(m.cursor.Year(), m.cursor.Month(), 1, 0, 0, 0, 0, loc)
+	first := time.Date(m.view.cursor.Year(), m.view.cursor.Month(), 1, 0, 0, 0, 0, loc)
 	startWeekday := int(first.Weekday())
 	lastDay := first.AddDate(0, 1, -1).Day()
 	numWeeks := (startWeekday + lastDay + 6) / 7
 	if numWeeks < 5 {
 		numWeeks = 5
 	}
-	dayGrid := indexDayJobs(m.jobs, first, lastDay)
+	dayGrid := core.IndexDayJobs(m.app.Jobs, first, lastDay)
 
 	titlePadTop := 1
 	titlePadBottom := 1
@@ -33,7 +35,7 @@ func renderMonthView(m model, availWidth, bodyHeight int) string {
 		Width(availWidth).
 		PaddingTop(titlePadTop).
 		PaddingBottom(titlePadBottom).
-		Render(truncateWidth(m.cursor.Format("January 2006"), availWidth))
+		Render(truncateWidth(m.view.cursor.Format("January 2006"), availWidth))
 	titleLines := lipgloss.Height(title)
 
 	colWidth := availWidth / 7
@@ -96,8 +98,8 @@ func renderMonthView(m model, availWidth, bodyHeight int) string {
 		style := baseCellStyle
 		dayNumStyle := lipgloss.NewStyle().Foreground(softWhite)
 
-		isToday := sameDay(currDate, now)
-		isSelected := sameDay(currDate, m.cursor)
+		isToday := core.SameDay(currDate, now)
+		isSelected := core.SameDay(currDate, m.view.cursor)
 
 		if isToday {
 			style = style.BorderForeground(purple)
@@ -105,7 +107,7 @@ func renderMonthView(m model, availWidth, bodyHeight int) string {
 		}
 		if isSelected {
 			style = style.BorderForeground(blue)
-			if m.focusGrid {
+			if m.view.focusGrid {
 				dayNumStyle = dayNumStyle.Background(blue).Foreground(white).Bold(true)
 			} else {
 				dayNumStyle = dayNumStyle.Foreground(blue).Bold(true)
@@ -119,8 +121,8 @@ func renderMonthView(m model, availWidth, bodyHeight int) string {
 		if cellHeight == 1 {
 			badgeText := fmt.Sprintf("[%d]", len(dayJobs))
 			if len(dayJobs) > 0 && len(badgeText)+1+lipgloss.Width(dayLabel) <= innerTextWidth {
-				badgeJob := m.effectiveJob(dayJobs[0])
-				badge := lipgloss.NewStyle().Foreground(badgeJob.LipglossColor()).Render(badgeText)
+				badgeJob := m.app.EffectiveJob(dayJobs[0])
+				badge := lipgloss.NewStyle().Foreground(jobLipglossColor(badgeJob)).Render(badgeText)
 				cell = style.Render(badge + " " + dayNumStyle.Render(dayLabel))
 			} else {
 				cell = style.Render(dayNumStyle.Render(dayLabel))
@@ -142,7 +144,7 @@ func renderMonthView(m model, availWidth, bodyHeight int) string {
 					}
 				}
 				for idx := 0; idx < showCount; idx++ {
-					j := m.effectiveJob(dayJobs[idx])
+					j := m.app.EffectiveJob(dayJobs[idx])
 					var txt string
 					if inlineMore != "" && innerTextWidth > len(inlineMore)+2 {
 						namePart := truncateWidth(j.DisplayName(), innerTextWidth-len(inlineMore)-1)
@@ -150,7 +152,7 @@ func renderMonthView(m model, availWidth, bodyHeight int) string {
 					} else {
 						txt = truncateWidth(j.DisplayName(), innerTextWidth)
 					}
-					jobLine := lipgloss.NewStyle().Foreground(j.LipglossColor()).Render(txt)
+					jobLine := lipgloss.NewStyle().Foreground(jobLipglossColor(j)).Render(txt)
 					lines = append(lines, jobLine)
 				}
 				if overflow > 0 && len(lines) < cellHeight {
@@ -189,11 +191,11 @@ func renderMonthView(m model, availWidth, bodyHeight int) string {
 }
 
 func renderCompactMonthView(
-	m model,
+	m Model,
 	now, first time.Time,
 	loc *time.Location,
 	startWeekday, lastDay, numWeeks int,
-	dayGrid [][]JobItem,
+	dayGrid [][]core.JobItem,
 	title string,
 	titleLines, availWidth, bodyHeight int,
 ) string {
@@ -227,11 +229,11 @@ func renderCompactMonthView(
 	for day := 1; day <= lastDay; day++ {
 		currDate := time.Date(first.Year(), first.Month(), day, 0, 0, 0, 0, loc)
 		style := lipgloss.NewStyle().Width(colWidth).Align(lipgloss.Center).Foreground(softWhite)
-		if sameDay(currDate, now) {
+		if core.SameDay(currDate, now) {
 			style = style.Foreground(purple).Bold(true)
 		}
-		if sameDay(currDate, m.cursor) {
-			if m.focusGrid {
+		if core.SameDay(currDate, m.view.cursor) {
+			if m.view.focusGrid {
 				style = style.Background(blue).Foreground(white).Bold(true)
 			} else {
 				style = style.Foreground(blue).Bold(true)
@@ -249,8 +251,8 @@ func renderCompactMonthView(
 			dotStr := " "
 			dotColor := mutedGray
 			if len(dayJobs) > 0 {
-				dotJob := m.effectiveJob(dayJobs[0])
-				dotColor = dotJob.LipglossColor()
+				dotJob := m.app.EffectiveJob(dayJobs[0])
+				dotColor = jobLipglossColor(dotJob)
 				dots := len(dayJobs)
 				if dots > 2 {
 					dots = 2

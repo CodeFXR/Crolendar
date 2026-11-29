@@ -1,14 +1,16 @@
-package main
+package tui
 
 import (
 	"fmt"
 	"strings"
 	"time"
 
+	"crolendar/internal/core"
+
 	"github.com/charmbracelet/lipgloss"
 )
 
-func renderDayView(m model, availWidth int) (string, string) {
+func renderDayView(m Model, availWidth int) (string, string) {
 	timeColWidth := 8
 	barWidth := availWidth - timeColWidth
 	if barWidth < 1 {
@@ -16,7 +18,7 @@ func renderDayView(m model, availWidth int) (string, string) {
 	}
 
 	now := time.Now()
-	isToday := sameDay(m.cursor, now)
+	isToday := core.SameDay(m.view.cursor, now)
 	mins := now.Minute()
 
 	timeHeader := lipgloss.NewStyle().
@@ -28,7 +30,7 @@ func renderDayView(m model, availWidth int) (string, string) {
 		BorderForeground(borderGray).
 		Render("")
 
-	headerTitle := m.cursor.Format("Monday, January 02")
+	headerTitle := m.view.cursor.Format("Monday, January 02")
 	if isToday {
 		headerTitle += "  (Today)"
 	}
@@ -43,7 +45,7 @@ func renderDayView(m model, availWidth int) (string, string) {
 
 	header := lipgloss.JoinHorizontal(lipgloss.Top, timeHeader, gridHeader)
 
-	hourSlots := indexDayHourSlots(m.jobs, m.cursor)
+	hourSlots := core.IndexDayHourSlots(m.app.Jobs, m.view.cursor)
 
 	var hours []string
 	var bars []string
@@ -68,14 +70,14 @@ func renderDayView(m model, availWidth int) (string, string) {
 			BorderForeground(borderGray)
 
 		slot := hourSlots[h]
-		line1, line2 := formatHourSlotSummary(slot, m.effectiveJob, barWidth, true)
+		line1, line2 := formatHourSlotSummary(slot, m.app.EffectiveJob, barWidth, true)
 
 		if isToday && h == now.Hour() {
 			nowLine := renderNowIndicatorLine(barWidth)
-			if mins < 15 || slot.count >= 2 {
+			if mins < 15 || slot.Count >= 2 {
 				barStyle = barStyle.BorderTopForeground(purple)
 			} else if mins < 45 {
-				if slot.count == 0 {
+				if slot.Count == 0 {
 					line1 = nowLine
 				} else {
 					line2 = nowLine

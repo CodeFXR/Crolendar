@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"context"
@@ -9,10 +9,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
-	"github.com/charmbracelet/x/ansi"
 )
 
 func TestParseCronExpressionsAndVixieSemantics(t *testing.T) {
@@ -135,7 +131,7 @@ func TestParseCrontabMacrosEnvTZAndSanitization(t *testing.T) {
 	// UTC 00:00 job must land at 17:00 MST when viewed in America/Denver.
 	denver, err := time.LoadLocation("America/Denver")
 	if err == nil {
-		grid := indexDayHourJobs([]JobItem{jobs[1]}, time.Date(2026, 1, 15, 0, 0, 0, 0, denver))
+		grid := IndexDayHourJobs([]JobItem{jobs[1]}, time.Date(2026, 1, 15, 0, 0, 0, 0, denver))
 		if len(grid[17]) != 1 || len(grid[0]) != 0 {
 			t.Fatalf("expected CRON_TZ=UTC 00:00 job at 17:00 Denver, got h17=%d h0=%d", len(grid[17]), len(grid[0]))
 		}
@@ -320,7 +316,7 @@ func (s stubProvider) LoadWithWarnings(ctx context.Context) ([]JobItem, []string
 	return items, s.warnings, err
 }
 
-func TestLoadProvidersDedupeIsolationAndBubbleTeaRefresh(t *testing.T) {
+func TestLoadProvidersDedupeAndIsolation(t *testing.T) {
 	providers := []JobProvider{
 		stubProvider{
 			name:     "cron",
@@ -361,95 +357,6 @@ func TestLoadProvidersDedupeIsolationAndBubbleTeaRefresh(t *testing.T) {
 	}
 	if len(res.Statuses) != 4 || len(res.Statuses[0].Warnings) != 1 || res.Statuses[1].Err == nil || res.Statuses[2].Err == nil || res.Statuses[3].Err == nil {
 		t.Fatalf("expected isolated warning/error/panic statuses, got %+v", res.Statuses)
-	}
-
-	// Bubble Tea async load, stale gen drop, override persistence across refresh, and bounded error/warning rendering.
-	m := newModelWithProviders(nil, providers)
-	if !m.loading || m.Init() == nil {
-		t.Fatalf("expected loading=true and non-nil Init batch with providers")
-	}
-	next, _ := m.Update(tea.WindowSizeMsg{Width: 44, Height: 14})
-	m = next.(model)
-
-	// Apply load result gen 1.
-	next, _ = m.Update(providersLoadedMsg{gen: 1, result: res})
-	m = next.(model)
-	if m.loading || len(m.jobs) != 3 {
-		t.Fatalf("expected 3 loaded jobs after gen 1, loading=%v len=%d", m.loading, len(m.jobs))
-	}
-
-	// Save an override on FirstA, then trigger reload 'r' (gen 2) and ensure stale gen 1 is ignored.
-	firstKey := m.jobs[1].Key()
-	m.overrides[firstKey] = JobOverride{Alias: "Pinned", HasAlias: true, Color: "#112233"}
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
-	m = next.(model)
-	if !m.loading || cmd == nil || m.loadGen != 2 {
-		t.Fatalf("expected 'r' to start reload gen 2, loading=%v gen=%d cmd=%v", m.loading, m.loadGen, cmd != nil)
-	}
-	// Stale gen 1 message must be ignored.
-	next, _ = m.Update(providersLoadedMsg{gen: 1, result: ProviderLoadResult{}})
-	m = next.(model)
-	if !m.loading || len(m.jobs) != 3 {
-		t.Fatalf("expected stale gen 1 ignored during gen 2 load")
-	}
-
-	// Partial reload: cron errors while systemd succeeds -> retain last-known cron jobs AND apply new systemd job.
-	next, _ = m.Update(providersLoadedMsg{gen: 2, result: ProviderLoadResult{
-		Jobs: []JobItem{{ID: "sys-1", Source: "systemd", Title: "Timer One"}},
-		Statuses: []ProviderStatus{
-			{Name: "cron", Err: errors.New("crontab unavailable")},
-			{Name: "systemd", Count: 1},
-		},
-	}})
-	m = next.(model)
-	if len(m.jobs) != 4 {
-		t.Fatalf("expected 1 new systemd job + 3 retained cron jobs on partial reload failure, got %d", len(m.jobs))
-	}
-	foundPinned := false
-	for _, j := range m.jobs {
-		if j.Key() == firstKey {
-			eff := m.effectiveJob(j)
-			if eff.DisplayName() == "Pinned" && eff.Color == "#112233" {
-				foundPinned = true
-			}
-		}
-	}
-	if !foundPinned {
-		t.Fatalf("expected override preserved on retained cron job across partial reload error")
-	}
-	out := m.View()
-	if lipgloss.Width(out) > 44 || lipgloss.Height(out) > 14 {
-		t.Fatalf("provider error footer overflowed 44x14: got %dx%d", lipgloss.Width(out), lipgloss.Height(out))
-	}
-	if !strings.Contains(ansi.Strip(out), "cron") {
-		t.Fatalf("expected provider error indicator in footer, got:\n%s", ansi.Strip(out))
-	}
-
-	// Warning-only status must surface in footer & Settings cleanly at 44x14.
-	next, _ = m.Update(providersLoadedMsg{gen: 2, result: ProviderLoadResult{
-		Jobs:     res.Jobs,
-		Statuses: res.Statuses[:1],
-	}})
-	m = next.(model)
-	m = m.switchView(viewSettings, false)
-	outWarn := m.View()
-	if lipgloss.Width(outWarn) > 44 || lipgloss.Height(outWarn) > 14 {
-		t.Fatalf("warning Settings view overflowed 44x14: got %dx%d", lipgloss.Width(outWarn), lipgloss.Height(outWarn))
-	}
-	if !strings.Contains(ansi.Strip(outWarn), "warning") {
-		t.Fatalf("expected warning surfaced in Settings/footer, got:\n%s", ansi.Strip(outWarn))
-	}
-
-	// Initial empty-job error state in Settings must render cleanly at 44x14.
-	mEmptyErr := newModelWithProviders(nil, providers)
-	next, _ = mEmptyErr.Update(tea.WindowSizeMsg{Width: 44, Height: 14})
-	mEmptyErr = next.(model)
-	next, _ = mEmptyErr.Update(providersLoadedMsg{gen: 1, result: ProviderLoadResult{Statuses: res.Statuses[1:2]}})
-	mEmptyErr = next.(model)
-	mEmptyErr = mEmptyErr.switchView(viewSettings, false)
-	outSettings := mEmptyErr.View()
-	if lipgloss.Width(outSettings) > 44 || lipgloss.Height(outSettings) > 14 {
-		t.Fatalf("empty error Settings overflowed 44x14: got %dx%d", lipgloss.Width(outSettings), lipgloss.Height(outSettings))
 	}
 }
 
@@ -515,11 +422,11 @@ func TestHardeningTimeoutWarningCapNilCtxAndDense2000Render(t *testing.T) {
 	dGrid := indexDayJobs(denseJobs, dStart, 42)
 	wSlots := indexWeekHourSlots(denseJobs, dStart)
 	dSlots := indexDayHourSlots(denseJobs, dStart)
-	if len(dGrid[41]) != maxCrontabJobs || wSlots[6][23].count != maxCrontabJobs || dSlots[23].count != maxCrontabJobs {
+	if len(dGrid[41]) != maxCrontabJobs || wSlots[6][23].Count != maxCrontabJobs || dSlots[23].Count != maxCrontabJobs {
 		t.Fatalf("expected all %d dense jobs indexed on day 42, week day 6 h23, and day h23", maxCrontabJobs)
 	}
-	if wSlots[0][0].first[0].ID != denseJobs[0].ID || wSlots[0][0].first[1].ID != denseJobs[1].ID {
-		t.Fatalf("expected bounded hourSlotSummary to keep first two matching jobs in order")
+	if wSlots[0][0].First[0].ID != denseJobs[0].ID || wSlots[0][0].First[1].ID != denseJobs[1].ID {
+		t.Fatalf("expected bounded HourSlotSummary to keep first two matching jobs in order")
 	}
 
 	// 5. Empty crontab stderr detection covers Vixie/cronie and BusyBox/Alpine without masking real errors.
@@ -779,7 +686,7 @@ func TestProviderLoaderHardeningBlockingNameNoAccumulationAndWarningCap(t *testi
 			{Name: "dup", Err: errors.New("secondary failed")},
 		},
 	}
-	merged := mergeReloadJobs(prev, partial)
+	merged := MergeReloadJobs(prev, partial)
 	if len(merged) != 2 {
 		t.Fatalf("expected 2 deduplicated merged jobs, got %d (%+v)", len(merged), merged)
 	}

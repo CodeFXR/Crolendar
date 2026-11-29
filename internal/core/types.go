@@ -1,49 +1,20 @@
-package main
+package core
 
 import (
 	"context"
 	"fmt"
 	"time"
-
-	"github.com/charmbracelet/lipgloss"
 )
 
 const (
-	sidebarWidth           = 20
-	sidebarFullWidth       = sidebarWidth + 1 // sidebar + 1-col right border
-	minTermWidth           = 44
-	minTermHeight          = 14
-	defaultJobColor        = "#0052D4"
-	maxOccurrencesPerQuery = 100000
-	maxDurationLookback    = 31 * 24 * time.Hour
+	DefaultJobColor        = "#0052D4"
+	MaxOccurrencesPerQuery = 100000
+	MaxDurationLookback    = 31 * 24 * time.Hour
+
+	defaultJobColor        = DefaultJobColor
+	maxOccurrencesPerQuery = MaxOccurrencesPerQuery
+	maxDurationLookback    = MaxDurationLookback
 )
-
-type sessionState int
-
-const (
-	viewAgenda sessionState = iota
-	viewMonth
-	viewWeek
-	viewDay
-	viewSettings
-)
-
-func (s sessionState) String() string {
-	switch s {
-	case viewAgenda:
-		return "Agenda"
-	case viewMonth:
-		return "Month"
-	case viewWeek:
-		return "Week"
-	case viewDay:
-		return "Day"
-	case viewSettings:
-		return "Settings"
-	default:
-		return "Unknown"
-	}
-}
 
 // JobKey uniquely identifies a job across provider refreshes using its source and ID.
 type JobKey struct {
@@ -146,11 +117,6 @@ func (j JobItem) DisplayColor() string {
 	return defaultJobColor
 }
 
-// LipglossColor returns the validated color as a lipgloss.Color.
-func (j JobItem) LipglossColor() lipgloss.Color {
-	return lipgloss.Color(j.DisplayColor())
-}
-
 func (j JobItem) clampedDuration() time.Duration {
 	if j.Duration <= 0 {
 		return 0
@@ -159,6 +125,11 @@ func (j JobItem) clampedDuration() time.Duration {
 		return maxDurationLookback
 	}
 	return j.Duration
+}
+
+// EffectiveLocation resolves j.TimeZone, falling back to fallback (or time.Local).
+func (j JobItem) EffectiveLocation(fallback *time.Location) *time.Location {
+	return j.effectiveLocation(fallback)
 }
 
 func (j JobItem) effectiveLocation(fallback *time.Location) *time.Location {
@@ -188,6 +159,11 @@ func (j JobItem) matchesViewerDay(dayStart, dayEnd time.Time, jobLoc *time.Locat
 		}
 	}
 	return false
+}
+
+// BoundedOccurrences returns occurrences over [start-clampedDuration, end) capped at MaxOccurrencesPerQuery.
+func (j JobItem) BoundedOccurrences(start, end time.Time) []time.Time {
+	return j.boundedOccurrences(start, end)
 }
 
 func (j JobItem) boundedOccurrences(start, end time.Time) []time.Time {
@@ -409,12 +385,12 @@ func buildHourSpans(start time.Time, numDays int) ([]time.Time, [][24]hourSpan) 
 	return dayDates, spans
 }
 
-// hourSlotSummary stores the bounded visual summary of an hour cell (at most 2
+// HourSlotSummary stores the bounded visual summary of an hour cell (at most 2
 // displayed jobs plus total count), eliminating O(jobs * 168) slice allocations
 // when rendering dense crontabs in Week and Day views.
-type hourSlotSummary struct {
-	first [2]JobItem
-	count int
+type HourSlotSummary struct {
+	First [2]JobItem
+	Count int
 }
 
 // markSpanOverlap records job across only the hour cells actually overlapped by [occ, occ+dur),
@@ -585,12 +561,22 @@ func visitHourGrid(jobs []JobItem, startDay time.Time, numDays int, record func(
 	}
 }
 
-// indexHourGrid pre-computes a [numDays][24] hour grid over [startDay, startDay+numDays).
+// IndexDayJobs pre-computes per-day active jobs over [startDay, startDay+numDays)
+// so Month and Agenda views evaluate OccurrencesInRange once per job per render.
+func IndexDayJobs(jobs []JobItem, startDay time.Time, numDays int) [][]JobItem {
+	return indexDayJobs(jobs, startDay, numDays)
+}
+
+// IndexHourGrid pre-computes a [numDays][24] hour grid over [startDay, startDay+numDays).
 //
 // Invariants:
 //  1. Bucketing & Display: All grid columns and hourly slots are indexed in the viewer's location.
 //  2. Matcher Evaluation: Legacy MatchesHour/MatchesDay predicates evaluate instants converted to job.Location().
 //  3. Range & Duration: OccurrencesInRange runs once per job across [start-clampedDuration, end) capped at maxOccurrencesPerQuery.
+func IndexHourGrid(jobs []JobItem, startDay time.Time, numDays int) [][24][]JobItem {
+	return indexHourGrid(jobs, startDay, numDays)
+}
+
 func indexHourGrid(jobs []JobItem, startDay time.Time, numDays int) [][24][]JobItem {
 	if numDays <= 0 {
 		return nil
@@ -602,39 +588,47 @@ func indexHourGrid(jobs []JobItem, startDay time.Time, numDays int) [][24][]JobI
 	return grid
 }
 
-// indexWeekHourSlots pre-computes bounded 7x24 hour summaries for Week rendering
+// IndexWeekHourSlots pre-computes bounded 7x24 hour summaries for Week rendering
 // without copying all matching JobItems into every cell slice.
-func indexWeekHourSlots(jobs []JobItem, weekStart time.Time) [7][24]hourSlotSummary {
-	var slots [7][24]hourSlotSummary
+func IndexWeekHourSlots(jobs []JobItem, weekStart time.Time) [7][24]HourSlotSummary {
+	return indexWeekHourSlots(jobs, weekStart)
+}
+
+func indexWeekHourSlots(jobs []JobItem, weekStart time.Time) [7][24]HourSlotSummary {
+	var slots [7][24]HourSlotSummary
 	visitHourGrid(jobs, weekStart, 7, func(d, h int, job JobItem) {
 		s := &slots[d][h]
-		if s.count < 2 {
-			s.first[s.count] = job
+		if s.Count < 2 {
+			s.First[s.Count] = job
 		}
-		s.count++
+		s.Count++
 	})
 	return slots
 }
 
-// indexDayHourSlots pre-computes bounded 24-hour summaries for Day rendering.
-func indexDayHourSlots(jobs []JobItem, day time.Time) [24]hourSlotSummary {
-	var slots [24]hourSlotSummary
+// IndexDayHourSlots pre-computes bounded 24-hour summaries for Day rendering.
+func IndexDayHourSlots(jobs []JobItem, day time.Time) [24]HourSlotSummary {
+	return indexDayHourSlots(jobs, day)
+}
+
+func indexDayHourSlots(jobs []JobItem, day time.Time) [24]HourSlotSummary {
+	var slots [24]HourSlotSummary
 	visitHourGrid(jobs, day, 1, func(d, h int, job JobItem) {
 		if d != 0 {
 			return
 		}
 		s := &slots[h]
-		if s.count < 2 {
-			s.first[s.count] = job
+		if s.Count < 2 {
+			s.First[s.Count] = job
 		}
-		s.count++
+		s.Count++
 	})
 	return slots
 }
 
-// indexWeekJobs pre-computes a 7x24 hour grid for the week starting at weekStart
+// IndexWeekJobs pre-computes a 7x24 hour grid for the week starting at weekStart
 // so Week rendering performs one pass over jobs rather than 168 repeated scans.
-func indexWeekJobs(jobs []JobItem, weekStart time.Time) [7][24][]JobItem {
+func IndexWeekJobs(jobs []JobItem, weekStart time.Time) [7][24][]JobItem {
 	var grid [7][24][]JobItem
 	rows := indexHourGrid(jobs, weekStart, 7)
 	for d := 0; d < 7 && d < len(rows); d++ {
@@ -643,8 +637,8 @@ func indexWeekJobs(jobs []JobItem, weekStart time.Time) [7][24][]JobItem {
 	return grid
 }
 
-// indexDayHourJobs pre-computes a 24-hour grid for a single calendar day.
-func indexDayHourJobs(jobs []JobItem, day time.Time) [24][]JobItem {
+// IndexDayHourJobs pre-computes a 24-hour grid for a single calendar day.
+func IndexDayHourJobs(jobs []JobItem, day time.Time) [24][]JobItem {
 	var dayGrid [24][]JobItem
 	rows := indexHourGrid(jobs, day, 1)
 	if len(rows) > 0 {
@@ -653,68 +647,8 @@ func indexDayHourJobs(jobs []JobItem, day time.Time) [24][]JobItem {
 	return dayGrid
 }
 
-// demoJobs returns generic in-memory sample jobs for UI preview (--demo).
-func demoJobs() []JobItem {
-	return []JobItem{
-		{
-			ID:            "demo-backup",
-			Title:         "Database Snapshot",
-			Alias:         "DB Backup",
-			Source:        "task",
-			ScheduleLabel: "Daily 02:00",
-			Color:         "#0052D4",
-			MatchesDay:    func(d time.Time) bool { return true },
-			MatchesHour:   func(h time.Time) bool { return h.Hour() == 2 },
-		},
-		{
-			ID:            "demo-cert-check",
-			Title:         "TLS Certificate Renewal Check",
-			Source:        "service",
-			ScheduleLabel: "Mon, Thu 09:00",
-			Color:         "#10B981",
-			MatchesDay: func(d time.Time) bool {
-				return d.Weekday() == time.Monday || d.Weekday() == time.Thursday
-			},
-			MatchesHour: func(h time.Time) bool {
-				return (h.Weekday() == time.Monday || h.Weekday() == time.Thursday) && h.Hour() == 9
-			},
-		},
-		{
-			ID:            "demo-maint",
-			Title:         "System Maintenance & Prune",
-			Alias:         "System Maint",
-			Source:        "system",
-			ScheduleLabel: "Fri 10:00",
-			Color:         "#F59E0B",
-			MatchesDay:    func(d time.Time) bool { return d.Weekday() == time.Friday },
-			MatchesHour:   func(h time.Time) bool { return h.Weekday() == time.Friday && h.Hour() == 10 },
-		},
-		{
-			ID:            "demo-sync",
-			Title:         "Artifact Mirror Sync",
-			Source:        "worker",
-			ScheduleLabel: "Weekdays 14:00",
-			Color:         "#EC4899",
-			MatchesDay: func(d time.Time) bool {
-				return d.Weekday() >= time.Monday && d.Weekday() <= time.Friday
-			},
-			MatchesHour: func(h time.Time) bool {
-				return h.Weekday() >= time.Monday && h.Weekday() <= time.Friday && h.Hour() == 14
-			},
-		},
-		{
-			ID:            "demo-report",
-			Title:         "Weekly Digest",
-			Source:        "pipeline",
-			ScheduleLabel: "Fri 10:00",
-			Color:         "#7D56F4",
-			MatchesDay:    func(d time.Time) bool { return d.Weekday() == time.Friday },
-			MatchesHour:   func(h time.Time) bool { return h.Weekday() == time.Friday && h.Hour() == 10 },
-		},
-	}
-}
-
-func formatDayCountLabel(n int) string {
+// FormatDayCountLabel formats a human-readable job count badge ("1 job" / "N jobs").
+func FormatDayCountLabel(n int) string {
 	if n == 1 {
 		return "1 job"
 	}

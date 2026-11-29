@@ -1,13 +1,15 @@
-package main
+package tui
 
 import (
 	"fmt"
+
+	"crolendar/internal/core"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
 
-func renderSettingsView(m model, availWidth, bodyHeight int) string {
+func renderSettingsView(m Model, availWidth, bodyHeight int) string {
 	header := viewTitleStyle.
 		Width(availWidth).
 		PaddingTop(1).
@@ -15,9 +17,9 @@ func renderSettingsView(m model, availWidth, bodyHeight int) string {
 		Render("Settings: Job Display Configuration")
 	headerLines := lipgloss.Height(header)
 
-	if len(m.jobs) == 0 {
+	if len(m.app.Jobs) == 0 {
 		emptyLines := []string{}
-		if m.loading {
+		if m.view.loading {
 			emptyLines = append(emptyLines,
 				lipgloss.NewStyle().Foreground(softWhite).Bold(true).Render("Loading scheduled jobs..."),
 			)
@@ -27,24 +29,24 @@ func renderSettingsView(m model, availWidth, bodyHeight int) string {
 				"",
 			)
 			hasErrOrWarn := false
-			for _, st := range m.providerStatuses {
+			for _, st := range m.app.ProviderStatuses {
 				if st.Err != nil {
 					hasErrOrWarn = true
-					msg := fmt.Sprintf("%s: %s", st.Name, sanitizeText(st.Err.Error()))
+					msg := fmt.Sprintf("%s: %s", st.Name, core.SanitizeText(st.Err.Error()))
 					emptyLines = append(emptyLines, errorTextStyle.Render(truncateWidth(msg, availWidth-6)))
 				} else if len(st.Warnings) > 0 {
 					hasErrOrWarn = true
-					msg := fmt.Sprintf("%s: %d warning(s) (%s)", st.Name, len(st.Warnings), sanitizeText(st.Warnings[0]))
+					msg := fmt.Sprintf("%s: %d warning(s) (%s)", st.Name, len(st.Warnings), core.SanitizeText(st.Warnings[0]))
 					emptyLines = append(emptyLines, warnTextStyle.Render(truncateWidth(msg, availWidth-6)))
 				}
 			}
-			if m.configErr != "" {
+			if m.app.ConfigErr != "" {
 				hasErrOrWarn = true
-				msg := fmt.Sprintf("config: %s", sanitizeText(m.configErr))
+				msg := fmt.Sprintf("config: %s", core.SanitizeText(m.app.ConfigErr))
 				emptyLines = append(emptyLines, errorTextStyle.Render(truncateWidth(msg, availWidth-6)))
-			} else if len(m.configWarnings) > 0 {
+			} else if len(m.app.ConfigWarnings) > 0 {
 				hasErrOrWarn = true
-				msg := fmt.Sprintf("config: %d warning(s) (%s)", len(m.configWarnings), sanitizeText(m.configWarnings[0]))
+				msg := fmt.Sprintf("config: %d warning(s) (%s)", len(m.app.ConfigWarnings), core.SanitizeText(m.app.ConfigWarnings[0]))
 				emptyLines = append(emptyLines, warnTextStyle.Render(truncateWidth(msg, availWidth-6)))
 			}
 			if !hasErrOrWarn {
@@ -67,7 +69,7 @@ func renderSettingsView(m model, availWidth, bodyHeight int) string {
 			Render(lipgloss.JoinVertical(lipgloss.Top, header, emptyBox))
 	}
 
-	cursor := clampInt(m.settingsCursor, 0, len(m.jobs)-1)
+	cursor := core.ClampInt(m.view.settingsCursor, 0, len(m.app.Jobs)-1)
 
 	maxLineWidth := availWidth - 4
 	if maxLineWidth < 12 {
@@ -75,33 +77,33 @@ func renderSettingsView(m model, availWidth, bodyHeight int) string {
 	}
 
 	var statusBanner string
-	for _, st := range m.providerStatuses {
+	for _, st := range m.app.ProviderStatuses {
 		if st.Err != nil {
-			msg := fmt.Sprintf("%s error: %s", st.Name, sanitizeText(st.Err.Error()))
+			msg := fmt.Sprintf("%s error: %s", st.Name, core.SanitizeText(st.Err.Error()))
 			statusBanner = errorTextStyle.PaddingLeft(2).Render(truncateWidth(msg, maxLineWidth))
 			break
 		}
 	}
-	if statusBanner == "" && m.configErr != "" {
-		msg := fmt.Sprintf("config error: %s", sanitizeText(m.configErr))
+	if statusBanner == "" && m.app.ConfigErr != "" {
+		msg := fmt.Sprintf("config error: %s", core.SanitizeText(m.app.ConfigErr))
 		statusBanner = errorTextStyle.PaddingLeft(2).Render(truncateWidth(msg, maxLineWidth))
 	}
 	if statusBanner == "" {
-		for _, st := range m.providerStatuses {
+		for _, st := range m.app.ProviderStatuses {
 			if len(st.Warnings) > 0 {
-				msg := fmt.Sprintf("%s: %d warning(s) (%s)", st.Name, len(st.Warnings), sanitizeText(st.Warnings[0]))
+				msg := fmt.Sprintf("%s: %d warning(s) (%s)", st.Name, len(st.Warnings), core.SanitizeText(st.Warnings[0]))
 				statusBanner = warnTextStyle.PaddingLeft(2).Render(truncateWidth(msg, maxLineWidth))
 				break
 			}
 		}
 	}
-	if statusBanner == "" && len(m.configWarnings) > 0 {
-		msg := fmt.Sprintf("config: %d warning(s) (%s)", len(m.configWarnings), sanitizeText(m.configWarnings[0]))
+	if statusBanner == "" && len(m.app.ConfigWarnings) > 0 {
+		msg := fmt.Sprintf("config: %d warning(s) (%s)", len(m.app.ConfigWarnings), core.SanitizeText(m.app.ConfigWarnings[0]))
 		statusBanner = warnTextStyle.PaddingLeft(2).Render(truncateWidth(msg, maxLineWidth))
 	}
 
 	renderJobRow := func(i int, isSelected bool) []string {
-		job := m.effectiveJob(m.jobs[i])
+		job := m.app.EffectiveJob(m.app.Jobs[i])
 		alias := job.DisplayName()
 		colorHex := job.DisplayColor()
 		sched := job.DisplaySchedule()
@@ -124,13 +126,13 @@ func renderSettingsView(m model, availWidth, bodyHeight int) string {
 			detailStyle := lipgloss.NewStyle().PaddingLeft(6).Foreground(mutedGray)
 
 			aliasVal := truncateWidth(alias, maxLineWidth-13)
-			if m.settingsState == 1 {
-				aliasVal = m.input.View()
-			} else if m.settingsState == 2 {
-				if m.settingsDraftAlias != "" {
-					aliasVal = truncateWidth(m.settingsDraftAlias, maxLineWidth-13)
+			if m.view.settingsState == 1 {
+				aliasVal = m.view.input.View()
+			} else if m.view.settingsState == 2 {
+				if m.view.settingsDraftAlias != "" {
+					aliasVal = truncateWidth(m.view.settingsDraftAlias, maxLineWidth-13)
 				} else {
-					fallbackTitle := sanitizeText(m.jobs[i].Title)
+					fallbackTitle := core.SanitizeText(m.app.Jobs[i].Title)
 					if fallbackTitle == "" {
 						fallbackTitle = "Untitled Job"
 					}
@@ -141,19 +143,19 @@ func renderSettingsView(m model, availWidth, bodyHeight int) string {
 
 			swatch := lipgloss.NewStyle().Foreground(lipgloss.Color(colorHex)).Render("■")
 			colorRow := fmt.Sprintf("Color: %s %s", colorHex, swatch)
-			if m.settingsState == 2 {
-				colorRow = fmt.Sprintf("Color: %s", m.input.View())
+			if m.view.settingsState == 2 {
+				colorRow = fmt.Sprintf("Color: %s", m.view.input.View())
 			}
 			itemLines = append(itemLines, detailStyle.Render(ansi.Truncate(colorRow, maxLineWidth-6, "")))
 
-			if m.settingsError != "" {
-				itemLines = append(itemLines, errorTextStyle.PaddingLeft(6).Render(truncateWidth(m.settingsError, maxLineWidth-6)))
-			} else if m.settingsNotice != "" {
-				itemLines = append(itemLines, okTextStyle.PaddingLeft(6).Render(truncateWidth(m.settingsNotice, maxLineWidth-6)))
+			if m.view.settingsError != "" {
+				itemLines = append(itemLines, errorTextStyle.PaddingLeft(6).Render(truncateWidth(m.view.settingsError, maxLineWidth-6)))
+			} else if m.view.settingsNotice != "" {
+				itemLines = append(itemLines, okTextStyle.PaddingLeft(6).Render(truncateWidth(m.view.settingsNotice, maxLineWidth-6)))
 			}
 
 			hint := "[Enter] Edit  [j/k] Navigate"
-			if m.settingsState != 0 {
+			if m.view.settingsState != 0 {
 				hint = "[Enter] Next/Save  [Esc] Cancel"
 			}
 			itemLines = append(itemLines, lipgloss.NewStyle().PaddingLeft(6).Foreground(mutedGray).Render(truncateWidth(hint, maxLineWidth-6)))
@@ -179,7 +181,7 @@ func renderSettingsView(m model, availWidth, bodyHeight int) string {
 		if s > 0 {
 			n++
 		}
-		if e < len(m.jobs) {
+		if e < len(m.app.Jobs) {
 			n++
 		}
 		return n
@@ -192,7 +194,7 @@ func renderSettingsView(m model, availWidth, bodyHeight int) string {
 		startIdx--
 		used = nextUsed
 	}
-	for endIdx < len(m.jobs) {
+	for endIdx < len(m.app.Jobs) {
 		nextUsed := used + 1
 		if nextUsed+markerLines(startIdx, endIdx+1) > availLines {
 			break
@@ -215,7 +217,7 @@ func renderSettingsView(m model, availWidth, bodyHeight int) string {
 			visible = append(visible, renderJobRow(i, false)...)
 		}
 	}
-	if endIdx < len(m.jobs) {
+	if endIdx < len(m.app.Jobs) {
 		visible = append(visible, mutedTextStyle.PaddingLeft(2).Render("▼ more jobs below"))
 	}
 

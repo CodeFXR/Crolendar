@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"context"
@@ -627,20 +627,20 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 		}
 	}
 
-	// 7. CLI buildProviders scope matrix.
-	if _, err := buildProviders("", "bogus"); err == nil {
+	// 7. CLI BuildProviders scope matrix.
+	if _, err := BuildProviders("", "bogus"); err == nil {
 		t.Fatalf("expected invalid --systemd scope to fail")
 	}
-	if ps, err := buildProviders("", ""); err != nil || len(ps) != 2 {
+	if ps, err := BuildProviders("", ""); err != nil || len(ps) != 2 {
 		t.Fatalf("expected default run to include cron + systemd auto, got len=%d err=%v", len(ps), err)
 	}
-	if ps, err := buildProviders("/tmp/app.cron", ""); err != nil || len(ps) != 1 {
+	if ps, err := BuildProviders("/tmp/app.cron", ""); err != nil || len(ps) != 1 {
 		t.Fatalf("expected --crontab alone to focus on cron only, got len=%d err=%v", len(ps), err)
 	}
-	if ps, err := buildProviders("/tmp/app.cron", "user"); err != nil || len(ps) != 2 {
+	if ps, err := BuildProviders("/tmp/app.cron", "user"); err != nil || len(ps) != 2 {
 		t.Fatalf("expected --crontab + explicit --systemd=user to include both, got len=%d err=%v", len(ps), err)
 	}
-	if ps, err := buildProviders("", "off"); err != nil || len(ps) != 1 {
+	if ps, err := BuildProviders("", "off"); err != nil || len(ps) != 1 {
 		t.Fatalf("expected --systemd=off to disable systemd, got len=%d err=%v", len(ps), err)
 	}
 }

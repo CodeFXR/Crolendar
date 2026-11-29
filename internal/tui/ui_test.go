@@ -1,4 +1,4 @@
-package main
+package tui
 
 import (
 	"context"
@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"crolendar/internal/core"
+
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -15,7 +17,7 @@ import (
 
 func TestSanitizeTextStripsEscapesControlsAndUnicodeSpoofing(t *testing.T) {
 	dirty := "\x1b[31mEvil\x1b[0m\x1b]0;TitleHijack\x07\x1bPignored\x1b\\\u009B31mc1\u202Espoof\u200B\u2066\uFEFF\n\tNext\rLine\x00"
-	got := sanitizeText(dirty)
+	got := core.SanitizeText(dirty)
 	for _, r := range []rune{'\x1b', '\x9B', '\n', '\r', '\x00', '\u202E', '\u200B', '\u2066', '\uFEFF'} {
 		if strings.ContainsRune(got, r) {
 			t.Fatalf("sanitizeText leaked rune %U in %q", r, got)
@@ -25,7 +27,7 @@ func TestSanitizeTextStripsEscapesControlsAndUnicodeSpoofing(t *testing.T) {
 		t.Fatalf("unexpected sanitized output: %q", got)
 	}
 
-	family := sanitizeText("👨‍👩‍👧‍👦 family")
+	family := core.SanitizeText("👨‍👩‍👧‍👦 family")
 	if !strings.ContainsRune(family, '\u200D') {
 		t.Fatalf("expected sanitizeText to preserve ZWJ in %q", family)
 	}
@@ -75,9 +77,9 @@ func TestNormalizeHexColor(t *testing.T) {
 		{"", "", false},
 	}
 	for _, tc := range cases {
-		got, ok := normalizeHexColor(tc.in)
+		got, ok := core.NormalizeHexColor(tc.in)
 		if ok != tc.ok || got != tc.want {
-			t.Errorf("normalizeHexColor(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
+			t.Errorf("core.NormalizeHexColor(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
 		}
 	}
 }
@@ -99,14 +101,14 @@ func TestRenderAllViewsAcrossSizesBoundedAndMonthComplete(t *testing.T) {
 		time.Date(2026, 5, 15, 10, 0, 0, 0, time.Local), // 6-week month
 	}
 
-	for _, jobs := range [][]JobItem{nil, demoJobs()} {
+	for _, jobs := range [][]core.JobItem{nil, DemoJobs()} {
 		for _, sz := range sizes {
 			for _, cur := range cursors {
 				for _, v := range views {
 					m := newModel(jobs)
-					m.cursor = cur
+					m.view.cursor = cur
 					next, _ := m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
-					m = next.(model)
+					m = next.(Model)
 					m = m.switchView(v, true)
 
 					out := m.View()
@@ -140,14 +142,14 @@ func TestRenderAllViewsAcrossSizesBoundedAndMonthComplete(t *testing.T) {
 	}
 
 	// Agenda with maxEventLines==1 and multiple jobs must still indicate overflow inline.
-	mAgenda := newModel([]JobItem{
+	mAgenda := newModel([]core.JobItem{
 		{ID: "a1", Title: "Alpha", ScheduleLabel: "Daily", MatchesDay: func(time.Time) bool { return true }},
 		{ID: "a2", Title: "Beta", ScheduleLabel: "Daily", MatchesDay: func(time.Time) bool { return true }},
 		{ID: "a3", Title: "Gamma", ScheduleLabel: "Daily", MatchesDay: func(time.Time) bool { return true }},
 	})
-	mAgenda.cursor = time.Date(2026, 1, 15, 10, 0, 0, 0, time.Local)
+	mAgenda.view.cursor = time.Date(2026, 1, 15, 10, 0, 0, 0, time.Local)
 	next, _ := mAgenda.Update(tea.WindowSizeMsg{Width: 44, Height: 14})
-	mAgenda = next.(model)
+	mAgenda = next.(Model)
 	outAgenda := ansi.Strip(mAgenda.View())
 	if !strings.Contains(outAgenda, "(+2") {
 		t.Fatalf("expected inline overflow marker on 44x14 Agenda, got:\n%s", outAgenda)
@@ -156,14 +158,14 @@ func TestRenderAllViewsAcrossSizesBoundedAndMonthComplete(t *testing.T) {
 
 func TestWeekAndDayGridUniformRowHeightsAndNegativeGuard(t *testing.T) {
 	// Must never panic even if formatHourSlotLines receives negative width.
-	l1, l2 := formatHourSlotLines(demoJobs(), -1, false)
+	l1, l2 := formatHourSlotLines(DemoJobs(), -1, false)
 	if l1 != "" || l2 != "" {
 		t.Fatalf("expected empty lines for negative width, got %q %q", l1, l2)
 	}
 
-	m := newModel(demoJobs())
+	m := newModel(DemoJobs())
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	m = next.(model)
+	m = next.(Model)
 
 	_, availW := m.layoutDimensions()
 	wh, wb := renderWeekView(m, availW)
@@ -179,12 +181,12 @@ func TestWeekAndDayGridUniformRowHeightsAndNegativeGuard(t *testing.T) {
 
 func TestMonthClampAndDSTWallHour(t *testing.T) {
 	jan31 := time.Date(2026, 1, 31, 9, 0, 0, 0, time.UTC)
-	feb := addMonths(jan31, 1)
+	feb := core.AddMonths(jan31, 1)
 	if feb.Month() != time.February || feb.Day() != 28 {
 		t.Fatalf("expected Feb 28 from Jan 31 + 1 month, got %v", feb)
 	}
 	mar31 := time.Date(2026, 3, 31, 9, 0, 0, 0, time.UTC)
-	febBack := addMonths(mar31, -1)
+	febBack := core.AddMonths(mar31, -1)
 	if febBack.Month() != time.February || febBack.Day() != 28 {
 		t.Fatalf("expected Feb 28 from Mar 31 - 1 month, got %v", febBack)
 	}
@@ -194,10 +196,10 @@ func TestMonthClampAndDSTWallHour(t *testing.T) {
 		t.Skipf("America/Denver tzdata unavailable: %v", err)
 	}
 	springForwardDay := time.Date(2026, 3, 8, 0, 0, 0, 0, denver)
-	if _, ok := wallHourTime(springForwardDay, 2); ok {
+	if _, ok := core.WallHourTime(springForwardDay, 2); ok {
 		t.Fatalf("expected nonexistent 02:00 spring-forward hour to return ok=false")
 	}
-	if slot, ok := wallHourTime(springForwardDay, 3); !ok || slot.Hour() != 3 {
+	if slot, ok := core.WallHourTime(springForwardDay, 3); !ok || slot.Hour() != 3 {
 		t.Fatalf("expected 03:00 spring-forward hour to be valid, got %v ok=%v", slot, ok)
 	}
 }
@@ -206,72 +208,72 @@ func TestSettingsAtomicCancelAndKeyedOverrides(t *testing.T) {
 	// Empty jobs must never crash or underflow settingsCursor.
 	mEmpty := newModel(nil)
 	next, _ := mEmpty.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	mEmpty = next.(model)
-	mEmpty.state = viewSettings
-	mEmpty.focusGrid = true
+	mEmpty = next.(Model)
+	mEmpty.view.state = viewSettings
+	mEmpty.view.focusGrid = true
 	next, _ = mEmpty.Update(tea.KeyMsg{Type: tea.KeyUp})
-	mEmpty = next.(model)
-	if mEmpty.settingsCursor != 0 {
-		t.Fatalf("expected settingsCursor 0 on empty jobs, got %d", mEmpty.settingsCursor)
+	mEmpty = next.(Model)
+	if mEmpty.view.settingsCursor != 0 {
+		t.Fatalf("expected settingsCursor 0 on empty jobs, got %d", mEmpty.view.settingsCursor)
 	}
 
-	m := newModel(demoJobs())
+	m := newModel(DemoJobs())
 	next, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	m = next.(model)
+	m = next.(Model)
 	m = m.switchView(viewSettings, false)
-	m.focusGrid = true
+	m.view.focusGrid = true
 
 	// Start editing job 0 alias -> change to "Temp", advance to color, then press Esc.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	m.input.SetValue("Temp Alias")
+	m = next.(Model)
+	m.view.input.SetValue("Temp Alias")
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	if m.settingsState != 2 {
-		t.Fatalf("expected settingsState 2, got %d", m.settingsState)
+	m = next.(Model)
+	if m.view.settingsState != 2 {
+		t.Fatalf("expected settingsState 2, got %d", m.view.settingsState)
 	}
 	// Esc must discard the pending alias draft.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	m = next.(model)
-	if m.settingsState != 0 || m.effectiveJob(m.jobs[0]).DisplayName() != "DB Backup" {
-		t.Fatalf("expected Esc to rollback draft alias, got state=%d name=%q", m.settingsState, m.effectiveJob(m.jobs[0]).DisplayName())
+	m = next.(Model)
+	if m.view.settingsState != 0 || m.app.EffectiveJob(m.app.Jobs[0]).DisplayName() != "DB Backup" {
+		t.Fatalf("expected Esc to rollback draft alias, got state=%d name=%q", m.view.settingsState, m.app.EffectiveJob(m.app.Jobs[0]).DisplayName())
 	}
 
 	// Now complete a full edit and confirm override survives job reordering.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	m.input.SetValue("Renamed Backup")
+	m = next.(Model)
+	m.view.input.SetValue("Renamed Backup")
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	m.input.SetValue("#3af")
+	m = next.(Model)
+	m.view.input.SetValue("#3af")
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	if m.settingsState != 0 {
-		t.Fatalf("expected settingsState 0 after valid save, got %d", m.settingsState)
+	m = next.(Model)
+	if m.view.settingsState != 0 {
+		t.Fatalf("expected settingsState 0 after valid save, got %d", m.view.settingsState)
 	}
 
 	// Reorder jobs slice (simulate provider refresh): override follows Source+ID, not index.
-	m.jobs[0], m.jobs[1] = m.jobs[1], m.jobs[0]
-	eff := m.effectiveJob(m.jobs[1])
+	m.app.Jobs[0], m.app.Jobs[1] = m.app.Jobs[1], m.app.Jobs[0]
+	eff := m.app.EffectiveJob(m.app.Jobs[1])
 	if eff.DisplayName() != "Renamed Backup" || eff.Color != "#33AAFF" {
 		t.Fatalf("expected override keyed by (Source, ID) to follow reordered job, got %+v", eff)
 	}
 }
 
 func TestJobItemDefaultsAndHourOnlyOccurrence(t *testing.T) {
-	j := JobItem{Title: "\x1b[31mTest\x1b[0m", Color: "bad"}
+	j := core.JobItem{Title: "\x1b[31mTest\x1b[0m", Color: "bad"}
 	if j.DisplayName() != "Test" {
 		t.Fatalf("expected sanitized DisplayName Test, got %q", j.DisplayName())
 	}
-	if j.DisplayColor() != defaultJobColor {
-		t.Fatalf("expected fallback color %s, got %s", defaultJobColor, j.DisplayColor())
+	if j.DisplayColor() != core.DefaultJobColor {
+		t.Fatalf("expected fallback color %s, got %s", core.DefaultJobColor, j.DisplayColor())
 	}
 	if j.OccursOnDay(time.Now()) || j.OccursInHour(time.Now()) {
 		t.Fatalf("expected false when matchers are nil")
 	}
 
 	// Hour-only job must also surface in day queries (Month/Agenda).
-	hourOnly := JobItem{
+	hourOnly := core.JobItem{
 		ID:          "h1",
 		Source:      "cron",
 		Title:       "Hourly Task",
@@ -282,7 +284,7 @@ func TestJobItemDefaultsAndHourOnlyOccurrence(t *testing.T) {
 	}
 
 	// Day-only job must also surface in Week/Day (00:00 slot).
-	dayOnly := JobItem{
+	dayOnly := core.JobItem{
 		ID:         "d1",
 		Source:     "cron",
 		Title:      "Day Only",
@@ -293,7 +295,7 @@ func TestJobItemDefaultsAndHourOnlyOccurrence(t *testing.T) {
 		t.Fatalf("expected day-only job to match 00:00 hour slot")
 	}
 	weekStart := time.Date(2026, 1, 11, 0, 0, 0, 0, time.UTC) // Sunday
-	wGrid := indexWeekJobs([]JobItem{dayOnly}, weekStart)
+	wGrid := core.IndexWeekJobs([]core.JobItem{dayOnly}, weekStart)
 	if len(wGrid[3][0]) != 1 {
 		t.Fatalf("expected day-only job on Wednesday 00:00 in indexWeekJobs, got %d", len(wGrid[3][0]))
 	}
@@ -309,14 +311,14 @@ func TestDSTWeekIndexingAndFallBackFoldConsistency(t *testing.T) {
 	springStart := time.Date(2026, 3, 8, 0, 0, 0, 0, denver)
 	springMonMidnight := time.Date(2026, 3, 9, 0, 0, 0, 0, denver)
 	springTueMidnight := time.Date(2026, 3, 10, 0, 0, 0, 0, denver)
-	springJob := JobItem{
+	springJob := core.JobItem{
 		ID:     "spring",
 		Source: "cron",
 		OccurrencesInRange: func(start, end time.Time) []time.Time {
 			return []time.Time{springMonMidnight, springTueMidnight}
 		},
 	}
-	sGrid := indexWeekJobs([]JobItem{springJob}, springStart)
+	sGrid := core.IndexWeekJobs([]core.JobItem{springJob}, springStart)
 	if len(sGrid[0][0]) != 0 || len(sGrid[1][0]) != 1 || len(sGrid[2][0]) != 1 {
 		t.Fatalf("spring-forward column shift: sun=%d mon=%d tue=%d", len(sGrid[0][0]), len(sGrid[1][0]), len(sGrid[2][0]))
 	}
@@ -326,7 +328,7 @@ func TestDSTWeekIndexingAndFallBackFoldConsistency(t *testing.T) {
 	fallStart := time.Date(2026, 11, 1, 0, 0, 0, 0, denver)
 	fallSunLate := time.Date(2026, 11, 1, 23, 30, 0, 0, denver)
 	fallSecondFold := time.Date(2026, 11, 1, 1, 30, 0, 0, denver).Add(time.Hour) // 01:30 MST (-07:00)
-	fallJob := JobItem{
+	fallJob := core.JobItem{
 		ID:     "fall",
 		Source: "cron",
 		OccurrencesInRange: func(start, end time.Time) []time.Time {
@@ -339,7 +341,7 @@ func TestDSTWeekIndexingAndFallBackFoldConsistency(t *testing.T) {
 			return out
 		},
 	}
-	fGrid := indexWeekJobs([]JobItem{fallJob}, fallStart)
+	fGrid := core.IndexWeekJobs([]core.JobItem{fallJob}, fallStart)
 	if len(fGrid[0][23]) != 1 || len(fGrid[1][23]) != 0 {
 		t.Fatalf("fall-back column shift for 23:30: sun=%d mon=%d", len(fGrid[0][23]), len(fGrid[1][23]))
 	}
@@ -353,21 +355,21 @@ func TestDSTWeekIndexingAndFallBackFoldConsistency(t *testing.T) {
 
 func TestWeekAndDayCurrentHourPreservesMultipleJobs(t *testing.T) {
 	now := time.Now()
-	jobs := []JobItem{
+	jobs := []core.JobItem{
 		{
 			ID: "j1", Title: "AlphaJob", Color: "#FF0000",
-			MatchesDay:  func(d time.Time) bool { return sameDay(d, now) },
-			MatchesHour: func(h time.Time) bool { return sameDay(h, now) && h.Hour() == now.Hour() },
+			MatchesDay:  func(d time.Time) bool { return core.SameDay(d, now) },
+			MatchesHour: func(h time.Time) bool { return core.SameDay(h, now) && h.Hour() == now.Hour() },
 		},
 		{
 			ID: "j2", Title: "BetaJob", Color: "#00FF00",
-			MatchesDay:  func(d time.Time) bool { return sameDay(d, now) },
-			MatchesHour: func(h time.Time) bool { return sameDay(h, now) && h.Hour() == now.Hour() },
+			MatchesDay:  func(d time.Time) bool { return core.SameDay(d, now) },
+			MatchesHour: func(h time.Time) bool { return core.SameDay(h, now) && h.Hour() == now.Hour() },
 		},
 	}
 	m := newModel(jobs)
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	m = next.(model)
+	m = next.(Model)
 
 	_, dayBody := renderDayView(m, 79)
 	plainDay := ansi.Strip(dayBody)
@@ -387,58 +389,58 @@ func TestWeekAndDayCurrentHourPreservesMultipleJobs(t *testing.T) {
 
 func TestSettingsKeyCaptureBlankAliasNoIDAndResizeDuringEdit(t *testing.T) {
 	// Non-ID job must be rejected safely in Settings.
-	mNoID := newModel([]JobItem{{Title: "NoIDJob", Source: "cron"}})
+	mNoID := newModel([]core.JobItem{{Title: "NoIDJob", Source: "cron"}})
 	next, _ := mNoID.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	mNoID = next.(model)
+	mNoID = next.(Model)
 	mNoID = mNoID.switchView(viewSettings, false)
-	mNoID.focusGrid = true
+	mNoID.view.focusGrid = true
 	next, _ = mNoID.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	mNoID = next.(model)
-	if mNoID.settingsState != 0 || mNoID.settingsError == "" {
-		t.Fatalf("expected job without ID to block edit cleanly, got state=%d err=%q", mNoID.settingsState, mNoID.settingsError)
+	mNoID = next.(Model)
+	if mNoID.view.settingsState != 0 || mNoID.view.settingsError == "" {
+		t.Fatalf("expected job without ID to block edit cleanly, got state=%d err=%q", mNoID.view.settingsState, mNoID.view.settingsError)
 	}
 
-	jobs := []JobItem{
+	jobs := []core.JobItem{
 		{ID: "1", Source: "cron", Title: "Raw Title One", Alias: "Provider Alias One"},
 		{ID: "2", Source: "systemd", Title: "Raw Title Two"},
 	}
 	m := newModel(jobs)
 	next, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
-	m = next.(model)
+	m = next.(Model)
 	m = m.switchView(viewSettings, false)
-	m.focusGrid = true
+	m.view.focusGrid = true
 
 	// Start editing job 0 -> enter edit -> clear alias -> BiDi rune filtered -> reorder jobs mid-edit -> save.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
+	m = next.(Model)
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'\u202E'}})
-	m = next.(model)
-	if strings.ContainsRune(m.input.Value(), '\u202E') {
+	m = next.(Model)
+	if strings.ContainsRune(m.view.input.Value(), '\u202E') {
 		t.Fatalf("expected BiDi rune to be filtered from live textinput")
 	}
-	m.input.SetValue("")
+	m.view.input.SetValue("")
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
+	m = next.(Model)
 
 	// Reorder slice AND shrink terminal to minimum 44x14 mid-edit.
-	m.jobs[0], m.jobs[1] = m.jobs[1], m.jobs[0]
+	m.app.Jobs[0], m.app.Jobs[1] = m.app.Jobs[1], m.app.Jobs[0]
 	next, _ = m.Update(tea.WindowSizeMsg{Width: 44, Height: 14})
-	m = next.(model)
+	m = next.(Model)
 	outMin := m.View()
 	if lipgloss.Width(outMin) > 44 || lipgloss.Height(outMin) > 14 {
 		t.Fatalf("resize during Settings edit overflowed 44x14: got %dx%d", lipgloss.Width(outMin), lipgloss.Height(outMin))
 	}
 
-	m.input.SetValue("#123456")
+	m.view.input.SetValue("#123456")
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
+	m = next.(Model)
 
 	// Override must have updated key ("cron", "1") now at index 1, clearing provider alias back to Title.
-	eff1 := m.effectiveJob(m.jobs[1])
+	eff1 := m.app.EffectiveJob(m.app.Jobs[1])
 	if eff1.DisplayName() != "Raw Title One" || eff1.Color != "#123456" {
 		t.Fatalf("expected blank alias to clear provider alias on captured key, got %+v", eff1)
 	}
-	eff0 := m.effectiveJob(m.jobs[0])
+	eff0 := m.app.EffectiveJob(m.app.Jobs[0])
 	if eff0.DisplayName() != "Raw Title Two" || eff0.Color != "" {
 		t.Fatalf("expected unrelated job untouched after mid-edit reorder, got %+v", eff0)
 	}
@@ -446,7 +448,7 @@ func TestSettingsKeyCaptureBlankAliasNoIDAndResizeDuringEdit(t *testing.T) {
 
 func TestTimeZoneDurationCapZWNJAndMonthAnchor(t *testing.T) {
 	// Preserve ZWNJ (U+200C) in non-Latin titles while blocking BiDi overrides.
-	persian := sanitizeText("نیم\u200Cفاصله\u202E")
+	persian := core.SanitizeText("نیم\u200Cفاصله\u202E")
 	if !strings.ContainsRune(persian, '\u200C') || strings.ContainsRune(persian, '\u202E') {
 		t.Fatalf("expected ZWNJ preserved and RLO stripped, got %q", persian)
 	}
@@ -456,7 +458,7 @@ func TestTimeZoneDurationCapZWNJAndMonthAnchor(t *testing.T) {
 	if err != nil {
 		t.Skipf("America/Denver tzdata unavailable: %v", err)
 	}
-	utcJob := JobItem{
+	utcJob := core.JobItem{
 		ID:          "utc-job",
 		Source:      "k8s",
 		Title:       "UTC Midnight",
@@ -465,14 +467,14 @@ func TestTimeZoneDurationCapZWNJAndMonthAnchor(t *testing.T) {
 		MatchesHour: func(h time.Time) bool { return h.Hour() == 0 },
 	}
 	denverDay := time.Date(2026, 1, 15, 0, 0, 0, 0, denver) // MST = UTC-7
-	dayHours := indexDayHourJobs([]JobItem{utcJob}, denverDay)
+	dayHours := core.IndexDayHourJobs([]core.JobItem{utcJob}, denverDay)
 	if len(dayHours[17]) != 1 || len(dayHours[0]) != 0 {
 		t.Fatalf("expected UTC 00:00 job at 17:00 Denver, got h17=%d h0=%d", len(dayHours[17]), len(dayHours[0]))
 	}
 
 	// Job starting at 23:00 with Duration=3h must overlap 23:00 on day 0 plus 00:00 and 01:00 on day 1.
 	spanStart := time.Date(2026, 1, 15, 23, 0, 0, 0, time.UTC)
-	durJob := JobItem{
+	durJob := core.JobItem{
 		ID:       "long-job",
 		Source:   "systemd",
 		Title:    "Long Compaction",
@@ -484,7 +486,7 @@ func TestTimeZoneDurationCapZWNJAndMonthAnchor(t *testing.T) {
 			return nil
 		},
 	}
-	nextDayGrid := indexDayHourJobs([]JobItem{durJob}, time.Date(2026, 1, 16, 0, 0, 0, 0, time.UTC))
+	nextDayGrid := core.IndexDayHourJobs([]core.JobItem{durJob}, time.Date(2026, 1, 16, 0, 0, 0, 0, time.UTC))
 	if len(nextDayGrid[0]) != 1 || len(nextDayGrid[1]) != 1 || len(nextDayGrid[2]) != 0 {
 		t.Fatalf("expected 3h job from 23:00 to cover 00:00 & 01:00 next day, got h0=%d h1=%d h2=%d",
 			len(nextDayGrid[0]), len(nextDayGrid[1]), len(nextDayGrid[2]))
@@ -494,50 +496,50 @@ func TestTimeZoneDurationCapZWNJAndMonthAnchor(t *testing.T) {
 	}
 
 	// Bounded occurrences cap must stop runaway generators without panicking.
-	floodJob := JobItem{
+	floodJob := core.JobItem{
 		ID:     "flood",
 		Source: "test",
 		OccurrencesInRange: func(start, end time.Time) []time.Time {
-			out := make([]time.Time, maxOccurrencesPerQuery+500)
+			out := make([]time.Time, core.MaxOccurrencesPerQuery+500)
 			for i := range out {
 				out[i] = start
 			}
 			return out
 		},
 	}
-	if got := len(floodJob.boundedOccurrences(spanStart, spanStart.Add(24*time.Hour))); got != maxOccurrencesPerQuery {
-		t.Fatalf("expected boundedOccurrences cap %d, got %d", maxOccurrencesPerQuery, got)
+	if got := len(floodJob.BoundedOccurrences(spanStart, spanStart.Add(24*time.Hour))); got != core.MaxOccurrencesPerQuery {
+		t.Fatalf("expected BoundedOccurrences cap %d, got %d", core.MaxOccurrencesPerQuery, got)
 	}
 
 	// Month anchor preservation: Jan 31 -> PgDown (Feb 28) -> PgDown (Mar 31).
 	m := newModel(nil)
-	m.cursor = time.Date(2026, 1, 31, 10, 0, 0, 0, time.UTC)
+	m.view.cursor = time.Date(2026, 1, 31, 10, 0, 0, 0, time.UTC)
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	m = next.(model)
+	m = next.(Model)
 	m = m.switchView(viewMonth, false)
-	m.focusGrid = true
+	m.view.focusGrid = true
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
-	m = next.(model)
-	if m.cursor.Month() != time.February || m.cursor.Day() != 28 {
-		t.Fatalf("expected Feb 28 after Jan 31 PgDown, got %v", m.cursor)
+	m = next.(Model)
+	if m.view.cursor.Month() != time.February || m.view.cursor.Day() != 28 {
+		t.Fatalf("expected Feb 28 after Jan 31 PgDown, got %v", m.view.cursor)
 	}
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
-	m = next.(model)
-	if m.cursor.Month() != time.March || m.cursor.Day() != 31 {
-		t.Fatalf("expected Mar 31 restored from anchor after Feb 28 PgDown, got %v", m.cursor)
+	m = next.(Model)
+	if m.view.cursor.Month() != time.March || m.view.cursor.Day() != 31 {
+		t.Fatalf("expected Mar 31 restored from anchor after Feb 28 PgDown, got %v", m.view.cursor)
 	}
 }
 
 func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 	// 1. 8-bit C1 DCS/SOS/PM/APC sequences must be stripped with their payloads.
 	c1Dirty := "\u0090secret-dcs\u009C\u0098secret-sos\u009C\u009Epm\u009C\u009Fapc\u009Cok"
-	if got := sanitizeText(c1Dirty); got != "ok" {
+	if got := core.SanitizeText(c1Dirty); got != "ok" {
 		t.Fatalf("expected 8-bit C1 string sequences stripped, got %q", got)
 	}
 
 	// 2. Dense 15-min schedule across 42-day grid (4032 > 2048 occurrences) must not drop day 41.
 	start42 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	denseJob := JobItem{
+	denseJob := core.JobItem{
 		ID:     "dense-15m",
 		Source: "cron",
 		OccurrencesInRange: func(start, end time.Time) []time.Time {
@@ -548,14 +550,14 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 			return out
 		},
 	}
-	dayGrid42 := indexDayJobs([]JobItem{denseJob}, start42, 42)
+	dayGrid42 := core.IndexDayJobs([]core.JobItem{denseJob}, start42, 42)
 	if len(dayGrid42[41]) != 1 {
 		t.Fatalf("expected dense 15m job still present on day 42, got %d", len(dayGrid42[41]))
 	}
 
 	// 3. Multi-week Duration (10 days) must still show on day 10.
 	longStart := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	tenDayJob := JobItem{
+	tenDayJob := core.JobItem{
 		ID:       "ten-day",
 		Source:   "ops",
 		Duration: 10 * 24 * time.Hour,
@@ -571,14 +573,14 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 	}
 
 	// 4. Combined MatchesDay + MatchesHour must filter Week/Day by MatchesDay too.
-	comboJob := JobItem{
+	comboJob := core.JobItem{
 		ID:          "combo",
 		Source:      "cron",
 		MatchesDay:  func(d time.Time) bool { return d.Weekday() == time.Monday },
 		MatchesHour: func(h time.Time) bool { return h.Hour() == 9 },
 	}
 	weekSun := time.Date(2026, 1, 11, 0, 0, 0, 0, time.UTC) // Sunday
-	wCombo := indexWeekJobs([]JobItem{comboJob}, weekSun)
+	wCombo := core.IndexWeekJobs([]core.JobItem{comboJob}, weekSun)
 	if len(wCombo[0][9]) != 0 || len(wCombo[1][9]) != 1 {
 		t.Fatalf("combined MatchesDay+MatchesHour mismatch in week grid: sun=%d mon=%d", len(wCombo[0][9]), len(wCombo[1][9]))
 	}
@@ -589,21 +591,21 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 	// 5. Denver fall-back 01:00 second-fold 2h Duration propagation on MatchesHour.
 	denver, err := time.LoadLocation("America/Denver")
 	if err == nil {
-		secondFoldOnly := JobItem{
+		secondFoldOnly := core.JobItem{
 			ID:          "fold2-2h",
 			Source:      "cron",
 			Duration:    2 * time.Hour,
 			MatchesHour: func(h time.Time) bool { name, _ := h.Zone(); return h.Hour() == 1 && name == "MST" },
 		}
 		fallDay := time.Date(2026, 11, 1, 0, 0, 0, 0, denver)
-		fHours := indexDayHourJobs([]JobItem{secondFoldOnly}, fallDay)
+		fHours := core.IndexDayHourJobs([]core.JobItem{secondFoldOnly}, fallDay)
 		if len(fHours[1]) != 1 || len(fHours[2]) != 1 || len(fHours[3]) != 0 {
 			t.Fatalf("expected second-fold 2h MatchesHour job at 01:00 and 02:00 only, got h1=%d h2=%d h3=%d", len(fHours[1]), len(fHours[2]), len(fHours[3]))
 		}
 		// Invalid nonblank TimeZone must fall back to caller fallback, not time.Local.
-		badTZJob := JobItem{TimeZone: "Invalid/Zone"}
-		if badTZJob.effectiveLocation(denver) != denver {
-			t.Fatalf("expected invalid TimeZone to fall back to caller fallback %v, got %v", denver, badTZJob.effectiveLocation(denver))
+		badTZJob := core.JobItem{TimeZone: "Invalid/Zone"}
+		if badTZJob.EffectiveLocation(denver) != denver {
+			t.Fatalf("expected invalid TimeZone to fall back to caller fallback %v, got %v", denver, badTZJob.EffectiveLocation(denver))
 		}
 	}
 
@@ -611,8 +613,8 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 	lordHowe, err := time.LoadLocation("Australia/Lord_Howe")
 	if err == nil {
 		lhFall := time.Date(2026, 4, 5, 12, 0, 0, 0, lordHowe)
-		s1, e1, ok1 := wallHourSpan(lhFall, 1)
-		s2, _, ok2 := wallHourSpan(lhFall, 2)
+		s1, e1, ok1 := core.WallHourSpan(lhFall, 1)
+		s2, _, ok2 := core.WallHourSpan(lhFall, 2)
 		if !ok1 || !ok2 || !e1.Equal(s2) || e1.Sub(s1) != 90*time.Minute {
 			t.Fatalf("unexpected Lord_Howe fall-back hour 1 span: [%v..%v) vs h2=%v", s1, e1, s2)
 		}
@@ -621,7 +623,7 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 	// 7. Canonical cross-TZ day-only placement: map each job-local midnight 00:00 to one viewer day.
 	if denver != nil {
 		if _, kerr := time.LoadLocation("Pacific/Kiritimati"); kerr == nil {
-			kiritiJob := JobItem{
+			kiritiJob := core.JobItem{
 				ID:         "kiriti-jan15",
 				TimeZone:   "Pacific/Kiritimati",
 				MatchesDay: func(d time.Time) bool { return d.Day() == 15 },
@@ -635,7 +637,7 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 			}
 		}
 		if _, nerr := time.LoadLocation("America/New_York"); nerr == nil {
-			nyMon := JobItem{
+			nyMon := core.JobItem{
 				ID:         "ny-mon",
 				TimeZone:   "America/New_York",
 				MatchesDay: func(d time.Time) bool { return d.Weekday() == time.Monday },
@@ -651,54 +653,54 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 	}
 
 	// 8. Duplicate (Source, ID) must be rejected before Settings edit, and sanitizeLiveInput preserves cursor prefix.
-	mDup := newModel([]JobItem{
+	mDup := newModel([]core.JobItem{
 		{ID: "same", Source: "cron", Title: "First"},
 		{ID: "same", Source: "cron", Title: "Second"},
 		{ID: "unique", Source: "cron", Title: "Third", Alias: "OrigAlias"},
 	})
 	next, _ := mDup.Update(tea.WindowSizeMsg{Width: 44, Height: 14})
-	mDup = next.(model)
+	mDup = next.(Model)
 	mDup = mDup.switchView(viewSettings, false)
-	mDup.focusGrid = true
+	mDup.view.focusGrid = true
 	next, _ = mDup.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	mDup = next.(model)
-	if mDup.settingsState != 0 || mDup.settingsError == "" {
-		t.Fatalf("expected duplicate key edit blocked, got state=%d err=%q", mDup.settingsState, mDup.settingsError)
+	mDup = next.(Model)
+	if mDup.view.settingsState != 0 || mDup.view.settingsError == "" {
+		t.Fatalf("expected duplicate key edit blocked, got state=%d err=%q", mDup.view.settingsState, mDup.view.settingsError)
 	}
-	mDup.settingsCursor = 2
+	mDup.view.settingsCursor = 2
 	next, _ = mDup.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	mDup = next.(model)
+	mDup = next.(Model)
 	// Put unsafe runes both before and after cursor and verify exact sanitized cursor index.
-	mDup.input.SetValue("a\u202Eb_after\u200B")
-	mDup.input.SetCursor(4) // "a\u202Eb_"
+	mDup.view.input.SetValue("a\u202Eb_after\u200B")
+	mDup.view.input.SetCursor(4) // "a\u202Eb_"
 	mDup.sanitizeLiveInput()
-	if mDup.input.Value() != "ab_after" || mDup.input.Position() != 3 {
-		t.Fatalf("expected value=ab_after pos=3, got %q pos=%d", mDup.input.Value(), mDup.input.Position())
+	if mDup.view.input.Value() != "ab_after" || mDup.view.input.Position() != 3 {
+		t.Fatalf("expected value=ab_after pos=3, got %q pos=%d", mDup.view.input.Value(), mDup.view.input.Position())
 	}
 	// Wide CJK input at minimum 44x14 terminal must never overflow width.
-	mDup.input.SetValue("日本語タイトルテスト文字列")
-	mDup.input.CursorEnd()
+	mDup.view.input.SetValue("日本語タイトルテスト文字列")
+	mDup.view.input.CursorEnd()
 	outWide := mDup.View()
 	if lipgloss.Width(outWide) > 44 || lipgloss.Height(outWide) > 14 {
 		t.Fatalf("wide CJK Settings edit overflowed 44x14: got %dx%d", lipgloss.Width(outWide), lipgloss.Height(outWide))
 	}
 	// Clear provider alias, save, then do a color-only edit -> cleared alias must stay cleared (not pinned to Title).
-	mDup.input.SetValue("")
+	mDup.view.input.SetValue("")
 	next, _ = mDup.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	mDup = next.(model)
-	mDup.input.SetValue("#112233")
+	mDup = next.(Model)
+	mDup.view.input.SetValue("#112233")
 	next, _ = mDup.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	mDup = next.(model)
+	mDup = next.(Model)
 	// Second edit: leave alias unchanged (showing "Third"), update color only.
 	next, _ = mDup.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	mDup = next.(model)
+	mDup = next.(Model)
 	next, _ = mDup.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	mDup = next.(model)
-	mDup.input.SetValue("#445566")
+	mDup = next.(Model)
+	mDup.view.input.SetValue("#445566")
 	next, _ = mDup.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	mDup = next.(model)
-	mDup.jobs[2].Title = "Updated Upstream Title"
-	eff := mDup.effectiveJob(mDup.jobs[2])
+	mDup = next.(Model)
+	mDup.app.Jobs[2].Title = "Updated Upstream Title"
+	eff := mDup.app.EffectiveJob(mDup.app.Jobs[2])
 	if eff.DisplayName() != "Updated Upstream Title" || eff.Color != "#445566" {
 		t.Fatalf("expected cleared alias to stay cleared after color-only edit so upstream title flows through, got %+v", eff)
 	}
@@ -715,28 +717,28 @@ func (f *flakyNameProvider) Name() string {
 	return "flaky"
 }
 
-func (f *flakyNameProvider) Load(ctx context.Context) ([]JobItem, error) {
-	return []JobItem{{ID: "f1", Title: "Flaky Job"}}, nil
+func (f *flakyNameProvider) Load(ctx context.Context) ([]core.JobItem, error) {
+	return []core.JobItem{{ID: "f1", Title: "Flaky Job"}}, nil
 }
 
 func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *testing.T) {
-	// 1. Settings cursor tracks selected JobKey across reloads (browsing and editing),
+	// 1. Settings cursor tracks selected core.JobKey across reloads (browsing and editing),
 	//    untouched color does not pin stale provider color, and cleared alias renders (default) in step 2.
-	m := newModel([]JobItem{
+	m := newModel([]core.JobItem{
 		{ID: "j1", Source: "cron", Title: "Job One", Color: "#111111"},
 		{ID: "j2", Source: "systemd", Title: "Job Two", Alias: "Old Alias", Color: "#222222"},
 	})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 26})
-	m = next.(model)
+	m = next.(Model)
 	m = m.switchView(viewSettings, false)
-	m.focusGrid = true
-	m.settingsCursor = 1 // selects ("systemd", "j2")
+	m.view.focusGrid = true
+	m.view.settingsCursor = 1 // selects ("systemd", "j2")
 
 	// Reload prepends two new jobs while browsing -> cursor must track ("systemd", "j2") to index 3.
 	next, _ = m.Update(providersLoadedMsg{
-		gen: m.loadGen,
-		result: ProviderLoadResult{
-			Jobs: []JobItem{
+		gen: m.view.loadGen,
+		result: core.ProviderLoadResult{
+			Jobs: []core.JobItem{
 				{ID: "j0a", Source: "cron", Title: "Prepended A", Color: "#AAAAAA"},
 				{ID: "j0b", Source: "cron", Title: "Prepended B", Color: "#BBBBBB"},
 				{ID: "j1", Source: "cron", Title: "Job One", Color: "#111111"},
@@ -744,19 +746,19 @@ func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *
 			},
 		},
 	})
-	m = next.(model)
-	if m.settingsCursor != 3 || m.jobs[m.settingsCursor].ID != "j2" {
-		t.Fatalf("expected settingsCursor to follow j2 to index 3, got idx=%d", m.settingsCursor)
+	m = next.(Model)
+	if m.view.settingsCursor != 3 || m.app.Jobs[m.view.settingsCursor].ID != "j2" {
+		t.Fatalf("expected settingsCursor to follow j2 to index 3, got idx=%d", m.view.settingsCursor)
 	}
 
 	// Enter edit on j2, clear alias -> step 2 must show "(default)" instead of stale "Old Alias".
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	m.input.SetValue("")
+	m = next.(Model)
+	m.view.input.SetValue("")
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	if m.settingsState != 2 {
-		t.Fatalf("expected settingsState 2, got %d", m.settingsState)
+	m = next.(Model)
+	if m.view.settingsState != 2 {
+		t.Fatalf("expected settingsState 2, got %d", m.view.settingsState)
 	}
 	step2Plain := ansi.Strip(m.View())
 	if !strings.Contains(step2Plain, "Job Two (default)") {
@@ -766,37 +768,37 @@ func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *
 	// While in step 2 with untouched color, reload reorders j2 to index 0 and changes its provider color to #33AA33.
 	// Cursor must re-pin to index 0, and untouched color input must refresh to #33AA33.
 	next, _ = m.Update(providersLoadedMsg{
-		gen: m.loadGen,
-		result: ProviderLoadResult{
-			Jobs: []JobItem{
+		gen: m.view.loadGen,
+		result: core.ProviderLoadResult{
+			Jobs: []core.JobItem{
 				{ID: "j2", Source: "systemd", Title: "Job Two", Alias: "Old Alias", Color: "#33AA33"},
 				{ID: "j1", Source: "cron", Title: "Job One", Color: "#111111"},
 			},
 		},
 	})
-	m = next.(model)
-	if m.settingsCursor != 0 || m.jobs[m.settingsCursor].ID != "j2" {
-		t.Fatalf("expected editing cursor to re-pin to j2 at index 0, got idx=%d", m.settingsCursor)
+	m = next.(Model)
+	if m.view.settingsCursor != 0 || m.app.Jobs[m.view.settingsCursor].ID != "j2" {
+		t.Fatalf("expected editing cursor to re-pin to j2 at index 0, got idx=%d", m.view.settingsCursor)
 	}
-	if m.input.Value() != "#33AA33" {
-		t.Fatalf("expected untouched color draft to refresh to #33AA33, got %q", m.input.Value())
+	if m.view.input.Value() != "#33AA33" {
+		t.Fatalf("expected untouched color draft to refresh to #33AA33, got %q", m.view.input.Value())
 	}
 
 	// Save without modifying color -> override must NOT pin Color, so future upstream color updates flow through.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(model)
-	ov, ok := m.overrides[JobKey{Source: "systemd", ID: "j2"}]
+	m = next.(Model)
+	ov, ok := m.app.Overrides[core.JobKey{Source: "systemd", ID: "j2"}]
 	if !ok || !ov.HasAlias || ov.Alias != "" || ov.Color != "" {
 		t.Fatalf("expected alias-clear override with empty Color (unpinned), got ok=%v ov=%+v", ok, ov)
 	}
-	m.jobs[0].Color = "#9900FF"
-	if gotColor := m.effectiveJob(m.jobs[0]).DisplayColor(); gotColor != "#9900FF" {
+	m.app.Jobs[0].Color = "#9900FF"
+	if gotColor := m.app.EffectiveJob(m.app.Jobs[0]).DisplayColor(); gotColor != "#9900FF" {
 		t.Fatalf("expected unpinned color to follow upstream #9900FF, got %q", gotColor)
 	}
 
-	// 2. ProviderLoader Name() panic on reload preserves lastName so mergeReloadJobs retains prior jobs.
+	// 2. ProviderLoader Name() panic on reload preserves lastName so core.MergeReloadJobs retains prior jobs.
 	fp := &flakyNameProvider{}
-	loader := NewProviderLoader([]JobProvider{fp})
+	loader := core.NewProviderLoader([]core.JobProvider{fp})
 	res1 := loader.Load(context.Background())
 	if len(res1.Jobs) != 1 || res1.Statuses[0].Name != "flaky" {
 		t.Fatalf("initial flaky load failed: %+v", res1)
@@ -806,14 +808,14 @@ func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *
 	if len(res2.Statuses) != 1 || res2.Statuses[0].Name != "flaky" || res2.Statuses[0].Err == nil {
 		t.Fatalf("expected panic in Name() to preserve fallback name 'flaky', got %+v", res2.Statuses)
 	}
-	merged := mergeReloadJobs(res1.Jobs, res2)
+	merged := core.MergeReloadJobs(res1.Jobs, res2)
 	if len(merged) != 1 || merged[0].ID != "f1" {
-		t.Fatalf("expected mergeReloadJobs to retain prior job on Name() panic, got %+v", merged)
+		t.Fatalf("expected core.MergeReloadJobs to retain prior job on Name() panic, got %+v", merged)
 	}
 
-	// 3. Footer width never exceeds m.width even at tight widths.
+	// 3. Footer width never exceeds m.view.width even at tight widths.
 	for _, w := range []int{20, 44, 80, 120} {
-		m.width = w
+		m.view.width = w
 		if got := lipgloss.Width(m.renderFooter()); got > w {
 			t.Fatalf("renderFooter width=%d exceeded terminal width=%d", got, w)
 		}

@@ -1,4 +1,4 @@
-package main
+package tui
 
 import (
 	"fmt"
@@ -30,7 +30,7 @@ func renderLogo() string {
 		Render(grad.String())
 }
 
-func renderSidebar(m model, bodyHeight int) string {
+func renderSidebar(m Model, bodyHeight int) string {
 	logo := renderLogo()
 
 	viewsHeader := lipgloss.NewStyle().
@@ -62,9 +62,9 @@ func renderSidebar(m model, bodyHeight int) string {
 	for i, item := range items {
 		style := navItemStyle
 		prefix := "  "
-		if int(m.state) == i {
+		if int(m.view.state) == i {
 			prefix = "• "
-			if !m.focusGrid {
+			if !m.view.focusGrid {
 				style = selectedNavFocusStyle
 			} else {
 				style = selectedNavBlurStyle
@@ -83,7 +83,7 @@ func renderSidebar(m model, bodyHeight int) string {
 	topSection := lipgloss.JoinVertical(lipgloss.Left, logo, viewsHeader, separator, "", centeredNav)
 
 	borderColor := borderGray
-	if !m.focusGrid {
+	if !m.view.focusGrid {
 		borderColor = purple
 	}
 
