@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	// MaxSearchDays caps the number of evaluated civil days per occurrence query
+	// MaxSearchDays caps the number of evaluated civil days per calendar rule
 	// (100 years of evaluated days; sparse years/months jump in O(1)) to bound
 	// impossible schedules such as Feb 30 without truncating multi-decade queries.
 	MaxSearchDays            = 36600
@@ -243,13 +243,20 @@ func (s Schedule) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(scheduleJSON{
+	data, err := json.Marshal(scheduleJSON{
 		Kind:      valid.Kind,
 		CronExpr:  valid.CronExpr,
 		Calendars: valid.Calendars,
 		Instants:  valid.Instants,
 		TimeZone:  valid.TimeZone,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxJobSpecJSONBytes {
+		return nil, fmt.Errorf("marshaled schedule JSON exceeds %d-byte limit", maxJobSpecJSONBytes)
+	}
+	return data, nil
 }
 
 // UnmarshalJSON decodes, strictly validates, and compiles Schedule into the core engine.
@@ -335,7 +342,7 @@ func (s Schedule) resolvedRules() []calendarRule {
 }
 
 // HasOccurrenceInRange reports whether Schedule produces at least one occurrence
-// inside half-open [start, end) within MaxSearchDays evaluated civil days.
+// inside half-open [start, end) within MaxSearchDays evaluated civil days per calendar rule.
 // Timezone precedence: per-expression OnCalendar TZ > Schedule.TimeZone > fallbackLoc > time.Local.
 func (s Schedule) HasOccurrenceInRange(start, end time.Time, fallbackLoc *time.Location) bool {
 	if !start.Before(end) {
@@ -363,7 +370,7 @@ func (s Schedule) HasOccurrenceInRange(start, end time.Time, fallbackLoc *time.L
 }
 
 // OccurrencesInRange returns chronological, deduplicated occurrences inside half-open
-// [start, end), bounded at MaxOccurrencesPerQuery and MaxSearchDays evaluated civil days.
+// [start, end), bounded at MaxOccurrencesPerQuery and MaxSearchDays evaluated civil days per calendar rule.
 // Timezone precedence: per-expression OnCalendar TZ > Schedule.TimeZone > fallbackLoc > time.Local.
 func (s Schedule) OccurrencesInRange(start, end time.Time, fallbackLoc *time.Location) []time.Time {
 	if !start.Before(end) {

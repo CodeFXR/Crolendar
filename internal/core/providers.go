@@ -135,13 +135,18 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 	seenKeys := make(map[JobKey]struct{})
 	usedSources := make(map[string]struct{}, len(outcomes))
 	for _, out := range outcomes {
-		baseName := out.name
+		baseName := truncateUTF8Bytes(out.name, maxJobKeyBytes)
+		if baseName == "" {
+			baseName = "provider"
+		}
 		sourceName := baseName
 		for suffix := 2; ; suffix++ {
 			if _, clash := usedSources[sourceName]; !clash {
 				break
 			}
-			sourceName = fmt.Sprintf("%s#%d", baseName, suffix)
+			tag := fmt.Sprintf("#%d", suffix)
+			prefix := truncateUTF8Bytes(baseName, maxJobKeyBytes-len(tag))
+			sourceName = prefix + tag
 		}
 		usedSources[sourceName] = struct{}{}
 		warnings := sanitizeAndCapWarnings(out.warnings)
@@ -267,4 +272,21 @@ func loadSingleProviderSafe(ctx context.Context, s *providerSlot, idx int, nameC
 	out.skippedCount = res.SkippedCount
 	out.err = err
 	return out
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) == 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
 }

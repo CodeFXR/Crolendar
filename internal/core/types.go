@@ -123,7 +123,7 @@ func (j JobSpec) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(jobSpecJSON{
+	data, err := json.Marshal(jobSpecJSON{
 		SchemaVersion: ver,
 		ID:            j.ID,
 		Source:        j.Source,
@@ -139,6 +139,13 @@ func (j JobSpec) MarshalJSON() ([]byte, error) {
 		Color:         j.Color,
 		Schedule:      &validSched,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxJobSpecJSONBytes {
+		return nil, fmt.Errorf("marshaled job_spec JSON exceeds %d-byte limit", maxJobSpecJSONBytes)
+	}
+	return data, nil
 }
 
 // UnmarshalJSON decodes JobSpec, strictly enforcing payload size, unknown-field rejection,

@@ -427,6 +427,7 @@ func TestStrictJSONContractAndRawScheduleOnce(t *testing.T) {
 		{"missing_source", JobSpec{SchemaVersion: 1, ID: "a", Title: "t", Schedule: validSched}},
 		{"missing_title", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Schedule: validSched}},
 		{"oversized_title", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Title: strings.Repeat("x", 1025), Schedule: validSched}},
+		{"nul_expanded_raw_schedule", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Title: "t", RawSchedule: strings.Repeat("\x00", 12000), Schedule: validSched}},
 		{"bad_raw_schedule", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Title: "t", Schedule: Schedule{Kind: ScheduleCron, CronExpr: "60 * * * *"}}},
 	}
 	for _, tc := range badMarshalCases {
@@ -555,5 +556,30 @@ func TestProviderLoaderDisambiguatesDuplicateNames(t *testing.T) {
 	}
 	if _, ok := ids["j3"]; ok {
 		t.Fatalf("stale j3 from healthy p3 should not be retained: %v", ids)
+	}
+
+	// Duplicate 256-byte provider names must stay <= maxJobKeyBytes (256) and remain JSON-serializable.
+	longName := strings.Repeat("a", maxJobKeyBytes)
+	lp1 := &stubNamedProvider{name: longName, jobs: []JobSpec{{ID: "x1", Title: "t1", Schedule: NewNoneSchedule()}}}
+	lp2 := &stubNamedProvider{name: longName, jobs: []JobSpec{{ID: "x2", Title: "t2", Schedule: NewNoneSchedule()}}}
+	longRes := NewProviderLoader([]JobProvider{lp1, lp2}).Load(context.Background())
+	if len(longRes.Jobs) != 2 {
+		t.Fatalf("expected 2 jobs from long-name providers, got %d", len(longRes.Jobs))
+	}
+	if longRes.Jobs[0].Source == longRes.Jobs[1].Source {
+		t.Fatalf("expected distinct disambiguated sources, got identical %q", longRes.Jobs[0].Source)
+	}
+	for _, job := range longRes.Jobs {
+		if len(job.Source) > maxJobKeyBytes {
+			t.Fatalf("disambiguated source length %d exceeds maxJobKeyBytes (%d)", len(job.Source), maxJobKeyBytes)
+		}
+		blob, err := json.Marshal(job)
+		if err != nil {
+			t.Fatalf("MarshalJSON failed for disambiguated long source: %v", err)
+		}
+		var rt JobSpec
+		if err := json.Unmarshal(blob, &rt); err != nil {
+			t.Fatalf("UnmarshalJSON failed for disambiguated long source: %v", err)
+		}
 	}
 }
