@@ -290,6 +290,15 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Moved `DemoJobs()` into `internal/core/demo.go` so headless `--demo --dump` and non-TUI clients need zero TUI imports.
 - **Regression Tests:** Added `TestSSHTransportTR1HostKeyVerificationStrict` through `TestSSHTransportTR9ConcurrentPerHostIsolation` and `TestRunDumpDemoRoundTrip` (`internal/core/provider_ssh_test.go`), plus live OpenSSH `sshd` equivalence and failure drills (wrong host key, bad auth, dead host).
 
+### SEC-32: Step 2.5 Local Multi-Provider Audit Fixes — Case-Folded Duplicate Keys, `CRON_TZ=Local`, Winter GMT Inference & Aggregate Job Cap (2026-11-29)
+- **Risk / Gap:** Independent read-only local audits (`codex`, `copilot`) of `011c002` identified four real edge cases: (1) `CRON_TZ=Local` (or `OnCalendar ... Local`) on a remote host left literal `"Local"` in `JobSpec.TimeZone` / `Schedule.TimeZone`, causing `DecodeDumpEnvelope` to reject that host's entire dump; (2) `rejectDuplicateJSONKeys` only checked exact-case keys while Go's `encoding/json` matches struct tags case-insensitively, allowing `"schema_version": 999, "Schema_Version": 1` smuggling; (3) `DetectLocalTimeZone` inferred `"UTC"` solely from current offset `0`, which could mis-stamp a winter `Europe/London` host (GMT, offset `0` in winter, BST in summer) when `/etc/localtime` is a copied file; (4) up to 32 SSH hosts x 4,000 jobs could load 128,000 aggregate jobs without a global cap, stalling synchronous Week grid rendering.
+- **Fix:**
+  - Normalized `"Local"` -> `validHostTZ` on `JobSpec.TimeZone` and `Schedule.TimeZone` in `BuildDumpEnvelope` (`internal/core/dump.go`), and treated literal `Local` in `parseSystemdCalendarRule` (`internal/core/schedule.go`) as host-local (`rule.loc = nil`).
+  - Updated `checkJSONValueUniqueKeys` (`internal/core/dump.go`) to reject case-folded duplicate keys (`strings.ToLower(key)`).
+  - Hardened `DetectLocalTimeZone` (`internal/core/dump.go`) to infer `"UTC"` only when both January and July offsets are `0` with zone name `"UTC"`.
+  - Added `maxTotalLoadedJobs = 10000` aggregate cap with warning in `ProviderLoader.Load` (`internal/core/providers.go`).
+- **Regression Tests:** Expanded `TestSSHTransportTR5SchemaSkewAndMalformedDumpRejected` (case-folded duplicate keys), `TestSSHTransportTR7RemoteTimezonePreservedUnderDecisionB` (`CRON_TZ=Local` round-trip), and added `TestProviderLoaderAggregateTotalJobCap` (`internal/core/provider_ssh_test.go`).
+
 ---
 
 ## 3. Verification Gate

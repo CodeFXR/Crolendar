@@ -13,6 +13,7 @@ import (
 const (
 	defaultProviderTimeout = 5 * time.Second
 	maxProviderWarnings    = 20
+	maxTotalLoadedJobs     = 10000
 )
 
 // ProviderStatus reports the load outcome of a single JobProvider.
@@ -161,7 +162,15 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 		}
 
 		added := 0
+		capWarned := false
 		for _, item := range out.items {
+			if len(res.Jobs) >= maxTotalLoadedJobs {
+				if !capWarned {
+					warnings = sanitizeAndCapWarnings(append(warnings, fmt.Sprintf("total job cap (%d) reached; remaining jobs ignored", maxTotalLoadedJobs)))
+					capWarned = true
+				}
+				break
+			}
 			// Enforce unique provider namespace unconditionally so adapters cannot collide
 			// with or spoof another provider's Source namespace or poison reload retention.
 			item.Source = sourceName

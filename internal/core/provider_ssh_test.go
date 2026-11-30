@@ -243,6 +243,7 @@ func TestSSHTransportTR5SchemaSkewAndMalformedDumpRejected(t *testing.T) {
 		{"unknown_field", `{"schema_version":1,"jobs":[],"extra":true}`},
 		{"trailing_garbage", `{"schema_version":1,"jobs":[]} {}`},
 		{"dup_key", `{"schema_version":1,"schema_version":2,"jobs":[]}`},
+		{"dup_key_case_folded", `{"schema_version":999,"Schema_Version":1,"jobs":[]}`},
 		{"local_host_tz", `{"schema_version":1,"host_timezone":"Local","jobs":[]}`},
 		{"invalid_host_tz", `{"schema_version":1,"host_timezone":"Mars/Olympus","jobs":[]}`},
 		{"bad_job_schema", `{"schema_version":1,"jobs":[{"schema_version":99,"id":"a","source":"cron","title":"t","schedule":{"kind":"none"}}]}`},
@@ -404,6 +405,26 @@ func TestSSHTransportTR7RemoteTimezonePreservedUnderDecisionB(t *testing.T) {
 	if occs := byTitle["/usr/bin/berlin-local-cron"].OccurrencesInRange(dayStart, dayEnd); len(occs) != 1 || !occs[0].Equal(time.Date(2026, 6, 15, 9, 0, 0, 0, berlinLoc)) {
 		t.Fatalf("TR-7 berlin-local-cron expected 09:00 CEST (07:00 UTC), got %v", occs)
 	}
+	// 1b. Remote crontab with explicit CRON_TZ=Local must normalize to Europe/Berlin (not fail DecodeDumpEnvelope).
+	localCron := ParseCrontab("CRON_TZ=Local\n0 9 * * * /usr/bin/explicit-local-cron\n")
+	envLocal, err := BuildDumpEnvelope(ProviderLoadResult{Jobs: localCron}, "Europe/Berlin", time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobLocal, err := EncodeDumpEnvelope(envLocal)
+	if err != nil {
+		t.Fatalf("EncodeDumpEnvelope(CRON_TZ=Local) failed: %v", err)
+	}
+	decodedLocal, err := DecodeDumpEnvelope(blobLocal)
+	if err != nil {
+		t.Fatalf("DecodeDumpEnvelope(CRON_TZ=Local) failed: %v", err)
+	}
+	if len(decodedLocal.Jobs) != 1 || decodedLocal.Jobs[0].TimeZone != "Europe/Berlin" {
+		t.Fatalf("expected CRON_TZ=Local normalized to Europe/Berlin, got %+v", decodedLocal.Jobs)
+	}
+	if occs := decodedLocal.Jobs[0].OccurrencesInRange(dayStart, dayEnd); len(occs) != 1 || !occs[0].Equal(time.Date(2026, 6, 15, 9, 0, 0, 0, berlinLoc)) {
+		t.Fatalf("TR-7 CRON_TZ=Local expected 09:00 CEST, got %v", occs)
+	}
 	// 2. Explicit UTC cron 09:00 UTC
 	if occs := byTitle["/usr/bin/utc-explicit-cron"].OccurrencesInRange(dayStart, dayEnd); len(occs) != 1 || !occs[0].Equal(time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC)) {
 		t.Fatalf("TR-7 utc-explicit-cron expected 09:00 UTC, got %v", occs)
@@ -519,5 +540,40 @@ func TestRunDumpDemoRoundTrip(t *testing.T) {
 		if _, err := json.Marshal(j); err != nil {
 			t.Fatalf("dumped job %q failed MarshalJSON: %v", j.ID, err)
 		}
+	}
+}
+
+func TestProviderLoaderAggregateTotalJobCap(t *testing.T) {
+	makeBulk := func(name string, n int) *stubNamedProvider {
+		jobs := make([]JobSpec, n)
+		for i := 0; i < n; i++ {
+			jobs[i] = JobSpec{
+				SchemaVersion: CurrentJobSpecSchemaVersion,
+				ID:            fmt.Sprintf("j-%d", i),
+				Title:         "bulk",
+				Schedule:      NewNoneSchedule(),
+			}
+		}
+		return &stubNamedProvider{name: name, jobs: jobs}
+	}
+	loader := NewProviderLoader([]JobProvider{
+		makeBulk("h1", 4000),
+		makeBulk("h2", 4000),
+		makeBulk("h3", 4000),
+	})
+	res := loader.Load(context.Background())
+	if len(res.Jobs) != maxTotalLoadedJobs {
+		t.Fatalf("expected aggregate job cap %d, got %d", maxTotalLoadedJobs, len(res.Jobs))
+	}
+	foundWarn := false
+	for _, st := range res.Statuses {
+		for _, w := range st.Warnings {
+			if strings.Contains(w, "total job cap") {
+				foundWarn = true
+			}
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected total job cap warning in statuses, got %+v", res.Statuses)
 	}
 }

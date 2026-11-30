@@ -85,16 +85,21 @@ func DetectLocalTimeZone() string {
 		}
 	}
 
-	// Bare containers with no zoneinfo symlink often run in UTC (offset 0).
-	if _, offset := time.Now().Zone(); offset == 0 {
+	// Bare containers with no zoneinfo symlink often run in true UTC (offset 0
+	// year-round with zone name "UTC", avoiding winter GMT/WET zones like London
+	// that shift for DST in summer).
+	now := time.Now()
+	janName, janOff := time.Date(now.Year(), 1, 1, 0, 0, 0, 0, time.Local).Zone()
+	julName, julOff := time.Date(now.Year(), 7, 1, 0, 0, 0, 0, time.Local).Zone()
+	if janOff == 0 && julOff == 0 && janName == "UTC" && julName == "UTC" {
 		return "UTC"
 	}
 	return ""
 }
 
 // BuildDumpEnvelope assembles a versioned DumpEnvelope from a ProviderLoadResult,
-// stamping hostTZ onto any job that has an empty TimeZone so remote schedules
-// retain their originating host timezone under Decision B (TR-7).
+// stamping hostTZ onto any job that has an empty or "Local" TimeZone so remote
+// schedules retain their originating host timezone under Decision B (TR-7).
 func BuildDumpEnvelope(res ProviderLoadResult, hostTZ string, now time.Time) (DumpEnvelope, error) {
 	validHostTZ, _, err := validateTimeZone(hostTZ)
 	if err != nil {
@@ -112,8 +117,14 @@ func BuildDumpEnvelope(res ProviderLoadResult, hostTZ string, now time.Time) (Du
 		if j.SchemaVersion == 0 {
 			j.SchemaVersion = CurrentJobSpecSchemaVersion
 		}
-		if j.TimeZone == "" && validHostTZ != "" {
+		if j.TimeZone == "" || j.TimeZone == "Local" {
 			j.TimeZone = validHostTZ
+		}
+		if j.Schedule.TimeZone == "Local" {
+			j.Schedule.TimeZone = validHostTZ
+			if compiled, err := j.Schedule.Validate(); err == nil {
+				j.Schedule = compiled
+			}
 		}
 		jobs = append(jobs, j)
 	}
@@ -314,10 +325,13 @@ func checkJSONValueUniqueKeys(dec *json.Decoder, depth, maxDepth int) error {
 			if !ok {
 				return errors.New("expected string key in JSON object")
 			}
-			if _, dup := seen[key]; dup {
+			// Go's encoding/json matches struct tags case-insensitively, so check
+			// case-folded uniqueness to block "schema_version" vs "Schema_Version" smuggling.
+			foldKey := strings.ToLower(key)
+			if _, dup := seen[foldKey]; dup {
 				return fmt.Errorf("duplicate JSON key %q", SanitizeText(key))
 			}
-			seen[key] = struct{}{}
+			seen[foldKey] = struct{}{}
 			if err := checkJSONValueUniqueKeys(dec, depth+1, maxDepth); err != nil {
 				return err
 			}

@@ -1327,6 +1327,10 @@ func parseSystemdCalendarRule(raw string) (calendarRule, string, error) {
 		if tzTok == "UTC" {
 			rule.loc = time.UTC
 			rule.tzName = "UTC"
+		} else if tzTok == "Local" {
+			// Treat literal "Local" as host-local (inherits Schedule/JobSpec TZ under TR-7).
+			rule.loc = nil
+			rule.tzName = ""
 		} else if loaded, err := time.LoadLocation(tzTok); err == nil {
 			rule.loc = loaded
 			rule.tzName = tzTok
