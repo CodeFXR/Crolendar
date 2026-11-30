@@ -185,69 +185,9 @@ func truncateWidth(s string, maxWidth int) string {
 }
 
 // DemoJobs returns generic in-memory sample jobs for TUI preview (--demo),
-// using declarative core.Schedule values with zero function closures.
+// delegating to core.DemoJobs so headless and non-TUI clients share the same fixtures.
 func DemoJobs() []core.JobSpec {
-	mustCron := func(expr string) core.Schedule {
-		s, err := core.NewCronSchedule(expr, "")
-		if err != nil {
-			panic(err)
-		}
-		return s
-	}
-	return []core.JobSpec{
-		{
-			SchemaVersion: core.CurrentJobSpecSchemaVersion,
-			ID:            "demo-backup",
-			Title:         "Database Snapshot",
-			Alias:         "DB Backup",
-			Source:        "task",
-			RawSchedule:   "0 2 * * *",
-			ScheduleLabel: "Daily 02:00",
-			Color:         "#0052D4",
-			Schedule:      mustCron("0 2 * * *"),
-		},
-		{
-			SchemaVersion: core.CurrentJobSpecSchemaVersion,
-			ID:            "demo-cert-check",
-			Title:         "TLS Certificate Renewal Check",
-			Source:        "service",
-			RawSchedule:   "0 9 * * 1,4",
-			ScheduleLabel: "Mon, Thu 09:00",
-			Color:         "#10B981",
-			Schedule:      mustCron("0 9 * * 1,4"),
-		},
-		{
-			SchemaVersion: core.CurrentJobSpecSchemaVersion,
-			ID:            "demo-maint",
-			Title:         "System Maintenance & Prune",
-			Alias:         "System Maint",
-			Source:        "system",
-			RawSchedule:   "0 10 * * 5",
-			ScheduleLabel: "Fri 10:00",
-			Color:         "#F59E0B",
-			Schedule:      mustCron("0 10 * * 5"),
-		},
-		{
-			SchemaVersion: core.CurrentJobSpecSchemaVersion,
-			ID:            "demo-sync",
-			Title:         "Artifact Mirror Sync",
-			Source:        "worker",
-			RawSchedule:   "0 14 * * 1-5",
-			ScheduleLabel: "Weekdays 14:00",
-			Color:         "#EC4899",
-			Schedule:      mustCron("0 14 * * 1-5"),
-		},
-		{
-			SchemaVersion: core.CurrentJobSpecSchemaVersion,
-			ID:            "demo-report",
-			Title:         "Weekly Digest",
-			Source:        "pipeline",
-			RawSchedule:   "0 10 * * 5",
-			ScheduleLabel: "Fri 10:00",
-			Color:         "#7D56F4",
-			Schedule:      mustCron("0 10 * * 5"),
-		},
-	}
+	return core.DemoJobs()
 }
 
 func (m *Model) sanitizeLiveInput() {

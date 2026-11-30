@@ -1,0 +1,339 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	// CurrentDumpSchemaVersion is the wire schema version emitted by `crolendar --dump`
+	// and validated strictly by the SSH transport provider.
+	CurrentDumpSchemaVersion = 1
+
+	maxDumpJSONBytes     = 4 * 1024 * 1024 // 4 MiB hard stdout cap
+	maxDumpJobs          = 4000            // cron (2000) + systemd (2000)
+	maxDumpStatuses      = 64
+	maxDumpWarnings      = 64
+	maxDumpJSONDepth     = 32
+	maxDumpErrorMsgBytes = 512
+)
+
+// DumpProviderStatus is the JSON-serializable mirror of ProviderStatus inside a DumpEnvelope.
+type DumpProviderStatus struct {
+	Name         string   `json:"name"`
+	Count        int      `json:"count"`
+	SkippedCount int      `json:"skipped_count,omitempty"`
+	Warnings     []string `json:"warnings,omitempty"`
+	Error        string   `json:"error,omitempty"`
+}
+
+// DumpEnvelope is the versioned stdout wire format produced by `crolendar --dump`
+// and consumed by remote transports (SSH).
+type DumpEnvelope struct {
+	SchemaVersion int                  `json:"schema_version"`
+	HostTimeZone  string               `json:"host_timezone,omitempty"`
+	GeneratedAt   time.Time            `json:"generated_at"`
+	Jobs          []JobSpec            `json:"jobs"`
+	Statuses      []DumpProviderStatus `json:"statuses,omitempty"`
+	Warnings      []string             `json:"warnings,omitempty"`
+}
+
+// DetectLocalTimeZone resolves the current host's IANA timezone name so remote
+// timezone-less schedules (cron without CRON_TZ, OnCalendar without TZ) carry
+// their real host timezone across the wire (TR-7).
+func DetectLocalTimeZone() string {
+	tryTZ := func(candidate string) string {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" || candidate == "Local" || strings.HasPrefix(candidate, ":") {
+			return ""
+		}
+		tz, _, err := validateTimeZone(candidate)
+		if err != nil || tz == "" || tz == "Local" {
+			return ""
+		}
+		return tz
+	}
+
+	if tz := tryTZ(os.Getenv("TZ")); tz != "" {
+		return tz
+	}
+	if tz := tryTZ(time.Local.String()); tz != "" {
+		return tz
+	}
+
+	// On Linux/Unix, time.Local.String() is often literally "Local"; inspect
+	// /etc/localtime symlink target or /etc/timezone for the canonical IANA zone.
+	if target, err := os.Readlink("/etc/localtime"); err == nil {
+		clean := filepath.ToSlash(target)
+		if idx := strings.LastIndex(clean, "zoneinfo/"); idx >= 0 {
+			if tz := tryTZ(clean[idx+len("zoneinfo/"):]); tz != "" {
+				return tz
+			}
+		}
+	}
+	if raw, err := os.ReadFile("/etc/timezone"); err == nil && len(raw) <= 256 {
+		if tz := tryTZ(string(raw)); tz != "" {
+			return tz
+		}
+	}
+
+	// Bare containers with no zoneinfo symlink often run in UTC (offset 0).
+	if _, offset := time.Now().Zone(); offset == 0 {
+		return "UTC"
+	}
+	return ""
+}
+
+// BuildDumpEnvelope assembles a versioned DumpEnvelope from a ProviderLoadResult,
+// stamping hostTZ onto any job that has an empty TimeZone so remote schedules
+// retain their originating host timezone under Decision B (TR-7).
+func BuildDumpEnvelope(res ProviderLoadResult, hostTZ string, now time.Time) (DumpEnvelope, error) {
+	validHostTZ, _, err := validateTimeZone(hostTZ)
+	if err != nil {
+		validHostTZ = ""
+	}
+	if validHostTZ == "Local" {
+		validHostTZ = ""
+	}
+
+	jobs := make([]JobSpec, 0, len(res.Jobs))
+	for _, j := range res.Jobs {
+		if len(jobs) >= maxDumpJobs {
+			break
+		}
+		if j.SchemaVersion == 0 {
+			j.SchemaVersion = CurrentJobSpecSchemaVersion
+		}
+		if j.TimeZone == "" && validHostTZ != "" {
+			j.TimeZone = validHostTZ
+		}
+		jobs = append(jobs, j)
+	}
+
+	statuses := make([]DumpProviderStatus, 0, min(len(res.Statuses), maxDumpStatuses))
+	for _, st := range res.Statuses {
+		if len(statuses) >= maxDumpStatuses {
+			break
+		}
+		errMsg := ""
+		if st.Err != nil {
+			errMsg = truncateUTF8Bytes(SanitizeText(st.Err.Error()), maxDumpErrorMsgBytes)
+		}
+		statuses = append(statuses, DumpProviderStatus{
+			Name:         truncateUTF8Bytes(SanitizeText(st.Name), maxJobKeyBytes),
+			Count:        st.Count,
+			SkippedCount: st.SkippedCount,
+			Warnings:     sanitizeAndCapWarnings(st.Warnings),
+			Error:        errMsg,
+		})
+	}
+
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	return DumpEnvelope{
+		SchemaVersion: CurrentDumpSchemaVersion,
+		HostTimeZone:  validHostTZ,
+		GeneratedAt:   now,
+		Jobs:          jobs,
+		Statuses:      statuses,
+	}, nil
+}
+
+// EncodeDumpEnvelope validates and marshals env into bounded JSON bytes.
+func EncodeDumpEnvelope(env DumpEnvelope) ([]byte, error) {
+	if env.SchemaVersion == 0 {
+		env.SchemaVersion = CurrentDumpSchemaVersion
+	}
+	if env.SchemaVersion != CurrentDumpSchemaVersion {
+		return nil, fmt.Errorf("unsupported dump schema_version %d (expected %d)", env.SchemaVersion, CurrentDumpSchemaVersion)
+	}
+	if env.HostTimeZone != "" {
+		tz, _, err := validateTimeZone(env.HostTimeZone)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dump host_timezone: %w", err)
+		}
+		if tz == "Local" {
+			return nil, errors.New("dump host_timezone must be a concrete IANA timezone, not \"Local\"")
+		}
+		env.HostTimeZone = tz
+	}
+	if env.Jobs == nil {
+		env.Jobs = []JobSpec{}
+	}
+	if len(env.Jobs) > maxDumpJobs {
+		return nil, fmt.Errorf("dump job count %d exceeds cap (%d)", len(env.Jobs), maxDumpJobs)
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxDumpJSONBytes {
+		return nil, fmt.Errorf("marshaled dump JSON exceeds %d-byte limit", maxDumpJSONBytes)
+	}
+	return data, nil
+}
+
+// DecodeDumpEnvelope strictly validates and decodes a remote `crolendar --dump` payload.
+// Rejects oversized payloads, duplicate keys, unknown fields, trailing data, mismatched
+// schema versions (TR-5), invalid timezones, and invalid JobSpecs.
+func DecodeDumpEnvelope(data []byte) (DumpEnvelope, error) {
+	if len(data) > maxDumpJSONBytes {
+		return DumpEnvelope{}, fmt.Errorf("remote dump output exceeds %d-byte limit", maxDumpJSONBytes)
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return DumpEnvelope{}, errors.New("remote dump output is empty")
+	}
+	if err := rejectDuplicateJSONKeys(trimmed, maxDumpJSONDepth); err != nil {
+		return DumpEnvelope{}, fmt.Errorf("malformed remote dump JSON: %w", err)
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	var env DumpEnvelope
+	if err := dec.Decode(&env); err != nil {
+		return DumpEnvelope{}, fmt.Errorf("invalid remote dump JSON: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return DumpEnvelope{}, errors.New("remote dump JSON contains trailing data")
+	}
+	if env.SchemaVersion != CurrentDumpSchemaVersion {
+		return DumpEnvelope{}, fmt.Errorf("unsupported remote dump schema_version %d (expected %d)", env.SchemaVersion, CurrentDumpSchemaVersion)
+	}
+	if env.HostTimeZone != "" {
+		tz, _, err := validateTimeZone(env.HostTimeZone)
+		if err != nil {
+			return DumpEnvelope{}, fmt.Errorf("invalid remote host_timezone: %w", err)
+		}
+		if tz == "Local" {
+			return DumpEnvelope{}, errors.New("remote host_timezone must be a concrete IANA timezone, not \"Local\"")
+		}
+		env.HostTimeZone = tz
+	}
+	if env.Jobs == nil {
+		return DumpEnvelope{}, errors.New("remote dump JSON missing required jobs array")
+	}
+	if len(env.Jobs) > maxDumpJobs {
+		return DumpEnvelope{}, fmt.Errorf("remote dump exceeds %d-job limit", maxDumpJobs)
+	}
+	if len(env.Statuses) > maxDumpStatuses {
+		return DumpEnvelope{}, fmt.Errorf("remote dump exceeds %d-status limit", maxDumpStatuses)
+	}
+	if len(env.Warnings) > maxDumpWarnings {
+		env.Warnings = sanitizeAndCapWarnings(env.Warnings)
+	}
+
+	// Defense-in-depth for TR-7: reject "Local" (which would silently use the
+	// viewer's clock) and stamp concrete HostTimeZone onto any remote job whose
+	// own TimeZone is empty so viewer local time never reinterprets it.
+	for i := range env.Jobs {
+		if env.Jobs[i].TimeZone == "Local" || env.Jobs[i].Schedule.TimeZone == "Local" {
+			return DumpEnvelope{}, errors.New("remote job timezone must be a concrete IANA timezone, not \"Local\"")
+		}
+		if env.Jobs[i].TimeZone == "" && env.HostTimeZone != "" {
+			env.Jobs[i].TimeZone = env.HostTimeZone
+		}
+	}
+	return env, nil
+}
+
+// RunDump executes local providers headlessly (or uses DemoJobs when demo is true)
+// and writes a single versioned DumpEnvelope JSON line to w.
+func RunDump(ctx context.Context, providers []JobProvider, demo bool, w io.Writer) error {
+	var res ProviderLoadResult
+	if demo {
+		jobs := DemoJobs()
+		res = ProviderLoadResult{
+			Jobs: jobs,
+			Statuses: []ProviderStatus{
+				{Name: "demo", Count: len(jobs)},
+			},
+		}
+	} else {
+		loader := NewProviderLoader(providers)
+		res = loader.Load(ctx)
+	}
+	env, err := BuildDumpEnvelope(res, DetectLocalTimeZone(), time.Now())
+	if err != nil {
+		return err
+	}
+	blob, err := EncodeDumpEnvelope(env)
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(append(blob, '\n')); err != nil {
+		return err
+	}
+	return nil
+}
+
+func rejectDuplicateJSONKeys(data []byte, maxDepth int) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := checkJSONValueUniqueKeys(dec, 0, maxDepth); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected trailing JSON token")
+	}
+	return nil
+}
+
+func checkJSONValueUniqueKeys(dec *json.Decoder, depth, maxDepth int) error {
+	if depth > maxDepth {
+		return errors.New("JSON nesting depth exceeded")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errors.New("expected string key in JSON object")
+			}
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("duplicate JSON key %q", SanitizeText(key))
+			}
+			seen[key] = struct{}{}
+			if err := checkJSONValueUniqueKeys(dec, depth+1, maxDepth); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	case '[':
+		for dec.More() {
+			if err := checkJSONValueUniqueKeys(dec, depth+1, maxDepth); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -1,0 +1,324 @@
+package core
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+const (
+	sshSourcePrefix     = "ssh:"
+	sshRemoteCommand    = "crolendar --dump"
+	maxSSHHosts         = 32
+	maxSSHHostLen       = 200 // leaves ample room for "ssh:" prefix inside maxJobKeyBytes (256)
+	maxSSHStderrBytes   = 64 * 1024
+	sshConnectTimeoutS  = "4"
+	sshServerAliveIntS  = "3"
+	sshServerAliveCount = "1"
+)
+
+type sshRunnerFunc func(ctx context.Context, args ...string) (stdout []byte, stdoutTruncated bool, stderr string, exitCode int, err error)
+
+// ValidateSSHHost strictly validates an SSH host alias or user@host target.
+// Rejects leading '-', whitespace, control characters, slashes, quotes, and shell
+// metacharacters so the target can never inject ssh flags or remote shell commands (TR-2).
+func ValidateSSHHost(host string) error {
+	if host == "" {
+		return errors.New("ssh host must not be empty")
+	}
+	if len(host) > maxSSHHostLen {
+		return fmt.Errorf("ssh host exceeds %d-byte limit", maxSSHHostLen)
+	}
+	if host == "." || host == ".." || host[0] == '-' {
+		return fmt.Errorf("invalid ssh host %q", SanitizeText(host))
+	}
+	atCount := 0
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c == '@' {
+			atCount++
+			if atCount > 1 || i == 0 || i == len(host)-1 {
+				return fmt.Errorf("invalid ssh host %q", SanitizeText(host))
+			}
+			continue
+		}
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-' || c == ':' || c == '[' || c == ']'
+		if !ok {
+			return fmt.Errorf("invalid character in ssh host %q", SanitizeText(host))
+		}
+	}
+	// If user@host form is used, also disallow leading '-' on the host part.
+	if _, after, hasAt := strings.Cut(host, "@"); hasAt {
+		if after == "" || after[0] == '-' || after == "." || after == ".." {
+			return fmt.Errorf("invalid ssh host %q", SanitizeText(host))
+		}
+	}
+	return nil
+}
+
+// NormalizeSSHHosts trims, validates, deduplicates, and caps a list of --ssh targets.
+func NormalizeSSHHosts(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		for _, part := range strings.Split(entry, ",") {
+			host := strings.TrimSpace(part)
+			if host == "" {
+				continue
+			}
+			if err := ValidateSSHHost(host); err != nil {
+				return nil, err
+			}
+			if _, dup := seen[host]; dup {
+				continue
+			}
+			if len(out) >= maxSSHHosts {
+				return nil, fmt.Errorf("too many --ssh hosts (maximum %d)", maxSSHHosts)
+			}
+			seen[host] = struct{}{}
+			out = append(out, host)
+		}
+	}
+	return out, nil
+}
+
+// BuildSSHArgs returns the fixed, non-interpolated argv passed directly to the system
+// `ssh` binary. Enforces StrictHostKeyChecking=yes (TR-1), BatchMode=yes / no-TTY /
+// no-stdin (TR-8), forwarding disabled, `--` option terminator, single host argv element,
+// and the single fixed remote command `crolendar --dump` (TR-2).
+func BuildSSHArgs(host string) ([]string, error) {
+	if err := ValidateSSHHost(host); err != nil {
+		return nil, err
+	}
+	return []string{
+		"-o", "BatchMode=yes",
+		"-o", "StrictHostKeyChecking=yes",
+		"-o", "ConnectTimeout=" + sshConnectTimeoutS,
+		"-o", "ServerAliveInterval=" + sshServerAliveIntS,
+		"-o", "ServerAliveCountMax=" + sshServerAliveCount,
+		"-o", "ClearAllForwardings=yes",
+		"-o", "ForwardAgent=no",
+		"-o", "ForwardX11=no",
+		"-o", "RequestTTY=no",
+		"-T",
+		"-n",
+		"--",
+		host,
+		sshRemoteCommand,
+	}, nil
+}
+
+// SSHProvider is a read-only JobProvider that queries one remote host by executing
+// `ssh <fixed-args> -- <host> "crolendar --dump"` and decoding the remote DumpEnvelope.
+// One SSHProvider instance is registered per host so ProviderLoader executes all hosts
+// concurrently with independent timeouts and per-host failure retention (TR-4, TR-9).
+type SSHProvider struct {
+	host   string
+	runner sshRunnerFunc
+}
+
+// NewSSHProvider creates a read-only SSH transport provider for a single validated host.
+func NewSSHProvider(host string) (*SSHProvider, error) {
+	host = strings.TrimSpace(host)
+	if err := ValidateSSHHost(host); err != nil {
+		return nil, err
+	}
+	return &SSHProvider{
+		host:   host,
+		runner: defaultSSHRunner,
+	}, nil
+}
+
+// Host returns the validated SSH target alias/hostname.
+func (p *SSHProvider) Host() string {
+	return p.host
+}
+
+// Name returns the host-namespaced provider source name ("ssh:<host>") (TR-6).
+func (p *SSHProvider) Name() string {
+	return sshSourcePrefix + p.host
+}
+
+// ListJobs runs `crolendar --dump` on the remote host over SSH and returns host-namespaced
+// JobSpecs, capped sanitized warnings, and skipped-entry counts.
+func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	args, err := BuildSSHArgs(p.host)
+	if err != nil {
+		return ProviderResult{}, err
+	}
+	runner := p.runner
+	if runner == nil {
+		runner = defaultSSHRunner
+	}
+
+	stdout, truncated, stderr, exitCode, runErr := runner(ctx, args...)
+	if truncated {
+		return ProviderResult{}, fmt.Errorf("remote host %s: dump output exceeds %d-byte limit", p.host, maxDumpJSONBytes)
+	}
+	if runErr != nil {
+		return ProviderResult{}, classifySSHError(p.host, stderr, exitCode, runErr, ctx.Err())
+	}
+
+	env, err := DecodeDumpEnvelope(stdout)
+	if err != nil {
+		return ProviderResult{}, fmt.Errorf("remote host %s: %w", p.host, err)
+	}
+
+	var warnings []string
+	skippedTotal := 0
+	allRemoteFailed := len(env.Statuses) > 0
+	for _, st := range env.Statuses {
+		skippedTotal += st.SkippedCount
+		if st.Error == "" {
+			allRemoteFailed = false
+		} else {
+			name := SanitizeText(st.Name)
+			if name == "" {
+				name = "remote"
+			}
+			warnings = append(warnings, fmt.Sprintf("%s (%s): %s", p.host, name, SanitizeText(st.Error)))
+		}
+		for _, w := range st.Warnings {
+			if clean := SanitizeText(w); clean != "" {
+				warnings = append(warnings, fmt.Sprintf("%s: %s", p.host, clean))
+			}
+		}
+	}
+	for _, w := range env.Warnings {
+		if clean := SanitizeText(w); clean != "" {
+			warnings = append(warnings, fmt.Sprintf("%s: %s", p.host, clean))
+		}
+	}
+	warnings = sanitizeAndCapWarnings(warnings)
+
+	if len(env.Jobs) == 0 && allRemoteFailed {
+		detail := "all remote providers failed"
+		if len(warnings) > 0 {
+			detail = warnings[0]
+		}
+		return ProviderResult{Warnings: warnings, SkippedCount: skippedTotal}, fmt.Errorf("remote host %s: %s", p.host, detail)
+	}
+
+	sourceName := p.Name()
+	jobs := make([]JobSpec, 0, len(env.Jobs))
+	for _, job := range env.Jobs {
+		remoteSource := SanitizeText(job.Source)
+		if remoteSource == "" {
+			remoteSource = "remote"
+		}
+		// Namespace remote ID with remote source so cron and systemd jobs from
+		// the same host cannot collide under Source="ssh:<host>" (TR-6).
+		job.ID = sshJobID(remoteSource, job.ID)
+		job.Source = sourceName
+		if job.Owner == "" {
+			job.Owner = remoteSource
+		} else {
+			job.Owner = truncateUTF8Bytes(fmt.Sprintf("%s/%s", remoteSource, SanitizeText(job.Owner)), maxJobSpecOwnerBytes)
+		}
+		if job.RawSourceRef != "" {
+			job.RawSourceRef = truncateUTF8Bytes(fmt.Sprintf("%s:%s", p.host, SanitizeText(job.RawSourceRef)), maxJobSpecRawSourceRefBytes)
+		} else {
+			job.RawSourceRef = truncateUTF8Bytes(fmt.Sprintf("%s:%s", p.host, remoteSource), maxJobSpecRawSourceRefBytes)
+		}
+		jobs = append(jobs, job)
+	}
+
+	return ProviderResult{
+		Jobs:         jobs,
+		Warnings:     warnings,
+		SkippedCount: skippedTotal,
+	}, nil
+}
+
+// sshJobID combines remoteSource and remoteID while guaranteeing <= maxJobKeyBytes (256).
+func sshJobID(remoteSource, remoteID string) string {
+	raw := remoteSource + ":" + remoteID
+	if len(raw) <= maxJobKeyBytes {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	hashPrefix := hex.EncodeToString(sum[:12]) // 24 hex chars
+	prefix := truncateUTF8Bytes(remoteSource, 48) + ":" + hashPrefix + ":"
+	rem := maxJobKeyBytes - len(prefix)
+	if rem <= 0 {
+		return truncateUTF8Bytes(hashPrefix, maxJobKeyBytes)
+	}
+	return prefix + truncateUTF8Bytes(remoteID, rem)
+}
+
+func defaultSSHRunner(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+	cmd := exec.CommandContext(ctx, "ssh", args...)
+	cmd.Stdin = nil
+	cmd.WaitDelay = 2 * time.Second
+
+	stdoutBuf := &limitedBuffer{limit: maxDumpJSONBytes + 1}
+	stderrBuf := &limitedBuffer{limit: maxSSHStderrBytes}
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
+
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	rawOut := stdoutBuf.buf.Bytes()
+	truncated := len(rawOut) > maxDumpJSONBytes
+	return rawOut, truncated, stderrBuf.buf.String(), exitCode, err
+}
+
+func classifySSHError(host, stderr string, exitCode int, runErr, ctxErr error) error {
+	if errors.Is(runErr, exec.ErrNotFound) {
+		return fmt.Errorf("remote host %s: ssh binary not found in PATH", host)
+	}
+	if errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(runErr, context.DeadlineExceeded) {
+		return fmt.Errorf("remote host %s: ssh timed out", host)
+	}
+	if errors.Is(ctxErr, context.Canceled) || errors.Is(runErr, context.Canceled) {
+		return fmt.Errorf("remote host %s: ssh cancelled", host)
+	}
+
+	cleanStderr := truncateUTF8Bytes(SanitizeText(strings.TrimSpace(stderr)), maxDumpErrorMsgBytes)
+	lower := strings.ToLower(cleanStderr)
+
+	switch {
+	case strings.Contains(lower, "host key verification failed") ||
+		strings.Contains(lower, "remote host identification has changed") ||
+		strings.Contains(lower, "offending") && strings.Contains(lower, "key"):
+		return fmt.Errorf("remote host %s: SSH host key verification failed (check known_hosts)", host)
+	case strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "authentication failed") ||
+		strings.Contains(lower, "publickey"):
+		return fmt.Errorf("remote host %s: non-interactive SSH authentication failed (check ssh-agent or ~/.ssh/config)", host)
+	case exitCode == 127 ||
+		(strings.Contains(lower, "crolendar") && (strings.Contains(lower, "not found") || strings.Contains(lower, "no such file"))):
+		return fmt.Errorf("remote host %s: crolendar binary not found on remote host", host)
+	case strings.Contains(lower, "connection timed out") || strings.Contains(lower, "operation timed out"):
+		return fmt.Errorf("remote host %s: ssh connection timed out", host)
+	case strings.Contains(lower, "could not resolve hostname") ||
+		strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "no route to host") ||
+		strings.Contains(lower, "network is unreachable"):
+		return fmt.Errorf("remote host %s: unreachable (%s)", host, cleanStderr)
+	case cleanStderr != "":
+		return fmt.Errorf("remote host %s: ssh failed: %s", host, cleanStderr)
+	default:
+		return fmt.Errorf("remote host %s: ssh failed: %s", host, SanitizeText(runErr.Error()))
+	}
+}

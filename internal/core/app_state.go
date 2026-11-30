@@ -150,8 +150,18 @@ func (s AppState) HasDuplicateKey(key JobKey) bool {
 // BuildProviders constructs the configured read-only local job providers from
 // CLI options (crontab file path and systemd scope).
 func BuildProviders(crontabPath, systemdRaw string) ([]JobProvider, error) {
+	return BuildProvidersWithSSH(crontabPath, systemdRaw, nil)
+}
+
+// BuildProvidersWithSSH constructs the configured read-only local job providers
+// plus one concurrent SSHProvider per validated remote host target.
+func BuildProvidersWithSSH(crontabPath, systemdRaw string, sshHosts []string) ([]JobProvider, error) {
 	explicitSystemd := strings.TrimSpace(systemdRaw) != ""
 	scope, err := ParseSystemdScope(systemdRaw)
+	if err != nil {
+		return nil, err
+	}
+	hosts, err := NormalizeSSHHosts(sshHosts)
 	if err != nil {
 		return nil, err
 	}
@@ -162,6 +172,13 @@ func BuildProviders(crontabPath, systemdRaw string) ([]JobProvider, error) {
 		} else if strings.TrimSpace(crontabPath) == "" {
 			providers = append(providers, NewSystemdProvider(SystemdScopeAuto, false))
 		}
+	}
+	for _, host := range hosts {
+		sp, err := NewSSHProvider(host)
+		if err != nil {
+			return nil, err
+		}
+		providers = append(providers, sp)
 	}
 	return providers, nil
 }

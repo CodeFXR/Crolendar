@@ -14,10 +14,24 @@ import (
 // version is overridden at release build time via -ldflags "-X main.version=...".
 var version = "dev"
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
 func run() (exitCode int) {
 	demo := flag.Bool("demo", false, "Populate UI with sample scheduled jobs")
 	crontabPath := flag.String("crontab", "", "Read user-format crontab file path (5 fields, read-only; focuses on cron unless --systemd is also set)")
 	systemdScope := flag.String("systemd", "", "systemd timers scope: auto, all, user, system, or off (default: auto when --crontab is unset)")
+	var sshHosts stringSliceFlag
+	flag.Var(&sshHosts, "ssh", "Remote SSH host alias or user@host to query via read-only `crolendar --dump` (repeatable or comma-separated)")
+	dumpMode := flag.Bool("dump", false, "Headless mode: write local JobSpec JSON envelope to stdout and exit")
 	configPath := flag.String("config", "", "Path to config JSON file (default: $XDG_CONFIG_HOME/crolendar/config.json)")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
@@ -32,14 +46,44 @@ func run() (exitCode int) {
 		return 1
 	}
 
+	normalizedHosts, err := core.NormalizeSSHHosts(sshHosts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
+		return 1
+	}
+	if *dumpMode && len(normalizedHosts) > 0 {
+		fmt.Fprintf(os.Stderr, "crolendar error: cannot combine --dump with --ssh\n")
+		return 1
+	}
+	if *demo && len(normalizedHosts) > 0 {
+		fmt.Fprintf(os.Stderr, "crolendar error: cannot combine --demo with --ssh\n")
+		return 1
+	}
+
 	appCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	if *dumpMode {
+		var providers []core.JobProvider
+		if !*demo {
+			providers, err = core.BuildProviders(*crontabPath, *systemdScope)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
+				return 1
+			}
+		}
+		if err := core.RunDump(appCtx, providers, *demo, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "crolendar dump error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
 	var app core.AppState
 	if *demo {
-		app = core.NewAppState(tui.DemoJobs(), nil)
+		app = core.NewAppState(core.DemoJobs(), nil)
 	} else {
-		providers, err := core.BuildProviders(*crontabPath, *systemdScope)
+		providers, err := core.BuildProvidersWithSSH(*crontabPath, *systemdScope, normalizedHosts)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
 			return 1

@@ -281,6 +281,15 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Rejected negative `Duration` values in `validateJobSpecFields` (both `MarshalJSON` and `UnmarshalJSON`) and clamped negative durations to `0` in `ProviderLoader.Load`.
 - **Regression Tests:** Expanded `TestStrictJSONContractAndRawScheduleOnce` (`internal/core/schedule_test.go`) to cover >4 KiB crontab commands/paths, invalid timezones across `NewCronSchedule`/`Schedule`/`JobSpec`, and negative durations.
 
+### SEC-31: Read-Only SSH Transport & Headless `--dump` Protocol Hardening (2026-11-29)
+- **Risk / Gap:** Extending Crolendar to query remote Linux hosts and containers over SSH introduces host-key downgrade risks (`TR-1`), SSH flag/command injection (`TR-2`), slow-host stalls and unbounded stdout DoS (`TR-3`), partial-failure data loss (`TR-4`), remote schema/version skew (`TR-5`), cross-host `JobKey` collisions (`TR-6`), timezone drift when remote jobs lack explicit `CRON_TZ`/`OnCalendar` TZ (`TR-7`), interactive auth prompts corrupting the TUI (`TR-8`), and concurrent loader races (`TR-9`).
+- **Fix:**
+  - Added headless `crolendar --dump` (`internal/core/dump.go`, `main.go`) outputting a versioned `DumpEnvelope` (`SchemaVersion == 1`) with concrete `HostTimeZone` detected via `DetectLocalTimeZone()`, stamping remote host timezone onto timezone-less jobs under Decision B (`TR-7`), and rejecting `--dump` + `--ssh` recursion.
+  - Added `DecodeDumpEnvelope` enforcing a `4 MiB` hard stdout cap, `4000`-job / `64`-status caps, `rejectDuplicateJSONKeys`, `DisallowUnknownFields`, trailing-EOF check, strict `SchemaVersion == 1`, concrete IANA timezone validation (rejecting `"Local"`), and non-null `jobs` array (`TR-3`, `TR-5`, `TR-7`).
+  - Implemented per-host read-only `SSHProvider` (`internal/core/provider_ssh.go`) using strict `ValidateSSHHost` (ASCII `[A-Za-z0-9._@:\-\[\]]`, no leading `-`, max 200 bytes) and fixed `BuildSSHArgs` (`StrictHostKeyChecking=yes`, `BatchMode=yes`, `ConnectTimeout=4`, `ServerAliveInterval=3`, `ClearAllForwardings=yes`, `ForwardAgent=no`, `ForwardX11=no`, `RequestTTY=no`, `-T`, `-n`, `--`, `<host>`, `"crolendar --dump"`), rejecting truncated >4 MiB output outright, classifying host-key/auth/missing-binary/unreachable errors cleanly, and namespacing jobs as `Source="ssh:<host>"` + `ID="<remoteSource>:<remoteID>"` (`<= 256` bytes) (`TR-1`..`TR-9`).
+  - Moved `DemoJobs()` into `internal/core/demo.go` so headless `--demo --dump` and non-TUI clients need zero TUI imports.
+- **Regression Tests:** Added `TestSSHTransportTR1HostKeyVerificationStrict` through `TestSSHTransportTR9ConcurrentPerHostIsolation` and `TestRunDumpDemoRoundTrip` (`internal/core/provider_ssh_test.go`), plus live OpenSSH `sshd` equivalence and failure drills (wrong host key, bad auth, dead host).
+
 ---
 
 ## 3. Verification Gate
