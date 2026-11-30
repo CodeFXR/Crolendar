@@ -80,7 +80,96 @@ func renderSidebar(m Model, bodyHeight int) string {
 		PaddingLeft(2).
 		Render(navBlock)
 
-	topSection := lipgloss.JoinVertical(lipgloss.Left, logo, viewsHeader, separator, "", centeredNav)
+	sections := []string{logo, viewsHeader, separator, "", centeredNav}
+
+	// Render SOURCES / HOSTS section below VIEWS whenever vertical room allows.
+	usedLines := 3 + 1 + 1 + 1 + len(items) // 11 lines
+	entries := m.sourceEntries()
+	availSourceRows := bodyHeight - usedLines - 4 // blank + header + separator + "All" row
+	if len(entries) > 0 && availSourceRows >= 1 {
+		hasRemote := false
+		for _, e := range entries {
+			if e.IsRemote {
+				hasRemote = true
+				break
+			}
+		}
+		srcTitle := "SOURCES"
+		if hasRemote {
+			srcTitle = "SOURCES / HOSTS"
+		}
+		srcHeader := lipgloss.NewStyle().
+			Width(sidebarWidth).
+			Align(lipgloss.Center).
+			Foreground(mutedGray).
+			Bold(true).
+			Render(srcTitle)
+
+		innerW := sidebarWidth - 3 // 2 left pad + 1 right margin
+		renderSourceRow := func(active bool, indicator string, indStyle lipgloss.Style, label string, count int) string {
+			countStr := fmt.Sprintf("%d", count)
+			prefix := "  "
+			nameStyle := navItemStyle
+			if active {
+				prefix = "• "
+				nameStyle = selectedNavFocusStyle
+			}
+			// Layout: prefix(2) + indicator(1) + space(1) + name + space(1) + count
+			fixedW := 2 + 1 + 1 + 1 + len(countStr)
+			nameBudget := innerW - fixedW
+			if nameBudget < 3 {
+				nameBudget = 3
+			}
+			trimmedName := truncateWidth(label, nameBudget)
+			pad := nameBudget - lipgloss.Width(trimmedName)
+			if pad < 0 {
+				pad = 0
+			}
+			return nameStyle.Render(prefix) +
+				indStyle.Render(indicator) + " " +
+				nameStyle.Render(trimmedName+strings.Repeat(" ", pad)) + " " +
+				mutedTextStyle.Render(countStr)
+		}
+
+		srcLines := []string{
+			renderSourceRow(m.view.sourceFilter == "", "◎", okTextStyle, "All", len(m.app.Jobs)),
+		}
+
+		showCount := len(entries)
+		overflow := 0
+		if showCount > availSourceRows {
+			if availSourceRows > 1 {
+				showCount = availSourceRows - 1
+				overflow = len(entries) - showCount
+			} else {
+				showCount = 0
+				overflow = len(entries)
+			}
+		}
+		for i := 0; i < showCount; i++ {
+			e := entries[i]
+			ind := "●"
+			indStyle := okTextStyle
+			if e.HasErr {
+				ind = "×"
+				indStyle = errorTextStyle
+			} else if e.HasWarn {
+				ind = "!"
+				indStyle = warnTextStyle
+			}
+			srcLines = append(srcLines, renderSourceRow(m.view.sourceFilter == e.Name, ind, indStyle, e.Display, e.Count))
+		}
+		if overflow > 0 {
+			srcLines = append(srcLines, mutedTextStyle.Render(fmt.Sprintf("  +%d more", overflow)))
+		}
+		srcBlock := lipgloss.NewStyle().
+			Width(sidebarWidth).
+			PaddingLeft(2).
+			Render(lipgloss.JoinVertical(lipgloss.Left, srcLines...))
+		sections = append(sections, "", srcHeader, separator, srcBlock)
+	}
+
+	topSection := lipgloss.JoinVertical(lipgloss.Left, sections...)
 
 	borderColor := borderGray
 	if !m.view.focusGrid {
@@ -91,6 +180,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 		BorderForeground(borderColor).
 		Width(sidebarWidth).
 		Height(bodyHeight).
+		MaxHeight(bodyHeight).
 		Align(lipgloss.Left, lipgloss.Top).
 		Render(topSection)
 }

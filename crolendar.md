@@ -17,6 +17,8 @@ crolendar/
 │   │   ├── schedule.go               # Declarative Schedule + single unified occurrence engine (Vixie cron + systemd OnCalendar + instants)
 │   │   ├── schedule_test.go          # JSON round-trip, reflection zero-func check, Cron B-1..B-6 & 26-expr systemd parity tests
 │   │   ├── app_state.go              # Client-agnostic AppState (jobs, statuses, overrides, reload merge, provider builder)
+│   │   ├── demo.go                   # In-memory sample JobSpecs shared across --demo TUI and --demo --dump
+│   │   ├── dump.go                   # Headless --dump JSON envelope (v1), host timezone detection (TR-7), strict decoder
 │   │   ├── providers.go              # Concurrent ProviderLoader (timeouts, panic recovery, Source namespacing, key dedup)
 │   │   ├── provider_cron.go          # Read-only POSIX/Vixie user-crontab adapter emitting declarative JobSpecs
 │   │   ├── provider_cron_unix.go     # Unix O_NONBLOCK regular-file open helper preventing FIFO TOCTOU hangs
@@ -25,6 +27,8 @@ crolendar/
 │   │   ├── provider_cron_unix_test.go# Unix FIFO and concurrent FIFO-swap TOCTOU regression tests
 │   │   ├── provider_systemd.go       # Read-only systemd timers adapter (JSON + pre-v245 fallback + batched show -> JobSpecs)
 │   │   ├── provider_systemd_test.go  # Systemd OnCalendar, tilde ~DOM, DST equivalence matrix, scope & security tests
+│   │   ├── provider_ssh.go           # Read-only SSH transport provider (--ssh host -> fixed-argv ssh crolendar --dump)
+│   │   ├── provider_ssh_test.go      # Golden test suite covering TR-1..TR-9 and headless --dump round-trip
 │   │   ├── config.go                 # XDG config path resolution, JSON schema v1 load/save, ConfigStore serialization
 │   │   ├── config_unix.go            # Unix held-dirFD O_NOFOLLOW/O_NONBLOCK open, 0700/0600 atomic temp+fsync+rename write
 │   │   ├── config_other.go           # Non-Unix os.OpenRoot config open and atomic write helpers
@@ -32,13 +36,14 @@ crolendar/
 │   │   ├── config_unix_test.go       # Unix 0700/0600 permission, symlink, FIFO, and world-writable rejection tests
 │   │   └── utils.go                  # Terminal escape/BiDi sanitization, hex color validation, DST wall-hour spans
 │   └── tui/                          # Bubble Tea + Lipgloss terminal client built on top of internal/core
-│       ├── model.go                  # ViewState + Bubble Tea Model wrapping core.AppState, DemoJobs, Run()
+│       ├── model.go                  # ViewState + Bubble Tea Model wrapping core.AppState, Run()
 │       ├── styles.go                 # Centralized Lipgloss color palette and shared component styles
-│       ├── ui_sidebar.go             # Left navigation sidebar with logo, view list, and focus indicator
+│       ├── ui_sidebar.go             # Left navigation sidebar with logo, view list, and live SOURCES/HOSTS health + filter
+│       ├── ui_overlays.go            # Source/host filter logic, Job Inspector overlay (i), and Keyboard Reference overlay (?)
 │       ├── ui_agenda.go              # Split month-calendar + selected-day job detail panel
 │       ├── ui_month.go               # Dynamic full-month grid with compact fallback and overflow badges
 │       ├── ui_week.go                # 7-day Clean Strip hourly grid with sticky header and current-time line
-│       ├── ui_day.go                 # Single-day hourly timeline with schedule/source badges and current-time line
+│       ├── ui_day.go                 # Single-day hourly timeline with schedule/source badges, overlap highlight, and now line
 │       ├── ui_settings.go            # Windowed job display editor (alias and validated hex color) and provider error state
 │       ├── ui_test.go                # Unit and render-invariant test suite
 │       └── tui_integration_test.go   # Bubble Tea async reload and ConfigStore settings persistence integration tests
@@ -58,7 +63,7 @@ crolendar/
 ## 2. Current Architecture
 
 ### 2.1 Thin CLI & Client-Agnostic Core (`main.go`, `internal/core`)
-- `main.go` is a thin entrypoint (~95 lines) handling CLI flags (`--crontab <path>`, `--systemd <auto|all|user|system|off>`, `--config <path>`, `--demo`, `--version`), constructing `core.AppState` + `core.ConfigStore` + `core.BuildDefaultProviders(...)`, and invoking `tui.Run(...)`.
+- `main.go` is a thin entrypoint handling CLI flags (`--crontab <path>`, `--systemd <auto|all|user|system|off>`, `--ssh <host>` repeatable/comma-separated, `--dump`, `--config <path>`, `--demo`, `--version`), constructing `core.AppState` + `core.ConfigStore` + `core.BuildProvidersWithSSH(...)`, and invoking either headless `core.RunDump(...)` (`--dump`) or `tui.Run(...)`.
 - `internal/core` has **zero Charmbracelet/TUI dependencies** (compiler-enforced, verified via `go list`).
 - **Declarative `JobSpec` & Single Engine (`internal/core/types.go`, `internal/core/schedule.go`):** Every provider emits pure JSON-serializable `core.JobSpec` (`SchemaVersion == 1`, zero function fields) carrying a declarative `core.Schedule` (`none`, `cron`, `calendar`, `once`). One core occurrence engine evaluates Vixie cron (including DOM/DOW OR/AND semantics), `systemd.time(7)` `OnCalendar` (shorthands, reverse `~` month-end days, microsecond fractional steps, O(1) sparse year/month jumps), and explicit one-shot instants with earlier-fold DST, strict timezone precedence (`per-expression OnCalendar TZ > Schedule.TimeZone > JobSpec.TimeZone > time.Local`), `MaxSearchDays` (100-year civil-day bound), `MaxOccurrencesPerQuery` (`100000`), and strict symmetric JSON validation (`64 KiB` wire cap, unknown-field rejection, metadata bounds).
 - **Unified Provider Contract (`internal/core/types.go`, `internal/core/providers.go`):** `JobProvider` (`Name() string`, `ListJobs(ctx context.Context) (ProviderResult, error)`) returns jobs, warnings, and skipped counts in one struct. `ProviderLoader` executes adapters concurrently with per-provider timeouts, panic recovery (`lastName` fallback), collision-free namespace disambiguation, and `JobKey{Source, ID}` deduplication.
@@ -86,7 +91,11 @@ crolendar/
 | Global | `Tab` | Toggle focus between Sidebar and Grid |
 | Global | `1` – `5` | Jump directly to Agenda, Month, Week, Day, or Settings |
 | Global | `t` | Jump cursor to Today (calendar views) |
-| Global | `r` | Reload active job providers asynchronously |
+| Global | `f` / `F` | Cycle active source / SSH host filter forward / backward |
+| Global | `0` | Reset source / SSH host filter to All |
+| Global | `i` | Toggle Job Inspector overlay (`j`/`k` steps jobs, `Esc`/`i` closes) |
+| Global | `?` | Toggle Keyboard Reference help overlay (`Esc`/`?` closes) |
+| Global | `r` | Reload active local and SSH job providers asynchronously |
 | Global | `q` / `Ctrl+c` | Quit (`q` types normally during Settings text input) |
 | Sidebar | `Up`/`k`, `Down`/`j` | Cycle active view |
 | Sidebar | `Enter`, `Right`/`l` | Focus main Grid panel |
@@ -125,8 +134,10 @@ go build -o crolendar .
   1. **Local Cron (Complete):** Pure-Go POSIX/Vixie user-crontab parser (`provider_cron.go`) supporting `crontab -l` and `--crontab <path>` (user 5-field format only, not `/etc/crontab` 6-field system format; regular files only with `1 MiB` / `2000` job caps; `CRON_TZ` schedule timezone while `TZ` remains child-env only; Vixie DOM/DOW OR/AND semantics; `%` stdin splitting and `\%` unescaping; malformed line warnings).
      - **Documented cron semantics:** Nonexistent spring-forward DST wall minutes are skipped (cronie may catch up late after the jump); fall-back repeated minutes emit once on the first fold; `@reboot` entries appear in Settings only (no calendar date); IDs are content-addressed (`cron-<sha256>` + `#N`), so editing a command/schedule generates a new ID.
   2. **systemd Timers (Complete):** Pure-Go `systemd.time(7)` `OnCalendar` parser + batched `systemctl show` + `systemctl list-timers --all --output=json` with pre-v245 `list-units --type=timer` fallback (`provider_systemd.go`) supporting `user` and `system` scopes (`user:<unit>` / `system:<unit>` length-capped stable IDs, shorthands + TZ, `~` reverse month-end separator syntax, fractional seconds/steps, combined calendar + monotonic triggers, inactive timer suppression, explicit earlier-fold DST, zero-alloc `HasOccurrenceInRange`, and silent auto-skip on non-systemd distros like Alpine/Void/containers/macOS/Windows).
-  3. **Kubernetes CronJobs (Planned):** Read-only cluster/context CronJob schedule visualization (`kubectl` or `client-go`) with namespace filtering.
-- Remaining Phase 2 UI: source-filter toggles and per-provider status summary.
+  3. **SSH Transport & Headless `--dump` (Complete):** Read-only per-host `SSHProvider` (`--ssh <host>`) invoking the system `ssh` binary with fixed non-interpolated argv (`StrictHostKeyChecking=yes`, `BatchMode=yes`, `ClearAllForwardings=yes`, `-T -n -- <host> "crolendar --dump"`), 4 MiB hard stdout cap, strict `DumpEnvelope` v1 validation (`rejectDuplicateJSONKeys`, `DisallowUnknownFields`, schema version check), remote `HostTimeZone` preservation under Decision B (`TR-7`), host-namespaced `JobKey`s (`Source="ssh:<host>"`, `ID="<remoteSource>:<remoteID>"`), and golden tests `TR-1`..`TR-9`.
+  4. **Journal / Run History (Planned):** Read-only `systemd-journald` last-run outcome and failure inspection.
+  5. **Kubernetes CronJobs (Planned):** Read-only cluster/context CronJob schedule visualization (`kubectl` or `client-go`) with namespace filtering.
+- Phase 2 TUI Polish (Complete): sidebar `SOURCES / HOSTS` live health & filter panel (`f`/`F`/`0`), active filter badges in view headers, Job Inspector overlay (`i`), Keyboard Reference overlay (`?`), Day-view same-hour overlap highlighting, and Settings custom-override markers.
 
 ### Phase 3: Persistence, Job Management & Inspection (In Progress)
 - Implemented XDG-compliant config persistence (`config.go`, `config_unix.go`, `config_other.go`) at `$XDG_CONFIG_HOME/crolendar/config.json` (ignoring relative/invalid `XDG_CONFIG_HOME` per XDG spec) using versioned JSON v1, `1 MiB` / `5000` entry caps, ANSI/bidi/hex sanitization, `O_NOFOLLOW|O_NONBLOCK` regular-file reads, `0700` dir / `0600` atomic `O_CREAT|O_EXCL` temp-file + `fsync` + `rename` writes, serialized `ConfigStore` generations, and corrupt-file overwrite protection.

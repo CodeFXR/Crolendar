@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -817,5 +818,186 @@ func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *
 		if got := lipgloss.Width(m.renderFooter()); got > w {
 			t.Fatalf("renderFooter width=%d exceeded terminal width=%d", got, w)
 		}
+	}
+}
+
+func TestSidebarSourcesFilteringOverlaysAndOverlapPolish(t *testing.T) {
+	nextRun := time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC)
+	jobs := []core.JobSpec{
+		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
+			ID:            "c1",
+			Source:        "cron",
+			Title:         "local-backup",
+			RawSchedule:   "0 9 * * *",
+			ScheduleLabel: "0 9 * * *",
+			RawSourceRef:  "/etc/crontab",
+			TimeZone:      "UTC",
+			Color:         "#0052D4",
+			Schedule:      mustCronSched(t, "0 9 * * *", "UTC"),
+		},
+		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
+			ID:            "s1",
+			Source:        "systemd",
+			Title:         "logrotate.timer",
+			Owner:         "system",
+			RawSchedule:   "daily",
+			ScheduleLabel: "system · daily",
+			TimeZone:      "UTC",
+			NextRun:       &nextRun,
+			Color:         "#10B981",
+			Schedule:      mustCronSched(t, "0 9 * * *", "UTC"),
+		},
+		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
+			ID:            "cron:r1",
+			Source:        "ssh:prod-web-1",
+			Title:         "remote-sync \x1b[31mred\x1b[0m",
+			Owner:         "cron",
+			RawSchedule:   "0 9 * * *",
+			ScheduleLabel: "0 9 * * *",
+			RawSourceRef:  "prod-web-1:crontab",
+			TimeZone:      "Europe/Berlin",
+			Color:         "#F59E0B",
+			Schedule:      mustCronSched(t, "0 9 * * *", "UTC"),
+		},
+	}
+
+	app := core.NewAppState(jobs, nil)
+	app.ProviderStatuses = []core.ProviderStatus{
+		{Name: "cron", Count: 1},
+		{Name: "systemd", Count: 1, Warnings: []string{"1 inactive timer"}},
+		{Name: "ssh:prod-web-1", Count: 1},
+		{Name: "ssh:dead-node", Err: errors.New("unreachable")},
+	}
+	m := NewModel(context.Background(), app)
+	m.view.cursor = time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
+	m = next.(Model)
+
+	// 1. Sidebar lists SOURCES / HOSTS including remote @prod-web-1 and @dead-node cleanly within bounds.
+	sb := renderSidebar(m, 32)
+	if !strings.Contains(sb, "SOURCES / HOSTS") || !strings.Contains(sb, "@prod-web-1") || !strings.Contains(sb, "@dead-node") {
+		t.Fatalf("expected sidebar SOURCES / HOSTS with remote hosts, got:\n%s", sb)
+	}
+	if w := lipgloss.Width(sb); w > sidebarFullWidth {
+		t.Fatalf("sidebar width=%d exceeded sidebarFullWidth=%d", w, sidebarFullWidth)
+	}
+	if h := lipgloss.Height(sb); h > 32 {
+		t.Fatalf("sidebar height=%d exceeded bodyHeight=32", h)
+	}
+
+	// Minimum terminal 44x14 must never overflow sidebar or full view.
+	next, _ = m.Update(tea.WindowSizeMsg{Width: minTermWidth, Height: minTermHeight})
+	m = next.(Model)
+	minView := m.View()
+	if lipgloss.Width(minView) > minTermWidth || lipgloss.Height(minView) > minTermHeight {
+		t.Fatalf("min view %dx%d exceeded %dx%d", lipgloss.Width(minView), lipgloss.Height(minView), minTermWidth, minTermHeight)
+	}
+
+	// Restore comfortable size for filter & overlay checks.
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
+	m = next.(Model)
+
+	// 2. Press 'f' to cycle source filter: "" -> "cron" -> "systemd" -> "ssh:prod-web-1".
+	for _, want := range []string{"cron", "systemd", "ssh:prod-web-1"} {
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+		m = next.(Model)
+		if m.view.sourceFilter != want {
+			t.Fatalf("expected sourceFilter=%q, got %q", want, m.view.sourceFilter)
+		}
+		if len(m.visibleJobs()) != 1 || m.visibleJobs()[0].Source != want {
+			t.Fatalf("expected 1 visible job for %q, got %+v", want, m.visibleJobs())
+		}
+	}
+	// Agenda view header should show the active filter tag @prod-web-1.
+	if v := m.View(); !strings.Contains(v, "@prod-web-1") {
+		t.Fatalf("expected active filter tag @prod-web-1 in Agenda view")
+	}
+
+	// Press 'F' to step backward -> "systemd", then '0' to reset to All.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}})
+	m = next.(Model)
+	if m.view.sourceFilter != "systemd" {
+		t.Fatalf("expected F to step back to systemd, got %q", m.view.sourceFilter)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})
+	m = next.(Model)
+	if m.view.sourceFilter != "" || len(m.visibleJobs()) != 3 {
+		t.Fatalf("expected 0 to reset filter to All (3 jobs), got filter=%q jobs=%d", m.view.sourceFilter, len(m.visibleJobs()))
+	}
+
+	// 3. Day view same-hour overlap badge when 3 jobs hit 09:00 UTC.
+	_, dayBody := renderDayView(m, 89)
+	if !strings.Contains(dayBody, "overlapping") {
+		t.Fatalf("expected Day view overlap indicator for 3 jobs in same hour")
+	}
+	if lines := len(strings.Split(dayBody, "\n")); lines != 73 {
+		t.Fatalf("expected uniform 73-line Day body, got %d", lines)
+	}
+
+	// 4. Job Inspector overlay ('i', 'j' to step, 'esc' to close) + ANSI stripping.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	m = next.(Model)
+	if !m.view.showInspector {
+		t.Fatal("expected 'i' to open job inspector")
+	}
+	inspView := m.View()
+	if !strings.Contains(inspView, "Job Inspector (1/3)") || !strings.Contains(inspView, "local-backup") {
+		t.Fatalf("expected Job Inspector (1/3) with local-backup, got:\n%s", inspView)
+	}
+	// Step twice to remote job and verify ANSI escape was stripped.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	m = next.(Model)
+	insp3 := m.View()
+	if !strings.Contains(insp3, "Job Inspector (3/3)") || !strings.Contains(insp3, "Europe/Berlin") {
+		t.Fatalf("expected Job Inspector (3/3) with Europe/Berlin, got:\n%s", insp3)
+	}
+	if strings.Contains(insp3, "\x1b[31m") {
+		t.Fatal("unsanitized ANSI escape leaked into Job Inspector")
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+	if m.view.showInspector {
+		t.Fatal("expected Esc to close job inspector")
+	}
+
+	// 5. Help overlay ('?' open, '?' close) + strict min-size bounds.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	m = next.(Model)
+	if !m.view.showHelp {
+		t.Fatal("expected '?' to open help overlay")
+	}
+	if hv := m.View(); !strings.Contains(hv, "Keyboard Reference") {
+		t.Fatalf("expected Keyboard Reference in help overlay")
+	}
+	next, _ = m.Update(tea.WindowSizeMsg{Width: minTermWidth, Height: minTermHeight})
+	m = next.(Model)
+	hvMin := m.View()
+	if lipgloss.Width(hvMin) > minTermWidth || lipgloss.Height(hvMin) > minTermHeight {
+		t.Fatalf("min help overlay %dx%d exceeded %dx%d", lipgloss.Width(hvMin), lipgloss.Height(hvMin), minTermWidth, minTermHeight)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	m = next.(Model)
+	if m.view.showHelp {
+		t.Fatal("expected '?' to close help overlay")
+	}
+
+	// 6. Reload reconciliation clears stale sourceFilter when a source disappears.
+	m.view.sourceFilter = "ssh:prod-web-1"
+	m.view.loadGen = 2
+	next, _ = m.Update(providersLoadedMsg{
+		gen: 2,
+		result: core.ProviderLoadResult{
+			Jobs:     []core.JobSpec{jobs[0]},
+			Statuses: []core.ProviderStatus{{Name: "cron", Count: 1}},
+		},
+	})
+	m = next.(Model)
+	if m.view.sourceFilter != "" {
+		t.Fatalf("expected stale sourceFilter to reset on reload, got %q", m.view.sourceFilter)
 	}
 }

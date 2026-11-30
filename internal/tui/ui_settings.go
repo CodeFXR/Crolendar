@@ -119,7 +119,13 @@ func renderSettingsView(m Model, availWidth, bodyHeight int) string {
 		if src := job.DisplaySource(); src != "" {
 			sourceTag = fmt.Sprintf("[%s] ", src)
 		}
-		headerLine := truncateWidth(fmt.Sprintf("%s%s (%s)", sourceTag, alias, sched), maxLineWidth-2)
+		customBadge := ""
+		if raw := m.app.Jobs[i]; raw.HasStableKey() {
+			if _, hasOv := m.app.Overrides[raw.Key()]; hasOv {
+				customBadge = " *"
+			}
+		}
+		headerLine := truncateWidth(fmt.Sprintf("%s%s%s (%s)", sourceTag, alias, customBadge, sched), maxLineWidth-2)
 		itemLines := []string{style.Render(prefix + headerLine)}
 
 		if isSelected {

@@ -23,7 +23,7 @@ func renderMonthView(m Model, availWidth, bodyHeight int) string {
 	if numWeeks < 5 {
 		numWeeks = 5
 	}
-	dayGrid := core.IndexDayJobs(m.app.Jobs, first, lastDay)
+	dayGrid := core.IndexDayJobs(m.visibleJobs(), first, lastDay)
 
 	titlePadTop := 1
 	titlePadBottom := 1
@@ -35,7 +35,7 @@ func renderMonthView(m Model, availWidth, bodyHeight int) string {
 		Width(availWidth).
 		PaddingTop(titlePadTop).
 		PaddingBottom(titlePadBottom).
-		Render(truncateWidth(m.view.cursor.Format("January 2006"), availWidth))
+		Render(truncateWidth(m.view.cursor.Format("January 2006")+m.formatFilterSuffix(), availWidth))
 	titleLines := lipgloss.Height(title)
 
 	colWidth := availWidth / 7

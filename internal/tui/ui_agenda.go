@@ -18,7 +18,8 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 	}
 	first := time.Date(m.view.cursor.Year(), m.view.cursor.Month(), 1, 0, 0, 0, 0, loc)
 	startDate := first.AddDate(0, 0, -int(first.Weekday()))
-	dayGrid := core.IndexDayJobs(m.app.Jobs, startDate, 42)
+	visible := m.visibleJobs()
+	dayGrid := core.IndexDayJobs(visible, startDate, 42)
 
 	cellWidth := availWidth / 7
 	if cellWidth < 3 {
@@ -39,7 +40,7 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 		Width(availWidth).
 		PaddingTop(titlePaddingTop).
 		PaddingBottom(titlePaddingBottom).
-		Render(m.view.cursor.Format("January 2006"))
+		Render(truncateWidth(m.view.cursor.Format("January 2006")+m.formatFilterSuffix(), availWidth))
 
 	headerStyle := lipgloss.NewStyle().
 		Width(cellWidth).
@@ -141,7 +142,7 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 	}
 
 	if !foundSelected {
-		selectedJobs = core.JobsForDay(m.app.Jobs, m.view.cursor)
+		selectedJobs = core.JobsForDay(visible, m.view.cursor)
 	}
 	dayHeading := fmt.Sprintf("%s  (%s)", m.view.cursor.Format("Monday, Jan 02"), core.FormatDayCountLabel(len(selectedJobs)))
 	dayHeader := lipgloss.NewStyle().

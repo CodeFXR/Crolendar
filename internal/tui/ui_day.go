@@ -34,6 +34,7 @@ func renderDayView(m Model, availWidth int) (string, string) {
 	if isToday {
 		headerTitle += "  (Today)"
 	}
+	headerTitle += m.formatFilterSuffix()
 	gridHeader := lipgloss.NewStyle().
 		Width(barWidth).
 		Align(lipgloss.Center).
@@ -45,7 +46,7 @@ func renderDayView(m Model, availWidth int) (string, string) {
 
 	header := lipgloss.JoinHorizontal(lipgloss.Top, timeHeader, gridHeader)
 
-	hourSlots := core.IndexDayHourSlots(m.app.Jobs, m.view.cursor)
+	hourSlots := core.IndexDayHourSlots(m.visibleJobs(), m.view.cursor)
 
 	var hours []string
 	var bars []string
@@ -53,12 +54,17 @@ func renderDayView(m Model, availWidth int) (string, string) {
 	for h := 0; h < 24; h++ {
 		label := fmt.Sprintf("%02d:00", h)
 
+		slot := hourSlots[h]
+		timeFg := mutedGray
+		if slot.Count >= 2 {
+			timeFg = warnAmber
+		}
 		timeStyle := lipgloss.NewStyle().
 			Width(timeColWidth-1).
 			Height(3).
 			Align(lipgloss.Right, lipgloss.Top).
 			PaddingRight(1).
-			Foreground(mutedGray).
+			Foreground(timeFg).
 			Border(lipgloss.NormalBorder(), false, true, false, false).
 			BorderForeground(borderGray)
 
@@ -69,8 +75,11 @@ func renderDayView(m Model, availWidth int) (string, string) {
 			Border(lipgloss.NormalBorder(), true, false, false, false).
 			BorderForeground(borderGray)
 
-		slot := hourSlots[h]
 		line1, line2 := formatHourSlotSummary(slot, m.app.EffectiveJob, barWidth, true)
+		if slot.Count > 2 {
+			moreTxt := truncateWidth(fmt.Sprintf(" +%d more (%d overlapping)", slot.Count-1, slot.Count), barWidth)
+			line2 = lipgloss.NewStyle().Width(barWidth).Foreground(warnAmber).Render(moreTxt)
+		}
 
 		if isToday && h == now.Hour() {
 			nowLine := renderNowIndicatorLine(barWidth)

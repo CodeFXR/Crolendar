@@ -81,6 +81,10 @@ type ViewState struct {
 	settingsDraftAlias   string
 	settingsError        string
 	settingsNotice       string
+	sourceFilter         string // "" means All sources; otherwise matches JobSpec.Source (e.g. "cron", "systemd", "ssh:host")
+	showHelp             bool
+	showInspector        bool
+	inspectorIdx         int
 }
 
 // Model is the Bubble Tea TUI client wrapping client-agnostic core.AppState
@@ -324,6 +328,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		m.view.loading = false
 		m.app.ApplyReload(msg.result)
+		m.reconcileSourceFilter()
 
 		if len(m.app.Jobs) == 0 {
 			m.view.settingsCursor = 0
@@ -424,12 +429,64 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleSettingsInput(msg)
 		}
 
+		// Handle modal overlays (Help / Job Inspector) before normal navigation.
+		if m.view.showHelp {
+			switch msg.String() {
+			case "?", "esc", "enter", "q":
+				m.view.showHelp = false
+			}
+			return m, nil
+		}
+		if m.view.showInspector {
+			jobs := m.inspectableJobs()
+			switch msg.String() {
+			case "i", "esc", "enter":
+				m.view.showInspector = false
+			case "q":
+				if m.appCancel != nil {
+					m.appCancel()
+				}
+				return m, tea.Quit
+			case "j", "down", "n", "right", "l":
+				if len(jobs) > 1 {
+					m.view.inspectorIdx = (m.view.inspectorIdx + 1) % len(jobs)
+				}
+			case "k", "up", "p", "left", "h":
+				if len(jobs) > 1 {
+					m.view.inspectorIdx = (m.view.inspectorIdx - 1 + len(jobs)) % len(jobs)
+				}
+			}
+			return m, nil
+		}
+
 		switch msg.String() {
 		case "q":
 			if m.appCancel != nil {
 				m.appCancel()
 			}
 			return m, tea.Quit
+		case "?":
+			m.view.showHelp = true
+			return m, nil
+		case "i":
+			m.view.showInspector = true
+			m.view.inspectorIdx = 0
+			return m, nil
+		case "f":
+			m.cycleSourceFilter(1)
+			m = updateViewContent(m)
+			return m, nil
+		case "F":
+			m.cycleSourceFilter(-1)
+			m = updateViewContent(m)
+			return m, nil
+		case "0":
+			if m.view.sourceFilter != "" {
+				m.view.sourceFilter = ""
+				m.view.inspectorIdx = 0
+				m = updateViewContent(m)
+			}
+			return m, nil
 		case "1":
 			return m.switchView(viewAgenda, false), nil
 		case "2":
@@ -727,19 +784,23 @@ func (m Model) renderFooter() string {
 		Padding(0, 1).
 		Render(focusLabel)
 
-	hints := "Tab: focus  1-5: view  t: today  Arrows/hjkl: move  q: quit"
-	if m.view.state == viewSettings {
+	hints := "Tab: focus  1-5: view  t: today  f: source  i: inspect  ?: help  q: quit"
+	if m.view.showHelp {
+		hints = "?/Esc: close help"
+	} else if m.view.showInspector {
+		hints = "j/k: prev/next job  i/Esc: close inspector"
+	} else if m.view.state == viewSettings {
 		if m.view.settingsState != 0 {
 			hints = "Enter: next/save  Esc: cancel"
 		} else if len(m.app.Providers) > 0 {
-			hints = "Tab: focus  1-5: view  j/k: select  Enter: edit  r: reload  q: quit"
+			hints = "j/k: select  Enter: edit  i: inspect  r: reload  ?: help  q: quit"
 		} else {
-			hints = "Tab: focus  1-5: view  j/k: select  Enter: edit  q: quit"
+			hints = "j/k: select  Enter: edit  i: inspect  ?: help  q: quit"
 		}
 	} else if m.view.state == viewWeek || m.view.state == viewDay {
-		hints = "Tab: focus  1-5: view  t: today  h/l: day  j/k: scroll  q: quit"
+		hints = "h/l: day  j/k: scroll  t: today  f: source  i: inspect  ?: help  q: quit"
 	} else if len(m.app.Providers) > 0 {
-		hints = "Tab: focus  1-5: view  t: today  r: reload  hjkl: move  q: quit"
+		hints = "hjkl: move  t: today  f: source  i: inspect  r: reload  ?: help  q: quit"
 	}
 
 	statusNote := ""
@@ -820,15 +881,21 @@ func (m Model) View() string {
 	sidebar := renderSidebar(m, bodyHeight)
 
 	var content string
-	switch m.view.state {
-	case viewAgenda:
-		content = renderAgendaView(m, availWidth, bodyHeight)
-	case viewMonth:
-		content = renderMonthView(m, availWidth, bodyHeight)
-	case viewWeek, viewDay:
-		content = lipgloss.JoinVertical(lipgloss.Left, m.view.stickyHeader, m.view.viewport.View())
-	case viewSettings:
-		content = renderSettingsView(m, availWidth, bodyHeight)
+	if m.view.showHelp {
+		content = renderHelpOverlay(availWidth, bodyHeight)
+	} else if m.view.showInspector {
+		content = renderInspectorOverlay(m, availWidth, bodyHeight)
+	} else {
+		switch m.view.state {
+		case viewAgenda:
+			content = renderAgendaView(m, availWidth, bodyHeight)
+		case viewMonth:
+			content = renderMonthView(m, availWidth, bodyHeight)
+		case viewWeek, viewDay:
+			content = lipgloss.JoinVertical(lipgloss.Left, m.view.stickyHeader, m.view.viewport.View())
+		case viewSettings:
+			content = renderSettingsView(m, availWidth, bodyHeight)
+		}
 	}
 
 	mainPanel := mainPanelStyle.
