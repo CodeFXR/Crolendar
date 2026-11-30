@@ -135,11 +135,11 @@ func Run(ctx context.Context, app core.AppState) error {
 	return err
 }
 
-func newModel(jobs []core.JobItem) Model {
+func newModel(jobs []core.JobSpec) Model {
 	return NewModel(context.Background(), core.NewAppState(jobs, nil))
 }
 
-func newModelWithProviders(jobs []core.JobItem, providers []core.JobProvider) Model {
+func newModelWithProviders(jobs []core.JobSpec, providers []core.JobProvider) Model {
 	return NewModel(context.Background(), core.NewAppState(jobs, providers))
 }
 
@@ -164,7 +164,7 @@ func saveConfigCmd(store *core.ConfigStore, gen uint64) tea.Cmd {
 	}
 }
 
-func jobLipglossColor(j core.JobItem) lipgloss.Color {
+func jobLipglossColor(j core.JobSpec) lipgloss.Color {
 	return lipgloss.Color(j.DisplayColor())
 }
 
@@ -184,63 +184,68 @@ func truncateWidth(s string, maxWidth int) string {
 	return ansi.Truncate(s, maxWidth, "…")
 }
 
-// DemoJobs returns generic in-memory sample jobs for TUI preview (--demo).
-func DemoJobs() []core.JobItem {
-	return []core.JobItem{
+// DemoJobs returns generic in-memory sample jobs for TUI preview (--demo),
+// using declarative core.Schedule values with zero function closures.
+func DemoJobs() []core.JobSpec {
+	mustCron := func(expr string) core.Schedule {
+		s, err := core.NewCronSchedule(expr, "")
+		if err != nil {
+			panic(err)
+		}
+		return s
+	}
+	return []core.JobSpec{
 		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
 			ID:            "demo-backup",
 			Title:         "Database Snapshot",
 			Alias:         "DB Backup",
 			Source:        "task",
+			RawSchedule:   "0 2 * * *",
 			ScheduleLabel: "Daily 02:00",
 			Color:         "#0052D4",
-			MatchesDay:    func(d time.Time) bool { return true },
-			MatchesHour:   func(h time.Time) bool { return h.Hour() == 2 },
+			Schedule:      mustCron("0 2 * * *"),
 		},
 		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
 			ID:            "demo-cert-check",
 			Title:         "TLS Certificate Renewal Check",
 			Source:        "service",
+			RawSchedule:   "0 9 * * 1,4",
 			ScheduleLabel: "Mon, Thu 09:00",
 			Color:         "#10B981",
-			MatchesDay: func(d time.Time) bool {
-				return d.Weekday() == time.Monday || d.Weekday() == time.Thursday
-			},
-			MatchesHour: func(h time.Time) bool {
-				return (h.Weekday() == time.Monday || h.Weekday() == time.Thursday) && h.Hour() == 9
-			},
+			Schedule:      mustCron("0 9 * * 1,4"),
 		},
 		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
 			ID:            "demo-maint",
 			Title:         "System Maintenance & Prune",
 			Alias:         "System Maint",
 			Source:        "system",
+			RawSchedule:   "0 10 * * 5",
 			ScheduleLabel: "Fri 10:00",
 			Color:         "#F59E0B",
-			MatchesDay:    func(d time.Time) bool { return d.Weekday() == time.Friday },
-			MatchesHour:   func(h time.Time) bool { return h.Weekday() == time.Friday && h.Hour() == 10 },
+			Schedule:      mustCron("0 10 * * 5"),
 		},
 		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
 			ID:            "demo-sync",
 			Title:         "Artifact Mirror Sync",
 			Source:        "worker",
+			RawSchedule:   "0 14 * * 1-5",
 			ScheduleLabel: "Weekdays 14:00",
 			Color:         "#EC4899",
-			MatchesDay: func(d time.Time) bool {
-				return d.Weekday() >= time.Monday && d.Weekday() <= time.Friday
-			},
-			MatchesHour: func(h time.Time) bool {
-				return h.Weekday() >= time.Monday && h.Weekday() <= time.Friday && h.Hour() == 14
-			},
+			Schedule:      mustCron("0 14 * * 1-5"),
 		},
 		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
 			ID:            "demo-report",
 			Title:         "Weekly Digest",
 			Source:        "pipeline",
+			RawSchedule:   "0 10 * * 5",
 			ScheduleLabel: "Fri 10:00",
 			Color:         "#7D56F4",
-			MatchesDay:    func(d time.Time) bool { return d.Weekday() == time.Friday },
-			MatchesHour:   func(h time.Time) bool { return h.Weekday() == time.Friday && h.Hour() == 10 },
+			Schedule:      mustCron("0 10 * * 5"),
 		},
 	}
 }

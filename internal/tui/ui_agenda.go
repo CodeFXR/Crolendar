@@ -61,7 +61,7 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 
 	var rows []string
 	var currentRow []string
-	var selectedJobs []core.JobItem
+	var selectedJobs []core.JobSpec
 	foundSelected := false
 	for i := 0; i < 42; i++ {
 		curr := startDate.AddDate(0, 0, i)

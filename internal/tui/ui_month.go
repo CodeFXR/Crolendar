@@ -195,7 +195,7 @@ func renderCompactMonthView(
 	now, first time.Time,
 	loc *time.Location,
 	startWeekday, lastDay, numWeeks int,
-	dayGrid [][]core.JobItem,
+	dayGrid [][]core.JobSpec,
 	title string,
 	titleLines, availWidth, bodyHeight int,
 ) string {

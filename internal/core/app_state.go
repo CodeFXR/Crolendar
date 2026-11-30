@@ -7,7 +7,7 @@ import "strings"
 // Any frontend (TUI, HTTP/GUI server, MCP server, headless CLI) operates on AppState
 // without depending on terminal or Bubble Tea types.
 type AppState struct {
-	Jobs             []JobItem
+	Jobs             []JobSpec
 	Providers        []JobProvider
 	ProviderLoader   *ProviderLoader
 	ProviderStatuses []ProviderStatus
@@ -19,7 +19,7 @@ type AppState struct {
 }
 
 // NewAppState initializes a client-agnostic AppState for the given initial jobs and providers.
-func NewAppState(jobs []JobItem, providers []JobProvider) AppState {
+func NewAppState(jobs []JobSpec, providers []JobProvider) AppState {
 	return AppState{
 		Jobs:           jobs,
 		Providers:      providers,
@@ -64,7 +64,7 @@ func (s *AppState) ApplyReload(res ProviderLoadResult) {
 
 // MergeReloadJobs combines fresh jobs from healthy providers with last-known
 // jobs from any provider source that reported an error on reload.
-func MergeReloadJobs(prev []JobItem, res ProviderLoadResult) []JobItem {
+func MergeReloadJobs(prev []JobSpec, res ProviderLoadResult) []JobSpec {
 	failedSources := make(map[string]bool)
 	for _, st := range res.Statuses {
 		if st.Err != nil && st.Name != "" {
@@ -75,7 +75,7 @@ func MergeReloadJobs(prev []JobItem, res ProviderLoadResult) []JobItem {
 		return res.Jobs
 	}
 	seenKeys := make(map[JobKey]struct{}, len(res.Jobs)+len(prev))
-	merged := make([]JobItem, 0, len(res.Jobs)+len(prev))
+	merged := make([]JobSpec, 0, len(res.Jobs)+len(prev))
 	for _, j := range res.Jobs {
 		if j.HasStableKey() {
 			seenKeys[j.Key()] = struct{}{}
@@ -97,7 +97,7 @@ func MergeReloadJobs(prev []JobItem, res ProviderLoadResult) []JobItem {
 }
 
 // EffectiveJob applies any stored user override (alias, color) to j.
-func (s AppState) EffectiveJob(j JobItem) JobItem {
+func (s AppState) EffectiveJob(j JobSpec) JobSpec {
 	if !j.HasStableKey() {
 		return j
 	}
@@ -113,11 +113,11 @@ func (s AppState) EffectiveJob(j JobItem) JobItem {
 }
 
 // FindJobByKey looks up the first job matching key.
-func (s AppState) FindJobByKey(key JobKey) (JobItem, bool) {
+func (s AppState) FindJobByKey(key JobKey) (JobSpec, bool) {
 	if idx, ok := s.FindJobIndexByKey(key); ok {
 		return s.Jobs[idx], true
 	}
-	return JobItem{}, false
+	return JobSpec{}, false
 }
 
 // FindJobIndexByKey returns the index of the first job matching key.

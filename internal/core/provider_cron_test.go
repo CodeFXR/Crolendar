@@ -13,7 +13,7 @@ import (
 
 func TestParseCronExpressionsAndVixieSemantics(t *testing.T) {
 	// Standard 5-field expressions and macros.
-	sched, err := parseCronExpression("5/20 9 * * MON-FRI")
+	sched, err := parseCronRule("5/20 9 * * MON-FRI", "")
 	if err != nil {
 		t.Fatalf("unexpected parse error: %v", err)
 	}
@@ -22,14 +22,14 @@ func TestParseCronExpressionsAndVixieSemantics(t *testing.T) {
 	}
 
 	// DOW Sunday as 7 and FRI-SUN wrap plus 7/2 step.
-	friSun, err := parseCronExpression("0 0 * * FRI-SUN")
+	friSun, err := parseCronRule("0 0 * * FRI-SUN", "")
 	if err != nil {
 		t.Fatalf("expected FRI-SUN valid, got %v", err)
 	}
 	if (friSun.dow&(1<<5)) == 0 || (friSun.dow&(1<<6)) == 0 || (friSun.dow&(1<<0)) == 0 || (friSun.dow&(1<<1)) != 0 {
 		t.Fatalf("unexpected FRI-SUN dow mask: %08b", friSun.dow)
 	}
-	stepSun, err := parseCronExpression("0 0 * * 7/2")
+	stepSun, err := parseCronRule("0 0 * * 7/2", "")
 	if err != nil {
 		t.Fatalf("expected 7/2 valid, got %v", err)
 	}
@@ -38,7 +38,7 @@ func TestParseCronExpressionsAndVixieSemantics(t *testing.T) {
 	}
 
 	// Vixie OR semantics: explicit DOM=15 AND explicit DOW=1 (Mon) -> matches either 15th OR Mondays.
-	orSched, err := parseCronExpression("0 9 15 * 1")
+	orSched, err := parseCronRule("0 9 15 * 1", "")
 	if err != nil {
 		t.Fatalf("unexpected parse error: %v", err)
 	}
@@ -51,7 +51,7 @@ func TestParseCronExpressionsAndVixieSemantics(t *testing.T) {
 	}
 
 	// Stepped star AND semantics: */2 DOM with DOW=1 -> odd-day Mondays only.
-	andSched, err := parseCronExpression("0 9 */2 * 1")
+	andSched, err := parseCronRule("0 9 */2 * 1", "")
 	if err != nil {
 		t.Fatalf("unexpected parse error: %v", err)
 	}
@@ -80,8 +80,8 @@ func TestParseCronExpressionsAndVixieSemantics(t *testing.T) {
 		"bad * * * *",
 	}
 	for _, expr := range bad {
-		if _, err := parseCronExpression(expr); err == nil {
-			t.Fatalf("expected parseCronExpression(%q) to fail", expr)
+		if _, err := parseCronRule(expr, ""); err == nil {
+			t.Fatalf("expected parseCronRule(%q) to fail", expr)
 		}
 	}
 }
@@ -131,7 +131,7 @@ func TestParseCrontabMacrosEnvTZAndSanitization(t *testing.T) {
 	// UTC 00:00 job must land at 17:00 MST when viewed in America/Denver.
 	denver, err := time.LoadLocation("America/Denver")
 	if err == nil {
-		grid := IndexDayHourJobs([]JobItem{jobs[1]}, time.Date(2026, 1, 15, 0, 0, 0, 0, denver))
+		grid := IndexDayHourJobs([]JobSpec{jobs[1]}, time.Date(2026, 1, 15, 0, 0, 0, 0, denver))
 		if len(grid[17]) != 1 || len(grid[0]) != 0 {
 			t.Fatalf("expected CRON_TZ=UTC 00:00 job at 17:00 Denver, got h17=%d h0=%d", len(grid[17]), len(grid[0]))
 		}
@@ -145,9 +145,9 @@ func TestParseCrontabMacrosEnvTZAndSanitization(t *testing.T) {
 		t.Fatalf("expected ANSI/BiDi scrubbed from cron command, got %q", jobs[3].DisplayName())
 	}
 
-	// @reboot job must surface with ScheduleLabel="@reboot" and nil OccurrencesInRange.
-	if jobs[4].ScheduleLabel != "@reboot" || jobs[4].OccurrencesInRange != nil {
-		t.Fatalf("expected @reboot job unscheduled on calendar, got label=%q fn=%v", jobs[4].ScheduleLabel, jobs[4].OccurrencesInRange != nil)
+	// @reboot job must surface with ScheduleLabel="@reboot", ScheduleNone, and zero calendar occurrences.
+	if jobs[4].ScheduleLabel != "@reboot" || jobs[4].Schedule.Kind != ScheduleNone || jobs[4].HasOccurrenceInRange(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("expected @reboot job unscheduled on calendar, got label=%q kind=%q", jobs[4].ScheduleLabel, jobs[4].Schedule.Kind)
 	}
 
 	// Entry cap must bound massive crontabs cleanly with a truncation warning.
@@ -165,7 +165,7 @@ func TestCronOccurrencesDSTSpringForwardFallBackAndBounds(t *testing.T) {
 	denver, err := time.LoadLocation("America/Denver")
 	if err == nil {
 		// Spring-forward 2026-03-08: 02:30 does not exist in Denver.
-		sched, err := parseCronExpression("30 2 * * *")
+		sched, err := parseCronRule("30 2 * * *", "")
 		if err != nil {
 			t.Fatalf("parse failed: %v", err)
 		}
@@ -178,7 +178,7 @@ func TestCronOccurrencesDSTSpringForwardFallBackAndBounds(t *testing.T) {
 
 		// Fall-back 2026-11-01: 01:30 fires once on the earlier fold (MDT, -06:00 = 07:30 UTC),
 		// never on the repeated later fold (MST, -07:00 = 08:30 UTC).
-		fallSched, _ := parseCronExpression("30 1 * * *")
+		fallSched, _ := parseCronRule("30 1 * * *", "")
 		fStart := time.Date(2026, 11, 1, 0, 0, 0, 0, denver)
 		fEnd := time.Date(2026, 11, 2, 0, 0, 0, 0, denver)
 		fOccs := fallSched.occurrences(fStart, fEnd, denver)
@@ -203,8 +203,8 @@ func TestCronOccurrencesDSTSpringForwardFallBackAndBounds(t *testing.T) {
 	// Also test 30m fall-back (2026-04-05 02:00 +11:00 -> 01:30 +10:30): 01:45 fires once on +11:00.
 	lordHowe, err := time.LoadLocation("Australia/Lord_Howe")
 	if err == nil {
-		skipSched, _ := parseCronExpression("15 2 * * *")
-		keepSched, _ := parseCronExpression("45 2 * * *")
+		skipSched, _ := parseCronRule("15 2 * * *", "")
+		keepSched, _ := parseCronRule("45 2 * * *", "")
 		lhStart := time.Date(2026, 10, 4, 0, 0, 0, 0, lordHowe)
 		lhEnd := time.Date(2026, 10, 5, 0, 0, 0, 0, lordHowe)
 		if got := skipSched.occurrences(lhStart, lhEnd, lordHowe); len(got) != 0 {
@@ -214,7 +214,7 @@ func TestCronOccurrencesDSTSpringForwardFallBackAndBounds(t *testing.T) {
 			t.Fatalf("expected Lord Howe 02:45 to fire, got %v", got)
 		}
 
-		lhFallSched, _ := parseCronExpression("45 1 * * *")
+		lhFallSched, _ := parseCronRule("45 1 * * *", "")
 		lhFallStart := time.Date(2026, 4, 5, 0, 0, 0, 0, lordHowe)
 		lhFallEnd := time.Date(2026, 4, 6, 0, 0, 0, 0, lordHowe)
 		lhFallOccs := lhFallSched.occurrences(lhFallStart, lhFallEnd, lordHowe)
@@ -236,7 +236,7 @@ func TestCronOccurrencesDSTSpringForwardFallBackAndBounds(t *testing.T) {
 	}
 
 	// Bounded cap at provider boundary + strict chronological order.
-	everyMin, _ := parseCronExpression("* * * * *")
+	everyMin, _ := parseCronRule("* * * * *", "")
 	s := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	occs := everyMin.occurrences(s, s.AddDate(0, 0, 100), time.UTC)
 	if len(occs) != maxOccurrencesPerQuery {
@@ -253,12 +253,12 @@ func TestCronProviderFileSecurityAndErrors(t *testing.T) {
 	dir := t.TempDir()
 
 	// Directory rejected.
-	if _, err := NewCronProvider(dir).Load(context.Background()); err == nil {
+	if _, err := NewCronProvider(dir).ListJobs(context.Background()); err == nil {
 		t.Fatalf("expected directory path to fail")
 	}
 
 	// Control chars in path rejected.
-	if _, err := NewCronProvider(dir + "/bad\nfile").Load(context.Background()); err == nil {
+	if _, err := NewCronProvider(dir + "/bad\nfile").ListJobs(context.Background()); err == nil {
 		t.Fatalf("expected newline path to fail")
 	}
 
@@ -267,15 +267,15 @@ func TestCronProviderFileSecurityAndErrors(t *testing.T) {
 	if err := os.WriteFile(goodPath, []byte("15 4 * * * /usr/bin/vacuum\n"), 0600); err != nil {
 		t.Fatalf("write failed: %v", err)
 	}
-	jobs, err := NewCronProvider(goodPath).Load(context.Background())
-	if err != nil || len(jobs) != 1 || jobs[0].ScheduleLabel != "15 4 * * *" {
-		t.Fatalf("unexpected file load result: jobs=%+v err=%v", jobs, err)
+	res, err := NewCronProvider(goodPath).ListJobs(context.Background())
+	if err != nil || len(res.Jobs) != 1 || res.Jobs[0].ScheduleLabel != "15 4 * * *" {
+		t.Fatalf("unexpected file load result: res=%+v err=%v", res, err)
 	}
 
 	// Cancelled context must abort file load cleanly.
 	cancelledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := NewCronProvider(goodPath).Load(cancelledCtx); err == nil {
+	if _, err := NewCronProvider(goodPath).ListJobs(cancelledCtx); err == nil {
 		t.Fatalf("expected cancelled context to fail file load")
 	}
 
@@ -285,14 +285,14 @@ func TestCronProviderFileSecurityAndErrors(t *testing.T) {
 	if err := os.WriteFile(bigPath, []byte(big), 0600); err != nil {
 		t.Fatalf("write big failed: %v", err)
 	}
-	if _, err := NewCronProvider(bigPath).Load(context.Background()); err == nil {
+	if _, err := NewCronProvider(bigPath).ListJobs(context.Background()); err == nil {
 		t.Fatalf("expected >1 MiB crontab file to be rejected")
 	}
 }
 
 type stubProvider struct {
 	name      string
-	items     []JobItem
+	items     []JobSpec
 	warnings  []string
 	err       error
 	panicLoad bool
@@ -305,15 +305,11 @@ func (s stubProvider) Name() string {
 	}
 	return s.name
 }
-func (s stubProvider) Load(ctx context.Context) ([]JobItem, error) {
+func (s stubProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	if s.panicLoad {
 		panic("boom")
 	}
-	return s.items, s.err
-}
-func (s stubProvider) LoadWithWarnings(ctx context.Context) ([]JobItem, []string, error) {
-	items, err := s.Load(ctx)
-	return items, s.warnings, err
+	return ProviderResult{Jobs: s.items, Warnings: s.warnings}, s.err
 }
 
 func TestLoadProvidersDedupeAndIsolation(t *testing.T) {
@@ -321,7 +317,7 @@ func TestLoadProvidersDedupeAndIsolation(t *testing.T) {
 		stubProvider{
 			name:     "cron",
 			warnings: []string{"line 4: skipped malformed cron entry"},
-			items: []JobItem{
+			items: []JobSpec{
 				{ID: "", Title: "DropEmptyID"},
 				{ID: "a#2", Source: "spoofed", Title: "ExistingHash2"},
 				{ID: "a", Title: "FirstA"},
@@ -365,9 +361,9 @@ type blockingProvider struct {
 }
 
 func (b blockingProvider) Name() string { return "stuck" }
-func (b blockingProvider) Load(ctx context.Context) ([]JobItem, error) {
+func (b blockingProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	<-b.unblock
-	return nil, nil
+	return ProviderResult{}, nil
 }
 
 func TestHardeningTimeoutWarningCapNilCtxAndDense2000Render(t *testing.T) {
@@ -399,8 +395,8 @@ func TestHardeningTimeoutWarningCapNilCtxAndDense2000Render(t *testing.T) {
 		t.Fatalf("write failed: %v", err)
 	}
 	var nilCtx context.Context
-	if jobs, err := NewCronProvider(p).Load(nilCtx); err != nil || len(jobs) != 1 {
-		t.Fatalf("expected nil ctx file load to succeed cleanly, got jobs=%d err=%v", len(jobs), err)
+	if res, err := NewCronProvider(p).ListJobs(nilCtx); err != nil || len(res.Jobs) != 1 {
+		t.Fatalf("expected nil ctx file load to succeed cleanly, got jobs=%d err=%v", len(res.Jobs), err)
 	}
 	// Also test readSystemCrontab(nil) does not panic even if crontab binary missing/empty.
 	_, _ = readSystemCrontab(nilCtx)
@@ -415,8 +411,8 @@ func TestHardeningTimeoutWarningCapNilCtxAndDense2000Render(t *testing.T) {
 	if len(denseJobs) != maxCrontabJobs {
 		t.Fatalf("expected %d dense jobs, got %d", maxCrontabJobs, len(denseJobs))
 	}
-	if denseJobs[0].HasOccurrenceInRange == nil {
-		t.Fatalf("expected parsed cron job to wire HasOccurrenceInRange fast path")
+	if denseJobs[0].Schedule.Kind != ScheduleCron {
+		t.Fatalf("expected parsed cron job to carry declarative ScheduleCron")
 	}
 	dStart := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	dGrid := indexDayJobs(denseJobs, dStart, 42)
@@ -448,7 +444,7 @@ func TestHardeningTimeoutWarningCapNilCtxAndDense2000Render(t *testing.T) {
 			t.Fatalf("expected %q NOT to be masked as empty crontab", realErr)
 		}
 	}
-	everyMinSched, err := parseCronExpression("* * * * *")
+	everyMinSched, err := parseCronRule("* * * * *", "")
 	if err != nil {
 		t.Fatalf("parse * * * * * failed: %v", err)
 	}
@@ -535,7 +531,7 @@ func TestCronHasOccurrenceInMatchesOccurrences(t *testing.T) {
 	}
 
 	for _, expr := range exprs {
-		sched, err := parseCronExpression(expr)
+		sched, err := parseCronRule(expr, "")
 		if err != nil {
 			t.Fatalf("parse %q failed: %v", expr, err)
 		}
@@ -571,8 +567,8 @@ func (b blockingNameProvider) Name() string {
 	return "blocked-name"
 }
 
-func (b blockingNameProvider) Load(ctx context.Context) ([]JobItem, error) {
-	return nil, nil
+func (b blockingNameProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
+	return ProviderResult{}, nil
 }
 
 type countingHungProvider struct {
@@ -581,10 +577,10 @@ type countingHungProvider struct {
 }
 
 func (c countingHungProvider) Name() string { return "hung-adapter" }
-func (c countingHungProvider) Load(ctx context.Context) ([]JobItem, error) {
+func (c countingHungProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	c.calls.Add(1)
 	<-c.unblock
-	return nil, nil
+	return ProviderResult{}, nil
 }
 
 type noisyWarningProvider struct {
@@ -592,15 +588,15 @@ type noisyWarningProvider struct {
 }
 
 func (n noisyWarningProvider) Name() string { return "noisy" }
-func (n noisyWarningProvider) Load(ctx context.Context) ([]JobItem, error) {
-	return nil, nil
-}
-func (n noisyWarningProvider) LoadWithWarnings(ctx context.Context) ([]JobItem, []string, error) {
+func (n noisyWarningProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	warns := make([]string, n.count)
 	for i := range warns {
 		warns[i] = "\x1b[31mwarning\x1b[0m line"
 	}
-	return []JobItem{{ID: "j1", Title: "ok"}}, warns, nil
+	return ProviderResult{
+		Jobs:     []JobSpec{{ID: "j1", Title: "ok"}},
+		Warnings: warns,
+	}, nil
 }
 
 func TestProviderLoaderHardeningBlockingNameNoAccumulationAndWarningCap(t *testing.T) {
@@ -625,7 +621,7 @@ func TestProviderLoaderHardeningBlockingNameNoAccumulationAndWarningCap(t *testi
 	defer close(unblockHung)
 	loader := NewProviderLoader([]JobProvider{
 		countingHungProvider{calls: &hungCalls, unblock: unblockHung},
-		stubProvider{name: "healthy", items: []JobItem{{ID: "h1", Title: "ok"}}},
+		stubProvider{name: "healthy", items: []JobSpec{{ID: "h1", Title: "ok"}}},
 	})
 	for attempt := 0; attempt < 3; attempt++ {
 		c, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
@@ -673,12 +669,12 @@ func TestProviderLoaderHardeningBlockingNameNoAccumulationAndWarningCap(t *testi
 	}
 
 	// 4. mergeReloadJobs deduplicates JobKeys even when two providers share a Source name.
-	prev := []JobItem{
+	prev := []JobSpec{
 		{Source: "dup", ID: "k1", Title: "old-k1"},
 		{Source: "dup", ID: "k2", Title: "old-k2"},
 	}
 	partial := ProviderLoadResult{
-		Jobs: []JobItem{
+		Jobs: []JobSpec{
 			{Source: "dup", ID: "k1", Title: "new-k1"},
 		},
 		Statuses: []ProviderStatus{

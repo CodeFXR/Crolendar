@@ -10,39 +10,47 @@ For security defects found and patched in this codebase, see `security.md`.
 
 ```text
 crolendar/
-├── main.go               # Bubble Tea MVU entrypoint, async provider reload & config save, flags (--demo, --crontab, --config, --version)
-├── types.go              # Provider-agnostic JobItem model, JobProvider contract, view state, day/hour indexers
-├── config.go             # XDG config path resolution, JSON schema v1 load/save, ConfigStore serialization
-├── config_unix.go        # Unix O_NOFOLLOW/O_NONBLOCK config open, 0700/0600 atomic temp+fsync+rename write
-├── config_other.go       # Non-Unix config open and atomic write helpers for cross-platform builds
-├── config_test.go        # XDG resolution, round-trip, sanitization, corrupt-guard, and Bubble Tea save tests
-├── config_unix_test.go   # Unix 0700/0600 permission, symlink, FIFO, and world-writable rejection tests
-├── providers.go          # Provider aggregator (timeouts, panic recovery, Source namespacing, key deduplication)
-├── provider_cron.go           # Read-only POSIX/Vixie cron parser (crontab -l or --crontab <path>, CRON_TZ, macros)
-├── provider_cron_unix.go      # Unix O_NONBLOCK regular-file open helper preventing FIFO TOCTOU hangs
-├── provider_cron_other.go     # Non-Unix regular-file open helper for cross-platform builds
-├── provider_cron_test.go      # Cron parser, Vixie DOM/DOW, DST, warning-cap, 2000-job perf, and reload tests
-├── provider_cron_unix_test.go # Unix FIFO and concurrent FIFO-swap TOCTOU regression tests
-├── provider_systemd.go        # Read-only systemd timers adapter (systemctl JSON + batched show + OnCalendar parser)
-├── provider_systemd_test.go   # Systemd OnCalendar, tilde ~DOM, DST equivalence matrix, scope & security tests
-├── styles.go             # Centralized Lipgloss color palette and shared component styles
-├── utils.go              # Terminal escape sanitization, UTF-8 width truncation, hex color validation, DST spans
-├── ui_sidebar.go         # Left navigation sidebar with logo, view list, and focus indicator
-├── ui_agenda.go          # Split month-calendar + selected-day job detail panel
-├── ui_month.go           # Dynamic full-month grid with compact fallback and overflow badges
-├── ui_week.go            # 7-day Clean Strip hourly grid with sticky header and current-time line
-├── ui_day.go             # Single-day hourly timeline with schedule/source badges and current-time line
-├── ui_settings.go        # Windowed job display editor (alias and validated hex color) and provider error state
-├── ui_test.go            # Unit and render-invariant test suite
-├── go.mod                # Go module definition (Bubble Tea, Bubbles, Lipgloss, x/ansi)
-├── go.sum                # Cryptographic checksums of Go dependencies
-├── crolendar.png         # Project icon asset
-├── LICENSE               # MIT license
-├── .goreleaser.yaml      # GoReleaser v2 cross-platform archive & Linux (.rpm/.deb/.apk/.pkg.tar.zst) packaging
-├── .github/workflows/    # GitHub Actions CI (ci.yml) and tag-gated GoReleaser workflow (release.yml)
-├── README.md             # Public repository landing README
-├── crolendar.md          # Current architecture, tree, controls, and roadmap (this file)
-└── security.md           # Patched bugs, security vulnerabilities, and regression checklist
+├── main.go                           # Thin CLI entrypoint (flags, core.AppState + ConfigStore wiring, tui.Run)
+├── internal/
+│   ├── core/                         # Client-agnostic engine (ZERO Charmbracelet/TUI imports)
+│   │   ├── types.go                  # Declarative JSON-serializable JobSpec (v1), JobProvider.ListJobs, Decision B grid indexers
+│   │   ├── schedule.go               # Declarative Schedule + single unified occurrence engine (Vixie cron + systemd OnCalendar + instants)
+│   │   ├── schedule_test.go          # JSON round-trip, reflection zero-func check, Cron B-1..B-6 & 26-expr systemd parity tests
+│   │   ├── app_state.go              # Client-agnostic AppState (jobs, statuses, overrides, reload merge, provider builder)
+│   │   ├── providers.go              # Concurrent ProviderLoader (timeouts, panic recovery, Source namespacing, key dedup)
+│   │   ├── provider_cron.go          # Read-only POSIX/Vixie user-crontab adapter emitting declarative JobSpecs
+│   │   ├── provider_cron_unix.go     # Unix O_NONBLOCK regular-file open helper preventing FIFO TOCTOU hangs
+│   │   ├── provider_cron_other.go    # Non-Unix regular-file open helper
+│   │   ├── provider_cron_test.go     # Cron parser, Vixie DOM/DOW, DST, warning-cap, 2000-job perf, and loader tests
+│   │   ├── provider_cron_unix_test.go# Unix FIFO and concurrent FIFO-swap TOCTOU regression tests
+│   │   ├── provider_systemd.go       # Read-only systemd timers adapter (JSON + pre-v245 fallback + batched show -> JobSpecs)
+│   │   ├── provider_systemd_test.go  # Systemd OnCalendar, tilde ~DOM, DST equivalence matrix, scope & security tests
+│   │   ├── config.go                 # XDG config path resolution, JSON schema v1 load/save, ConfigStore serialization
+│   │   ├── config_unix.go            # Unix held-dirFD O_NOFOLLOW/O_NONBLOCK open, 0700/0600 atomic temp+fsync+rename write
+│   │   ├── config_other.go           # Non-Unix os.OpenRoot config open and atomic write helpers
+│   │   ├── config_test.go            # XDG resolution, round-trip, sanitization, and ConfigStore concurrency/retry tests
+│   │   ├── config_unix_test.go       # Unix 0700/0600 permission, symlink, FIFO, and world-writable rejection tests
+│   │   └── utils.go                  # Terminal escape/BiDi sanitization, hex color validation, DST wall-hour spans
+│   └── tui/                          # Bubble Tea + Lipgloss terminal client built on top of internal/core
+│       ├── model.go                  # ViewState + Bubble Tea Model wrapping core.AppState, DemoJobs, Run()
+│       ├── styles.go                 # Centralized Lipgloss color palette and shared component styles
+│       ├── ui_sidebar.go             # Left navigation sidebar with logo, view list, and focus indicator
+│       ├── ui_agenda.go              # Split month-calendar + selected-day job detail panel
+│       ├── ui_month.go               # Dynamic full-month grid with compact fallback and overflow badges
+│       ├── ui_week.go                # 7-day Clean Strip hourly grid with sticky header and current-time line
+│       ├── ui_day.go                 # Single-day hourly timeline with schedule/source badges and current-time line
+│       ├── ui_settings.go            # Windowed job display editor (alias and validated hex color) and provider error state
+│       ├── ui_test.go                # Unit and render-invariant test suite
+│       └── tui_integration_test.go   # Bubble Tea async reload and ConfigStore settings persistence integration tests
+├── go.mod                            # Go module definition (Bubble Tea, Bubbles, Lipgloss, x/ansi, x/sys)
+├── go.sum                            # Cryptographic checksums of Go dependencies
+├── crolendar.png                     # Project icon asset
+├── LICENSE                           # MIT license
+├── .goreleaser.yaml                  # GoReleaser v2 cross-platform archive & Linux (.rpm/.deb/.apk/.pkg.tar.zst) packaging
+├── .github/workflows/                # GitHub Actions CI (ci.yml) and tag-gated GoReleaser workflow (release.yml)
+├── README.md                         # Public repository landing README
+├── crolendar.md                      # Current architecture, tree, controls, and roadmap (this file)
+└── security.md                       # Patched bugs, security vulnerabilities, and regression checklist
 ```
 
 ---

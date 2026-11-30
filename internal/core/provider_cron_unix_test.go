@@ -23,7 +23,7 @@ func TestCronProviderRejectsFIFOWithoutBlocking(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := NewCronProvider(fifoPath).Load(ctx)
+		_, err := NewCronProvider(fifoPath).ListJobs(ctx)
 		done <- err
 	}()
 
@@ -74,7 +74,7 @@ func TestCronProviderFIFOSwapTOCTOUNeverBlocks(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		done := make(chan struct{})
 		go func() {
-			_, _ = NewCronProvider(target).Load(ctx)
+			_, _ = NewCronProvider(target).ListJobs(ctx)
 			close(done)
 		}()
 		select {

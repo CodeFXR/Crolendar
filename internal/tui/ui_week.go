@@ -188,7 +188,7 @@ func renderNowIndicatorLine(w int) string {
 	return lipgloss.NewStyle().Width(w).Foreground(purple).Render("●" + strings.Repeat("─", w-1))
 }
 
-func formatHourSlotLines(jobs []core.JobItem, width int, includeSchedule bool) (string, string) {
+func formatHourSlotLines(jobs []core.JobSpec, width int, includeSchedule bool) (string, string) {
 	var slot core.HourSlotSummary
 	slot.Count = len(jobs)
 	if len(jobs) > 0 {
@@ -200,7 +200,7 @@ func formatHourSlotLines(jobs []core.JobItem, width int, includeSchedule bool) (
 	return formatHourSlotSummary(slot, nil, width, includeSchedule)
 }
 
-func formatHourSlotSummary(slot core.HourSlotSummary, resolve func(core.JobItem) core.JobItem, width int, includeSchedule bool) (string, string) {
+func formatHourSlotSummary(slot core.HourSlotSummary, resolve func(core.JobSpec) core.JobSpec, width int, includeSchedule bool) (string, string) {
 	if width <= 0 {
 		return "", ""
 	}
@@ -209,7 +209,7 @@ func formatHourSlotSummary(slot core.HourSlotSummary, resolve func(core.JobItem)
 		return blank, blank
 	}
 
-	renderJobLine := func(j core.JobItem) string {
+	renderJobLine := func(j core.JobSpec) string {
 		if resolve != nil {
 			j = resolve(j)
 		}

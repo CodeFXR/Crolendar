@@ -15,32 +15,27 @@ const (
 	maxProviderWarnings    = 20
 )
 
-// WarningProvider is an optional extension of JobProvider for adapters that
-// can report non-fatal parse warnings (such as skipped malformed lines).
-type WarningProvider interface {
-	JobProvider
-	LoadWithWarnings(ctx context.Context) ([]JobItem, []string, error)
-}
-
 // ProviderStatus reports the load outcome of a single JobProvider.
 type ProviderStatus struct {
-	Name     string
-	Count    int
-	Warnings []string
-	Err      error
+	Name         string
+	Count        int
+	SkippedCount int
+	Warnings     []string
+	Err          error
 }
 
-// ProviderLoadResult holds aggregated jobs and per-provider status from LoadProviders.
+// ProviderLoadResult holds aggregated JobSpecs and per-provider status from LoadProviders.
 type ProviderLoadResult struct {
-	Jobs     []JobItem
+	Jobs     []JobSpec
 	Statuses []ProviderStatus
 }
 
 type singleProviderOutcome struct {
-	name     string
-	items    []JobItem
-	warnings []string
-	err      error
+	name         string
+	items        []JobSpec
+	warnings     []string
+	skippedCount int
+	err          error
 }
 
 type providerSlot struct {
@@ -75,7 +70,7 @@ func NewProviderLoader(providers []JobProvider) *ProviderLoader {
 }
 
 // Load executes all configured providers concurrently under ctx with a hard
-// per-provider deadline, panic recovery in Name() and Load(), warning capping
+// per-provider deadline, panic recovery in Name() and ListJobs(), warning capping
 // and sanitization, strict Source namespacing, and (Source, ID) uniqueness.
 func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 	if l == nil || len(l.slots) == 0 {
@@ -142,9 +137,10 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 		warnings := sanitizeAndCapWarnings(out.warnings)
 		if out.err != nil {
 			res.Statuses = append(res.Statuses, ProviderStatus{
-				Name:     out.name,
-				Warnings: warnings,
-				Err:      out.err,
+				Name:         out.name,
+				SkippedCount: out.skippedCount,
+				Warnings:     warnings,
+				Err:          out.err,
 			})
 			continue
 		}
@@ -154,6 +150,9 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 			// Enforce provider namespace unconditionally so adapters cannot collide
 			// with or spoof another provider's Source namespace.
 			item.Source = out.name
+			if item.SchemaVersion == 0 {
+				item.SchemaVersion = CurrentJobSpecSchemaVersion
+			}
 			if !item.HasStableKey() {
 				continue
 			}
@@ -172,9 +171,10 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 		}
 
 		res.Statuses = append(res.Statuses, ProviderStatus{
-			Name:     out.name,
-			Count:    added,
-			Warnings: warnings,
+			Name:         out.name,
+			Count:        added,
+			SkippedCount: out.skippedCount,
+			Warnings:     warnings,
 		})
 	}
 	return res
@@ -207,8 +207,6 @@ func sanitizeAndCapWarnings(raw []string) []string {
 		return nil
 	}
 	limit := maxProviderWarnings
-	// Preserve a pre-capped provider slice (maxProviderWarnings items plus the
-	// canonical formatSuppressedWarnings summary line) without overwriting its count.
 	if len(raw) == limit+1 && isSuppressedWarningSummary(raw[limit]) {
 		out := make([]string, 0, len(raw))
 		for _, w := range raw {
@@ -253,10 +251,10 @@ func loadSingleProviderSafe(ctx context.Context, s *providerSlot, idx int, nameC
 	case nameCh <- out.name:
 	default:
 	}
-	if wp, ok := s.provider.(WarningProvider); ok {
-		out.items, out.warnings, out.err = wp.LoadWithWarnings(ctx)
-		return out
-	}
-	out.items, out.err = s.provider.Load(ctx)
+	res, err := s.provider.ListJobs(ctx)
+	out.items = res.Jobs
+	out.warnings = res.Warnings
+	out.skippedCount = res.SkippedCount
+	out.err = err
 	return out
 }

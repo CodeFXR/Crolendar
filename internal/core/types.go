@@ -2,14 +2,16 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 )
 
 const (
-	DefaultJobColor        = "#0052D4"
-	MaxOccurrencesPerQuery = 100000
-	MaxDurationLookback    = 31 * 24 * time.Hour
+	CurrentJobSpecSchemaVersion = 1
+	DefaultJobColor             = "#0052D4"
+	MaxOccurrencesPerQuery      = 100000
+	MaxDurationLookback         = 31 * 24 * time.Hour
 
 	defaultJobColor        = DefaultJobColor
 	maxOccurrencesPerQuery = MaxOccurrencesPerQuery
@@ -18,8 +20,8 @@ const (
 
 // JobKey uniquely identifies a job across provider refreshes using its source and ID.
 type JobKey struct {
-	Source string
-	ID     string
+	Source string `json:"source"`
+	ID     string `json:"id"`
 }
 
 // JobOverride holds user-customized display metadata keyed by JobKey.
@@ -29,41 +31,116 @@ type JobOverride struct {
 	Color    string
 }
 
-// JobProvider defines the contract for read-only job source adapters
-// (cron, systemd timers, Kubernetes CronJobs, etc.).
-// Implementations MUST honor ctx cancellation promptly, return a fast, stable,
-// unique Name(), be safe for concurrent Load(ctx) calls, and emit unique
-// non-empty JobItem.ID values within their source namespace.
-type JobProvider interface {
-	Name() string
-	Load(ctx context.Context) ([]JobItem, error)
+// ProviderResult holds the declarative JobSpecs and non-fatal diagnostics returned
+// by a JobProvider.ListJobs call.
+type ProviderResult struct {
+	Jobs         []JobSpec
+	Warnings     []string
+	SkippedCount int
 }
 
-// JobItem is a provider-agnostic representation of a scheduled task for UI rendering.
-// Duration > 0 extends each occurrence across all overlapped hour/day cells up to maxDurationLookback.
-type JobItem struct {
-	ID            string
-	Title         string
-	Alias         string
-	Source        string
-	TimeZone      string
-	Duration      time.Duration
-	ScheduleLabel string
-	Color         string
+// JobProvider defines the single read-only adapter contract for all job sources
+// (cron, systemd timers, SSH transport, journal, Kubernetes CronJobs, etc.).
+// Implementations MUST honor ctx cancellation promptly, return a fast, stable,
+// unique Name(), be safe for concurrent ListJobs(ctx) calls, and emit unique
+// non-empty JobSpec.ID values within their source namespace.
+type JobProvider interface {
+	Name() string
+	ListJobs(ctx context.Context) (ProviderResult, error)
+}
 
-	// HasOccurrenceInRange (optional zero-allocation fast path for calendar bucketing)
-	// reports whether the job has at least one occurrence inside half-open [start, end).
-	HasOccurrenceInRange func(start, end time.Time) bool
-	// OccurrencesInRange (preferred for Phase 2 adapters) accepts an arbitrary timezone
-	// half-open interval [start, end) and returns chronological occurrences in [start, end).
-	OccurrencesInRange func(start, end time.Time) []time.Time
-	// Legacy/simple predicate matchers when OccurrencesInRange is nil.
-	MatchesDay  func(day time.Time) bool
-	MatchesHour func(hour time.Time) bool
+// JobSpec is the canonical, JSON-serializable core representation of a scheduled job.
+// It contains ZERO function fields: all occurrence computation is performed by the
+// single core occurrence engine on JobSpec.Schedule.
+// Duration > 0 extends each occurrence across overlapped hour/day cells up to MaxDurationLookback.
+type JobSpec struct {
+	SchemaVersion int           `json:"schema_version"`
+	ID            string        `json:"id"`
+	Source        string        `json:"source"`
+	Title         string        `json:"title"`
+	Alias         string        `json:"alias,omitempty"`
+	Owner         string        `json:"owner,omitempty"`
+	RawSchedule   string        `json:"raw_schedule,omitempty"`
+	RawSourceRef  string        `json:"raw_source_ref,omitempty"`
+	ScheduleLabel string        `json:"schedule_label,omitempty"`
+	TimeZone      string        `json:"timezone,omitempty"`
+	Duration      time.Duration `json:"duration,omitempty"`
+	NextRun       *time.Time    `json:"next_run,omitempty"`
+	Color         string        `json:"color,omitempty"`
+	Schedule      Schedule      `json:"schedule"`
+}
+
+type jobSpecJSON struct {
+	SchemaVersion int           `json:"schema_version"`
+	ID            string        `json:"id"`
+	Source        string        `json:"source"`
+	Title         string        `json:"title"`
+	Alias         string        `json:"alias,omitempty"`
+	Owner         string        `json:"owner,omitempty"`
+	RawSchedule   string        `json:"raw_schedule,omitempty"`
+	RawSourceRef  string        `json:"raw_source_ref,omitempty"`
+	ScheduleLabel string        `json:"schedule_label,omitempty"`
+	TimeZone      string        `json:"timezone,omitempty"`
+	Duration      time.Duration `json:"duration,omitempty"`
+	NextRun       *time.Time    `json:"next_run,omitempty"`
+	Color         string        `json:"color,omitempty"`
+	Schedule      Schedule      `json:"schedule"`
+}
+
+// MarshalJSON encodes JobSpec with SchemaVersion guaranteed to be CurrentJobSpecSchemaVersion.
+func (j JobSpec) MarshalJSON() ([]byte, error) {
+	ver := j.SchemaVersion
+	if ver == 0 {
+		ver = CurrentJobSpecSchemaVersion
+	}
+	return json.Marshal(jobSpecJSON{
+		SchemaVersion: ver,
+		ID:            j.ID,
+		Source:        j.Source,
+		Title:         j.Title,
+		Alias:         j.Alias,
+		Owner:         j.Owner,
+		RawSchedule:   j.RawSchedule,
+		RawSourceRef:  j.RawSourceRef,
+		ScheduleLabel: j.ScheduleLabel,
+		TimeZone:      j.TimeZone,
+		Duration:      j.Duration,
+		NextRun:       j.NextRun,
+		Color:         j.Color,
+		Schedule:      j.Schedule,
+	})
+}
+
+// UnmarshalJSON decodes JobSpec, strictly validating SchemaVersion and Schedule.
+func (j *JobSpec) UnmarshalJSON(data []byte) error {
+	var raw jobSpecJSON
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.SchemaVersion != CurrentJobSpecSchemaVersion {
+		return fmt.Errorf("unsupported job_spec schema_version %d (expected %d)", raw.SchemaVersion, CurrentJobSpecSchemaVersion)
+	}
+	*j = JobSpec{
+		SchemaVersion: raw.SchemaVersion,
+		ID:            raw.ID,
+		Source:        raw.Source,
+		Title:         raw.Title,
+		Alias:         raw.Alias,
+		Owner:         raw.Owner,
+		RawSchedule:   raw.RawSchedule,
+		RawSourceRef:  raw.RawSourceRef,
+		ScheduleLabel: raw.ScheduleLabel,
+		TimeZone:      raw.TimeZone,
+		Duration:      raw.Duration,
+		NextRun:       raw.NextRun,
+		Color:         raw.Color,
+		Schedule:      raw.Schedule,
+	}
+	return nil
 }
 
 // Key returns the stable source-namespaced identifier for settings mapping.
-func (j JobItem) Key() JobKey {
+func (j JobSpec) Key() JobKey {
 	return JobKey{
 		Source: j.Source,
 		ID:     j.ID,
@@ -71,12 +148,12 @@ func (j JobItem) Key() JobKey {
 }
 
 // HasStableKey reports whether the job carries a non-empty ID safe for settings overrides.
-func (j JobItem) HasStableKey() bool {
+func (j JobSpec) HasStableKey() bool {
 	return j.ID != ""
 }
 
 // Location resolves the job's IANA timezone, falling back to time.Local.
-func (j JobItem) Location() *time.Location {
+func (j JobSpec) Location() *time.Location {
 	if tz := sanitizeText(j.TimeZone); tz != "" {
 		if loc, err := time.LoadLocation(tz); err == nil {
 			return loc
@@ -85,54 +162,8 @@ func (j JobItem) Location() *time.Location {
 	return time.Local
 }
 
-// DisplayName returns the sanitized alias when set, otherwise the sanitized title.
-func (j JobItem) DisplayName() string {
-	if name := sanitizeText(j.Alias); name != "" {
-		return name
-	}
-	if title := sanitizeText(j.Title); title != "" {
-		return title
-	}
-	return "Untitled Job"
-}
-
-// DisplaySchedule returns a sanitized schedule label for UI rendering.
-func (j JobItem) DisplaySchedule() string {
-	if sched := sanitizeText(j.ScheduleLabel); sched != "" {
-		return sched
-	}
-	return "Unscheduled"
-}
-
-// DisplaySource returns a sanitized source tag (empty if none).
-func (j JobItem) DisplaySource() string {
-	return sanitizeText(j.Source)
-}
-
-// DisplayColor returns a validated #RRGGBB hex color or the default accent color.
-func (j JobItem) DisplayColor() string {
-	if hex, ok := normalizeHexColor(j.Color); ok {
-		return hex
-	}
-	return defaultJobColor
-}
-
-func (j JobItem) clampedDuration() time.Duration {
-	if j.Duration <= 0 {
-		return 0
-	}
-	if j.Duration > maxDurationLookback {
-		return maxDurationLookback
-	}
-	return j.Duration
-}
-
 // EffectiveLocation resolves j.TimeZone, falling back to fallback (or time.Local).
-func (j JobItem) EffectiveLocation(fallback *time.Location) *time.Location {
-	return j.effectiveLocation(fallback)
-}
-
-func (j JobItem) effectiveLocation(fallback *time.Location) *time.Location {
+func (j JobSpec) EffectiveLocation(fallback *time.Location) *time.Location {
 	if tz := sanitizeText(j.TimeZone); tz != "" {
 		if loc, err := time.LoadLocation(tz); err == nil {
 			return loc
@@ -144,32 +175,65 @@ func (j JobItem) effectiveLocation(fallback *time.Location) *time.Location {
 	return time.Local
 }
 
-// matchesViewerDay maps a day-only job deterministically to the single viewer calendar day
-// containing the start (00:00 in jobLoc) of that job-local date, avoiding double placement.
-func (j JobItem) matchesViewerDay(dayStart, dayEnd time.Time, jobLoc *time.Location) bool {
-	if j.MatchesDay == nil {
-		return true
+// DisplayName returns the sanitized alias when set, otherwise the sanitized title.
+func (j JobSpec) DisplayName() string {
+	if name := sanitizeText(j.Alias); name != "" {
+		return name
 	}
-	d0 := dayStart.In(jobLoc)
-	base := time.Date(d0.Year(), d0.Month(), d0.Day(), 0, 0, 0, 0, jobLoc)
-	for offset := 0; offset <= 2; offset++ {
-		jobMidnight := base.AddDate(0, 0, offset)
-		if !jobMidnight.Before(dayStart) && jobMidnight.Before(dayEnd) && j.MatchesDay(jobMidnight) {
-			return true
-		}
+	if title := sanitizeText(j.Title); title != "" {
+		return title
 	}
-	return false
+	return "Untitled Job"
+}
+
+// DisplaySchedule returns a sanitized schedule label for UI rendering.
+func (j JobSpec) DisplaySchedule() string {
+	if sched := sanitizeText(j.ScheduleLabel); sched != "" {
+		return sched
+	}
+	if raw := sanitizeText(j.RawSchedule); raw != "" {
+		return raw
+	}
+	return "Unscheduled"
+}
+
+// DisplaySource returns a sanitized source tag (empty if none).
+func (j JobSpec) DisplaySource() string {
+	return sanitizeText(j.Source)
+}
+
+// DisplayColor returns a validated #RRGGBB hex color or the default accent color.
+func (j JobSpec) DisplayColor() string {
+	if hex, ok := normalizeHexColor(j.Color); ok {
+		return hex
+	}
+	return defaultJobColor
+}
+
+func (j JobSpec) clampedDuration() time.Duration {
+	if j.Duration <= 0 {
+		return 0
+	}
+	if j.Duration > maxDurationLookback {
+		return maxDurationLookback
+	}
+	return j.Duration
+}
+
+// HasOccurrenceInRange reports whether the job has at least one occurrence inside
+// half-open [start, end) via the single core occurrence engine.
+func (j JobSpec) HasOccurrenceInRange(start, end time.Time) bool {
+	return j.Schedule.HasOccurrenceInRange(start, end, j.Location())
+}
+
+// OccurrencesInRange returns chronological occurrences inside half-open [start, end)
+// via the single core occurrence engine, capped at MaxOccurrencesPerQuery.
+func (j JobSpec) OccurrencesInRange(start, end time.Time) []time.Time {
+	return j.Schedule.OccurrencesInRange(start, end, j.Location())
 }
 
 // BoundedOccurrences returns occurrences over [start-clampedDuration, end) capped at MaxOccurrencesPerQuery.
-func (j JobItem) BoundedOccurrences(start, end time.Time) []time.Time {
-	return j.boundedOccurrences(start, end)
-}
-
-func (j JobItem) boundedOccurrences(start, end time.Time) []time.Time {
-	if j.OccurrencesInRange == nil {
-		return nil
-	}
+func (j JobSpec) BoundedOccurrences(start, end time.Time) []time.Time {
 	queryStart := start.Add(-j.clampedDuration())
 	occs := j.OccurrencesInRange(queryStart, end)
 	if len(occs) > maxOccurrencesPerQuery {
@@ -185,8 +249,8 @@ func occurrenceOverlaps(occ time.Time, dur time.Duration, winStart, winEnd time.
 	return occ.Before(winEnd) && occ.Add(dur).After(winStart)
 }
 
-// OccursOnDay reports whether the job has at least one occurrence on day.
-func (j JobItem) OccursOnDay(day time.Time) bool {
+// OccursOnDay reports whether the job has at least one occurrence overlapping day (Decision B).
+func (j JobSpec) OccursOnDay(day time.Time) bool {
 	loc := day.Location()
 	if loc == nil {
 		loc = time.Local
@@ -195,90 +259,38 @@ func (j JobItem) OccursOnDay(day time.Time) bool {
 	end := start.AddDate(0, 0, 1)
 	dur := j.clampedDuration()
 
-	if dur == 0 && j.HasOccurrenceInRange != nil {
+	if dur == 0 {
 		return j.HasOccurrenceInRange(start, end)
 	}
-	if j.OccurrencesInRange != nil {
-		for _, occ := range j.boundedOccurrences(start, end) {
-			if occurrenceOverlaps(occ, dur, start, end) {
-				return true
-			}
-		}
-		return false
-	}
-	jobLoc := j.effectiveLocation(loc)
-	if j.MatchesDay != nil && j.MatchesHour == nil {
-		return j.matchesViewerDay(start, end, jobLoc)
-	}
-	if j.MatchesHour != nil {
-		if dur > 0 || j.MatchesDay != nil {
-			dayGrid := indexHourGrid([]JobItem{j}, day, 1)[0]
-			for h := 0; h < 24; h++ {
-				if len(dayGrid[h]) > 0 {
-					return true
-				}
-			}
-			return false
-		}
-		for h := 0; h < 24; h++ {
-			if slotStart, slotEnd, ok := wallHourSpan(day, h); ok {
-				for slot := slotStart; slot.Before(slotEnd); slot = slot.Add(time.Hour) {
-					if j.MatchesHour(slot.In(jobLoc)) {
-						return true
-					}
-				}
-			}
+	for _, occ := range j.BoundedOccurrences(start, end) {
+		if occurrenceOverlaps(occ, dur, start, end) {
+			return true
 		}
 	}
 	return false
 }
 
-// OccursInHour reports whether the job has at least one occurrence during the hour slot.
-func (j JobItem) OccursInHour(hour time.Time) bool {
+// OccursInHour reports whether the job has at least one occurrence overlapping hour (Decision B).
+func (j JobSpec) OccursInHour(hour time.Time) bool {
 	start, end, ok := wallHourSpan(hour, hour.Hour())
 	if !ok {
 		return false
 	}
 	dur := j.clampedDuration()
-	if dur == 0 && j.HasOccurrenceInRange != nil {
+	if dur == 0 {
 		return j.HasOccurrenceInRange(start, end)
 	}
-	if j.OccurrencesInRange != nil {
-		for _, occ := range j.boundedOccurrences(start, end) {
-			if occurrenceOverlaps(occ, dur, start, end) {
-				return true
-			}
+	for _, occ := range j.BoundedOccurrences(start, end) {
+		if occurrenceOverlaps(occ, dur, start, end) {
+			return true
 		}
-		return false
-	}
-	loc := hour.Location()
-	if loc == nil {
-		loc = time.Local
-	}
-	jobLoc := j.effectiveLocation(loc)
-	if j.MatchesHour != nil {
-		if dur > time.Hour {
-			dayGrid := indexHourGrid([]JobItem{j}, hour, 1)[0]
-			return len(dayGrid[hour.Hour()]) > 0
-		}
-		for slot := start; slot.Before(end); slot = slot.Add(time.Hour) {
-			jobSlot := slot.In(jobLoc)
-			if j.MatchesHour(jobSlot) && (j.MatchesDay == nil || j.MatchesDay(jobSlot)) {
-				return true
-			}
-		}
-		return false
-	}
-	if j.MatchesDay != nil && hour.Hour() == 0 {
-		dayStart := time.Date(hour.Year(), hour.Month(), hour.Day(), 0, 0, 0, 0, loc)
-		return j.matchesViewerDay(dayStart, dayStart.AddDate(0, 0, 1), jobLoc)
 	}
 	return false
 }
 
 // JobsForDay returns all jobs occurring on the given calendar day.
-func JobsForDay(jobs []JobItem, day time.Time) []JobItem {
-	var active []JobItem
+func JobsForDay(jobs []JobSpec, day time.Time) []JobSpec {
+	var active []JobSpec
 	for _, job := range jobs {
 		if job.OccursOnDay(day) {
 			active = append(active, job)
@@ -288,8 +300,8 @@ func JobsForDay(jobs []JobItem, day time.Time) []JobItem {
 }
 
 // JobsForHour returns all jobs occurring within the given hour slot.
-func JobsForHour(jobs []JobItem, hour time.Time) []JobItem {
-	var active []JobItem
+func JobsForHour(jobs []JobSpec, hour time.Time) []JobSpec {
+	var active []JobSpec
 	for _, job := range jobs {
 		if job.OccursInHour(hour) {
 			active = append(active, job)
@@ -298,13 +310,17 @@ func JobsForHour(jobs []JobItem, hour time.Time) []JobItem {
 	return active
 }
 
-// indexDayJobs pre-computes per-day active jobs over [startDay, startDay+numDays)
-// so Month and Agenda views evaluate OccurrencesInRange once per job per render.
-func indexDayJobs(jobs []JobItem, startDay time.Time, numDays int) [][]JobItem {
+// IndexDayJobs pre-computes per-day active jobs over [startDay, startDay+numDays)
+// in viewer timezone (Decision B).
+func IndexDayJobs(jobs []JobSpec, startDay time.Time, numDays int) [][]JobSpec {
+	return indexDayJobs(jobs, startDay, numDays)
+}
+
+func indexDayJobs(jobs []JobSpec, startDay time.Time, numDays int) [][]JobSpec {
 	if numDays <= 0 {
 		return nil
 	}
-	grid := make([][]JobItem, numDays)
+	grid := make([][]JobSpec, numDays)
 	if len(jobs) == 0 {
 		return grid
 	}
@@ -322,7 +338,8 @@ func indexDayJobs(jobs []JobItem, startDay time.Time, numDays int) [][]JobItem {
 	}
 
 	for _, job := range jobs {
-		if job.clampedDuration() == 0 && job.HasOccurrenceInRange != nil {
+		dur := job.clampedDuration()
+		if dur == 0 {
 			for d := 0; d < numDays; d++ {
 				if job.HasOccurrenceInRange(dayDates[d], dayEnds[d]) {
 					grid[d] = append(grid[d], job)
@@ -330,36 +347,16 @@ func indexDayJobs(jobs []JobItem, startDay time.Time, numDays int) [][]JobItem {
 			}
 			continue
 		}
-		if job.OccurrencesInRange != nil {
-			dur := job.clampedDuration()
-			seen := make([]bool, numDays)
-			for _, occ := range job.boundedOccurrences(start, end) {
-				if !occurrenceOverlaps(occ, dur, start, end) {
-					continue
-				}
-				if dur <= 0 {
-					localOcc := occ.In(loc)
-					for d, dayDate := range dayDates {
-						if !seen[d] && sameDay(localOcc, dayDate) {
-							seen[d] = true
-							grid[d] = append(grid[d], job)
-							break
-						}
-					}
-				} else {
-					for d := 0; d < numDays; d++ {
-						if !seen[d] && occurrenceOverlaps(occ, dur, dayDates[d], dayEnds[d]) {
-							seen[d] = true
-							grid[d] = append(grid[d], job)
-						}
-					}
-				}
+		seen := make([]bool, numDays)
+		for _, occ := range job.BoundedOccurrences(start, end) {
+			if !occurrenceOverlaps(occ, dur, start, end) {
+				continue
 			}
-			continue
-		}
-		for d, dayDate := range dayDates {
-			if job.OccursOnDay(dayDate) {
-				grid[d] = append(grid[d], job)
+			for d := 0; d < numDays; d++ {
+				if !seen[d] && occurrenceOverlaps(occ, dur, dayDates[d], dayEnds[d]) {
+					seen[d] = true
+					grid[d] = append(grid[d], job)
+				}
 			}
 		}
 	}
@@ -387,16 +384,14 @@ func buildHourSpans(start time.Time, numDays int) ([]time.Time, [][24]hourSpan) 
 
 // HourSlotSummary stores the bounded visual summary of an hour cell (at most 2
 // displayed jobs plus total count), eliminating O(jobs * 168) slice allocations
-// when rendering dense crontabs in Week and Day views.
+// when rendering dense schedules in Week and Day views.
 type HourSlotSummary struct {
-	First [2]JobItem
+	First [2]JobSpec
 	Count int
 }
 
-// markSpanOverlap records job across only the hour cells actually overlapped by [occ, occ+dur),
-// avoiding an O(numDays * 24) scan per occurrence.
 func markSpanOverlap(
-	record func(d, h int, job JobItem),
+	record func(d, h int, job JobSpec),
 	seen [][24]bool,
 	dayDates []time.Time,
 	spans [][24]hourSpan,
@@ -404,7 +399,7 @@ func markSpanOverlap(
 	loc *time.Location,
 	occ time.Time,
 	dur time.Duration,
-	job JobItem,
+	job JobSpec,
 ) {
 	occEnd := occ.Add(dur)
 	dStart := 0
@@ -439,96 +434,7 @@ func markSpanOverlap(
 	}
 }
 
-func indexRangeJobHours(
-	record func(d, h int, job JobItem),
-	seen [][24]bool,
-	dayDates []time.Time,
-	spans [][24]hourSpan,
-	start, end time.Time,
-	numDays int,
-	loc *time.Location,
-	job JobItem,
-) {
-	dur := job.clampedDuration()
-	for _, occ := range job.boundedOccurrences(start, end) {
-		if !occurrenceOverlaps(occ, dur, start, end) {
-			continue
-		}
-		if dur <= 0 {
-			localOcc := occ.In(loc)
-			hIdx := localOcc.Hour()
-			for d := 0; d < numDays; d++ {
-				if sameDay(localOcc, dayDates[d]) && hIdx >= 0 && hIdx < 24 && !seen[d][hIdx] {
-					seen[d][hIdx] = true
-					record(d, hIdx, job)
-					break
-				}
-			}
-			continue
-		}
-		markSpanOverlap(record, seen, dayDates, spans, numDays, loc, occ, dur, job)
-	}
-}
-
-func indexLegacyJobHours(
-	record func(d, h int, job JobItem),
-	seen [][24]bool,
-	dayDates []time.Time,
-	spans [][24]hourSpan,
-	start time.Time,
-	numDays int,
-	loc *time.Location,
-	job JobItem,
-) {
-	jobLoc := job.effectiveLocation(loc)
-	if job.MatchesHour == nil {
-		if job.MatchesDay != nil {
-			for d := 0; d < numDays; d++ {
-				if job.matchesViewerDay(dayDates[d], start.AddDate(0, 0, d+1), jobLoc) {
-					record(d, 0, job)
-				}
-			}
-		}
-		return
-	}
-
-	dur := job.clampedDuration()
-	lookbackDays := 0
-	if dur > time.Hour {
-		lookbackDays = int((dur + 23*time.Hour) / (24 * time.Hour))
-	}
-	for d := -lookbackDays; d < numDays; d++ {
-		dayDate := start.AddDate(0, 0, d)
-		for h := 0; h < 24; h++ {
-			var sp hourSpan
-			if d >= 0 {
-				sp = spans[d][h]
-			} else {
-				s, e, ok := wallHourSpan(dayDate, h)
-				sp = hourSpan{start: s, end: e, ok: ok}
-			}
-			if !sp.ok {
-				continue
-			}
-			for slot := sp.start; slot.Before(sp.end); slot = slot.Add(time.Hour) {
-				jobSlot := slot.In(jobLoc)
-				if !job.MatchesHour(jobSlot) || (job.MatchesDay != nil && !job.MatchesDay(jobSlot)) {
-					continue
-				}
-				if dur <= time.Hour {
-					if d >= 0 && !seen[d][h] {
-						seen[d][h] = true
-						record(d, h, job)
-					}
-					break
-				}
-				markSpanOverlap(record, seen, dayDates, spans, numDays, loc, slot, dur, job)
-			}
-		}
-	}
-}
-
-func visitHourGrid(jobs []JobItem, startDay time.Time, numDays int, record func(d, h int, job JobItem)) {
+func visitHourGrid(jobs []JobSpec, startDay time.Time, numDays int, record func(d, h int, job JobSpec)) {
 	if numDays <= 0 || len(jobs) == 0 {
 		return
 	}
@@ -541,7 +447,8 @@ func visitHourGrid(jobs []JobItem, startDay time.Time, numDays int, record func(
 	dayDates, spans := buildHourSpans(start, numDays)
 
 	for _, job := range jobs {
-		if job.clampedDuration() == 0 && job.HasOccurrenceInRange != nil {
+		dur := job.clampedDuration()
+		if dur == 0 {
 			for d := 0; d < numDays; d++ {
 				for h := 0; h < 24; h++ {
 					sp := spans[d][h]
@@ -553,50 +460,40 @@ func visitHourGrid(jobs []JobItem, startDay time.Time, numDays int, record func(
 			continue
 		}
 		seen := make([][24]bool, numDays)
-		if job.OccurrencesInRange != nil {
-			indexRangeJobHours(record, seen, dayDates, spans, start, end, numDays, loc, job)
-			continue
+		for _, occ := range job.BoundedOccurrences(start, end) {
+			if !occurrenceOverlaps(occ, dur, start, end) {
+				continue
+			}
+			markSpanOverlap(record, seen, dayDates, spans, numDays, loc, occ, dur, job)
 		}
-		indexLegacyJobHours(record, seen, dayDates, spans, start, numDays, loc, job)
 	}
 }
 
-// IndexDayJobs pre-computes per-day active jobs over [startDay, startDay+numDays)
-// so Month and Agenda views evaluate OccurrencesInRange once per job per render.
-func IndexDayJobs(jobs []JobItem, startDay time.Time, numDays int) [][]JobItem {
-	return indexDayJobs(jobs, startDay, numDays)
-}
-
-// IndexHourGrid pre-computes a [numDays][24] hour grid over [startDay, startDay+numDays).
-//
-// Invariants:
-//  1. Bucketing & Display: All grid columns and hourly slots are indexed in the viewer's location.
-//  2. Matcher Evaluation: Legacy MatchesHour/MatchesDay predicates evaluate instants converted to job.Location().
-//  3. Range & Duration: OccurrencesInRange runs once per job across [start-clampedDuration, end) capped at maxOccurrencesPerQuery.
-func IndexHourGrid(jobs []JobItem, startDay time.Time, numDays int) [][24][]JobItem {
+// IndexHourGrid pre-computes a [numDays][24] hour grid over [startDay, startDay+numDays)
+// under Decision B semantics (job timeline for matching, viewer timeline for display).
+func IndexHourGrid(jobs []JobSpec, startDay time.Time, numDays int) [][24][]JobSpec {
 	return indexHourGrid(jobs, startDay, numDays)
 }
 
-func indexHourGrid(jobs []JobItem, startDay time.Time, numDays int) [][24][]JobItem {
+func indexHourGrid(jobs []JobSpec, startDay time.Time, numDays int) [][24][]JobSpec {
 	if numDays <= 0 {
 		return nil
 	}
-	grid := make([][24][]JobItem, numDays)
-	visitHourGrid(jobs, startDay, numDays, func(d, h int, job JobItem) {
+	grid := make([][24][]JobSpec, numDays)
+	visitHourGrid(jobs, startDay, numDays, func(d, h int, job JobSpec) {
 		grid[d][h] = append(grid[d][h], job)
 	})
 	return grid
 }
 
-// IndexWeekHourSlots pre-computes bounded 7x24 hour summaries for Week rendering
-// without copying all matching JobItems into every cell slice.
-func IndexWeekHourSlots(jobs []JobItem, weekStart time.Time) [7][24]HourSlotSummary {
+// IndexWeekHourSlots pre-computes bounded 7x24 hour summaries for Week rendering.
+func IndexWeekHourSlots(jobs []JobSpec, weekStart time.Time) [7][24]HourSlotSummary {
 	return indexWeekHourSlots(jobs, weekStart)
 }
 
-func indexWeekHourSlots(jobs []JobItem, weekStart time.Time) [7][24]HourSlotSummary {
+func indexWeekHourSlots(jobs []JobSpec, weekStart time.Time) [7][24]HourSlotSummary {
 	var slots [7][24]HourSlotSummary
-	visitHourGrid(jobs, weekStart, 7, func(d, h int, job JobItem) {
+	visitHourGrid(jobs, weekStart, 7, func(d, h int, job JobSpec) {
 		s := &slots[d][h]
 		if s.Count < 2 {
 			s.First[s.Count] = job
@@ -607,13 +504,13 @@ func indexWeekHourSlots(jobs []JobItem, weekStart time.Time) [7][24]HourSlotSumm
 }
 
 // IndexDayHourSlots pre-computes bounded 24-hour summaries for Day rendering.
-func IndexDayHourSlots(jobs []JobItem, day time.Time) [24]HourSlotSummary {
+func IndexDayHourSlots(jobs []JobSpec, day time.Time) [24]HourSlotSummary {
 	return indexDayHourSlots(jobs, day)
 }
 
-func indexDayHourSlots(jobs []JobItem, day time.Time) [24]HourSlotSummary {
+func indexDayHourSlots(jobs []JobSpec, day time.Time) [24]HourSlotSummary {
 	var slots [24]HourSlotSummary
-	visitHourGrid(jobs, day, 1, func(d, h int, job JobItem) {
+	visitHourGrid(jobs, day, 1, func(d, h int, job JobSpec) {
 		if d != 0 {
 			return
 		}
@@ -626,10 +523,9 @@ func indexDayHourSlots(jobs []JobItem, day time.Time) [24]HourSlotSummary {
 	return slots
 }
 
-// IndexWeekJobs pre-computes a 7x24 hour grid for the week starting at weekStart
-// so Week rendering performs one pass over jobs rather than 168 repeated scans.
-func IndexWeekJobs(jobs []JobItem, weekStart time.Time) [7][24][]JobItem {
-	var grid [7][24][]JobItem
+// IndexWeekJobs pre-computes a 7x24 hour grid for the week starting at weekStart.
+func IndexWeekJobs(jobs []JobSpec, weekStart time.Time) [7][24][]JobSpec {
+	var grid [7][24][]JobSpec
 	rows := indexHourGrid(jobs, weekStart, 7)
 	for d := 0; d < 7 && d < len(rows); d++ {
 		grid[d] = rows[d]
@@ -638,8 +534,8 @@ func IndexWeekJobs(jobs []JobItem, weekStart time.Time) [7][24][]JobItem {
 }
 
 // IndexDayHourJobs pre-computes a 24-hour grid for a single calendar day.
-func IndexDayHourJobs(jobs []JobItem, day time.Time) [24][]JobItem {
-	var dayGrid [24][]JobItem
+func IndexDayHourJobs(jobs []JobSpec, day time.Time) [24][]JobSpec {
+	var dayGrid [24][]JobSpec
 	rows := indexHourGrid(jobs, day, 1)
 	if len(rows) > 0 {
 		dayGrid = rows[0]

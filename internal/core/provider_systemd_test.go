@@ -12,93 +12,93 @@ import (
 
 func TestParseSystemdCalendarExpressionsAndSemantics(t *testing.T) {
 	// 1. Shorthands (standalone and with explicit timezones, including hyphenated IANA zones).
-	daily, warn, err := parseSystemdCalendar("daily")
+	daily, warn, err := parseSystemdCalendarRule("daily")
 	if err != nil || warn != "" {
 		t.Fatalf("expected daily valid, got warn=%q err=%v", warn, err)
 	}
 	day := time.Date(2026, 5, 10, 0, 0, 0, 0, time.UTC)
 	daily.loc = time.UTC
-	occs := daily.occurrences(day, day.Add(48*time.Hour))
+	occs := daily.occurrences(day, day.Add(48*time.Hour), nil)
 	if len(occs) != 2 || !occs[0].Equal(day) || !occs[1].Equal(day.Add(24*time.Hour)) {
 		t.Fatalf("unexpected daily occurrences: %v", occs)
 	}
 
-	dailyUTC, warn, err := parseSystemdCalendar("daily UTC")
+	dailyUTC, warn, err := parseSystemdCalendarRule("daily UTC")
 	if err != nil || warn != "" || dailyUTC.loc != time.UTC || dailyUTC.tzName != "UTC" {
 		t.Fatalf("expected daily UTC valid, got loc=%v tz=%q warn=%q err=%v", dailyUTC.loc, dailyUTC.tzName, warn, err)
 	}
 	if _, err := time.LoadLocation("America/Port-au-Prince"); err == nil {
-		dailyPAP, warn, err := parseSystemdCalendar("daily America/Port-au-Prince")
+		dailyPAP, warn, err := parseSystemdCalendarRule("daily America/Port-au-Prince")
 		if err != nil || warn != "" || dailyPAP.tzName != "America/Port-au-Prince" {
 			t.Fatalf("expected daily America/Port-au-Prince valid, got tz=%q warn=%q err=%v", dailyPAP.tzName, warn, err)
 		}
-		monPAP, warn, err := parseSystemdCalendar("Mon America/Port-au-Prince")
+		monPAP, warn, err := parseSystemdCalendarRule("Mon America/Port-au-Prince")
 		if err != nil || warn != "" || monPAP.tzName != "America/Port-au-Prince" {
 			t.Fatalf("expected Mon America/Port-au-Prince valid (hyphenated TZ not misparsed as date), got tz=%q warn=%q err=%v", monPAP.tzName, warn, err)
 		}
 	}
 
 	// 2. Systemd DOW + DOM is strictly AND (unlike Vixie cron's OR), and Mon..Sun weekday-only works.
-	mon13, _, err := parseSystemdCalendar("Mon *-*-13 00:00:00 UTC")
+	mon13, _, err := parseSystemdCalendarRule("Mon *-*-13 00:00:00 UTC")
 	if err != nil {
 		t.Fatalf("parse Mon *-*-13 failed: %v", err)
 	}
-	fri13, _, err := parseSystemdCalendar("Fri *-*-13 00:00:00 UTC")
+	fri13, _, err := parseSystemdCalendarRule("Fri *-*-13 00:00:00 UTC")
 	if err != nil {
 		t.Fatalf("parse Fri *-*-13 failed: %v", err)
 	}
 	febStart := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	febEnd := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
-	if got := mon13.occurrences(febStart, febEnd); len(got) != 0 {
+	if got := mon13.occurrences(febStart, febEnd, nil); len(got) != 0 {
 		t.Fatalf("expected 0 occurrences for Mon *-*-13 in Feb 2026 (AND semantics), got %v", got)
 	}
-	if got := fri13.occurrences(febStart, febEnd); len(got) != 1 || got[0].Day() != 13 {
+	if got := fri13.occurrences(febStart, febEnd, nil); len(got) != 1 || got[0].Day() != 13 {
 		t.Fatalf("expected 1 occurrence on Fri Feb 13 2026, got %v", got)
 	}
-	allWeek, _, err := parseSystemdCalendar("Mon..Sun")
+	allWeek, _, err := parseSystemdCalendarRule("Mon..Sun")
 	if err != nil {
 		t.Fatalf("expected Mon..Sun valid, got %v", err)
 	}
 	allWeek.loc = time.UTC
-	if got := allWeek.occurrences(day, day.Add(7*24*time.Hour)); len(got) != 7 {
+	if got := allWeek.occurrences(day, day.Add(7*24*time.Hour), nil); len(got) != 7 {
 		t.Fatalf("expected 7 daily occurrences for Mon..Sun, got %d", len(got))
 	}
 
 	// 3. Real systemd.time(7) tilde reverse day-of-month syntax: `~` replaces `-` before day.
-	lastDay, _, err := parseSystemdCalendar("*-*~01 23:30:00 UTC")
+	lastDay, _, err := parseSystemdCalendarRule("*-*~01 23:30:00 UTC")
 	if err != nil {
 		t.Fatalf("parse *-*~01 failed: %v", err)
 	}
-	if got := lastDay.occurrences(time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)); len(got) != 1 || got[0].Day() != 28 {
+	if got := lastDay.occurrences(time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), nil); len(got) != 1 || got[0].Day() != 28 {
 		t.Fatalf("expected Feb 28 2026 for *-*~01, got %v", got)
 	}
-	if got := lastDay.occurrences(time.Date(2028, 2, 1, 0, 0, 0, 0, time.UTC), time.Date(2028, 3, 1, 0, 0, 0, 0, time.UTC)); len(got) != 1 || got[0].Day() != 29 {
+	if got := lastDay.occurrences(time.Date(2028, 2, 1, 0, 0, 0, 0, time.UTC), time.Date(2028, 3, 1, 0, 0, 0, 0, time.UTC), nil); len(got) != 1 || got[0].Day() != 29 {
 		t.Fatalf("expected Feb 29 2028 for *-*~01, got %v", got)
 	}
 	// MM~DD shorthand (`02~01` -> last day of February).
-	mmTilde, _, err := parseSystemdCalendar("02~01 UTC")
+	mmTilde, _, err := parseSystemdCalendarRule("02~01 UTC")
 	if err != nil {
 		t.Fatalf("parse 02~01 UTC failed: %v", err)
 	}
-	if got := mmTilde.occurrences(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2029, 1, 1, 0, 0, 0, 0, time.UTC)); len(got) != 2 || got[0].Day() != 28 || got[1].Day() != 29 {
+	if got := mmTilde.occurrences(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2029, 1, 1, 0, 0, 0, 0, time.UTC), nil); len(got) != 2 || got[0].Day() != 28 || got[1].Day() != 29 {
 		t.Fatalf("expected Feb 28 2027 and Feb 29 2028 for 02~01, got %v", got)
 	}
 	// Last Monday of Nov 2026 is Nov 30 (`Mon *-*~01..07`).
-	lastMon, _, err := parseSystemdCalendar("Mon *-*~01..07 09:00:00 UTC")
+	lastMon, _, err := parseSystemdCalendarRule("Mon *-*~01..07 09:00:00 UTC")
 	if err != nil {
 		t.Fatalf("parse Mon *-*~01..07 failed: %v", err)
 	}
-	if got := lastMon.occurrences(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)); len(got) != 1 || got[0].Day() != 30 {
+	if got := lastMon.occurrences(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), nil); len(got) != 1 || got[0].Day() != 30 {
 		t.Fatalf("expected Nov 30 2026 as last Monday, got %v", got)
 	}
 	// Reverse step direction: `*-02~07/2` in Feb 2027 (28 days) -> Feb 22, 24, 26, 28 (offsets 7, 5, 3, 1).
-	revStep, _, err := parseSystemdCalendar("*-02~07/2 00:00:00 UTC")
+	revStep, _, err := parseSystemdCalendarRule("*-02~07/2 00:00:00 UTC")
 	if err != nil {
 		t.Fatalf("parse *-02~07/2 failed: %v", err)
 	}
 	feb27Start := time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)
 	feb27End := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
-	gotRev := revStep.occurrences(feb27Start, feb27End)
+	gotRev := revStep.occurrences(feb27Start, feb27End, nil)
 	wantDays := []int{22, 24, 26, 28}
 	if len(gotRev) != len(wantDays) {
 		t.Fatalf("expected %v for *-02~07/2 in Feb 2027, got %v", wantDays, gotRev)
@@ -109,68 +109,68 @@ func TestParseSystemdCalendarExpressionsAndSemantics(t *testing.T) {
 		}
 	}
 	// `*-02~07/1` in Feb 2027 -> last 7 days (Feb 22..28), NOT days 1..22.
-	revStep1, _, err := parseSystemdCalendar("*-02~07/1 00:00:00 UTC")
+	revStep1, _, err := parseSystemdCalendarRule("*-02~07/1 00:00:00 UTC")
 	if err != nil {
 		t.Fatalf("parse *-02~07/1 failed: %v", err)
 	}
-	gotRev1 := revStep1.occurrences(feb27Start, feb27End)
+	gotRev1 := revStep1.occurrences(feb27Start, feb27End, nil)
 	if len(gotRev1) != 7 || gotRev1[0].Day() != 22 || gotRev1[6].Day() != 28 {
 		t.Fatalf("expected Feb 22..28 for *-02~07/1, got %v", gotRev1)
 	}
 	// `*-02~01..04/2` in Feb 2027 -> offsets 1, 3 -> Feb 26 and Feb 28 (verified against systemd 262).
-	revRangeStep, _, err := parseSystemdCalendar("*-02~01..04/2 00:00:00 UTC")
+	revRangeStep, _, err := parseSystemdCalendarRule("*-02~01..04/2 00:00:00 UTC")
 	if err != nil {
 		t.Fatalf("parse *-02~01..04/2 failed: %v", err)
 	}
-	gotRangeRev := revRangeStep.occurrences(feb27Start, feb27End)
+	gotRangeRev := revRangeStep.occurrences(feb27Start, feb27End, nil)
 	if len(gotRangeRev) != 2 || gotRangeRev[0].Day() != 26 || gotRangeRev[1].Day() != 28 {
 		t.Fatalf("expected Feb 26 & 28 for *-02~01..04/2, got %v", gotRangeRev)
 	}
 
 	// 4. Two-digit years, exact 1970..2199 bounds, and O(1) sparse year jumping beyond 10 years.
-	y26, _, err := parseSystemdCalendar("26-01-01 00:00:00 UTC")
+	y26, _, err := parseSystemdCalendarRule("26-01-01 00:00:00 UTC")
 	if err != nil || !y26.matchesYear(2026) || y26.matchesYear(1926) {
 		t.Fatalf("expected 26-01-01 -> 2026, err=%v", err)
 	}
-	y70, _, err := parseSystemdCalendar("70-01-01 00:00:00 UTC")
+	y70, _, err := parseSystemdCalendarRule("70-01-01 00:00:00 UTC")
 	if err != nil || !y70.matchesYear(1970) {
 		t.Fatalf("expected 70-01-01 -> 1970, err=%v", err)
 	}
-	farFuture, _, err := parseSystemdCalendar("2050-01-01 00:00:00 UTC")
+	farFuture, _, err := parseSystemdCalendarRule("2050-01-01 00:00:00 UTC")
 	if err != nil {
 		t.Fatalf("parse 2050-01-01 failed: %v", err)
 	}
 	qStart := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	qEnd := time.Date(2051, 1, 1, 0, 0, 0, 0, time.UTC)
-	farOccs := farFuture.occurrences(qStart, qEnd)
-	if len(farOccs) != 1 || farOccs[0].Year() != 2050 || !farFuture.hasOccurrenceIn(qStart, qEnd) {
+	farOccs := farFuture.occurrences(qStart, qEnd, nil)
+	if len(farOccs) != 1 || farOccs[0].Year() != 2050 || !farFuture.hasOccurrenceIn(qStart, qEnd, nil) {
 		t.Fatalf("expected sparse year jump to find 2050-01-01, got %v", farOccs)
 	}
 
 	// 5. Fractional seconds and fractional steps (microsecond exactness).
-	fracSingle, _, err := parseSystemdCalendar("2026..2028/2-01-01 00:00:00.500 UTC")
+	fracSingle, _, err := parseSystemdCalendarRule("2026..2028/2-01-01 00:00:00.500 UTC")
 	if err != nil {
 		t.Fatalf("parse fractional single failed: %v", err)
 	}
-	yrOccs := fracSingle.occurrences(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
+	yrOccs := fracSingle.occurrences(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), nil)
 	if len(yrOccs) != 2 || yrOccs[0].Year() != 2026 || yrOccs[0].Nanosecond() != 500_000_000 || yrOccs[1].Year() != 2028 {
 		t.Fatalf("expected 2026.500 and 2028.500, got %v", yrOccs)
 	}
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	if fracSingle.hasOccurrenceIn(t0, t0.Add(250*time.Millisecond)) {
+	if fracSingle.hasOccurrenceIn(t0, t0.Add(250*time.Millisecond), nil) {
 		t.Fatalf("expected [00.000, 00.250) NOT to match 00.500")
 	}
-	if !fracSingle.hasOccurrenceIn(t0.Add(250*time.Millisecond), t0.Add(750*time.Millisecond)) {
+	if !fracSingle.hasOccurrenceIn(t0.Add(250*time.Millisecond), t0.Add(750*time.Millisecond), nil) {
 		t.Fatalf("expected [00.250, 00.750) to match 00.500")
 	}
 
 	// Verified against systemd 262: `00:00:23.5/3.2` -> 23.5, 26.7, 29.9, 33.1, ...
-	fracStep, _, err := parseSystemdCalendar("2026-05-01 00:00:23.5/3.2 UTC")
+	fracStep, _, err := parseSystemdCalendarRule("2026-05-01 00:00:23.5/3.2 UTC")
 	if err != nil {
 		t.Fatalf("parse 23.5/3.2 failed: %v", err)
 	}
 	mStart := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
-	fOccs := fracStep.occurrences(mStart, mStart.Add(35*time.Second))
+	fOccs := fracStep.occurrences(mStart, mStart.Add(35*time.Second), nil)
 	wantOffsets := []time.Duration{
 		23500 * time.Millisecond,
 		26700 * time.Millisecond,
@@ -187,17 +187,17 @@ func TestParseSystemdCalendarExpressionsAndSemantics(t *testing.T) {
 	}
 
 	// Verified against systemd 262: 7-digit fraction `.1234567` rounds half-up to `.123457`.
-	fracRound, _, err := parseSystemdCalendar("2026-05-01 00:00:00.1234567 UTC")
+	fracRound, _, err := parseSystemdCalendarRule("2026-05-01 00:00:00.1234567 UTC")
 	if err != nil {
 		t.Fatalf("parse .1234567 failed: %v", err)
 	}
-	rOccs := fracRound.occurrences(mStart, mStart.Add(time.Second))
+	rOccs := fracRound.occurrences(mStart, mStart.Add(time.Second), nil)
 	if len(rOccs) != 1 || rOccs[0].Nanosecond() != 123_457_000 {
 		t.Fatalf("expected .1234567 to round half-up to 123457us, got %v", rOccs)
 	}
 
 	// 6. Unknown plausible TZ falls back to Local with warning; invalid trailing tokens fail.
-	badTZ, tzWarn, err := parseSystemdCalendar("*-*-* 00:00:00 Mars/Olympus")
+	badTZ, tzWarn, err := parseSystemdCalendarRule("*-*-* 00:00:00 Mars/Olympus")
 	if err != nil || !strings.Contains(tzWarn, "unknown timezone") || badTZ.loc != time.Local {
 		t.Fatalf("expected invalid TZ fallback to Local with warning, got warn=%q loc=%v err=%v", tzWarn, badTZ.loc, err)
 	}
@@ -236,8 +236,8 @@ func TestParseSystemdCalendarExpressionsAndSemantics(t *testing.T) {
 		manyYears,
 		hugeExpr,
 	} {
-		if _, _, err := parseSystemdCalendar(bad); err == nil {
-			t.Fatalf("expected parseSystemdCalendar(%q) to fail", bad)
+		if _, _, err := parseSystemdCalendarRule(bad); err == nil {
+			t.Fatalf("expected parseSystemdCalendarRule(%q) to fail", bad)
 		}
 	}
 }
@@ -245,13 +245,13 @@ func TestParseSystemdCalendarExpressionsAndSemantics(t *testing.T) {
 func TestSystemdDSTEarlierFoldAndEquivalenceMatrix(t *testing.T) {
 	// Explicit earlier-fold DST checks for 60m (Denver) and 30m (Lord Howe).
 	if denver, err := time.LoadLocation("America/Denver"); err == nil {
-		spec, _, err := parseSystemdCalendar("*-*-* 01:30:00 America/Denver")
+		spec, _, err := parseSystemdCalendarRule("*-*-* 01:30:00 America/Denver")
 		if err != nil {
 			t.Fatalf("parse Denver spec failed: %v", err)
 		}
 		fStart := time.Date(2026, 11, 1, 0, 0, 0, 0, denver)
 		fEnd := time.Date(2026, 11, 2, 0, 0, 0, 0, denver)
-		occs := spec.occurrences(fStart, fEnd)
+		occs := spec.occurrences(fStart, fEnd, nil)
 		if len(occs) != 1 {
 			t.Fatalf("expected 1 fall-back occurrence, got %v", occs)
 		}
@@ -261,20 +261,20 @@ func TestSystemdDSTEarlierFoldAndEquivalenceMatrix(t *testing.T) {
 		firstFold := time.Date(2026, 11, 1, 7, 0, 0, 0, time.UTC)
 		secondFold := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
 		afterFold := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
-		if !spec.hasOccurrenceIn(firstFold, secondFold) {
+		if !spec.hasOccurrenceIn(firstFold, secondFold, nil) {
 			t.Fatalf("expected hasOccurrenceIn true for earlier fold")
 		}
-		if spec.hasOccurrenceIn(secondFold, afterFold) {
+		if spec.hasOccurrenceIn(secondFold, afterFold, nil) {
 			t.Fatalf("expected hasOccurrenceIn false for later fold")
 		}
 	}
 
 	if lh, err := time.LoadLocation("Australia/Lord_Howe"); err == nil {
-		spec, _, err := parseSystemdCalendar("*-*-* 01:45:00 Australia/Lord_Howe")
+		spec, _, err := parseSystemdCalendarRule("*-*-* 01:45:00 Australia/Lord_Howe")
 		if err != nil {
 			t.Fatalf("parse Lord Howe spec failed: %v", err)
 		}
-		occs := spec.occurrences(time.Date(2026, 4, 5, 0, 0, 0, 0, lh), time.Date(2026, 4, 6, 0, 0, 0, 0, lh))
+		occs := spec.occurrences(time.Date(2026, 4, 5, 0, 0, 0, 0, lh), time.Date(2026, 4, 6, 0, 0, 0, 0, lh), nil)
 		if len(occs) != 1 {
 			t.Fatalf("expected 1 Lord Howe fall-back occurrence, got %v", occs)
 		}
@@ -284,11 +284,11 @@ func TestSystemdDSTEarlierFoldAndEquivalenceMatrix(t *testing.T) {
 	}
 
 	// Zero-allocation check on hasOccurrenceIn fast path.
-	everyMin, _, _ := parseSystemdCalendar("*-*-* *:*:00 UTC")
+	everyMin, _, _ := parseSystemdCalendarRule("*-*-* *:*:00 UTC")
 	d0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	d1 := d0.Add(24 * time.Hour)
 	if allocs := testing.AllocsPerRun(20, func() {
-		if !everyMin.hasOccurrenceIn(d0, d1) {
+		if !everyMin.hasOccurrenceIn(d0, d1, nil) {
 			t.Fatal("expected match")
 		}
 	}); allocs != 0 {
@@ -328,7 +328,7 @@ func TestSystemdDSTEarlierFoldAndEquivalenceMatrix(t *testing.T) {
 			if err != nil {
 				continue
 			}
-			spec, _, err := parseSystemdCalendar(expr + " " + z)
+			spec, _, err := parseSystemdCalendarRule(expr + " " + z)
 			if err != nil {
 				t.Fatalf("parse %q %s failed: %v", expr, z, err)
 			}
@@ -338,8 +338,8 @@ func TestSystemdDSTEarlierFoldAndEquivalenceMatrix(t *testing.T) {
 					start := base.Add(off)
 					for _, sp := range spans {
 						end := start.Add(sp)
-						want := len(spec.occurrences(start, end)) > 0
-						got := spec.hasOccurrenceIn(start, end)
+						want := len(spec.occurrences(start, end, nil)) > 0
+						got := spec.hasOccurrenceIn(start, end, nil)
 						if got != want {
 							t.Fatalf("mismatch expr=%q zone=%s range=[%v,%v): has=%v want=%v", expr, z, start, end, got, want)
 						}
@@ -357,16 +357,16 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 	autoMissing.runCmd = func(ctx context.Context, args ...string) (string, string, error) {
 		return "", "", exec.ErrNotFound
 	}
-	if items, warns, err := autoMissing.LoadWithWarnings(nil); err != nil || len(items) != 0 || len(warns) != 0 {
-		t.Fatalf("expected silent skip in auto mode when systemctl missing, got items=%d warns=%v err=%v", len(items), warns, err)
+	if res, err := autoMissing.ListJobs(nil); err != nil || len(res.Jobs) != 0 || len(res.Warnings) != 0 {
+		t.Fatalf("expected silent skip in auto mode when systemctl missing, got items=%d warns=%v err=%v", len(res.Jobs), res.Warnings, err)
 	}
 
 	autoNoBoot := NewSystemdProvider(SystemdScopeAuto, false)
 	autoNoBoot.runCmd = func(ctx context.Context, args ...string) (string, string, error) {
 		return "", "System has not been booted with systemd as init system (PID 1). Can't operate.", errors.New("exit status 1")
 	}
-	if items, _, err := autoNoBoot.LoadWithWarnings(context.Background()); err != nil || len(items) != 0 {
-		t.Fatalf("expected silent skip when not booted with systemd, got items=%d err=%v", len(items), err)
+	if res, err := autoNoBoot.ListJobs(context.Background()); err != nil || len(res.Jobs) != 0 {
+		t.Fatalf("expected silent skip when not booted with systemd, got items=%d err=%v", len(res.Jobs), err)
 	}
 
 	// 2. Narrowed unavailable classifier: D-Bus AccessDenied / PermissionDenied is NEVER silently skipped!
@@ -374,7 +374,7 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 	autoAccessDenied.runCmd = func(ctx context.Context, args ...string) (string, string, error) {
 		return "", "org.freedesktop.DBus.Error.AccessDenied: Rejected send message", errors.New("exit status 1")
 	}
-	if _, _, err := autoAccessDenied.LoadWithWarnings(context.Background()); err == nil || !strings.Contains(err.Error(), "accessdenied") {
+	if _, err := autoAccessDenied.ListJobs(context.Background()); err == nil || !strings.Contains(err.Error(), "accessdenied") {
 		t.Fatalf("expected D-Bus AccessDenied to surface as real error even in auto mode, got %v", err)
 	}
 
@@ -386,14 +386,14 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 		}
 		return "", "org.freedesktop.DBus.Error.AccessDenied: policy blocked", errors.New("exit status 1")
 	}
-	if _, warns, err := partialAutoErr.LoadWithWarnings(context.Background()); err != nil || len(warns) == 0 {
-		t.Fatalf("expected real system-scope error in auto mode to surface as warning, got warns=%v err=%v", warns, err)
+	if res, err := partialAutoErr.ListJobs(context.Background()); err != nil || len(res.Warnings) == 0 {
+		t.Fatalf("expected real system-scope error in auto mode to surface as warning, got warns=%v err=%v", res.Warnings, err)
 	}
 
 	// 3. Explicit mode surfaces clear error when systemctl missing.
 	explicitMissing := NewSystemdProvider(SystemdScopeUser, true)
 	explicitMissing.runCmd = autoMissing.runCmd
-	if _, _, err := explicitMissing.LoadWithWarnings(context.Background()); err == nil || !strings.Contains(err.Error(), "systemctl command not found") {
+	if _, err := explicitMissing.ListJobs(context.Background()); err == nil || !strings.Contains(err.Error(), "systemctl command not found") {
 		t.Fatalf("expected explicit mode to surface missing systemctl error, got %v", err)
 	}
 
@@ -514,7 +514,7 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 		}
 	}
 
-	byID := make(map[string]JobItem)
+	byID := make(map[string]JobSpec)
 	for _, j := range res.Jobs {
 		if j.Source != "systemd" {
 			t.Fatalf("expected source systemd, got %q", j.Source)
@@ -596,7 +596,8 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 		}
 		return "", "", fmt.Errorf("unexpected legacy args: %v", args)
 	}
-	legItems, legWarns, legErr := legacyP.LoadWithWarnings(context.Background())
+	legRes, legErr := legacyP.ListJobs(context.Background())
+	legItems, legWarns := legRes.Jobs, legRes.Warnings
 	if legErr != nil || len(legWarns) != 0 || len(legItems) != 2 {
 		t.Fatalf("expected clean legacy fallback load of 2 timers, got items=%d warns=%v err=%v", len(legItems), legWarns, legErr)
 	}
@@ -609,15 +610,15 @@ func TestSystemdProviderScopesGracefulSkipSecurityAndBatchShow(t *testing.T) {
 	}
 
 	// 6. Memory-bounded streaming merge across 32 high-frequency specs stops strictly at maxOccurrencesPerQuery.
-	specEverySec, _, err := parseSystemdCalendar("*-*-* *:*:* UTC")
+	specEverySec, _, err := parseSystemdCalendarRule("*-*-* *:*:* UTC")
 	if err != nil {
 		t.Fatalf("parse *:*:* failed: %v", err)
 	}
-	specs32 := make([]systemdCalendarSpec, maxCalendarExprsPerTimer)
+	specs32 := make([]calendarRule, maxCalendarExprsPerTimer)
 	for i := range specs32 {
 		specs32[i] = specEverySec
 	}
-	merged := mergeSystemdOccurrences(specs32, nil, dStart, dStart.Add(48*time.Hour))
+	merged := mergeRuleOccurrences(specs32, nil, dStart, dStart.Add(48*time.Hour), nil)
 	if len(merged) != maxOccurrencesPerQuery {
 		t.Fatalf("expected merged occurrences capped at %d, got %d", maxOccurrencesPerQuery, len(merged))
 	}
@@ -677,7 +678,7 @@ func TestSystemdPartialScopeReloadArmedLabelAndStrictUnitNames(t *testing.T) {
 
 	// 2. Armed-but-never-run monotonic timer (`ActiveState=active`, `next: null`)
 	// gets "no next run yet" label (not "inactive") and zero occurrences.
-	armedItem, _ := buildSystemdJobItem(
+	armedItem, _ := buildSystemdJobSpec(
 		"system",
 		systemdListTimerEntry{Unit: "armed-mono.timer", Next: nil},
 		systemdUnitProps{
@@ -730,14 +731,16 @@ func TestSystemdPartialScopeReloadArmedLabelAndStrictUnitNames(t *testing.T) {
 	}
 
 	// Phase 1: healthy user + system load.
-	items1, warns1, err1 := p.LoadWithWarnings(context.Background())
+	res1, err1 := p.ListJobs(context.Background())
+	items1, warns1 := res1.Jobs, res1.Warnings
 	if err1 != nil || len(warns1) != 0 || len(items1) != 2 {
 		t.Fatalf("phase 1 failed: items=%d warns=%v err=%v", len(items1), warns1, err1)
 	}
 
 	// Phase 2: user updates to user-b.timer, system fails -> must preserve sys-a.timer + emit warning!
 	phase = 2
-	items2, warns2, err2 := p.LoadWithWarnings(context.Background())
+	res2, err2 := p.ListJobs(context.Background())
+	items2, warns2 := res2.Jobs, res2.Warnings
 	if err2 != nil {
 		t.Fatalf("phase 2 unexpected error: %v", err2)
 	}
@@ -762,7 +765,7 @@ func TestSystemdPartialScopeReloadArmedLabelAndStrictUnitNames(t *testing.T) {
 
 	// Phase 3: both scopes transiently unavailable after prior success -> must return err so mergeReloadJobs retains jobs.
 	phase = 3
-	_, _, err3 := p.LoadWithWarnings(context.Background())
+	_, err3 := p.ListJobs(context.Background())
 	if err3 == nil {
 		t.Fatalf("expected non-nil error when previously working auto systemd becomes transiently unavailable")
 	}

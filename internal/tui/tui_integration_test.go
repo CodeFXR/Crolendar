@@ -18,7 +18,7 @@ import (
 
 type stubTUIProvider struct {
 	name      string
-	items     []core.JobItem
+	items     []core.JobSpec
 	warnings  []string
 	err       error
 	panicLoad bool
@@ -32,16 +32,11 @@ func (s stubTUIProvider) Name() string {
 	return s.name
 }
 
-func (s stubTUIProvider) Load(ctx context.Context) ([]core.JobItem, error) {
+func (s stubTUIProvider) ListJobs(ctx context.Context) (core.ProviderResult, error) {
 	if s.panicLoad {
 		panic("boom in load")
 	}
-	return s.items, s.err
-}
-
-func (s stubTUIProvider) LoadWithWarnings(ctx context.Context) ([]core.JobItem, []string, error) {
-	items, err := s.Load(ctx)
-	return items, s.warnings, err
+	return core.ProviderResult{Jobs: s.items, Warnings: s.warnings}, s.err
 }
 
 func privateTempDir(t *testing.T) string {
@@ -65,7 +60,7 @@ func TestBubbleTeaSettingsPersistenceCorruptGuardAndReload(t *testing.T) {
 
 	prov := stubTUIProvider{
 		name: "cron",
-		items: []core.JobItem{
+		items: []core.JobSpec{
 			{ID: "cron-job1", Title: "/usr/local/bin/backup.sh", ScheduleLabel: "0 2 * * *", Color: "#0052D4"},
 		},
 	}
@@ -187,7 +182,7 @@ func TestBubbleTeaAsyncProviderRefreshAndBoundedErrorViews(t *testing.T) {
 		stubTUIProvider{
 			name:     "cron",
 			warnings: []string{"line 4: skipped malformed cron entry"},
-			items: []core.JobItem{
+			items: []core.JobSpec{
 				{ID: "", Title: "DropEmptyID"},
 				{ID: "a#2", Source: "spoofed", Title: "ExistingHash2"},
 				{ID: "a", Title: "FirstA"},
@@ -235,7 +230,7 @@ func TestBubbleTeaAsyncProviderRefreshAndBoundedErrorViews(t *testing.T) {
 	}
 
 	next, _ = m.Update(providersLoadedMsg{gen: 2, result: core.ProviderLoadResult{
-		Jobs: []core.JobItem{{ID: "sys-1", Source: "systemd", Title: "Timer One"}},
+		Jobs: []core.JobSpec{{ID: "sys-1", Source: "systemd", Title: "Timer One"}},
 		Statuses: []core.ProviderStatus{
 			{Name: "cron", Err: errors.New("crontab unavailable")},
 			{Name: "systemd", Count: 1},

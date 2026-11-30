@@ -15,6 +15,33 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+func mustCronSched(t *testing.T, expr, tz string) core.Schedule {
+	t.Helper()
+	s, err := core.NewCronSchedule(expr, tz)
+	if err != nil {
+		t.Fatalf("NewCronSchedule(%q, %q): %v", expr, tz, err)
+	}
+	return s
+}
+
+func mustOnceSched(t *testing.T, ts ...time.Time) core.Schedule {
+	t.Helper()
+	s, err := core.NewOnceSchedule(ts...)
+	if err != nil {
+		t.Fatalf("NewOnceSchedule: %v", err)
+	}
+	return s
+}
+
+func mustCalSched(t *testing.T, exprs ...string) core.Schedule {
+	t.Helper()
+	s, _, err := core.NewCalendarSchedule(exprs, nil)
+	if err != nil {
+		t.Fatalf("NewCalendarSchedule(%v): %v", exprs, err)
+	}
+	return s
+}
+
 func TestSanitizeTextStripsEscapesControlsAndUnicodeSpoofing(t *testing.T) {
 	dirty := "\x1b[31mEvil\x1b[0m\x1b]0;TitleHijack\x07\x1bPignored\x1b\\\u009B31mc1\u202Espoof\u200B\u2066\uFEFF\n\tNext\rLine\x00"
 	got := core.SanitizeText(dirty)
@@ -101,7 +128,7 @@ func TestRenderAllViewsAcrossSizesBoundedAndMonthComplete(t *testing.T) {
 		time.Date(2026, 5, 15, 10, 0, 0, 0, time.Local), // 6-week month
 	}
 
-	for _, jobs := range [][]core.JobItem{nil, DemoJobs()} {
+	for _, jobs := range [][]core.JobSpec{nil, DemoJobs()} {
 		for _, sz := range sizes {
 			for _, cur := range cursors {
 				for _, v := range views {
@@ -142,10 +169,11 @@ func TestRenderAllViewsAcrossSizesBoundedAndMonthComplete(t *testing.T) {
 	}
 
 	// Agenda with maxEventLines==1 and multiple jobs must still indicate overflow inline.
-	mAgenda := newModel([]core.JobItem{
-		{ID: "a1", Title: "Alpha", ScheduleLabel: "Daily", MatchesDay: func(time.Time) bool { return true }},
-		{ID: "a2", Title: "Beta", ScheduleLabel: "Daily", MatchesDay: func(time.Time) bool { return true }},
-		{ID: "a3", Title: "Gamma", ScheduleLabel: "Daily", MatchesDay: func(time.Time) bool { return true }},
+	dailySched := mustCronSched(t, "0 0 * * *", "")
+	mAgenda := newModel([]core.JobSpec{
+		{ID: "a1", Title: "Alpha", ScheduleLabel: "Daily", Schedule: dailySched},
+		{ID: "a2", Title: "Beta", ScheduleLabel: "Daily", Schedule: dailySched},
+		{ID: "a3", Title: "Gamma", ScheduleLabel: "Daily", Schedule: dailySched},
 	})
 	mAgenda.view.cursor = time.Date(2026, 1, 15, 10, 0, 0, 0, time.Local)
 	next, _ := mAgenda.Update(tea.WindowSizeMsg{Width: 44, Height: 14})
@@ -261,7 +289,7 @@ func TestSettingsAtomicCancelAndKeyedOverrides(t *testing.T) {
 }
 
 func TestJobItemDefaultsAndHourOnlyOccurrence(t *testing.T) {
-	j := core.JobItem{Title: "\x1b[31mTest\x1b[0m", Color: "bad"}
+	j := core.JobSpec{Title: "\x1b[31mTest\x1b[0m", Color: "bad"}
 	if j.DisplayName() != "Test" {
 		t.Fatalf("expected sanitized DisplayName Test, got %q", j.DisplayName())
 	}
@@ -272,30 +300,31 @@ func TestJobItemDefaultsAndHourOnlyOccurrence(t *testing.T) {
 		t.Fatalf("expected false when matchers are nil")
 	}
 
-	// Hour-only job must also surface in day queries (Month/Agenda).
-	hourOnly := core.JobItem{
-		ID:          "h1",
-		Source:      "cron",
-		Title:       "Hourly Task",
-		MatchesHour: func(h time.Time) bool { return h.Hour() == 15 },
+	// Daily 15:00 job must surface in day queries (Month/Agenda).
+	hourOnly := core.JobSpec{
+		ID:       "h1",
+		Source:   "cron",
+		Title:    "Hourly Task",
+		Schedule: mustCronSched(t, "0 15 * * *", ""),
 	}
 	if !hourOnly.OccursOnDay(time.Now()) {
-		t.Fatalf("expected hour-only job to report OccursOnDay=true")
+		t.Fatalf("expected daily 15:00 job to report OccursOnDay=true")
 	}
 
-	// Day-only job must also surface in Week/Day (00:00 slot).
-	dayOnly := core.JobItem{
-		ID:         "d1",
-		Source:     "cron",
-		Title:      "Day Only",
-		MatchesDay: func(d time.Time) bool { return d.Weekday() == time.Wednesday },
+	// Wednesday 00:00 job must surface in Week/Day (00:00 slot).
+	dayOnly := core.JobSpec{
+		ID:       "d1",
+		Source:   "cron",
+		Title:    "Day Only",
+		TimeZone: "UTC",
+		Schedule: mustCronSched(t, "0 0 * * 3", "UTC"),
 	}
 	wed := time.Date(2026, 1, 14, 0, 0, 0, 0, time.UTC)
 	if !dayOnly.OccursInHour(wed) {
 		t.Fatalf("expected day-only job to match 00:00 hour slot")
 	}
 	weekStart := time.Date(2026, 1, 11, 0, 0, 0, 0, time.UTC) // Sunday
-	wGrid := core.IndexWeekJobs([]core.JobItem{dayOnly}, weekStart)
+	wGrid := core.IndexWeekJobs([]core.JobSpec{dayOnly}, weekStart)
 	if len(wGrid[3][0]) != 1 {
 		t.Fatalf("expected day-only job on Wednesday 00:00 in indexWeekJobs, got %d", len(wGrid[3][0]))
 	}
@@ -311,14 +340,12 @@ func TestDSTWeekIndexingAndFallBackFoldConsistency(t *testing.T) {
 	springStart := time.Date(2026, 3, 8, 0, 0, 0, 0, denver)
 	springMonMidnight := time.Date(2026, 3, 9, 0, 0, 0, 0, denver)
 	springTueMidnight := time.Date(2026, 3, 10, 0, 0, 0, 0, denver)
-	springJob := core.JobItem{
-		ID:     "spring",
-		Source: "cron",
-		OccurrencesInRange: func(start, end time.Time) []time.Time {
-			return []time.Time{springMonMidnight, springTueMidnight}
-		},
+	springJob := core.JobSpec{
+		ID:       "spring",
+		Source:   "cron",
+		Schedule: mustOnceSched(t, springMonMidnight, springTueMidnight),
 	}
-	sGrid := core.IndexWeekJobs([]core.JobItem{springJob}, springStart)
+	sGrid := core.IndexWeekJobs([]core.JobSpec{springJob}, springStart)
 	if len(sGrid[0][0]) != 0 || len(sGrid[1][0]) != 1 || len(sGrid[2][0]) != 1 {
 		t.Fatalf("spring-forward column shift: sun=%d mon=%d tue=%d", len(sGrid[0][0]), len(sGrid[1][0]), len(sGrid[2][0]))
 	}
@@ -328,20 +355,12 @@ func TestDSTWeekIndexingAndFallBackFoldConsistency(t *testing.T) {
 	fallStart := time.Date(2026, 11, 1, 0, 0, 0, 0, denver)
 	fallSunLate := time.Date(2026, 11, 1, 23, 30, 0, 0, denver)
 	fallSecondFold := time.Date(2026, 11, 1, 1, 30, 0, 0, denver).Add(time.Hour) // 01:30 MST (-07:00)
-	fallJob := core.JobItem{
-		ID:     "fall",
-		Source: "cron",
-		OccurrencesInRange: func(start, end time.Time) []time.Time {
-			var out []time.Time
-			for _, occ := range []time.Time{fallSecondFold, fallSunLate} {
-				if !occ.Before(start) && occ.Before(end) {
-					out = append(out, occ)
-				}
-			}
-			return out
-		},
+	fallJob := core.JobSpec{
+		ID:       "fall",
+		Source:   "cron",
+		Schedule: mustOnceSched(t, fallSecondFold, fallSunLate),
 	}
-	fGrid := core.IndexWeekJobs([]core.JobItem{fallJob}, fallStart)
+	fGrid := core.IndexWeekJobs([]core.JobSpec{fallJob}, fallStart)
 	if len(fGrid[0][23]) != 1 || len(fGrid[1][23]) != 0 {
 		t.Fatalf("fall-back column shift for 23:30: sun=%d mon=%d", len(fGrid[0][23]), len(fGrid[1][23]))
 	}
@@ -355,16 +374,15 @@ func TestDSTWeekIndexingAndFallBackFoldConsistency(t *testing.T) {
 
 func TestWeekAndDayCurrentHourPreservesMultipleJobs(t *testing.T) {
 	now := time.Now()
-	jobs := []core.JobItem{
+	nowSlot := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, now.Location())
+	jobs := []core.JobSpec{
 		{
 			ID: "j1", Title: "AlphaJob", Color: "#FF0000",
-			MatchesDay:  func(d time.Time) bool { return core.SameDay(d, now) },
-			MatchesHour: func(h time.Time) bool { return core.SameDay(h, now) && h.Hour() == now.Hour() },
+			Schedule: mustOnceSched(t, nowSlot),
 		},
 		{
 			ID: "j2", Title: "BetaJob", Color: "#00FF00",
-			MatchesDay:  func(d time.Time) bool { return core.SameDay(d, now) },
-			MatchesHour: func(h time.Time) bool { return core.SameDay(h, now) && h.Hour() == now.Hour() },
+			Schedule: mustOnceSched(t, nowSlot),
 		},
 	}
 	m := newModel(jobs)
@@ -389,7 +407,7 @@ func TestWeekAndDayCurrentHourPreservesMultipleJobs(t *testing.T) {
 
 func TestSettingsKeyCaptureBlankAliasNoIDAndResizeDuringEdit(t *testing.T) {
 	// Non-ID job must be rejected safely in Settings.
-	mNoID := newModel([]core.JobItem{{Title: "NoIDJob", Source: "cron"}})
+	mNoID := newModel([]core.JobSpec{{Title: "NoIDJob", Source: "cron"}})
 	next, _ := mNoID.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	mNoID = next.(Model)
 	mNoID = mNoID.switchView(viewSettings, false)
@@ -400,7 +418,7 @@ func TestSettingsKeyCaptureBlankAliasNoIDAndResizeDuringEdit(t *testing.T) {
 		t.Fatalf("expected job without ID to block edit cleanly, got state=%d err=%q", mNoID.view.settingsState, mNoID.view.settingsError)
 	}
 
-	jobs := []core.JobItem{
+	jobs := []core.JobSpec{
 		{ID: "1", Source: "cron", Title: "Raw Title One", Alias: "Provider Alias One"},
 		{ID: "2", Source: "systemd", Title: "Raw Title Two"},
 	}
@@ -458,35 +476,29 @@ func TestTimeZoneDurationCapZWNJAndMonthAnchor(t *testing.T) {
 	if err != nil {
 		t.Skipf("America/Denver tzdata unavailable: %v", err)
 	}
-	utcJob := core.JobItem{
-		ID:          "utc-job",
-		Source:      "k8s",
-		Title:       "UTC Midnight",
-		TimeZone:    "UTC",
-		MatchesDay:  func(d time.Time) bool { return true },
-		MatchesHour: func(h time.Time) bool { return h.Hour() == 0 },
+	utcJob := core.JobSpec{
+		ID:       "utc-job",
+		Source:   "k8s",
+		Title:    "UTC Midnight",
+		TimeZone: "UTC",
+		Schedule: mustCronSched(t, "0 0 * * *", "UTC"),
 	}
 	denverDay := time.Date(2026, 1, 15, 0, 0, 0, 0, denver) // MST = UTC-7
-	dayHours := core.IndexDayHourJobs([]core.JobItem{utcJob}, denverDay)
+	dayHours := core.IndexDayHourJobs([]core.JobSpec{utcJob}, denverDay)
 	if len(dayHours[17]) != 1 || len(dayHours[0]) != 0 {
 		t.Fatalf("expected UTC 00:00 job at 17:00 Denver, got h17=%d h0=%d", len(dayHours[17]), len(dayHours[0]))
 	}
 
 	// Job starting at 23:00 with Duration=3h must overlap 23:00 on day 0 plus 00:00 and 01:00 on day 1.
 	spanStart := time.Date(2026, 1, 15, 23, 0, 0, 0, time.UTC)
-	durJob := core.JobItem{
+	durJob := core.JobSpec{
 		ID:       "long-job",
 		Source:   "systemd",
 		Title:    "Long Compaction",
 		Duration: 3 * time.Hour,
-		OccurrencesInRange: func(start, end time.Time) []time.Time {
-			if spanStart.Before(end) && spanStart.Add(3*time.Hour).After(start) {
-				return []time.Time{spanStart}
-			}
-			return nil
-		},
+		Schedule: mustOnceSched(t, spanStart),
 	}
-	nextDayGrid := core.IndexDayHourJobs([]core.JobItem{durJob}, time.Date(2026, 1, 16, 0, 0, 0, 0, time.UTC))
+	nextDayGrid := core.IndexDayHourJobs([]core.JobSpec{durJob}, time.Date(2026, 1, 16, 0, 0, 0, 0, time.UTC))
 	if len(nextDayGrid[0]) != 1 || len(nextDayGrid[1]) != 1 || len(nextDayGrid[2]) != 0 {
 		t.Fatalf("expected 3h job from 23:00 to cover 00:00 & 01:00 next day, got h0=%d h1=%d h2=%d",
 			len(nextDayGrid[0]), len(nextDayGrid[1]), len(nextDayGrid[2]))
@@ -495,19 +507,13 @@ func TestTimeZoneDurationCapZWNJAndMonthAnchor(t *testing.T) {
 		t.Fatalf("expected 3h job from Jan 15 23:00 to report OccursOnDay=true for Jan 16")
 	}
 
-	// Bounded occurrences cap must stop runaway generators without panicking.
-	floodJob := core.JobItem{
-		ID:     "flood",
-		Source: "test",
-		OccurrencesInRange: func(start, end time.Time) []time.Time {
-			out := make([]time.Time, core.MaxOccurrencesPerQuery+500)
-			for i := range out {
-				out[i] = start
-			}
-			return out
-		},
+	// Bounded occurrences cap must stop high-frequency schedules cleanly without panicking.
+	floodJob := core.JobSpec{
+		ID:       "flood",
+		Source:   "systemd",
+		Schedule: mustCalSched(t, "*-*-* *:*:* UTC"),
 	}
-	if got := len(floodJob.BoundedOccurrences(spanStart, spanStart.Add(24*time.Hour))); got != core.MaxOccurrencesPerQuery {
+	if got := len(floodJob.BoundedOccurrences(spanStart, spanStart.Add(48*time.Hour))); got != core.MaxOccurrencesPerQuery {
 		t.Fatalf("expected BoundedOccurrences cap %d, got %d", core.MaxOccurrencesPerQuery, got)
 	}
 
@@ -539,71 +545,63 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 
 	// 2. Dense 15-min schedule across 42-day grid (4032 > 2048 occurrences) must not drop day 41.
 	start42 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	denseJob := core.JobItem{
-		ID:     "dense-15m",
-		Source: "cron",
-		OccurrencesInRange: func(start, end time.Time) []time.Time {
-			var out []time.Time
-			for ts := start; ts.Before(end); ts = ts.Add(15 * time.Minute) {
-				out = append(out, ts)
-			}
-			return out
-		},
+	denseJob := core.JobSpec{
+		ID:       "dense-15m",
+		Source:   "cron",
+		TimeZone: "UTC",
+		Schedule: mustCronSched(t, "*/15 * * * *", "UTC"),
 	}
-	dayGrid42 := core.IndexDayJobs([]core.JobItem{denseJob}, start42, 42)
+	dayGrid42 := core.IndexDayJobs([]core.JobSpec{denseJob}, start42, 42)
 	if len(dayGrid42[41]) != 1 {
 		t.Fatalf("expected dense 15m job still present on day 42, got %d", len(dayGrid42[41]))
 	}
 
 	// 3. Multi-week Duration (10 days) must still show on day 10.
 	longStart := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	tenDayJob := core.JobItem{
+	tenDayJob := core.JobSpec{
 		ID:       "ten-day",
 		Source:   "ops",
 		Duration: 10 * 24 * time.Hour,
-		OccurrencesInRange: func(start, end time.Time) []time.Time {
-			if longStart.Before(end) && longStart.Add(10*24*time.Hour).After(start) {
-				return []time.Time{longStart}
-			}
-			return nil
-		},
+		Schedule: mustOnceSched(t, longStart),
 	}
 	if !tenDayJob.OccursOnDay(time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("expected 10-day Duration job starting Jan 1 to occur on Jan 10")
 	}
 
-	// 4. Combined MatchesDay + MatchesHour must filter Week/Day by MatchesDay too.
-	comboJob := core.JobItem{
-		ID:          "combo",
-		Source:      "cron",
-		MatchesDay:  func(d time.Time) bool { return d.Weekday() == time.Monday },
-		MatchesHour: func(h time.Time) bool { return h.Hour() == 9 },
+	// 4. Monday 09:00 UTC schedule must match Monday 09:00 only, not Sunday.
+	comboJob := core.JobSpec{
+		ID:       "combo",
+		Source:   "cron",
+		TimeZone: "UTC",
+		Schedule: mustCronSched(t, "0 9 * * 1", "UTC"),
 	}
 	weekSun := time.Date(2026, 1, 11, 0, 0, 0, 0, time.UTC) // Sunday
-	wCombo := core.IndexWeekJobs([]core.JobItem{comboJob}, weekSun)
+	wCombo := core.IndexWeekJobs([]core.JobSpec{comboJob}, weekSun)
 	if len(wCombo[0][9]) != 0 || len(wCombo[1][9]) != 1 {
-		t.Fatalf("combined MatchesDay+MatchesHour mismatch in week grid: sun=%d mon=%d", len(wCombo[0][9]), len(wCombo[1][9]))
+		t.Fatalf("Monday 09:00 mismatch in week grid: sun=%d mon=%d", len(wCombo[0][9]), len(wCombo[1][9]))
 	}
 	if comboJob.OccursInHour(time.Date(2026, 1, 11, 9, 0, 0, 0, time.UTC)) {
 		t.Fatalf("expected combined job to return false on Sunday 09:00")
 	}
 
-	// 5. Denver fall-back 01:00 second-fold 2h Duration propagation on MatchesHour.
+	// 5. Denver fall-back 01:00 second-fold 2h Duration propagation.
 	denver, err := time.LoadLocation("America/Denver")
 	if err == nil {
-		secondFoldOnly := core.JobItem{
-			ID:          "fold2-2h",
-			Source:      "cron",
-			Duration:    2 * time.Hour,
-			MatchesHour: func(h time.Time) bool { name, _ := h.Zone(); return h.Hour() == 1 && name == "MST" },
+		// 2026-11-01 01:00 MST (-07:00) == 2026-11-01 08:00 UTC
+		secondFoldInstant := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+		secondFoldOnly := core.JobSpec{
+			ID:       "fold2-2h",
+			Source:   "cron",
+			Duration: 2 * time.Hour,
+			Schedule: mustOnceSched(t, secondFoldInstant),
 		}
 		fallDay := time.Date(2026, 11, 1, 0, 0, 0, 0, denver)
-		fHours := core.IndexDayHourJobs([]core.JobItem{secondFoldOnly}, fallDay)
+		fHours := core.IndexDayHourJobs([]core.JobSpec{secondFoldOnly}, fallDay)
 		if len(fHours[1]) != 1 || len(fHours[2]) != 1 || len(fHours[3]) != 0 {
-			t.Fatalf("expected second-fold 2h MatchesHour job at 01:00 and 02:00 only, got h1=%d h2=%d h3=%d", len(fHours[1]), len(fHours[2]), len(fHours[3]))
+			t.Fatalf("expected second-fold 2h job at 01:00 and 02:00 only, got h1=%d h2=%d h3=%d", len(fHours[1]), len(fHours[2]), len(fHours[3]))
 		}
 		// Invalid nonblank TimeZone must fall back to caller fallback, not time.Local.
-		badTZJob := core.JobItem{TimeZone: "Invalid/Zone"}
+		badTZJob := core.JobSpec{TimeZone: "Invalid/Zone"}
 		if badTZJob.EffectiveLocation(denver) != denver {
 			t.Fatalf("expected invalid TimeZone to fall back to caller fallback %v, got %v", denver, badTZJob.EffectiveLocation(denver))
 		}
@@ -620,13 +618,13 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 		}
 	}
 
-	// 7. Canonical cross-TZ day-only placement: map each job-local midnight 00:00 to one viewer day.
+	// 7. Canonical cross-TZ Decision B placement: job-local midnight 00:00 maps to one viewer day.
 	if denver != nil {
 		if _, kerr := time.LoadLocation("Pacific/Kiritimati"); kerr == nil {
-			kiritiJob := core.JobItem{
-				ID:         "kiriti-jan15",
-				TimeZone:   "Pacific/Kiritimati",
-				MatchesDay: func(d time.Time) bool { return d.Day() == 15 },
+			kiritiJob := core.JobSpec{
+				ID:       "kiriti-jan15",
+				TimeZone: "Pacific/Kiritimati",
+				Schedule: mustCronSched(t, "0 0 15 * *", "Pacific/Kiritimati"),
 			}
 			// Kiritimati Jan 15 00:00 (+14) is Denver Jan 14 03:00 MST -> Denver Jan 14 only.
 			if !kiritiJob.OccursOnDay(time.Date(2026, 1, 14, 0, 0, 0, 0, denver)) {
@@ -637,10 +635,10 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 			}
 		}
 		if _, nerr := time.LoadLocation("America/New_York"); nerr == nil {
-			nyMon := core.JobItem{
-				ID:         "ny-mon",
-				TimeZone:   "America/New_York",
-				MatchesDay: func(d time.Time) bool { return d.Weekday() == time.Monday },
+			nyMon := core.JobSpec{
+				ID:       "ny-mon",
+				TimeZone: "America/New_York",
+				Schedule: mustCronSched(t, "0 0 * * 1", "America/New_York"),
 			}
 			// NY Mon 2026-01-12 00:00 EST is Denver Sun 2026-01-11 22:00 MST -> Sunday only.
 			if !nyMon.OccursOnDay(time.Date(2026, 1, 11, 0, 0, 0, 0, denver)) {
@@ -653,7 +651,7 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 	}
 
 	// 8. Duplicate (Source, ID) must be rejected before Settings edit, and sanitizeLiveInput preserves cursor prefix.
-	mDup := newModel([]core.JobItem{
+	mDup := newModel([]core.JobSpec{
 		{ID: "same", Source: "cron", Title: "First"},
 		{ID: "same", Source: "cron", Title: "Second"},
 		{ID: "unique", Source: "cron", Title: "Third", Alias: "OrigAlias"},
@@ -717,14 +715,14 @@ func (f *flakyNameProvider) Name() string {
 	return "flaky"
 }
 
-func (f *flakyNameProvider) Load(ctx context.Context) ([]core.JobItem, error) {
-	return []core.JobItem{{ID: "f1", Title: "Flaky Job"}}, nil
+func (f *flakyNameProvider) ListJobs(ctx context.Context) (core.ProviderResult, error) {
+	return core.ProviderResult{Jobs: []core.JobSpec{{ID: "f1", Title: "Flaky Job"}}}, nil
 }
 
 func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *testing.T) {
 	// 1. Settings cursor tracks selected core.JobKey across reloads (browsing and editing),
 	//    untouched color does not pin stale provider color, and cleared alias renders (default) in step 2.
-	m := newModel([]core.JobItem{
+	m := newModel([]core.JobSpec{
 		{ID: "j1", Source: "cron", Title: "Job One", Color: "#111111"},
 		{ID: "j2", Source: "systemd", Title: "Job Two", Alias: "Old Alias", Color: "#222222"},
 	})
@@ -738,7 +736,7 @@ func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *
 	next, _ = m.Update(providersLoadedMsg{
 		gen: m.view.loadGen,
 		result: core.ProviderLoadResult{
-			Jobs: []core.JobItem{
+			Jobs: []core.JobSpec{
 				{ID: "j0a", Source: "cron", Title: "Prepended A", Color: "#AAAAAA"},
 				{ID: "j0b", Source: "cron", Title: "Prepended B", Color: "#BBBBBB"},
 				{ID: "j1", Source: "cron", Title: "Job One", Color: "#111111"},
@@ -770,7 +768,7 @@ func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *
 	next, _ = m.Update(providersLoadedMsg{
 		gen: m.view.loadGen,
 		result: core.ProviderLoadResult{
-			Jobs: []core.JobItem{
+			Jobs: []core.JobSpec{
 				{ID: "j2", Source: "systemd", Title: "Job Two", Alias: "Old Alias", Color: "#33AA33"},
 				{ID: "j1", Source: "cron", Title: "Job One", Color: "#111111"},
 			},
