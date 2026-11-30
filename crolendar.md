@@ -57,20 +57,20 @@ crolendar/
 
 ## 2. Current Architecture
 
-### 2.1 Model-View-Update (MVU) Loop (`main.go`)
-- `newModelWithProviders(jobs []JobItem, providers []JobProvider)` initializes the Bubble Tea `model` with `viewAgenda`, `time.Now()` cursor, inline `textinput.Model`, and async `LoadProviders` commands tracked by a generation counter (`loadGen`) to discard stale refreshes.
+### 2.1 Thin CLI & Client-Agnostic Core (`main.go`, `internal/core`)
+- `main.go` is a thin entrypoint (~95 lines) handling CLI flags (`--crontab <path>`, `--systemd <auto|all|user|system|off>`, `--config <path>`, `--demo`, `--version`), constructing `core.AppState` + `core.ConfigStore` + `core.BuildDefaultProviders(...)`, and invoking `tui.Run(...)`.
+- `internal/core` has **zero Charmbracelet/TUI dependencies** (compiler-enforced, verified via `go list`).
+- **Declarative `JobSpec` & Single Engine (`internal/core/types.go`, `internal/core/schedule.go`):** Every provider emits pure JSON-serializable `core.JobSpec` (`SchemaVersion == 1`, zero function fields) carrying a declarative `core.Schedule` (`none`, `cron`, `calendar`, `once`). One core occurrence engine evaluates Vixie cron (including DOM/DOW OR/AND semantics), `systemd.time(7)` `OnCalendar` (shorthands, reverse `~` month-end days, microsecond fractional steps, O(1) sparse year/month jumps), and explicit one-shot instants with earlier-fold DST, strict timezone precedence (`per-expression OnCalendar TZ > Schedule.TimeZone > JobSpec.TimeZone > time.Local`), `MaxSearchDays` (100-year civil-day bound), `MaxOccurrencesPerQuery` (`100000`), and strict symmetric JSON validation (`64 KiB` wire cap, unknown-field rejection, metadata bounds).
+- **Unified Provider Contract (`internal/core/types.go`, `internal/core/providers.go`):** `JobProvider` (`Name() string`, `ListJobs(ctx context.Context) (ProviderResult, error)`) returns jobs, warnings, and skipped counts in one struct. `ProviderLoader` executes adapters concurrently with per-provider timeouts, panic recovery (`lastName` fallback), collision-free namespace disambiguation, and `JobKey{Source, ID}` deduplication.
+- **Application State (`internal/core/app_state.go`):** `core.AppState` owns jobs, provider statuses, overrides, `MergeReloadJobs`, `EffectiveJob`, `FindJobByKey`, and `ConfigStore` persistence without any UI coupling.
+- **Decision B & Overlap Bounds:** Occurrence matching evaluates in each job's schedule timezone while grid display renders in viewer local time, with `Duration` overlap lookback clamped to `31d` (`MaxDurationLookback`) and single-pass `IndexWeekJobs` / `IndexDayHourJobs` / `IndexDayJobs` + 15-minute `WallHourSpan` for DST gaps/folds.
+
+### 2.2 Bubble Tea Terminal Client (`internal/tui`)
+- `internal/tui/model.go` wraps `core.AppState` inside `tui.Model` alongside pure UI `ViewState` (active view, cursor date, focus, viewport, inline `textinput.Model`, settings edit state, and async `loadGen` tracking).
 - `layoutDimensions()` reserves 2 lines for the bottom status/keybinding footer and `sidebarFullWidth` (`21` columns: 20 content + 1 border) for the left sidebar.
 - Terminals smaller than `44x14` (`minTermWidth x minTermHeight`) render a centered resize notice instead of clipping or panicking.
-- `main()` supports `--crontab <path>` (read-only crontab file), `--systemd <auto|all|user|system|off>` (read-only systemd timers scope; default `auto` silently skips on non-systemd distros and omits when `--crontab` is set unless explicit), `--config <path>` (override XDG config JSON path), `--demo` (in-memory sample fixtures; skips disk config unless `--config` is explicitly provided), and `--version` (`crolendar <version>`). By default `./crolendar` loads local cron (`crontab -l`) and systemd timers (`systemctl list-timers --all --output=json`) in read-only mode and persists job display overrides (Alias, Color) under `$XDG_CONFIG_HOME/crolendar/config.json`.
 
-### 2.2 Provider-Agnostic View Model (`types.go`)
-All UI views consume `JobItem` and `JobProvider` rather than cron-specific structs:
-- **Provider Contract:** `JobProvider` (`Name() string`, `Load(ctx context.Context) ([]JobItem, error)`) defines the adapter boundary for Phase 2 sources (adapters respect context cancellation, assign `Source`, emit unique non-empty `ID`s, and return chronological occurrences in half-open `[start, end)` intervals capped safely at `100000`).
-- **Identity & Overrides:** `JobKey{Source, ID}` indexes user `JobOverride{Alias, HasAlias, Color}` settings cleanly across refreshes/reorders via `effectiveJob()`, rejecting empty IDs and duplicate keys.
-- **Schedule & Timezone:** `TimeZone`, `Duration` (overlap expansion up to `31d` via `maxDurationLookback`), and `OccurrencesInRange(start, end time.Time)` (with fallback to `MatchesDay`/`MatchesHour` evaluated in `job.Location()` and canonical start-of-day TZ tie-breaking), plus single-pass `indexWeekJobs` / `indexDayHourJobs` / `indexDayJobs` and 15-minute `wallHourSpan` for sub-hour DST gaps and fall-back folds.
-- **Safe Accessors:** `DisplayName()`, `DisplaySchedule()`, `DisplaySource()`, `DisplayColor()`, and `LipglossColor()` enforce sanitization and valid `#RRGGBB` fallback (`#0052D4`).
-
-### 2.3 Views (`ui_*.go`)
+### 2.3 Views (`internal/tui/ui_*.go`)
 - **Sidebar (`ui_sidebar.go`):** Renders the gradient `/// CROLENDAR ///` header, 5 numbered views (`Agenda`, `Month`, `Week`, `Day`, `Settings`), and highlights its right border in `purple` (`#7D56F4`) when sidebar-focused.
 - **Agenda (`ui_agenda.go`):** 6-week compact calendar above a horizontal divider and selected-day job list (up to 3 color-coded dots per day; `+N more` / inline `(+N more)` overflow).
 - **Month (`ui_month.go`):** Responsive 5- or 6-week bordered grid (`colWidth >= 6` and sufficient vertical height) with automatic compact borderless fallback on narrow (`44–62` cols) or short terminals (`63x14`, `65x14`, etc.) so all days `1..31` remain visible, distinguishing `today` (`#7D56F4`) and `cursor` (`#0052D4`).

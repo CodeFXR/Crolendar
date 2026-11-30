@@ -133,11 +133,21 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 	wg.Wait()
 
 	seenKeys := make(map[JobKey]struct{})
+	usedSources := make(map[string]struct{}, len(outcomes))
 	for _, out := range outcomes {
+		baseName := out.name
+		sourceName := baseName
+		for suffix := 2; ; suffix++ {
+			if _, clash := usedSources[sourceName]; !clash {
+				break
+			}
+			sourceName = fmt.Sprintf("%s#%d", baseName, suffix)
+		}
+		usedSources[sourceName] = struct{}{}
 		warnings := sanitizeAndCapWarnings(out.warnings)
 		if out.err != nil {
 			res.Statuses = append(res.Statuses, ProviderStatus{
-				Name:         out.name,
+				Name:         sourceName,
 				SkippedCount: out.skippedCount,
 				Warnings:     warnings,
 				Err:          out.err,
@@ -147,9 +157,9 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 
 		added := 0
 		for _, item := range out.items {
-			// Enforce provider namespace unconditionally so adapters cannot collide
-			// with or spoof another provider's Source namespace.
-			item.Source = out.name
+			// Enforce unique provider namespace unconditionally so adapters cannot collide
+			// with or spoof another provider's Source namespace or poison reload retention.
+			item.Source = sourceName
 			if item.SchemaVersion == 0 {
 				item.SchemaVersion = CurrentJobSpecSchemaVersion
 			}
@@ -171,7 +181,7 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 		}
 
 		res.Statuses = append(res.Statuses, ProviderStatus{
-			Name:         out.name,
+			Name:         sourceName,
 			Count:        added,
 			SkippedCount: out.skippedCount,
 			Warnings:     warnings,

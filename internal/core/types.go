@@ -1,9 +1,12 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"time"
 )
 
@@ -84,14 +87,41 @@ type jobSpecJSON struct {
 	Duration      time.Duration `json:"duration,omitempty"`
 	NextRun       *time.Time    `json:"next_run,omitempty"`
 	Color         string        `json:"color,omitempty"`
-	Schedule      Schedule      `json:"schedule"`
+	Schedule      *Schedule     `json:"schedule"`
 }
 
-// MarshalJSON encodes JobSpec with SchemaVersion guaranteed to be CurrentJobSpecSchemaVersion.
+func validateJobSpecFields(id, source, title, alias, owner, rawSched, rawRef, schedLabel, tz, color string) error {
+	if id == "" || len(id) > maxJobKeyBytes {
+		return fmt.Errorf("invalid job_spec id (must be 1..%d bytes)", maxJobKeyBytes)
+	}
+	if source == "" || len(source) > maxJobKeyBytes {
+		return fmt.Errorf("invalid job_spec source (must be 1..%d bytes)", maxJobKeyBytes)
+	}
+	if title == "" || len(title) > 1024 {
+		return errors.New("invalid job_spec title (must be 1..1024 bytes)")
+	}
+	if len(alias) > 1024 || len(owner) > 256 || len(rawSched) > 16*1024 || len(rawRef) > 1024 || len(schedLabel) > 1024 || len(tz) > 128 || len(color) > 32 {
+		return errors.New("job_spec metadata field exceeds maximum allowed length")
+	}
+	return nil
+}
+
+// MarshalJSON validates JobSpec and encodes it with SchemaVersion == CurrentJobSpecSchemaVersion.
+// Non-zero unsupported schema versions and malformed schedules are rejected so every marshaled
+// JobSpec is guaranteed to satisfy UnmarshalJSON.
 func (j JobSpec) MarshalJSON() ([]byte, error) {
 	ver := j.SchemaVersion
 	if ver == 0 {
 		ver = CurrentJobSpecSchemaVersion
+	} else if ver != CurrentJobSpecSchemaVersion {
+		return nil, fmt.Errorf("unsupported job_spec schema_version %d (expected %d)", ver, CurrentJobSpecSchemaVersion)
+	}
+	if err := validateJobSpecFields(j.ID, j.Source, j.Title, j.Alias, j.Owner, j.RawSchedule, j.RawSourceRef, j.ScheduleLabel, j.TimeZone, j.Color); err != nil {
+		return nil, err
+	}
+	validSched, err := j.Schedule.Validate()
+	if err != nil {
+		return nil, err
 	}
 	return json.Marshal(jobSpecJSON{
 		SchemaVersion: ver,
@@ -107,18 +137,33 @@ func (j JobSpec) MarshalJSON() ([]byte, error) {
 		Duration:      j.Duration,
 		NextRun:       j.NextRun,
 		Color:         j.Color,
-		Schedule:      j.Schedule,
+		Schedule:      &validSched,
 	})
 }
 
-// UnmarshalJSON decodes JobSpec, strictly validating SchemaVersion and Schedule.
+// UnmarshalJSON decodes JobSpec, strictly enforcing payload size, unknown-field rejection,
+// SchemaVersion, required identity fields, metadata length bounds, and Schedule validation.
 func (j *JobSpec) UnmarshalJSON(data []byte) error {
+	if len(data) > maxJobSpecJSONBytes {
+		return fmt.Errorf("job_spec JSON exceeds %d-byte limit", maxJobSpecJSONBytes)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
 	var raw jobSpecJSON
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := dec.Decode(&raw); err != nil {
 		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("job_spec JSON contains trailing data")
 	}
 	if raw.SchemaVersion != CurrentJobSpecSchemaVersion {
 		return fmt.Errorf("unsupported job_spec schema_version %d (expected %d)", raw.SchemaVersion, CurrentJobSpecSchemaVersion)
+	}
+	if raw.Schedule == nil {
+		return errors.New("job_spec missing required schedule field")
+	}
+	if err := validateJobSpecFields(raw.ID, raw.Source, raw.Title, raw.Alias, raw.Owner, raw.RawSchedule, raw.RawSourceRef, raw.ScheduleLabel, raw.TimeZone, raw.Color); err != nil {
+		return err
 	}
 	*j = JobSpec{
 		SchemaVersion: raw.SchemaVersion,
@@ -134,7 +179,7 @@ func (j *JobSpec) UnmarshalJSON(data []byte) error {
 		Duration:      raw.Duration,
 		NextRun:       raw.NextRun,
 		Color:         raw.Color,
-		Schedule:      raw.Schedule,
+		Schedule:      *raw.Schedule,
 	}
 	return nil
 }
@@ -154,6 +199,12 @@ func (j JobSpec) HasStableKey() bool {
 
 // Location resolves the job's IANA timezone, falling back to time.Local.
 func (j JobSpec) Location() *time.Location {
+	if j.TimeZone == "" {
+		return time.Local
+	}
+	if j.TimeZone == "UTC" {
+		return time.UTC
+	}
 	if tz := sanitizeText(j.TimeZone); tz != "" {
 		if loc, err := time.LoadLocation(tz); err == nil {
 			return loc
@@ -164,6 +215,15 @@ func (j JobSpec) Location() *time.Location {
 
 // EffectiveLocation resolves j.TimeZone, falling back to fallback (or time.Local).
 func (j JobSpec) EffectiveLocation(fallback *time.Location) *time.Location {
+	if j.TimeZone == "" {
+		if fallback != nil {
+			return fallback
+		}
+		return time.Local
+	}
+	if j.TimeZone == "UTC" {
+		return time.UTC
+	}
 	if tz := sanitizeText(j.TimeZone); tz != "" {
 		if loc, err := time.LoadLocation(tz); err == nil {
 			return loc

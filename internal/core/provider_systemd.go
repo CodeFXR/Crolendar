@@ -703,7 +703,6 @@ func buildSystemdJobSpec(scope string, entry systemdListTimerEntry, pr systemdUn
 	var validExprs []string
 	var compiledRules []calendarRule
 	var parsedLabels []string
-	var tzName string
 	for _, rawExpr := range pr.TimersCalendar {
 		rule, warn, err := parseSystemdCalendarRule(rawExpr)
 		if warn != "" {
@@ -716,10 +715,8 @@ func buildSystemdJobSpec(scope string, entry systemdListTimerEntry, pr systemdUn
 		validExprs = append(validExprs, strings.TrimSpace(rawExpr))
 		compiledRules = append(compiledRules, rule)
 		parsedLabels = append(parsedLabels, sanitizeText(rawExpr))
-		if tzName == "" && rule.tzName != "" {
-			tzName = rule.tzName
-		}
 	}
+	tzName, sharedLoc := sharedCalendarTZ(compiledRules)
 
 	title := sanitizeText(entry.Unit)
 	if title == "" {
@@ -787,6 +784,7 @@ func buildSystemdJobSpec(scope string, entry systemdListTimerEntry, pr systemdUn
 				Instants:  normalizeInstants(extra),
 				TimeZone:  tzName,
 				rules:     compiledRules,
+				loc:       sharedLoc,
 			}
 		} else if hasNext {
 			sched = Schedule{

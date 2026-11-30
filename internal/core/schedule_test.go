@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -278,4 +279,281 @@ func mustCron(t *testing.T, expr, tz string) Schedule {
 		t.Fatalf("NewCronSchedule(%q, %q): %v", expr, tz, err)
 	}
 	return s
+}
+
+func TestCalendarTimezonePrecedenceAndMixedRules(t *testing.T) {
+	nyLoc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	dayStart := time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC)
+	dayEnd := dayStart.Add(24 * time.Hour)
+
+	// 1. Timezone-less OnCalendar inherits JobSpec.TimeZone through JSON round-trip.
+	calNoTZ, _, err := NewCalendarSchedule([]string{"*-*-* 00:00:00"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobInherited := JobSpec{
+		SchemaVersion: CurrentJobSpecSchemaVersion,
+		ID:            "cal-inherit-tz",
+		Source:        "systemd",
+		Title:         "inherit tz",
+		TimeZone:      "America/New_York",
+		Schedule:      calNoTZ,
+	}
+	blob, err := json.Marshal(jobInherited)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	var rt JobSpec
+	if err := json.Unmarshal(blob, &rt); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	occs := rt.OccurrencesInRange(dayStart, dayEnd)
+	wantNYMidnight := time.Date(2026, 6, 15, 0, 0, 0, 0, nyLoc) // 04:00:00 UTC
+	if len(occs) != 1 || !occs[0].Equal(wantNYMidnight) {
+		t.Fatalf("expected 1 occurrence at NY midnight (%v), got %v", wantNYMidnight.UTC(), occs)
+	}
+
+	// 2. Schedule.TimeZone overrides JobSpec.TimeZone for timezone-less OnCalendar.
+	calSchedTZ := calNoTZ
+	calSchedTZ.TimeZone = "UTC"
+	jobSchedWins := JobSpec{
+		SchemaVersion: CurrentJobSpecSchemaVersion,
+		ID:            "cal-sched-tz",
+		Source:        "systemd",
+		Title:         "sched tz wins",
+		TimeZone:      "America/New_York",
+		Schedule:      calSchedTZ,
+	}
+	blob2, err := json.Marshal(jobSchedWins)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	var rt2 JobSpec
+	if err := json.Unmarshal(blob2, &rt2); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	occs2 := rt2.OccurrencesInRange(dayStart, dayEnd)
+	wantUTCMidnight := time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC)
+	if len(occs2) != 1 || !occs2[0].Equal(wantUTCMidnight) {
+		t.Fatalf("expected Schedule.TimeZone UTC midnight (%v), got %v", wantUTCMidnight, occs2)
+	}
+
+	// 3. Explicit per-expression OnCalendar TZ overrides Schedule.TimeZone and JobSpec.TimeZone.
+	calExplicit, _, err := NewCalendarSchedule([]string{"*-*-* 00:00:00 UTC"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calExplicit.TimeZone = "America/New_York"
+	jobExplicitWins := JobSpec{
+		SchemaVersion: CurrentJobSpecSchemaVersion,
+		ID:            "cal-explicit-tz",
+		Source:        "systemd",
+		Title:         "explicit tz wins",
+		TimeZone:      "America/New_York",
+		Schedule:      calExplicit,
+	}
+	blob3, err := json.Marshal(jobExplicitWins)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	var rt3 JobSpec
+	if err := json.Unmarshal(blob3, &rt3); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	occs3 := rt3.OccurrencesInRange(dayStart, dayEnd)
+	if len(occs3) != 1 || !occs3[0].Equal(wantUTCMidnight) {
+		t.Fatalf("expected explicit OnCalendar UTC midnight (%v), got %v", wantUTCMidnight, occs3)
+	}
+
+	// 4. Mixed-rule calendar (one explicit UTC, one timezone-less) must NOT shift the
+	// timezone-less rule to UTC; rule 2 must inherit JobSpec.TimeZone (America/New_York).
+	calMixed, _, err := NewCalendarSchedule([]string{"*-*-* 00:00:00 UTC", "*-*-* 06:00:00"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calMixed.TimeZone != "" {
+		t.Fatalf("expected empty shared TimeZone for mixed calendar rules, got %q", calMixed.TimeZone)
+	}
+	jobMixed := JobSpec{
+		SchemaVersion: CurrentJobSpecSchemaVersion,
+		ID:            "cal-mixed-tz",
+		Source:        "systemd",
+		Title:         "mixed tz",
+		TimeZone:      "America/New_York",
+		Schedule:      calMixed,
+	}
+	occsMixed := jobMixed.OccurrencesInRange(dayStart, dayEnd)
+	wantNY6 := time.Date(2026, 6, 15, 6, 0, 0, 0, nyLoc) // 10:00:00 UTC
+	if len(occsMixed) != 2 || !occsMixed[0].Equal(wantUTCMidnight) || !occsMixed[1].Equal(wantNY6) {
+		t.Fatalf("expected [00:00 UTC, 06:00 NY (10:00 UTC)], got %v", occsMixed)
+	}
+}
+
+func TestMultiDecadeOccurrenceQueryAndImpossibleBound(t *testing.T) {
+	// 25-year daily cron query (9131 days: 6 leap years in 2026..2050: 2028,32,36,40,44,48).
+	daily := mustCron(t, "0 0 * * *", "UTC")
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2051, 1, 1, 0, 0, 0, 0, time.UTC)
+	occs := daily.OccurrencesInRange(start, end, time.UTC)
+	const wantDays = 25*365 + 6
+	if len(occs) != wantDays {
+		t.Fatalf("expected %d daily occurrences over 25 years, got %d", wantDays, len(occs))
+	}
+
+	// Impossible schedule (Feb 30) over 200 years must terminate cleanly with 0 hits.
+	feb30 := mustCron(t, "0 0 30 2 *", "UTC")
+	farEnd := time.Date(2226, 1, 1, 0, 0, 0, 0, time.UTC)
+	if feb30.HasOccurrenceInRange(start, farEnd, time.UTC) {
+		t.Fatal("expected Feb 30 to have no occurrences")
+	}
+	if got := feb30.OccurrencesInRange(start, farEnd, time.UTC); len(got) != 0 {
+		t.Fatalf("expected 0 occurrences for Feb 30, got %d", len(got))
+	}
+}
+
+func TestStrictJSONContractAndRawScheduleOnce(t *testing.T) {
+	validSched := mustCron(t, "0 9 * * *", "UTC")
+
+	// MarshalJSON must reject invalid schema versions, missing identity, oversized metadata, and bad schedules.
+	badMarshalCases := []struct {
+		name string
+		spec JobSpec
+	}{
+		{"unsupported_schema", JobSpec{SchemaVersion: 99, ID: "a", Source: "s", Title: "t", Schedule: validSched}},
+		{"missing_id", JobSpec{SchemaVersion: 1, Source: "s", Title: "t", Schedule: validSched}},
+		{"missing_source", JobSpec{SchemaVersion: 1, ID: "a", Title: "t", Schedule: validSched}},
+		{"missing_title", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Schedule: validSched}},
+		{"oversized_title", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Title: strings.Repeat("x", 1025), Schedule: validSched}},
+		{"bad_raw_schedule", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Title: "t", Schedule: Schedule{Kind: ScheduleCron, CronExpr: "60 * * * *"}}},
+	}
+	for _, tc := range badMarshalCases {
+		if _, err := json.Marshal(tc.spec); err == nil {
+			t.Fatalf("MarshalJSON(%s) unexpectedly succeeded", tc.name)
+		}
+	}
+
+	// UnmarshalJSON must reject omitted/null schedule, missing identity, unknown fields, trailing data, and >64 KiB payloads.
+	hugeJSON := `{"schema_version":1,"id":"a","source":"s","title":"` + strings.Repeat("x", maxJobSpecJSONBytes) + `","schedule":{"kind":"none"}}`
+	badUnmarshalCases := []struct {
+		name string
+		raw  string
+	}{
+		{"missing_schedule", `{"schema_version":1,"id":"a","source":"s","title":"t"}`},
+		{"null_schedule", `{"schema_version":1,"id":"a","source":"s","title":"t","schedule":null}`},
+		{"empty_schedule_obj", `{"schema_version":1,"id":"a","source":"s","title":"t","schedule":{}}`},
+		{"missing_id", `{"schema_version":1,"source":"s","title":"t","schedule":{"kind":"none"}}`},
+		{"unknown_field", `{"schema_version":1,"id":"a","source":"s","title":"t","bogus":true,"schedule":{"kind":"none"}}`},
+		{"unknown_sched_field", `{"schema_version":1,"id":"a","source":"s","title":"t","schedule":{"kind":"none","extra":1}}`},
+		{"trailing_data", `{"schema_version":1,"id":"a","source":"s","title":"t","schedule":{"kind":"none"}} {}`},
+		{"oversized_payload", hugeJSON},
+		{"oversized_alias", `{"schema_version":1,"id":"a","source":"s","title":"t","alias":"` + strings.Repeat("a", 1025) + `","schedule":{"kind":"none"}}`},
+	}
+	for _, tc := range badUnmarshalCases {
+		var out JobSpec
+		if err := json.Unmarshal([]byte(tc.raw), &out); err == nil {
+			t.Fatalf("JobSpec.UnmarshalJSON(%s) unexpectedly succeeded", tc.name)
+		}
+	}
+
+	// Standalone Schedule.UnmarshalJSON rejects empty object, unknown field, trailing data, oversized payload.
+	for _, raw := range []string{
+		`{}`,
+		`{"kind":"none","extra":1}`,
+		`{"kind":"none"} {}`,
+		`{"kind":"cron","cron_expr":"` + strings.Repeat("*", maxJobSpecJSONBytes) + `"}`,
+	} {
+		var s Schedule
+		if err := json.Unmarshal([]byte(raw), &s); err == nil {
+			t.Fatalf("Schedule.UnmarshalJSON(%q) unexpectedly succeeded", raw[:min(len(raw), 40)])
+		}
+	}
+
+	// Raw un-constructed ScheduleOnce literal must still return chronological, deduplicated instants.
+	t1 := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	rawOnce := Schedule{
+		Kind:     ScheduleOnce,
+		Instants: []time.Time{t2, t1, t1, {}},
+	}
+	got := rawOnce.OccurrencesInRange(t1.Add(-time.Hour), t2.Add(time.Hour), time.UTC)
+	if len(got) != 2 || !got[0].Equal(t1) || !got[1].Equal(t2) {
+		t.Fatalf("expected sorted deduplicated [t1, t2], got %v", got)
+	}
+}
+
+type stubNamedProvider struct {
+	name string
+	jobs []JobSpec
+	err  error
+}
+
+func (p *stubNamedProvider) Name() string { return p.name }
+
+func (p *stubNamedProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
+	if p.err != nil {
+		return ProviderResult{}, p.err
+	}
+	return ProviderResult{Jobs: p.jobs}, nil
+}
+
+func TestProviderLoaderDisambiguatesDuplicateNames(t *testing.T) {
+	p1 := &stubNamedProvider{
+		name: "dup",
+		jobs: []JobSpec{{ID: "j1", Title: "from p1", Schedule: NewNoneSchedule()}},
+	}
+	p2 := &stubNamedProvider{
+		name: "dup",
+		jobs: []JobSpec{{ID: "j2", Title: "from p2", Schedule: NewNoneSchedule()}},
+	}
+	p3 := &stubNamedProvider{
+		name: "dup#2",
+		jobs: []JobSpec{{ID: "j3", Title: "from p3", Schedule: NewNoneSchedule()}},
+	}
+
+	loader := NewProviderLoader([]JobProvider{p1, p2, p3})
+	res1 := loader.Load(context.Background())
+	if len(res1.Statuses) != 3 {
+		t.Fatalf("expected 3 statuses, got %d", len(res1.Statuses))
+	}
+	seen := make(map[string]bool)
+	for _, st := range res1.Statuses {
+		if seen[st.Name] {
+			t.Fatalf("duplicate status namespace %q", st.Name)
+		}
+		seen[st.Name] = true
+	}
+	if len(res1.Jobs) != 3 {
+		t.Fatalf("expected 3 jobs, got %d", len(res1.Jobs))
+	}
+
+	// Now fail p2 while p1 and p3 succeed with updated job lists; MergeReloadJobs
+	// must retain ONLY p2's stale job and replace p1/p3 cleanly.
+	p1.jobs = []JobSpec{{ID: "j1-new", Title: "p1 updated", Schedule: NewNoneSchedule()}}
+	p2.err = errors.New("p2 unavailable")
+	p3.jobs = []JobSpec{{ID: "j3-new", Title: "p3 updated", Schedule: NewNoneSchedule()}}
+
+	res2 := loader.Load(context.Background())
+	merged := MergeReloadJobs(res1.Jobs, res2)
+	ids := make(map[string]string, len(merged))
+	for _, j := range merged {
+		ids[j.ID] = j.Source
+	}
+	if _, ok := ids["j1-new"]; !ok {
+		t.Fatalf("expected updated j1-new, got %v", ids)
+	}
+	if _, ok := ids["j1"]; ok {
+		t.Fatalf("stale j1 from healthy p1 should not be retained: %v", ids)
+	}
+	if _, ok := ids["j2"]; !ok {
+		t.Fatalf("expected stale j2 from failed p2 to be retained, got %v", ids)
+	}
+	if _, ok := ids["j3-new"]; !ok {
+		t.Fatalf("expected updated j3-new, got %v", ids)
+	}
+	if _, ok := ids["j3"]; ok {
+		t.Fatalf("stale j3 from healthy p3 should not be retained: %v", ids)
+	}
 }

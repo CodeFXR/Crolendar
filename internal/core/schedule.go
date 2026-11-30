@@ -1,9 +1,11 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/bits"
 	"sort"
 	"strconv"
@@ -12,7 +14,12 @@ import (
 )
 
 const (
-	maxSearchDays            = 3660 // 10 years of evaluated days (sparse years/months jump in O(1))
+	// MaxSearchDays caps the number of evaluated civil days per occurrence query
+	// (100 years of evaluated days; sparse years/months jump in O(1)) to bound
+	// impossible schedules such as Feb 30 without truncating multi-decade queries.
+	MaxSearchDays            = 36600
+	maxSearchDays            = MaxSearchDays
+	maxJobSpecJSONBytes      = 64 * 1024
 	maxCalendarExprsPerTimer = 32
 	maxScheduleInstants      = 64
 	maxCalendarExprLen       = 512
@@ -43,9 +50,10 @@ type Schedule struct {
 	Instants  []time.Time  `json:"instants,omitempty"`
 	TimeZone  string       `json:"timezone,omitempty"`
 
-	// rules caches the compiled calendarRule representation built on construction
-	// or UnmarshalJSON so hot-path queries perform zero allocations.
+	// rules and loc cache the compiled representation built on construction or
+	// UnmarshalJSON so hot-path queries perform zero allocations.
 	rules []calendarRule
+	loc   *time.Location
 }
 
 type scheduleJSON struct {
@@ -76,7 +84,22 @@ func NewCronSchedule(expr, tz string) (Schedule, error) {
 		CronExpr: expr,
 		TimeZone: tz,
 		rules:    []calendarRule{rule},
+		loc:      rule.loc,
 	}, nil
+}
+
+func sharedCalendarTZ(rules []calendarRule) (string, *time.Location) {
+	if len(rules) == 0 || rules[0].tzName == "" || rules[0].loc == nil {
+		return "", nil
+	}
+	tz := rules[0].tzName
+	loc := rules[0].loc
+	for i := 1; i < len(rules); i++ {
+		if rules[i].tzName != tz || rules[i].loc == nil {
+			return "", nil
+		}
+	}
+	return tz, loc
 }
 
 // NewCalendarSchedule validates and compiles one or more systemd.time(7) OnCalendar
@@ -95,7 +118,6 @@ func NewCalendarSchedule(calendars []string, extraInstants []time.Time) (Schedul
 	rules := make([]calendarRule, 0, len(calendars))
 	cleanExprs := make([]string, 0, len(calendars))
 	var warnings []string
-	var primaryTZ string
 	for _, raw := range calendars {
 		trimmed := strings.TrimSpace(raw)
 		rule, warn, err := parseSystemdCalendarRule(trimmed)
@@ -107,17 +129,16 @@ func NewCalendarSchedule(calendars []string, extraInstants []time.Time) (Schedul
 		}
 		rules = append(rules, rule)
 		cleanExprs = append(cleanExprs, trimmed)
-		if primaryTZ == "" && rule.tzName != "" {
-			primaryTZ = rule.tzName
-		}
 	}
+	sharedTZ, sharedLoc := sharedCalendarTZ(rules)
 	instants := normalizeInstants(extraInstants)
 	return Schedule{
 		Kind:      ScheduleCalendar,
 		Calendars: cleanExprs,
 		Instants:  instants,
-		TimeZone:  primaryTZ,
+		TimeZone:  sharedTZ,
 		rules:     rules,
+		loc:       sharedLoc,
 	}, warnings, nil
 }
 
@@ -160,77 +181,140 @@ func normalizeInstants(raw []time.Time) []time.Time {
 	return dedup
 }
 
-// MarshalJSON encodes Schedule cleanly, normalizing an empty Kind to ScheduleNone.
-func (s Schedule) MarshalJSON() ([]byte, error) {
+// Validate checks that Schedule is well-formed and returns its compiled form.
+func (s Schedule) Validate() (Schedule, error) {
 	kind := s.Kind
 	if kind == "" {
 		kind = ScheduleNone
 	}
+	if len(s.TimeZone) > 128 {
+		return Schedule{}, errors.New("schedule timezone exceeds 128-byte limit")
+	}
+	switch kind {
+	case ScheduleNone:
+		if s.CronExpr != "" || len(s.Calendars) > 0 || len(s.Instants) > 0 {
+			return Schedule{}, errors.New("schedule kind 'none' must not include expressions or instants")
+		}
+		return NewNoneSchedule(), nil
+	case ScheduleCron:
+		if len(s.Calendars) > 0 || len(s.Instants) > 0 {
+			return Schedule{}, errors.New("schedule kind 'cron' must not include calendars or instants")
+		}
+		compiled, err := NewCronSchedule(s.CronExpr, s.TimeZone)
+		if err != nil {
+			return Schedule{}, fmt.Errorf("invalid cron schedule: %w", err)
+		}
+		return compiled, nil
+	case ScheduleCalendar:
+		if s.CronExpr != "" {
+			return Schedule{}, errors.New("schedule kind 'calendar' must not include cron_expr")
+		}
+		compiled, _, err := NewCalendarSchedule(s.Calendars, s.Instants)
+		if err != nil {
+			return Schedule{}, fmt.Errorf("invalid calendar schedule: %w", err)
+		}
+		if tz := SanitizeText(s.TimeZone); tz != "" {
+			compiled.TimeZone = tz
+			compiled.loc = resolveOptionalLocation(tz)
+		}
+		return compiled, nil
+	case ScheduleOnce:
+		if s.CronExpr != "" || len(s.Calendars) > 0 {
+			return Schedule{}, errors.New("schedule kind 'once' must not include cron_expr or calendars")
+		}
+		compiled, err := NewOnceSchedule(s.Instants...)
+		if err != nil {
+			return Schedule{}, fmt.Errorf("invalid once schedule: %w", err)
+		}
+		if tz := SanitizeText(s.TimeZone); tz != "" {
+			compiled.TimeZone = tz
+			compiled.loc = resolveOptionalLocation(tz)
+		}
+		return compiled, nil
+	default:
+		return Schedule{}, fmt.Errorf("unknown schedule kind %q", s.Kind)
+	}
+}
+
+// MarshalJSON validates Schedule and encodes it cleanly so every marshaled
+// Schedule is guaranteed to satisfy UnmarshalJSON.
+func (s Schedule) MarshalJSON() ([]byte, error) {
+	valid, err := s.Validate()
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(scheduleJSON{
-		Kind:      kind,
-		CronExpr:  s.CronExpr,
-		Calendars: s.Calendars,
-		Instants:  s.Instants,
-		TimeZone:  s.TimeZone,
+		Kind:      valid.Kind,
+		CronExpr:  valid.CronExpr,
+		Calendars: valid.Calendars,
+		Instants:  valid.Instants,
+		TimeZone:  valid.TimeZone,
 	})
 }
 
 // UnmarshalJSON decodes, strictly validates, and compiles Schedule into the core engine.
 func (s *Schedule) UnmarshalJSON(data []byte) error {
+	if len(data) > maxJobSpecJSONBytes {
+		return fmt.Errorf("schedule JSON exceeds %d-byte limit", maxJobSpecJSONBytes)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
 	var raw scheduleJSON
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := dec.Decode(&raw); err != nil {
 		return err
 	}
-	kind := raw.Kind
-	if kind == "" {
-		kind = ScheduleNone
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("schedule JSON contains trailing data")
 	}
-	switch kind {
-	case ScheduleNone:
-		if raw.CronExpr != "" || len(raw.Calendars) > 0 || len(raw.Instants) > 0 {
-			return errors.New("schedule kind 'none' must not include expressions or instants")
-		}
-		*s = NewNoneSchedule()
-		return nil
-	case ScheduleCron:
-		if len(raw.Calendars) > 0 || len(raw.Instants) > 0 {
-			return errors.New("schedule kind 'cron' must not include calendars or instants")
-		}
-		compiled, err := NewCronSchedule(raw.CronExpr, raw.TimeZone)
-		if err != nil {
-			return fmt.Errorf("invalid cron schedule: %w", err)
-		}
-		*s = compiled
-		return nil
-	case ScheduleCalendar:
-		if raw.CronExpr != "" {
-			return errors.New("schedule kind 'calendar' must not include cron_expr")
-		}
-		compiled, _, err := NewCalendarSchedule(raw.Calendars, raw.Instants)
-		if err != nil {
-			return fmt.Errorf("invalid calendar schedule: %w", err)
-		}
-		if raw.TimeZone != "" && compiled.TimeZone == "" {
-			compiled.TimeZone = SanitizeText(raw.TimeZone)
-		}
-		*s = compiled
-		return nil
-	case ScheduleOnce:
-		if raw.CronExpr != "" || len(raw.Calendars) > 0 {
-			return errors.New("schedule kind 'once' must not include cron_expr or calendars")
-		}
-		compiled, err := NewOnceSchedule(raw.Instants...)
-		if err != nil {
-			return fmt.Errorf("invalid once schedule: %w", err)
-		}
-		if raw.TimeZone != "" {
-			compiled.TimeZone = SanitizeText(raw.TimeZone)
-		}
-		*s = compiled
-		return nil
-	default:
-		return fmt.Errorf("unknown schedule kind %q", raw.Kind)
+	if raw.Kind == "" {
+		return errors.New("schedule missing required kind field")
 	}
+	candidate := Schedule{
+		Kind:      raw.Kind,
+		CronExpr:  raw.CronExpr,
+		Calendars: raw.Calendars,
+		Instants:  raw.Instants,
+		TimeZone:  raw.TimeZone,
+	}
+	compiled, err := candidate.Validate()
+	if err != nil {
+		return err
+	}
+	*s = compiled
+	return nil
+}
+
+func resolveOptionalLocation(tzName string) *time.Location {
+	if tzName == "" {
+		return nil
+	}
+	if tzName == "UTC" {
+		return time.UTC
+	}
+	if loaded, err := time.LoadLocation(tzName); err == nil {
+		return loaded
+	}
+	return nil
+}
+
+func (s Schedule) effectiveScheduleLoc(fallback *time.Location) *time.Location {
+	if s.loc != nil {
+		return s.loc
+	}
+	if s.TimeZone != "" {
+		if loc := resolveOptionalLocation(s.TimeZone); loc != nil {
+			return loc
+		}
+		if tz := SanitizeText(s.TimeZone); tz != "" && tz != s.TimeZone {
+			if loc := resolveOptionalLocation(tz); loc != nil {
+				return loc
+			}
+		}
+	}
+	if fallback != nil {
+		return fallback
+	}
+	return time.Local
 }
 
 func (s Schedule) resolvedRules() []calendarRule {
@@ -251,8 +335,8 @@ func (s Schedule) resolvedRules() []calendarRule {
 }
 
 // HasOccurrenceInRange reports whether Schedule produces at least one occurrence
-// inside half-open [start, end). When constructed via New*Schedule or UnmarshalJSON,
-// this runs through the single engine with zero heap allocations for single-rule schedules.
+// inside half-open [start, end) within MaxSearchDays evaluated civil days.
+// Timezone precedence: per-expression OnCalendar TZ > Schedule.TimeZone > fallbackLoc > time.Local.
 func (s Schedule) HasOccurrenceInRange(start, end time.Time, fallbackLoc *time.Location) bool {
 	if !start.Before(end) {
 		return false
@@ -268,9 +352,10 @@ func (s Schedule) HasOccurrenceInRange(start, end time.Time, fallbackLoc *time.L
 	if s.Kind == ScheduleOnce {
 		return false
 	}
+	schedLoc := s.effectiveScheduleLoc(fallbackLoc)
 	rules := s.resolvedRules()
 	for i := range rules {
-		if rules[i].hasOccurrenceIn(start, end, fallbackLoc) {
+		if rules[i].hasOccurrenceIn(start, end, schedLoc) {
 			return true
 		}
 	}
@@ -278,7 +363,8 @@ func (s Schedule) HasOccurrenceInRange(start, end time.Time, fallbackLoc *time.L
 }
 
 // OccurrencesInRange returns chronological, deduplicated occurrences inside half-open
-// [start, end), bounded at MaxOccurrencesPerQuery using the single core engine.
+// [start, end), bounded at MaxOccurrencesPerQuery and MaxSearchDays evaluated civil days.
+// Timezone precedence: per-expression OnCalendar TZ > Schedule.TimeZone > fallbackLoc > time.Local.
 func (s Schedule) OccurrencesInRange(start, end time.Time, fallbackLoc *time.Location) []time.Time {
 	if !start.Before(end) {
 		return nil
@@ -287,9 +373,10 @@ func (s Schedule) OccurrencesInRange(start, end time.Time, fallbackLoc *time.Loc
 		return nil
 	}
 	if s.Kind == ScheduleOnce {
+		instants := normalizeInstants(s.Instants)
 		var out []time.Time
-		for _, ts := range s.Instants {
-			if !ts.IsZero() && !ts.Before(start) && ts.Before(end) {
+		for _, ts := range instants {
+			if !ts.Before(start) && ts.Before(end) {
 				out = append(out, ts)
 				if len(out) >= MaxOccurrencesPerQuery {
 					break
@@ -298,14 +385,15 @@ func (s Schedule) OccurrencesInRange(start, end time.Time, fallbackLoc *time.Loc
 		}
 		return out
 	}
+	schedLoc := s.effectiveScheduleLoc(fallbackLoc)
 	rules := s.resolvedRules()
 	if len(rules) == 0 {
 		return nil
 	}
 	if len(rules) == 1 && len(s.Instants) == 0 {
-		return rules[0].occurrences(start, end, fallbackLoc)
+		return rules[0].occurrences(start, end, schedLoc)
 	}
-	return mergeRuleOccurrences(rules, s.Instants, start, end, fallbackLoc)
+	return mergeRuleOccurrences(rules, s.Instants, start, end, schedLoc)
 }
 
 // -----------------------------------------------------------------------------
@@ -1163,7 +1251,7 @@ func parseSystemdCalendarRule(raw string) (calendarRule, string, error) {
 		hour:         1 << 0,     // default 00:00:00 when date-only
 		minute:       1 << 0,     // default 00
 		second:       1 << 0,     // default 00
-		loc:          time.Local,
+		loc:          nil,        // nil defers to Schedule.TimeZone -> JobSpec.TimeZone -> time.Local
 	}
 
 	idx := 0
