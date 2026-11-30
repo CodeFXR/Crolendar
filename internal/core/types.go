@@ -90,18 +90,35 @@ type jobSpecJSON struct {
 	Schedule      *Schedule     `json:"schedule"`
 }
 
-func validateJobSpecFields(id, source, title, alias, owner, rawSched, rawRef, schedLabel, tz, color string) error {
+const (
+	maxJobSpecTitleBytes         = 1024
+	maxJobSpecAliasBytes         = 1024
+	maxJobSpecOwnerBytes         = 256
+	maxJobSpecRawScheduleBytes   = 16 * 1024
+	maxJobSpecRawSourceRefBytes  = 1024
+	maxJobSpecScheduleLabelBytes = 1024
+	maxJobSpecTimeZoneBytes      = 128
+	maxJobSpecColorBytes         = 32
+)
+
+func validateJobSpecFields(id, source, title, alias, owner, rawSched, rawRef, schedLabel, tz, color string, duration time.Duration) error {
 	if id == "" || len(id) > maxJobKeyBytes {
 		return fmt.Errorf("invalid job_spec id (must be 1..%d bytes)", maxJobKeyBytes)
 	}
 	if source == "" || len(source) > maxJobKeyBytes {
 		return fmt.Errorf("invalid job_spec source (must be 1..%d bytes)", maxJobKeyBytes)
 	}
-	if title == "" || len(title) > 1024 {
-		return errors.New("invalid job_spec title (must be 1..1024 bytes)")
+	if title == "" || len(title) > maxJobSpecTitleBytes {
+		return fmt.Errorf("invalid job_spec title (must be 1..%d bytes)", maxJobSpecTitleBytes)
 	}
-	if len(alias) > 1024 || len(owner) > 256 || len(rawSched) > 16*1024 || len(rawRef) > 1024 || len(schedLabel) > 1024 || len(tz) > 128 || len(color) > 32 {
+	if duration < 0 {
+		return errors.New("job_spec duration must be non-negative")
+	}
+	if len(alias) > maxJobSpecAliasBytes || len(owner) > maxJobSpecOwnerBytes || len(rawSched) > maxJobSpecRawScheduleBytes || len(rawRef) > maxJobSpecRawSourceRefBytes || len(schedLabel) > maxJobSpecScheduleLabelBytes || len(tz) > maxJobSpecTimeZoneBytes || len(color) > maxJobSpecColorBytes {
 		return errors.New("job_spec metadata field exceeds maximum allowed length")
+	}
+	if _, _, err := validateTimeZone(tz); err != nil {
+		return fmt.Errorf("invalid job_spec timezone: %w", err)
 	}
 	return nil
 }
@@ -116,7 +133,7 @@ func (j JobSpec) MarshalJSON() ([]byte, error) {
 	} else if ver != CurrentJobSpecSchemaVersion {
 		return nil, fmt.Errorf("unsupported job_spec schema_version %d (expected %d)", ver, CurrentJobSpecSchemaVersion)
 	}
-	if err := validateJobSpecFields(j.ID, j.Source, j.Title, j.Alias, j.Owner, j.RawSchedule, j.RawSourceRef, j.ScheduleLabel, j.TimeZone, j.Color); err != nil {
+	if err := validateJobSpecFields(j.ID, j.Source, j.Title, j.Alias, j.Owner, j.RawSchedule, j.RawSourceRef, j.ScheduleLabel, j.TimeZone, j.Color, j.Duration); err != nil {
 		return nil, err
 	}
 	validSched, err := j.Schedule.Validate()
@@ -169,7 +186,7 @@ func (j *JobSpec) UnmarshalJSON(data []byte) error {
 	if raw.Schedule == nil {
 		return errors.New("job_spec missing required schedule field")
 	}
-	if err := validateJobSpecFields(raw.ID, raw.Source, raw.Title, raw.Alias, raw.Owner, raw.RawSchedule, raw.RawSourceRef, raw.ScheduleLabel, raw.TimeZone, raw.Color); err != nil {
+	if err := validateJobSpecFields(raw.ID, raw.Source, raw.Title, raw.Alias, raw.Owner, raw.RawSchedule, raw.RawSourceRef, raw.ScheduleLabel, raw.TimeZone, raw.Color, raw.Duration); err != nil {
 		return err
 	}
 	*j = JobSpec{

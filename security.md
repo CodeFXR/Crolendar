@@ -273,6 +273,14 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Updated `ProviderLoader.Load` (`internal/core/providers.go`) with deterministic collision-free namespace disambiguation (`name`, `name#2`, ...) UTF-8 bounded to `<= maxJobKeyBytes` (256 bytes) so duplicate or oversized provider names cannot poison `MergeReloadJobs` or violate config/JSON limits.
 - **Regression Tests:** Added `TestCalendarTimezonePrecedenceAndMixedRules`, `TestMultiDecadeOccurrenceQueryAndImpossibleBound`, `TestStrictJSONContractAndRawScheduleOnce`, and `TestProviderLoaderDisambiguatesDuplicateNames` (`internal/core/schedule_test.go`).
 
+### SEC-30: Local Multi-Provider Audit Fixes — Provider Wire Bounds, Strict TimeZone Validation & Non-Negative Duration (2026-11-29)
+- **Risk / Gap:** Independent read-only local audits (`codex`, `copilot`) of `60498f5` identified three wire-contract gaps: (1) `CronProvider` could place an up-to-1 MiB shell command in `JobSpec.Title` or an oversized path in `RawSourceRef`, and `ProviderLoader` did not bound metadata fields, allowing built-in provider outputs to exceed `validateJobSpecFields` (`1024`-byte caps) and fail `MarshalJSON`; (2) `NewCronSchedule`, `Schedule.Validate`, and `JobSpec` JSON silently accepted invalid non-empty `TimeZone` names and fell back to local time; (3) `JobSpec` JSON accepted negative `Duration` values.
+- **Fix:**
+  - Centralized `JobSpec` wire metadata byte caps in `internal/core/types.go` and applied UTF-8-safe bounding in `parseCrontabFull` (after content-hash ID computation so existing IDs never drift), `buildSystemdJobSpec`, and `ProviderLoader.Load` so every built-in provider output is guaranteed to marshal and unmarshal cleanly.
+  - Added strict `validateTimeZone` in `internal/core/schedule.go` and enforced it in `parseCronRule`, `Schedule.Validate`, and `validateJobSpecFields` (while keeping `provider_cron.go`'s non-fatal `CRON_TZ` warning + local fallback for raw user crontabs).
+  - Rejected negative `Duration` values in `validateJobSpecFields` (both `MarshalJSON` and `UnmarshalJSON`) and clamped negative durations to `0` in `ProviderLoader.Load`.
+- **Regression Tests:** Expanded `TestStrictJSONContractAndRawScheduleOnce` (`internal/core/schedule_test.go`) to cover >4 KiB crontab commands/paths, invalid timezones across `NewCronSchedule`/`Schedule`/`JobSpec`, and negative durations.
+
 ---
 
 ## 3. Verification Gate

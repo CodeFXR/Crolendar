@@ -168,6 +168,20 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 			if item.SchemaVersion == 0 {
 				item.SchemaVersion = CurrentJobSpecSchemaVersion
 			}
+			// Bound metadata fields to the JobSpec JSON wire contract so provider
+			// outputs remain safely serializable across transports.
+			item.ID = truncateUTF8Bytes(item.ID, maxJobKeyBytes)
+			item.Title = truncateUTF8Bytes(item.Title, maxJobSpecTitleBytes)
+			item.Alias = truncateUTF8Bytes(item.Alias, maxJobSpecAliasBytes)
+			item.Owner = truncateUTF8Bytes(item.Owner, maxJobSpecOwnerBytes)
+			item.RawSchedule = truncateUTF8Bytes(item.RawSchedule, maxJobSpecRawScheduleBytes)
+			item.RawSourceRef = truncateUTF8Bytes(item.RawSourceRef, maxJobSpecRawSourceRefBytes)
+			item.ScheduleLabel = truncateUTF8Bytes(item.ScheduleLabel, maxJobSpecScheduleLabelBytes)
+			item.TimeZone = truncateUTF8Bytes(item.TimeZone, maxJobSpecTimeZoneBytes)
+			item.Color = truncateUTF8Bytes(item.Color, maxJobSpecColorBytes)
+			if item.Duration < 0 {
+				item.Duration = 0
+			}
 			if !item.HasStableKey() {
 				continue
 			}

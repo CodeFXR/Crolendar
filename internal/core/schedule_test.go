@@ -428,12 +428,19 @@ func TestStrictJSONContractAndRawScheduleOnce(t *testing.T) {
 		{"missing_title", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Schedule: validSched}},
 		{"oversized_title", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Title: strings.Repeat("x", 1025), Schedule: validSched}},
 		{"nul_expanded_raw_schedule", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Title: "t", RawSchedule: strings.Repeat("\x00", 12000), Schedule: validSched}},
+		{"negative_duration", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Title: "t", Duration: -time.Minute, Schedule: validSched}},
+		{"invalid_job_tz", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Title: "t", TimeZone: "Mars/Olympus", Schedule: validSched}},
 		{"bad_raw_schedule", JobSpec{SchemaVersion: 1, ID: "a", Source: "s", Title: "t", Schedule: Schedule{Kind: ScheduleCron, CronExpr: "60 * * * *"}}},
 	}
 	for _, tc := range badMarshalCases {
 		if _, err := json.Marshal(tc.spec); err == nil {
 			t.Fatalf("MarshalJSON(%s) unexpectedly succeeded", tc.name)
 		}
+	}
+
+	// NewCronSchedule must reject invalid non-empty timezones.
+	if _, err := NewCronSchedule("0 9 * * *", "Mars/Olympus"); err == nil {
+		t.Fatal("NewCronSchedule unexpectedly accepted invalid timezone")
 	}
 
 	// UnmarshalJSON must reject omitted/null schedule, missing identity, unknown fields, trailing data, and >64 KiB payloads.
@@ -451,6 +458,9 @@ func TestStrictJSONContractAndRawScheduleOnce(t *testing.T) {
 		{"trailing_data", `{"schema_version":1,"id":"a","source":"s","title":"t","schedule":{"kind":"none"}} {}`},
 		{"oversized_payload", hugeJSON},
 		{"oversized_alias", `{"schema_version":1,"id":"a","source":"s","title":"t","alias":"` + strings.Repeat("a", 1025) + `","schedule":{"kind":"none"}}`},
+		{"negative_duration", `{"schema_version":1,"id":"a","source":"s","title":"t","duration":-1000,"schedule":{"kind":"none"}}`},
+		{"invalid_job_tz", `{"schema_version":1,"id":"a","source":"s","title":"t","timezone":"Mars/Olympus","schedule":{"kind":"none"}}`},
+		{"invalid_sched_tz", `{"schema_version":1,"id":"a","source":"s","title":"t","schedule":{"kind":"calendar","calendars":["*-*-* 00:00:00"],"timezone":"Mars/Olympus"}}`},
 	}
 	for _, tc := range badUnmarshalCases {
 		var out JobSpec
@@ -459,17 +469,35 @@ func TestStrictJSONContractAndRawScheduleOnce(t *testing.T) {
 		}
 	}
 
-	// Standalone Schedule.UnmarshalJSON rejects empty object, unknown field, trailing data, oversized payload.
+	// Standalone Schedule.UnmarshalJSON rejects empty object, unknown field, trailing data, invalid TZ, oversized payload.
 	for _, raw := range []string{
 		`{}`,
 		`{"kind":"none","extra":1}`,
 		`{"kind":"none"} {}`,
+		`{"kind":"cron","cron_expr":"0 9 * * *","timezone":"Mars/Olympus"}`,
+		`{"kind":"once","instants":["2026-07-01T10:00:00Z"],"timezone":"Mars/Olympus"}`,
 		`{"kind":"cron","cron_expr":"` + strings.Repeat("*", maxJobSpecJSONBytes) + `"}`,
 	} {
 		var s Schedule
 		if err := json.Unmarshal([]byte(raw), &s); err == nil {
 			t.Fatalf("Schedule.UnmarshalJSON(%q) unexpectedly succeeded", raw[:min(len(raw), 40)])
 		}
+	}
+
+	// Crontab with >1024-byte command and >1024-byte source path must stay JSON-serializable.
+	longCmd := "/usr/bin/echo " + strings.Repeat("x", 4000)
+	longRef := "/" + strings.Repeat("d/", 700) + "crontab"
+	longCronJobs, _, _ := parseCrontabFull("0 9 * * * "+longCmd+"\n", longRef)
+	if len(longCronJobs) != 1 {
+		t.Fatalf("expected 1 cron job, got %d", len(longCronJobs))
+	}
+	blobLong, err := json.Marshal(longCronJobs[0])
+	if err != nil {
+		t.Fatalf("MarshalJSON failed on long crontab command/path: %v", err)
+	}
+	var rtLong JobSpec
+	if err := json.Unmarshal(blobLong, &rtLong); err != nil {
+		t.Fatalf("UnmarshalJSON failed on long crontab command/path: %v", err)
 	}
 
 	// Raw un-constructed ScheduleOnce literal must still return chronological, deduplicated instants.

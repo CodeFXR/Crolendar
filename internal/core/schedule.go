@@ -181,26 +181,54 @@ func normalizeInstants(raw []time.Time) []time.Time {
 	return dedup
 }
 
+func validateTimeZone(raw string) (string, *time.Location, error) {
+	if raw == "" {
+		return "", nil, nil
+	}
+	if len(raw) > maxJobSpecTimeZoneBytes {
+		return "", nil, fmt.Errorf("timezone exceeds %d-byte limit", maxJobSpecTimeZoneBytes)
+	}
+	tz := SanitizeText(raw)
+	if tz == "" || tz != strings.TrimSpace(raw) {
+		return "", nil, fmt.Errorf("invalid timezone %q", tz)
+	}
+	if tz == "UTC" {
+		return "UTC", time.UTC, nil
+	}
+	if tz == "Local" {
+		return "Local", time.Local, nil
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return "", nil, fmt.Errorf("unknown timezone %q", tz)
+	}
+	return tz, loc, nil
+}
+
 // Validate checks that Schedule is well-formed and returns its compiled form.
 func (s Schedule) Validate() (Schedule, error) {
 	kind := s.Kind
 	if kind == "" {
 		kind = ScheduleNone
 	}
-	if len(s.TimeZone) > 128 {
-		return Schedule{}, errors.New("schedule timezone exceeds 128-byte limit")
+	tz, tzLoc, err := validateTimeZone(s.TimeZone)
+	if err != nil {
+		return Schedule{}, fmt.Errorf("invalid schedule timezone: %w", err)
 	}
 	switch kind {
 	case ScheduleNone:
 		if s.CronExpr != "" || len(s.Calendars) > 0 || len(s.Instants) > 0 {
 			return Schedule{}, errors.New("schedule kind 'none' must not include expressions or instants")
 		}
-		return NewNoneSchedule(), nil
+		out := NewNoneSchedule()
+		out.TimeZone = tz
+		out.loc = tzLoc
+		return out, nil
 	case ScheduleCron:
 		if len(s.Calendars) > 0 || len(s.Instants) > 0 {
 			return Schedule{}, errors.New("schedule kind 'cron' must not include calendars or instants")
 		}
-		compiled, err := NewCronSchedule(s.CronExpr, s.TimeZone)
+		compiled, err := NewCronSchedule(s.CronExpr, tz)
 		if err != nil {
 			return Schedule{}, fmt.Errorf("invalid cron schedule: %w", err)
 		}
@@ -213,9 +241,9 @@ func (s Schedule) Validate() (Schedule, error) {
 		if err != nil {
 			return Schedule{}, fmt.Errorf("invalid calendar schedule: %w", err)
 		}
-		if tz := SanitizeText(s.TimeZone); tz != "" {
+		if tz != "" {
 			compiled.TimeZone = tz
-			compiled.loc = resolveOptionalLocation(tz)
+			compiled.loc = tzLoc
 		}
 		return compiled, nil
 	case ScheduleOnce:
@@ -226,9 +254,9 @@ func (s Schedule) Validate() (Schedule, error) {
 		if err != nil {
 			return Schedule{}, fmt.Errorf("invalid once schedule: %w", err)
 		}
-		if tz := SanitizeText(s.TimeZone); tz != "" {
+		if tz != "" {
 			compiled.TimeZone = tz
-			compiled.loc = resolveOptionalLocation(tz)
+			compiled.loc = tzLoc
 		}
 		return compiled, nil
 	default:
@@ -1076,13 +1104,9 @@ func parseCronRule(expr, tz string) (calendarRule, error) {
 		dowMask &^= 1 << 7
 	}
 
-	var loc *time.Location
-	var tzName string
-	if tz != "" {
-		if loaded, err := time.LoadLocation(tz); err == nil {
-			loc = loaded
-			tzName = tz
-		}
+	tzName, loc, err := validateTimeZone(tz)
+	if err != nil {
+		return calendarRule{}, err
 	}
 
 	return calendarRule{

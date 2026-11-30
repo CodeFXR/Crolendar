@@ -261,15 +261,20 @@ func parseCrontabFull(content, sourceRef string) ([]JobSpec, []string, int) {
 			sched = NewNoneSchedule()
 		}
 
+		boundedTitle := truncateUTF8Bytes(cleanCmd, maxJobSpecTitleBytes)
+		boundedRef := truncateUTF8Bytes(sanitizeText(sourceRef), maxJobSpecRawSourceRefBytes)
+		boundedSchedLabel := truncateUTF8Bytes(schedLabel, maxJobSpecScheduleLabelBytes)
+		boundedRawSched := truncateUTF8Bytes(schedLabel, maxJobSpecRawScheduleBytes)
+
 		item := JobSpec{
 			SchemaVersion: CurrentJobSpecSchemaVersion,
 			ID:            id,
-			Title:         cleanCmd,
+			Title:         boundedTitle,
 			Source:        cronProviderSource,
-			RawSchedule:   schedLabel,
-			RawSourceRef:  sourceRef,
+			RawSchedule:   boundedRawSched,
+			RawSourceRef:  boundedRef,
 			TimeZone:      currentTZ,
-			ScheduleLabel: schedLabel,
+			ScheduleLabel: boundedSchedLabel,
 			Color:         colorHex,
 			Schedule:      sched,
 		}
