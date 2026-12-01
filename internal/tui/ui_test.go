@@ -123,7 +123,7 @@ func TestRenderAllViewsAcrossSizesBoundedAndMonthComplete(t *testing.T) {
 		{80, 24},  // standard terminal
 		{140, 42}, // wide terminal
 	}
-	views := []sessionState{viewAgenda, viewMonth, viewWeek, viewDay, viewSettings}
+	views := []sessionState{viewAgenda, viewMonth, viewWeek, viewDay, viewSettings, viewHosts}
 	cursors := []time.Time{
 		time.Date(2026, 1, 15, 10, 0, 0, 0, time.Local), // 5-week month
 		time.Date(2026, 5, 15, 10, 0, 0, 0, time.Local), // 6-week month

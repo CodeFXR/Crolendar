@@ -283,6 +283,104 @@ func defaultSSHRunner(ctx context.Context, args ...string) ([]byte, bool, string
 	return rawOut, truncated, stderrBuf.buf.String(), exitCode, err
 }
 
+// SSHTestKind classifies the outcome of a live SSH host probe or reload status.
+type SSHTestKind string
+
+const (
+	SSHTestOK          SSHTestKind = "ok"
+	SSHTestHostKey     SSHTestKind = "host-key"
+	SSHTestAuthFailed  SSHTestKind = "auth-failed"
+	SSHTestNoCrolendar SSHTestKind = "no-crolendar"
+	SSHTestUnreachable SSHTestKind = "unreachable"
+	SSHTestTimeout     SSHTestKind = "timeout"
+	SSHTestBadOutput   SSHTestKind = "bad-output"
+	SSHTestFailed      SSHTestKind = "error"
+)
+
+// SSHTestResult holds the bounded, sanitized outcome of probing one SSH target.
+type SSHTestResult struct {
+	Target   string
+	Kind     SSHTestKind
+	JobCount int
+	Summary  string
+	Err      error
+}
+
+// ClassifySSHErrorKind maps an SSHProvider error into a stable display category.
+func ClassifySSHErrorKind(err error) SSHTestKind {
+	if err == nil {
+		return SSHTestOK
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "host key verification failed"):
+		return SSHTestHostKey
+	case strings.Contains(lower, "non-interactive ssh authentication failed"):
+		return SSHTestAuthFailed
+	case strings.Contains(lower, "crolendar binary not found"):
+		return SSHTestNoCrolendar
+	case strings.Contains(lower, "timed out"):
+		return SSHTestTimeout
+	case strings.Contains(lower, "unreachable") || strings.Contains(lower, "ssh binary not found"):
+		return SSHTestUnreachable
+	case strings.Contains(lower, "remote dump") || strings.Contains(lower, "dump output exceeds") || strings.Contains(lower, "schema_version") || strings.Contains(lower, "timezone"):
+		return SSHTestBadOutput
+	default:
+		return SSHTestFailed
+	}
+}
+
+// TestSSHHost runs a single bounded read-only `crolendar --dump` probe against target
+// under defaultProviderTimeout (5s) and returns a classified status for the UI (HM-5).
+func TestSSHHost(ctx context.Context, target string) SSHTestResult {
+	return testSSHHostWithRunner(ctx, target, nil)
+}
+
+func testSSHHostWithRunner(ctx context.Context, target string, runner sshRunnerFunc) SSHTestResult {
+	cleanTarget := strings.TrimSpace(target)
+	p, err := NewSSHProvider(cleanTarget)
+	if err != nil {
+		return SSHTestResult{
+			Target:  SanitizeText(cleanTarget),
+			Kind:    SSHTestFailed,
+			Summary: SanitizeText(err.Error()),
+			Err:     err,
+		}
+	}
+	if runner != nil {
+		p.runner = runner
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, defaultProviderTimeout)
+	defer cancel()
+
+	res, err := p.ListJobs(probeCtx)
+	if err != nil {
+		kind := ClassifySSHErrorKind(err)
+		return SSHTestResult{
+			Target:  p.host,
+			Kind:    kind,
+			Summary: fmt.Sprintf("%s: %s", kind, SanitizeText(err.Error())),
+			Err:     err,
+		}
+	}
+	summary := fmt.Sprintf("ok (%d jobs)", len(res.Jobs))
+	if len(res.Jobs) == 1 {
+		summary = "ok (1 job)"
+	}
+	if len(res.Warnings) > 0 {
+		summary = fmt.Sprintf("%s, %d warning(s)", summary, len(res.Warnings))
+	}
+	return SSHTestResult{
+		Target:   p.host,
+		Kind:     SSHTestOK,
+		JobCount: len(res.Jobs),
+		Summary:  summary,
+	}
+}
+
 func classifySSHError(host, stderr string, exitCode int, runErr, ctxErr error) error {
 	if errors.Is(runErr, exec.ErrNotFound) {
 		return fmt.Errorf("remote host %s: ssh binary not found in PATH", host)

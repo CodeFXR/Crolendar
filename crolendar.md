@@ -38,8 +38,9 @@ crolendar/
 │   └── tui/                          # Bubble Tea + Lipgloss terminal client built on top of internal/core
 │       ├── model.go                  # ViewState + Bubble Tea Model wrapping core.AppState, Run()
 │       ├── styles.go                 # Centralized Lipgloss color palette and shared component styles
-│       ├── ui_sidebar.go             # Left navigation sidebar with logo, view list, and live SOURCES/HOSTS health + filter
+│       ├── ui_sidebar.go             # Left navigation sidebar with logo, view list (1-6), and live SOURCES/HOSTS health + filter
 │       ├── ui_overlays.go            # Source/host filter logic, Job Inspector overlay (i), and Keyboard Reference overlay (?)
+│       ├── ui_hosts.go               # Sources & Remote SSH Hosts management view (add, live test, relabel, remove, v2 config)
 │       ├── ui_agenda.go              # Split month-calendar + selected-day job detail panel
 │       ├── ui_month.go               # Dynamic full-month grid with compact fallback and overflow badges
 │       ├── ui_week.go                # 7-day Clean Strip hourly grid with sticky header and current-time line
@@ -89,7 +90,7 @@ crolendar/
 | Scope | Key | Action |
 |---|---|---|
 | Global | `Tab` | Toggle focus between Sidebar and Grid |
-| Global | `1` – `5` | Jump directly to Agenda, Month, Week, Day, or Settings |
+| Global | `1` – `6` | Jump directly to Agenda, Month, Week, Day, Settings, or Hosts |
 | Global | `t` | Jump cursor to Today (calendar views) |
 | Global | `f` / `F` | Cycle active source / SSH host filter forward / backward |
 | Global | `0` | Reset source / SSH host filter to All |
@@ -106,6 +107,11 @@ crolendar/
 | Week / Day | `Up`/`k`, `Down`/`j`, `PgUp`, `PgDown` | Scroll hourly viewport |
 | Settings | `Up`/`k`, `Down`/`j` | Select job |
 | Settings | `Enter` | Edit Alias, then Color; `Esc` cancels |
+| Hosts | `Up`/`k`, `Down`/`j` | Select configured or flag SSH host |
+| Hosts | `a` | Add SSH host (target -> label -> bounded live test -> save) |
+| Hosts | `e` / `Enter` | Relabel selected configured SSH host |
+| Hosts | `t` | Run bounded live connection test (`crolendar --dump`) |
+| Hosts | `d` / `x` | Remove configured SSH host (preserves saved job overrides) |
 
 ---
 

@@ -19,10 +19,10 @@ type sourceEntry struct {
 	IsRemote bool
 }
 
-func formatSourceDisplay(name string) string {
+func (m Model) formatSourceDisplay(name string) string {
 	clean := core.SanitizeText(name)
 	if strings.HasPrefix(clean, "ssh:") {
-		return "@" + strings.TrimPrefix(clean, "ssh:")
+		return "@" + m.app.HostLabel(clean)
 	}
 	if clean == "" {
 		return "other"
@@ -50,7 +50,7 @@ func (m Model) sourceEntries() []sourceEntry {
 		}
 		entry := sourceEntry{
 			Name:     name,
-			Display:  formatSourceDisplay(name),
+			Display:  m.formatSourceDisplay(name),
 			IsRemote: strings.HasPrefix(name, "ssh:"),
 		}
 		if entry.IsRemote {
@@ -74,6 +74,12 @@ func (m Model) sourceEntries() []sourceEntry {
 		if len(st.Warnings) > 0 {
 			e.HasWarn = true
 		}
+	}
+	for _, hc := range m.app.ConfigHosts {
+		addOrGet("ssh:" + hc.Target)
+	}
+	for _, eh := range m.app.EphemeralSSHHosts {
+		addOrGet("ssh:" + eh)
 	}
 	for _, j := range m.app.Jobs {
 		e := addOrGet(j.Source)
@@ -106,7 +112,7 @@ func (m Model) formatFilterSuffix() string {
 	if m.view.sourceFilter == "" {
 		return ""
 	}
-	return "  ·  " + formatSourceDisplay(m.view.sourceFilter)
+	return "  ·  " + m.formatSourceDisplay(m.view.sourceFilter)
 }
 
 func (m *Model) cycleSourceFilter(delta int) {
@@ -187,17 +193,18 @@ func renderHelpOverlay(availWidth, bodyHeight int) string {
 		lipgloss.NewStyle().Width(innerW).Align(lipgloss.Center).Foreground(blue).Bold(true).Render(truncateWidth("Keyboard Reference", innerW)),
 		lipgloss.NewStyle().Foreground(borderGray).Render(strings.Repeat("─", innerW)),
 		sectionStyle.Render("Views & Focus"),
-		row("1 - 5", "Agenda, Month, Week, Day, Settings"),
+		row("1 - 6", "Agenda, Month, Week, Day, Settings, Hosts"),
 		row("Tab", "Switch focus between Sidebar and Grid"),
 		sectionStyle.Render("Navigation"),
 		row("h/j/k/l", "Move cursor or scroll hourly grid"),
 		row("PgUp / PgDn", "Previous / next month"),
 		row("[ / ] or H/L", "Previous / next week (Week/Day)"),
-		row("t", "Jump to Today"),
+		row("t", "Jump to Today (or test host in Hosts view)"),
 		sectionStyle.Render("Sources, Hosts & Inspection"),
 		row("f / F", "Cycle source / SSH host filter"),
 		row("0", "Reset filter to All sources"),
 		row("i", "Inspect selected day or Settings job"),
+		row("a / e / d", "Add / relabel / remove SSH host (Hosts view)"),
 		row("r", "Reload local and SSH providers"),
 		sectionStyle.Render("Settings & General"),
 		row("Enter / Esc", "Edit alias & color / cancel or close"),

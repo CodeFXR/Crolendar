@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"crolendar/internal/core"
@@ -29,6 +30,8 @@ const (
 	viewWeek
 	viewDay
 	viewSettings
+	viewHosts
+	viewCount
 )
 
 func (s sessionState) String() string {
@@ -43,6 +46,8 @@ func (s sessionState) String() string {
 		return "Day"
 	case viewSettings:
 		return "Settings"
+	case viewHosts:
+		return "Hosts"
 	default:
 		return "Unknown"
 	}
@@ -58,7 +63,13 @@ type configSavedMsg struct {
 	err error
 }
 
-// ViewState holds TUI-only layout, navigation, viewport, and Settings edit state,
+type hostTestMsg struct {
+	gen    uint64
+	target string
+	res    core.SSHTestResult
+}
+
+// ViewState holds TUI-only layout, navigation, viewport, and Settings/Hosts edit state,
 // cleanly separated from client-agnostic core.AppState.
 type ViewState struct {
 	state                sessionState
@@ -81,6 +92,16 @@ type ViewState struct {
 	settingsDraftAlias   string
 	settingsError        string
 	settingsNotice       string
+	hostsState           int // 0: List, 1: AddTarget, 2: AddLabel, 3: AddConfirm, 4: Relabel
+	hostsCursor          int
+	hostsDraftTarget     string
+	hostsDraftLabel      string
+	hostsTesting         bool
+	hostTestGen          uint64
+	hostsTestResult      *core.SSHTestResult
+	hostLastResults      map[string]core.SSHTestResult
+	hostsError           string
+	hostsNotice          string
 	sourceFilter         string // "" means All sources; otherwise matches JobSpec.Source (e.g. "cron", "systemd", "ssh:host")
 	showHelp             bool
 	showInspector        bool
@@ -90,10 +111,11 @@ type ViewState struct {
 // Model is the Bubble Tea TUI client wrapping client-agnostic core.AppState
 // alongside terminal-specific ViewState.
 type Model struct {
-	app       core.AppState
-	view      ViewState
-	appCtx    context.Context
-	appCancel context.CancelFunc
+	app        core.AppState
+	view       ViewState
+	appCtx     context.Context
+	appCancel  context.CancelFunc
+	hostTester func(ctx context.Context, target string) core.SSHTestResult
 }
 
 // NewModel constructs a Bubble Tea TUI model for the given client-agnostic AppState.
@@ -164,6 +186,23 @@ func saveConfigCmd(store *core.ConfigStore, gen uint64) tea.Cmd {
 		return configSavedMsg{
 			gen: gen,
 			err: store.Flush(gen),
+		}
+	}
+}
+
+func testSSHHostCmd(ctx context.Context, tester func(context.Context, string) core.SSHTestResult, gen uint64, target string) tea.Cmd {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if tester == nil {
+		tester = core.TestSSHHost
+	}
+	return func() tea.Msg {
+		res := tester(ctx, target)
+		return hostTestMsg{
+			gen:    gen,
+			target: target,
+			res:    res,
 		}
 	}
 }
@@ -290,6 +329,14 @@ func (m Model) switchView(next sessionState, scrollToNow bool) Model {
 	m.view.settingsDraftAlias = ""
 	m.view.settingsError = ""
 	m.view.settingsNotice = ""
+	m.view.hostsState = 0
+	m.view.hostsDraftTarget = ""
+	m.view.hostsDraftLabel = ""
+	m.view.hostsTesting = false
+	m.view.hostsTestResult = nil
+	m.view.hostsError = ""
+	m.view.hostsNotice = ""
+	m.view.input.CharLimit = 48
 	m.view.input.Blur()
 	if m.view.ready {
 		_, availWidth := m.layoutDimensions()
@@ -381,12 +428,40 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.app.ConfigErr = core.SanitizeText(msg.err.Error())
 			m.view.settingsError = "Save failed: " + m.app.ConfigErr
 			m.view.settingsNotice = ""
+			m.view.hostsError = "Save failed: " + m.app.ConfigErr
+			m.view.hostsNotice = ""
 		} else {
 			m.app.ConfigErr = ""
 			m.app.ConfigWarnings = nil
 			m.view.settingsError = ""
+			m.view.hostsError = ""
 			if m.view.state == viewSettings {
 				m.view.settingsNotice = "Saved settings"
+			} else if m.view.state == viewHosts && m.view.hostsNotice == "Saving hosts..." {
+				m.view.hostsNotice = "Saved hosts"
+			}
+		}
+		return m, nil
+
+	case hostTestMsg:
+		if msg.gen < m.view.hostTestGen {
+			return m, nil
+		}
+		m.view.hostsTesting = false
+		resCopy := msg.res
+		if m.view.hostLastResults == nil {
+			m.view.hostLastResults = make(map[string]core.SSHTestResult)
+		}
+		m.view.hostLastResults[msg.target] = resCopy
+		if m.view.hostsState == 3 && m.view.hostsDraftTarget == msg.target {
+			m.view.hostsTestResult = &resCopy
+		} else if m.view.state == viewHosts {
+			if resCopy.Kind == core.SSHTestOK {
+				m.view.hostsNotice = fmt.Sprintf("%s: %s", msg.target, resCopy.Summary)
+				m.view.hostsError = ""
+			} else {
+				m.view.hostsError = fmt.Sprintf("%s: %s", msg.target, resCopy.Summary)
+				m.view.hostsNotice = ""
 			}
 		}
 		return m, nil
@@ -424,9 +499,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 
-		// Handle Settings inline text editing first so keys like 'q' or numbers type normally.
+		// Handle Settings / Hosts inline text editing first so keys like 'q' or numbers type normally.
 		if m.view.state == viewSettings && m.view.settingsState != 0 {
 			return m.handleSettingsInput(msg)
+		}
+		if m.view.state == viewHosts && m.view.hostsState != 0 {
+			return m.handleHostsInput(msg)
 		}
 
 		// Handle modal overlays (Help / Job Inspector) before normal navigation.
@@ -497,6 +575,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.switchView(viewDay, true), nil
 		case "5":
 			return m.switchView(viewSettings, false), nil
+		case "6":
+			m = m.switchView(viewHosts, false)
+			m.view.focusGrid = true
+			return m, nil
 		case "r":
 			if len(m.app.Providers) > 0 && !m.view.loading {
 				m.view.loadGen++
@@ -505,6 +587,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case "t":
+			if m.view.state == viewHosts {
+				return m.triggerSelectedHostTest()
+			}
 			if m.view.state != viewSettings {
 				m.view.cursor = time.Now()
 				m.view.cursorAnchorDay = 0
@@ -528,7 +613,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleGridKey(msg)
 
 	default:
-		if m.view.state == viewSettings && m.view.settingsState != 0 {
+		if (m.view.state == viewSettings && m.view.settingsState != 0) ||
+			(m.view.state == viewHosts && (m.view.hostsState == 1 || m.view.hostsState == 2 || m.view.hostsState == 4)) {
 			var cmd tea.Cmd
 			m.view.input, cmd = m.view.input.Update(msg)
 			m.sanitizeLiveInput()
@@ -622,7 +708,7 @@ func (m Model) handleSettingsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.view.input.Blur()
 			if m.app.ConfigStore != nil && !m.app.ConfigLoadFailed {
 				m.view.saveGen++
-				m.app.ConfigStore.Enqueue(m.view.saveGen, m.app.Overrides)
+				m.app.ConfigStore.EnqueueFull(m.view.saveGen, m.app.ConfigSnapshot())
 				m.view.settingsNotice = "Saving settings..."
 				return m, saveConfigCmd(m.app.ConfigStore, m.view.saveGen)
 			}
@@ -658,10 +744,10 @@ func (m Model) handleSettingsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "up", "k":
-		next := sessionState((int(m.view.state) - 1 + 5) % 5)
+		next := sessionState((int(m.view.state) - 1 + int(viewCount)) % int(viewCount))
 		return m.switchView(next, true), nil
 	case "down", "j":
-		next := sessionState((int(m.view.state) + 1) % 5)
+		next := sessionState((int(m.view.state) + 1) % int(viewCount))
 		return m.switchView(next, true), nil
 	case "enter", "right", "l":
 		m.view.focusGrid = true
@@ -671,7 +757,263 @@ func (m Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) triggerSelectedHostTest() (tea.Model, tea.Cmd) {
+	rows := m.hostRows()
+	if len(rows) == 0 {
+		return m, nil
+	}
+	idx := core.ClampInt(m.view.hostsCursor, 0, len(rows)-1)
+	target := rows[idx].Target
+	m.view.hostsDraftTarget = target
+	m.view.hostsTesting = true
+	m.view.hostTestGen++
+	m.view.hostsError = ""
+	m.view.hostsNotice = fmt.Sprintf("Testing %s...", target)
+	return m, testSSHHostCmd(m.appCtx, m.hostTester, m.view.hostTestGen, target)
+}
+
+func (m Model) handleHostsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.Type == tea.KeyEsc {
+		m.view.hostsState = 0
+		m.view.hostsDraftTarget = ""
+		m.view.hostsDraftLabel = ""
+		m.view.hostsTesting = false
+		m.view.hostsTestResult = nil
+		m.view.hostsError = ""
+		m.view.input.CharLimit = 48
+		m.view.input.Blur()
+		return m, nil
+	}
+
+	if m.view.hostsState == 3 {
+		switch msg.String() {
+		case "t":
+			m.view.hostsTesting = true
+			m.view.hostsTestResult = nil
+			m.view.hostTestGen++
+			return m, testSSHHostCmd(m.appCtx, m.hostTester, m.view.hostTestGen, m.view.hostsDraftTarget)
+		case "enter":
+			target := m.view.hostsDraftTarget
+			label := m.view.hostsDraftLabel
+			if _, err := m.app.UpsertConfigHost(target, label); err != nil {
+				m.view.hostsError = core.SanitizeText(err.Error())
+				return m, nil
+			}
+			m.view.hostsState = 0
+			m.view.hostsDraftTarget = ""
+			m.view.hostsDraftLabel = ""
+			m.view.hostsTesting = false
+			m.view.hostsTestResult = nil
+			m.view.hostsError = ""
+			m.view.input.CharLimit = 48
+			rows := m.hostRows()
+			for i, r := range rows {
+				if r.Target == target {
+					m.view.hostsCursor = i
+					break
+				}
+			}
+
+			var cmds []tea.Cmd
+			if m.app.ConfigStore != nil && !m.app.ConfigLoadFailed {
+				m.view.saveGen++
+				m.app.ConfigStore.EnqueueFull(m.view.saveGen, m.app.ConfigSnapshot())
+				m.view.hostsNotice = "Saving hosts..."
+				cmds = append(cmds, saveConfigCmd(m.app.ConfigStore, m.view.saveGen))
+			} else if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
+				m.view.hostsNotice = fmt.Sprintf("Added %s in-memory only (fix config error first)", target)
+			} else {
+				m.view.hostsNotice = fmt.Sprintf("Added %s", target)
+			}
+			if m.app.ProviderLoader != nil && len(m.app.Providers) > 0 {
+				m.view.loadGen++
+				m.view.loading = true
+				cmds = append(cmds, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen))
+			}
+			return m, tea.Batch(cmds...)
+		}
+		return m, nil
+	}
+
+	if msg.Type == tea.KeyEnter {
+		if m.view.hostsState == 1 {
+			target := strings.TrimSpace(core.SanitizeText(m.view.input.Value()))
+			if err := core.ValidateSSHHost(target); err != nil {
+				m.view.hostsError = core.SanitizeText(err.Error())
+				return m, nil
+			}
+			for _, h := range m.app.ConfigHosts {
+				if h.Target == target {
+					m.view.hostsError = fmt.Sprintf("Host %q already configured (use [e] to relabel)", target)
+					return m, nil
+				}
+			}
+			m.view.hostsDraftTarget = target
+			m.view.hostsDraftLabel = ""
+			m.view.hostsError = ""
+			m.view.hostsState = 2
+			m.view.input.CharLimit = 48
+			m.view.input.SetValue("")
+			m.view.input.CursorEnd()
+			return m, nil
+		}
+		if m.view.hostsState == 2 {
+			m.view.hostsDraftLabel = strings.TrimSpace(core.SanitizeText(m.view.input.Value()))
+			m.view.hostsError = ""
+			m.view.hostsState = 3
+			m.view.hostsTesting = true
+			m.view.hostsTestResult = nil
+			m.view.hostTestGen++
+			m.view.input.Blur()
+			return m, testSSHHostCmd(m.appCtx, m.hostTester, m.view.hostTestGen, m.view.hostsDraftTarget)
+		}
+		if m.view.hostsState == 4 {
+			target := m.view.hostsDraftTarget
+			newLabel := strings.TrimSpace(core.SanitizeText(m.view.input.Value()))
+			if _, err := m.app.UpsertConfigHost(target, newLabel); err != nil {
+				m.view.hostsError = core.SanitizeText(err.Error())
+				return m, nil
+			}
+			m.view.hostsState = 0
+			m.view.hostsDraftTarget = ""
+			m.view.hostsDraftLabel = ""
+			m.view.hostsError = ""
+			m.view.input.CharLimit = 48
+			m.view.input.Blur()
+			if m.app.ConfigStore != nil && !m.app.ConfigLoadFailed {
+				m.view.saveGen++
+				m.app.ConfigStore.EnqueueFull(m.view.saveGen, m.app.ConfigSnapshot())
+				m.view.hostsNotice = fmt.Sprintf("Updated label for %s", target)
+				return m, saveConfigCmd(m.app.ConfigStore, m.view.saveGen)
+			}
+			if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
+				m.view.hostsNotice = fmt.Sprintf("Updated label for %s in-memory only (fix config error first)", target)
+				return m, nil
+			}
+			m.view.hostsNotice = fmt.Sprintf("Updated label for %s", target)
+			return m, nil
+		}
+	}
+
+	if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+		filtered := make([]rune, 0, len(msg.Runes))
+		for _, r := range msg.Runes {
+			if !core.IsBlockedControlRune(r) {
+				filtered = append(filtered, r)
+			}
+		}
+		if len(filtered) == 0 {
+			return m, nil
+		}
+		msg.Runes = filtered
+	}
+
+	var cmd tea.Cmd
+	m.view.input, cmd = m.view.input.Update(msg)
+	m.sanitizeLiveInput()
+	m.view.hostsError = ""
+	return m, cmd
+}
+
+func (m Model) handleHostsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	rows := m.hostRows()
+	switch msg.String() {
+	case "up", "k":
+		if len(rows) > 0 {
+			m.view.hostsCursor = (m.view.hostsCursor - 1 + len(rows)) % len(rows)
+			m.view.hostsError = ""
+			m.view.hostsNotice = ""
+		}
+	case "down", "j":
+		if len(rows) > 0 {
+			m.view.hostsCursor = (m.view.hostsCursor + 1) % len(rows)
+			m.view.hostsError = ""
+			m.view.hostsNotice = ""
+		}
+	case "a":
+		m.view.hostsState = 1
+		m.view.hostsDraftTarget = ""
+		m.view.hostsDraftLabel = ""
+		m.view.hostsTesting = false
+		m.view.hostsTestResult = nil
+		m.view.hostsError = ""
+		m.view.hostsNotice = ""
+		m.syncInputWidth()
+		m.view.input.CharLimit = 200
+		m.view.input.SetValue("")
+		m.view.input.CursorEnd()
+		return m, m.view.input.Focus()
+	case "e", "enter":
+		if len(rows) == 0 {
+			return m, nil
+		}
+		idx := core.ClampInt(m.view.hostsCursor, 0, len(rows)-1)
+		r := rows[idx]
+		if r.Ephemeral {
+			m.view.hostsError = "Ephemeral --ssh flag host; press [a] to save it in config"
+			m.view.hostsNotice = ""
+			return m, nil
+		}
+		m.view.hostsState = 4
+		m.view.hostsDraftTarget = r.Target
+		m.view.hostsError = ""
+		m.view.hostsNotice = ""
+		m.syncInputWidth()
+		m.view.input.CharLimit = 48
+		m.view.input.SetValue(r.Label)
+		m.view.input.CursorEnd()
+		return m, m.view.input.Focus()
+	case "d", "x":
+		if len(rows) == 0 {
+			return m, nil
+		}
+		idx := core.ClampInt(m.view.hostsCursor, 0, len(rows)-1)
+		r := rows[idx]
+		if r.Ephemeral {
+			m.view.hostsError = "Ephemeral --ssh flag host; remove it from CLI flags"
+			m.view.hostsNotice = ""
+			return m, nil
+		}
+		removed, err := m.app.RemoveConfigHost(r.Target)
+		if err != nil {
+			m.view.hostsError = core.SanitizeText(err.Error())
+			return m, nil
+		}
+		if removed {
+			m.reconcileSourceFilter()
+			newRows := m.hostRows()
+			if len(newRows) == 0 {
+				m.view.hostsCursor = 0
+			} else if m.view.hostsCursor >= len(newRows) {
+				m.view.hostsCursor = len(newRows) - 1
+			}
+			m.view.hostsError = ""
+			var cmds []tea.Cmd
+			if m.app.ConfigStore != nil && !m.app.ConfigLoadFailed {
+				m.view.saveGen++
+				m.app.ConfigStore.EnqueueFull(m.view.saveGen, m.app.ConfigSnapshot())
+				m.view.hostsNotice = fmt.Sprintf("Removed %s (saved job overrides preserved)", r.Target)
+				cmds = append(cmds, saveConfigCmd(m.app.ConfigStore, m.view.saveGen))
+			} else if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
+				m.view.hostsNotice = fmt.Sprintf("Removed %s in-memory only (overrides preserved; fix config error first)", r.Target)
+			} else {
+				m.view.hostsNotice = fmt.Sprintf("Removed %s (saved job overrides preserved)", r.Target)
+			}
+			if m.app.ProviderLoader != nil && len(m.app.Providers) > 0 {
+				m.view.loadGen++
+				m.view.loading = true
+				cmds = append(cmds, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen))
+			}
+			return m, tea.Batch(cmds...)
+		}
+	}
+	return m, nil
+}
+
 func (m Model) handleGridKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.view.state == viewHosts {
+		return m.handleHostsListKey(msg)
+	}
 	if m.view.state == viewSettings {
 		switch msg.String() {
 		case "up", "k":
@@ -784,11 +1126,19 @@ func (m Model) renderFooter() string {
 		Padding(0, 1).
 		Render(focusLabel)
 
-	hints := "Tab: focus  1-5: view  t: today  f: source  i: inspect  ?: help  q: quit"
+	hints := "Tab: focus  1-6: view  t: today  f: source  i: inspect  ?: help  q: quit"
 	if m.view.showHelp {
 		hints = "?/Esc: close help"
 	} else if m.view.showInspector {
 		hints = "j/k: prev/next job  i/Esc: close inspector"
+	} else if m.view.state == viewHosts {
+		if m.view.hostsState == 3 {
+			hints = "Enter: save host  t: retry test  Esc: cancel"
+		} else if m.view.hostsState != 0 {
+			hints = "Enter: next/save  Esc: cancel"
+		} else {
+			hints = "a: add host  e: relabel  t: test  d: remove  r: reload  ?: help  q: quit"
+		}
 	} else if m.view.state == viewSettings {
 		if m.view.settingsState != 0 {
 			hints = "Enter: next/save  Esc: cancel"
@@ -895,6 +1245,8 @@ func (m Model) View() string {
 			content = lipgloss.JoinVertical(lipgloss.Left, m.view.stickyHeader, m.view.viewport.View())
 		case viewSettings:
 			content = renderSettingsView(m, availWidth, bodyHeight)
+		case viewHosts:
+			content = renderHostsView(m, availWidth, bodyHeight)
 		}
 	}
 

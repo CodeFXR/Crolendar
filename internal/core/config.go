@@ -18,17 +18,35 @@ import (
 )
 
 const (
-	currentConfigVersion = 1
-	maxConfigBytes       = 1 << 20 // 1 MiB
-	maxConfigOverrides   = 5000
-	maxConfigWarnings    = 20
-	maxAliasRunes        = 48
-	maxJobKeyBytes       = 256
+	minSupportedConfigVersion = 1
+	currentConfigVersion      = 2
+	maxConfigBytes            = 1 << 20 // 1 MiB
+	maxConfigOverrides        = 5000
+	maxConfigWarnings         = 20
+	maxAliasRunes             = 48
+	maxHostLabelRunes         = 48
+	maxJobKeyBytes            = 256
 )
+
+// HostConfig stores a single persisted SSH host entry in Crolendar's v2 config file.
+// Only the SSH alias/user@host target and an optional display label are persisted —
+// never credentials, key paths, ports, or jump-host parameters (~/.ssh/config owns those).
+type HostConfig struct {
+	Target string `json:"target"`
+	Label  string `json:"label,omitempty"`
+}
+
+// ConfigData represents the full persisted Crolendar configuration (overrides + SSH hosts).
+type ConfigData struct {
+	Overrides    map[JobKey]JobOverride
+	Hosts        []HostConfig
+	HostsCorrupt bool
+}
 
 type configFileData struct {
 	Version   int                   `json:"version"`
 	Overrides []configOverrideEntry `json:"overrides"`
+	Hosts     []HostConfig          `json:"hosts,omitempty"`
 }
 
 type configOverrideEntry struct {
@@ -44,8 +62,9 @@ type configOverrideEntry struct {
 // Flush/CloseAndFlush guarantee durability even if the user quits immediately
 // after saving or Bubble Tea exits with an error.
 type ConfigStore struct {
-	path   string
-	saveFn func(path string, overrides map[JobKey]JobOverride) error
+	path       string
+	saveFn     func(path string, overrides map[JobKey]JobOverride) error
+	saveFullFn func(path string, data ConfigData) error
 
 	ioMu sync.Mutex // serializes disk I/O
 	mu   sync.Mutex // guards pending/generation state below
@@ -53,9 +72,10 @@ type ConfigStore struct {
 	highWaterGen uint64
 	hasPending   bool
 	pendingGen   uint64
-	pendingData  map[JobKey]JobOverride
+	pendingData  ConfigData
 	failedGen    uint64
-	failedData   map[JobKey]JobOverride
+	hasFailed    bool
+	failedData   ConfigData
 	lastSavedGen uint64
 	lastErrGen   uint64
 	lastErr      error
@@ -67,7 +87,7 @@ func NewConfigStore(path string) (*ConfigStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ConfigStore{path: clean, saveFn: SaveConfig}, nil
+	return &ConfigStore{path: clean, saveFullFn: SaveConfigFull}, nil
 }
 
 // Path returns the resolved absolute config file path.
@@ -80,33 +100,54 @@ func (s *ConfigStore) Path() string {
 
 // Load reads and validates overrides from disk. A missing file returns an empty map and nil error.
 func (s *ConfigStore) Load() (map[JobKey]JobOverride, []string, error) {
+	data, warns, err := s.LoadFull()
+	if err != nil {
+		return nil, nil, err
+	}
+	return data.Overrides, warns, nil
+}
+
+// LoadFull reads and validates overrides and persisted SSH hosts from disk (schema v1 or v2).
+func (s *ConfigStore) LoadFull() (ConfigData, []string, error) {
 	if s == nil {
-		return make(map[JobKey]JobOverride), nil, nil
+		return ConfigData{Overrides: make(map[JobKey]JobOverride)}, nil, nil
 	}
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
-	return LoadConfig(s.path)
+	return LoadConfigFull(s.path)
 }
 
-// Save atomically writes overrides to disk synchronously.
+// Save atomically writes overrides to disk synchronously (v2 schema, empty hosts).
 func (s *ConfigStore) Save(overrides map[JobKey]JobOverride) error {
+	return s.SaveFull(ConfigData{Overrides: overrides})
+}
+
+// SaveFull atomically writes overrides and persisted SSH hosts to disk synchronously.
+func (s *ConfigStore) SaveFull(data ConfigData) error {
 	if s == nil {
 		return nil
 	}
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
-	return SaveConfig(s.path, overrides)
+	return SaveConfigFull(s.path, data)
 }
 
 // Enqueue records a newer override snapshot synchronously before an async
-// Bubble Tea command is dispatched. It never blocks on disk I/O, and rejects
-// any generation <= the highest generation already accepted (even while a
-// higher generation is currently in-flight on disk).
+// Bubble Tea command is dispatched.
 func (s *ConfigStore) Enqueue(gen uint64, overrides map[JobKey]JobOverride) {
+	s.EnqueueFull(gen, ConfigData{Overrides: overrides})
+}
+
+// EnqueueFull records a newer full configuration snapshot (overrides + hosts)
+// synchronously before an async Bubble Tea command is dispatched.
+func (s *ConfigStore) EnqueueFull(gen uint64, data ConfigData) {
 	if s == nil || gen == 0 {
 		return
 	}
-	snap := cloneOverrides(overrides)
+	snap := ConfigData{
+		Overrides: cloneOverrides(data.Overrides),
+		Hosts:     cloneHosts(data.Hosts),
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if gen <= s.highWaterGen {
@@ -117,10 +158,11 @@ func (s *ConfigStore) Enqueue(gen uint64, overrides map[JobKey]JobOverride) {
 	s.pendingData = snap
 	s.hasPending = true
 	s.failedGen = 0
-	s.failedData = nil
+	s.hasFailed = false
+	s.failedData = ConfigData{}
 }
 
-// Flush persists all enqueued overrides in order and returns the outcome for gen
+// Flush persists all enqueued config snapshots in order and returns the outcome for gen
 // (or the latest unpersisted error when gen == 0).
 func (s *ConfigStore) Flush(gen uint64) error {
 	if s == nil {
@@ -149,18 +191,23 @@ func (s *ConfigStore) flushLocked(gen uint64) error {
 		curGen := s.pendingGen
 		curData := s.pendingData
 		s.hasPending = false
-		s.pendingData = nil
+		s.pendingData = ConfigData{}
 		if curGen <= s.lastSavedGen {
 			s.mu.Unlock()
 			continue
 		}
 		s.mu.Unlock()
 
-		save := s.saveFn
-		if save == nil {
-			save = SaveConfig
+		var err error
+		if s.saveFn != nil {
+			err = s.saveFn(s.path, curData.Overrides)
+		} else {
+			saveFull := s.saveFullFn
+			if saveFull == nil {
+				saveFull = SaveConfigFull
+			}
+			err = saveFull(s.path, curData)
 		}
-		err := save(s.path, curData)
 
 		s.mu.Lock()
 		if err != nil {
@@ -168,6 +215,7 @@ func (s *ConfigStore) flushLocked(gen uint64) error {
 			s.lastErr = err
 			if !s.hasPending && curGen > s.lastSavedGen {
 				s.failedGen = curGen
+				s.hasFailed = true
 				s.failedData = curData
 			}
 		} else {
@@ -180,7 +228,8 @@ func (s *ConfigStore) flushLocked(gen uint64) error {
 			}
 			if s.failedGen <= curGen {
 				s.failedGen = 0
-				s.failedData = nil
+				s.hasFailed = false
+				s.failedData = ConfigData{}
 			}
 		}
 		s.mu.Unlock()
@@ -208,12 +257,13 @@ func (s *ConfigStore) CloseAndFlush() error {
 
 	if err := s.flushLocked(0); err != nil {
 		s.mu.Lock()
-		if !s.hasPending && s.failedData != nil && s.failedGen > s.lastSavedGen {
+		if !s.hasPending && s.hasFailed && s.failedGen > s.lastSavedGen {
 			s.pendingGen = s.failedGen
 			s.pendingData = s.failedData
 			s.hasPending = true
 			s.failedGen = 0
-			s.failedData = nil
+			s.hasFailed = false
+			s.failedData = ConfigData{}
 			s.mu.Unlock()
 			return s.flushLocked(0)
 		}
@@ -311,59 +361,76 @@ func validateJobKeyComponent(s string) bool {
 // group/world-writable or foreign-owned files/dirs, oversized files (>1 MiB),
 // and missing/unsupported versions fail safely.
 func LoadConfig(path string) (map[JobKey]JobOverride, []string, error) {
-	cleanPath, err := validateConfigPath(path)
+	data, warns, err := LoadConfigFull(path)
 	if err != nil {
 		return nil, nil, err
+	}
+	return data.Overrides, warns, nil
+}
+
+// LoadConfigFull reads, validates, and sanitizes overrides and SSH hosts from a
+// schema v1 or v2 config JSON file. Malformed hosts sections emit warnings,
+// return an empty host list, keep valid overrides intact, and set HostsCorrupt
+// so subsequent saves never clobber the user's file (HM-2).
+func LoadConfigFull(path string) (ConfigData, []string, error) {
+	cleanPath, err := validateConfigPath(path)
+	if err != nil {
+		return ConfigData{}, nil, err
 	}
 	f, dirWarns, err := openConfigFileReadOnly(cleanPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return make(map[JobKey]JobOverride), dirWarns, nil
+			return ConfigData{Overrides: make(map[JobKey]JobOverride)}, dirWarns, nil
 		}
-		return nil, nil, err
+		return ConfigData{}, nil, err
 	}
 	defer f.Close()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
 	if err != nil {
-		return nil, nil, fmt.Errorf("cannot read config file: %w", err)
+		return ConfigData{}, nil, fmt.Errorf("cannot read config file: %w", err)
 	}
 	if len(data) > maxConfigBytes {
-		return nil, nil, fmt.Errorf("config file exceeds %d byte limit", maxConfigBytes)
+		return ConfigData{}, nil, fmt.Errorf("config file exceeds %d byte limit", maxConfigBytes)
 	}
 	// Strip optional UTF-8 BOM before checking/decoding JSON.
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	if len(bytes.TrimSpace(data)) == 0 {
-		return make(map[JobKey]JobOverride), dirWarns, nil
+		return ConfigData{Overrides: make(map[JobKey]JobOverride)}, dirWarns, nil
 	}
 
-	overrides, parseWarns, err := decodeConfigJSON(data)
+	cfg, parseWarns, err := decodeConfigJSON(data)
 	if err != nil {
-		return nil, nil, err
+		return ConfigData{}, nil, err
 	}
 	if len(dirWarns) > 0 {
 		parseWarns = sanitizeAndCapWarnings(append(dirWarns, parseWarns...))
 	}
-	return overrides, parseWarns, nil
+	return cfg, parseWarns, nil
 }
 
-func decodeConfigJSON(data []byte) (map[JobKey]JobOverride, []string, error) {
+func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid config JSON: %w", err)
+		return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok || delim != '{' {
-		return nil, nil, errors.New("invalid config JSON: root must be a JSON object")
+		return ConfigData{}, nil, errors.New("invalid config JSON: root must be a JSON object")
 	}
 
 	hasVersion := false
 	hasOverrides := false
+	hasHosts := false
+	hostsCorrupt := false
 	versionVal := 0
 	overrides := make(map[JobKey]JobOverride)
+	var hosts []HostConfig
+	seenHosts := make(map[string]struct{})
 	processed := 0
 	capWarned := false
+	hostCapWarned := false
 	var warnings []string
 	suppressed := 0
 	addWarn := func(msg string) {
@@ -377,38 +444,38 @@ func decodeConfigJSON(data []byte) (map[JobKey]JobOverride, []string, error) {
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			return nil, nil, fmt.Errorf("invalid config JSON: %w", err)
+			return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
 		}
 		key, ok := keyTok.(string)
 		if !ok {
-			return nil, nil, errors.New("invalid config JSON: expected string object key")
+			return ConfigData{}, nil, errors.New("invalid config JSON: expected string object key")
 		}
 
 		switch key {
 		case "version":
 			if hasVersion {
-				return nil, nil, errors.New("invalid config JSON: duplicate version key")
+				return ConfigData{}, nil, errors.New("invalid config JSON: duplicate version key")
 			}
 			if err := dec.Decode(&versionVal); err != nil {
-				return nil, nil, fmt.Errorf("invalid config version field: %w", err)
+				return ConfigData{}, nil, fmt.Errorf("invalid config version field: %w", err)
 			}
 			hasVersion = true
 
 		case "overrides":
 			if hasOverrides {
-				return nil, nil, errors.New("invalid config JSON: duplicate overrides key")
+				return ConfigData{}, nil, errors.New("invalid config JSON: duplicate overrides key")
 			}
 			hasOverrides = true
 			arrTok, err := dec.Token()
 			if err != nil {
-				return nil, nil, fmt.Errorf("invalid config overrides field: %w", err)
+				return ConfigData{}, nil, fmt.Errorf("invalid config overrides field: %w", err)
 			}
 			if arrTok == nil {
 				continue // explicit null overrides treated as empty
 			}
 			arrDelim, ok := arrTok.(json.Delim)
 			if !ok || arrDelim != '[' {
-				return nil, nil, errors.New("invalid config JSON: overrides must be an array")
+				return ConfigData{}, nil, errors.New("invalid config JSON: overrides must be an array")
 			}
 
 			for dec.More() {
@@ -418,13 +485,13 @@ func decodeConfigJSON(data []byte) (map[JobKey]JobOverride, []string, error) {
 						capWarned = true
 					}
 					if err := skipJSONValue(dec); err != nil {
-						return nil, nil, fmt.Errorf("invalid config JSON: %w", err)
+						return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
 					}
 					continue
 				}
 				var entry configOverrideEntry
 				if err := dec.Decode(&entry); err != nil {
-					return nil, nil, fmt.Errorf("invalid config override entry %d: %w", processed+1, err)
+					return ConfigData{}, nil, fmt.Errorf("invalid config override entry %d: %w", processed+1, err)
 				}
 				processed++
 
@@ -462,33 +529,102 @@ func decodeConfigJSON(data []byte) (map[JobKey]JobOverride, []string, error) {
 
 			// Consume closing ']'.
 			if _, err := dec.Token(); err != nil {
-				return nil, nil, fmt.Errorf("invalid config JSON: %w", err)
+				return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
+			}
+
+		case "hosts":
+			if hasHosts {
+				hostsCorrupt = true
+				hosts = nil
+				addWarn("config hosts: duplicate hosts field; hosts ignored and disk writes paused until fixed")
+				if err := skipJSONValue(dec); err != nil {
+					return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
+				}
+				continue
+			}
+			hasHosts = true
+			var rawHosts json.RawMessage
+			if err := dec.Decode(&rawHosts); err != nil {
+				return ConfigData{}, nil, fmt.Errorf("invalid config hosts JSON syntax: %w", err)
+			}
+			trimmedHosts := bytes.TrimSpace(rawHosts)
+			if bytes.Equal(trimmedHosts, []byte("null")) {
+				continue
+			}
+			var rawItems []json.RawMessage
+			if err := json.Unmarshal(trimmedHosts, &rawItems); err != nil {
+				hostsCorrupt = true
+				hosts = nil
+				addWarn("config hosts field is malformed (expected array); hosts ignored and disk writes paused until fixed")
+				continue
+			}
+			for i, elem := range rawItems {
+				var hc HostConfig
+				if err := json.Unmarshal(elem, &hc); err != nil {
+					hostsCorrupt = true
+					hosts = nil
+					addWarn(fmt.Sprintf("config host entry %d: malformed JSON object; hosts ignored and disk writes paused until fixed", i+1))
+					break
+				}
+				// Ensure element was actually a JSON object (not null).
+				if len(bytes.TrimSpace(elem)) == 0 || bytes.TrimSpace(elem)[0] != '{' {
+					hostsCorrupt = true
+					hosts = nil
+					addWarn(fmt.Sprintf("config host entry %d: expected JSON object; hosts ignored and disk writes paused until fixed", i+1))
+					break
+				}
+				target := strings.TrimSpace(hc.Target)
+				if err := ValidateSSHHost(target); err != nil {
+					addWarn(fmt.Sprintf("config host entry %d: rejected invalid ssh target %q", i+1, sanitizeText(target)))
+					continue
+				}
+				if _, dup := seenHosts[target]; dup {
+					addWarn(fmt.Sprintf("config host entry %d (%s): duplicate ssh target ignored", i+1, target))
+					continue
+				}
+				if len(hosts) >= maxSSHHosts {
+					if !hostCapWarned {
+						addWarn(fmt.Sprintf("config host cap (%d) reached; remaining hosts ignored", maxSSHHosts))
+						hostCapWarned = true
+					}
+					continue
+				}
+				seenHosts[target] = struct{}{}
+				label := trimToRunes(sanitizeText(hc.Label), maxHostLabelRunes)
+				hosts = append(hosts, HostConfig{Target: target, Label: label})
 			}
 
 		default:
 			if err := skipJSONValue(dec); err != nil {
-				return nil, nil, fmt.Errorf("invalid config JSON: %w", err)
+				return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
 			}
 		}
 	}
 
 	// Consume closing '}'.
 	if _, err := dec.Token(); err != nil {
-		return nil, nil, fmt.Errorf("invalid config JSON: %w", err)
+		return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
 	}
 	// Reject trailing tokens after root JSON object.
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, nil, errors.New("invalid config JSON: unexpected trailing data")
+		return ConfigData{}, nil, errors.New("invalid config JSON: unexpected trailing data")
 	}
 
-	if !hasVersion || versionVal != currentConfigVersion {
-		return nil, nil, fmt.Errorf("missing or unsupported config version %d (supported: %d)", versionVal, currentConfigVersion)
+	if !hasVersion || versionVal < minSupportedConfigVersion || versionVal > currentConfigVersion {
+		return ConfigData{}, nil, fmt.Errorf("missing or unsupported config version %d (supported: %d..%d)", versionVal, minSupportedConfigVersion, currentConfigVersion)
+	}
+	if hostsCorrupt {
+		hosts = nil
 	}
 
 	if suppressed > 0 {
 		warnings = append(warnings, formatSuppressedWarnings(suppressed))
 	}
-	return overrides, warnings, nil
+	return ConfigData{
+		Overrides:    overrides,
+		Hosts:        hosts,
+		HostsCorrupt: hostsCorrupt,
+	}, warnings, nil
 }
 
 // skipJSONValue consumes a single JSON value from dec in O(depth) memory without
@@ -525,16 +661,25 @@ func skipJSONValue(dec *json.Decoder) error {
 
 // SaveConfig atomically serializes and writes validated job overrides to path.
 func SaveConfig(path string, overrides map[JobKey]JobOverride) error {
+	return SaveConfigFull(path, ConfigData{Overrides: overrides})
+}
+
+// SaveConfigFull atomically serializes and writes validated job overrides and
+// persisted SSH hosts to path using schema v2.
+func SaveConfigFull(path string, data ConfigData) error {
 	cleanPath, err := validateConfigPath(path)
 	if err != nil {
 		return err
 	}
-	if len(overrides) > maxConfigOverrides {
-		return fmt.Errorf("override count %d exceeds maximum %d", len(overrides), maxConfigOverrides)
+	if len(data.Overrides) > maxConfigOverrides {
+		return fmt.Errorf("override count %d exceeds maximum %d", len(data.Overrides), maxConfigOverrides)
+	}
+	if len(data.Hosts) > maxSSHHosts {
+		return fmt.Errorf("host count %d exceeds maximum %d", len(data.Hosts), maxSSHHosts)
 	}
 
-	entries := make([]configOverrideEntry, 0, len(overrides))
-	for key, ov := range overrides {
+	entries := make([]configOverrideEntry, 0, len(data.Overrides))
+	for key, ov := range data.Overrides {
 		if !validateJobKeyComponent(key.Source) || !validateJobKeyComponent(key.ID) {
 			return errors.New("cannot persist override with invalid source or id key")
 		}
@@ -565,9 +710,27 @@ func SaveConfig(path string, overrides map[JobKey]JobOverride) error {
 		return entries[i].ID < entries[j].ID
 	})
 
+	seenHosts := make(map[string]struct{}, len(data.Hosts))
+	cleanHosts := make([]HostConfig, 0, len(data.Hosts))
+	for _, h := range data.Hosts {
+		target := strings.TrimSpace(h.Target)
+		if err := ValidateSSHHost(target); err != nil {
+			return fmt.Errorf("cannot persist invalid ssh host %q: %w", sanitizeText(target), err)
+		}
+		if _, dup := seenHosts[target]; dup {
+			continue
+		}
+		seenHosts[target] = struct{}{}
+		cleanHosts = append(cleanHosts, HostConfig{
+			Target: target,
+			Label:  trimToRunes(sanitizeText(h.Label), maxHostLabelRunes),
+		})
+	}
+
 	payload := configFileData{
 		Version:   currentConfigVersion,
 		Overrides: entries,
+		Hosts:     cleanHosts,
 	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -579,6 +742,15 @@ func SaveConfig(path string, overrides map[JobKey]JobOverride) error {
 	}
 
 	return writeConfigFileAtomic(cleanPath, raw)
+}
+
+func cloneHosts(src []HostConfig) []HostConfig {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]HostConfig, len(src))
+	copy(dst, src)
+	return dst
 }
 
 func cloneOverrides(src map[JobKey]JobOverride) map[JobKey]JobOverride {

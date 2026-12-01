@@ -83,12 +83,10 @@ func run() (exitCode int) {
 	if *demo {
 		app = core.NewAppState(core.DemoJobs(), nil)
 	} else {
-		providers, err := core.BuildProvidersWithSSH(*crontabPath, *systemdScope, normalizedHosts)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
-			return 1
-		}
-		app = core.NewAppState(nil, providers)
+		app = core.NewAppState(nil, nil)
+		app.LocalCrontabPath = *crontabPath
+		app.LocalSystemdScope = *systemdScope
+		app.EphemeralSSHHosts = normalizedHosts
 	}
 
 	explicitConfig := strings.TrimSpace(*configPath) != ""
@@ -119,6 +117,12 @@ func run() (exitCode int) {
 					return 1
 				}
 			}
+		}
+	}
+	if !*demo {
+		if err := app.RebuildProviders(); err != nil {
+			fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
+			return 1
 		}
 	}
 	defer func() {

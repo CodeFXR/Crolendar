@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestResolveConfigPathXDGAndValidation(t *testing.T) {
@@ -392,5 +394,181 @@ func TestConfigStoreConcurrencyGenerationRetryAndDuplicates(t *testing.T) {
 	}
 	if dupLoaded[JobKey{Source: "cron", ID: "k"}].Alias != "Second" || len(dupWarns) != 1 || !strings.Contains(dupWarns[0], "duplicate key") {
 		t.Fatalf("expected duplicate key warning and latest value Second, got map=%+v warns=%v", dupLoaded, dupWarns)
+	}
+}
+
+func TestConfigV2HostsMigrationCorruptGuardAndHM1ToHM6(t *testing.T) {
+	dir := privateTempDir(t)
+
+	// HM-1: v1 config loads with overrides intact + empty hosts; saving upgrades to v2 preserving both.
+	v1Path := filepath.Join(dir, "v1.json")
+	v1JSON := `{"version":1,"overrides":[{"source":"cron","id":"job1","alias":"Nightly","has_alias":true,"color":"#0052D4"}]}`
+	if err := os.WriteFile(v1Path, []byte(v1JSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedV1, warns, err := LoadConfigFull(v1Path)
+	if err != nil || len(warns) != 0 {
+		t.Fatalf("HM-1 LoadConfigFull(v1) failed: warns=%v err=%v", warns, err)
+	}
+	if loadedV1.Overrides[JobKey{Source: "cron", ID: "job1"}].Alias != "Nightly" || len(loadedV1.Hosts) != 0 {
+		t.Fatalf("HM-1 unexpected v1 load: %+v", loadedV1)
+	}
+	loadedV1.Hosts = []HostConfig{{Target: "prod-1", Label: "Prod Web"}}
+	if err := SaveConfigFull(v1Path, loadedV1); err != nil {
+		t.Fatalf("HM-1 SaveConfigFull upgrade failed: %v", err)
+	}
+	rawUpgraded, err := os.ReadFile(v1Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawUpgraded), `"version": 2`) {
+		t.Fatalf("HM-1 expected version 2 on disk, got:\n%s", rawUpgraded)
+	}
+	reloadedV2, warns, err := LoadConfigFull(v1Path)
+	if err != nil || len(warns) != 0 {
+		t.Fatalf("HM-1 reload v2 failed: warns=%v err=%v", warns, err)
+	}
+	if reloadedV2.Overrides[JobKey{Source: "cron", ID: "job1"}].Alias != "Nightly" ||
+		len(reloadedV2.Hosts) != 1 || reloadedV2.Hosts[0].Target != "prod-1" || reloadedV2.Hosts[0].Label != "Prod Web" {
+		t.Fatalf("HM-1 v2 round-trip lost data: %+v", reloadedV2)
+	}
+
+	// HM-2: Malformed hosts entry keeps overrides loaded, emits warning, empties host list,
+	// and marks HostsCorrupt so AttachConfigStore pauses writes and never clobbers the file.
+	for name, badBody := range map[string]string{
+		"hosts_string": `{"version":2,"overrides":[{"source":"cron","id":"k","alias":"KeepMe"}],"hosts":"not-an-array"}`,
+		"hosts_badobj": `{"version":2,"overrides":[{"source":"cron","id":"k","alias":"KeepMe"}],"hosts":[{"target":123}]}`,
+		"hosts_null_e": `{"version":2,"overrides":[{"source":"cron","id":"k","alias":"KeepMe"}],"hosts":[null]}`,
+	} {
+		p := filepath.Join(dir, name+".json")
+		if err := os.WriteFile(p, []byte(badBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, w, err := LoadConfigFull(p)
+		if err != nil {
+			t.Fatalf("HM-2 (%s) expected soft hosts warning with overrides intact, got err=%v", name, err)
+		}
+		if !cfg.HostsCorrupt || len(cfg.Hosts) != 0 || len(w) == 0 {
+			t.Fatalf("HM-2 (%s) expected HostsCorrupt=true, empty hosts, warnings; got cfg=%+v warns=%v", name, cfg, w)
+		}
+		if cfg.Overrides[JobKey{Source: "cron", ID: "k"}].Alias != "KeepMe" {
+			t.Fatalf("HM-2 (%s) lost valid overrides: %+v", name, cfg.Overrides)
+		}
+		store, err := NewConfigStore(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := NewAppState(nil, nil)
+		app.AttachConfigStore(store)
+		if !app.ConfigLoadFailed || app.Overrides[JobKey{Source: "cron", ID: "k"}].Alias != "KeepMe" || len(app.ConfigHosts) != 0 {
+			t.Fatalf("HM-2 (%s) AttachConfigStore must protect file while keeping overrides: failed=%v ov=%+v hosts=%+v", name, app.ConfigLoadFailed, app.Overrides, app.ConfigHosts)
+		}
+	}
+
+	// HM-3: Config-borne SSH injection probes rejected (8/8 class).
+	injPath := filepath.Join(dir, "inject.json")
+	injJSON := `{
+		"version": 2,
+		"overrides": [],
+		"hosts": [
+			{"target": "-oProxyCommand=id"},
+			{"target": "x;touch /tmp/pwn"},
+			{"target": "a b"},
+			{"target": "../x"},
+			{"target": "a|b"},
+			{"target": "$(id)"},
+			{"target": "` + "`id`" + `"},
+			{"target": "host\nProxyCommand id"},
+			{"target": "prod-web-1", "label": "Good \u001b[31mLabel\u001b[0m"}
+		]
+	}`
+	if err := os.WriteFile(injPath, []byte(injJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	injCfg, injWarns, err := LoadConfigFull(injPath)
+	if err != nil {
+		t.Fatalf("HM-3 LoadConfigFull failed: %v", err)
+	}
+	if len(injCfg.Hosts) != 1 || injCfg.Hosts[0].Target != "prod-web-1" || strings.Contains(injCfg.Hosts[0].Label, "\x1b") {
+		t.Fatalf("HM-3 expected only sanitized prod-web-1, got %+v", injCfg.Hosts)
+	}
+	if len(injWarns) < 8 {
+		t.Fatalf("HM-3 expected 8 rejection warnings, got %d: %v", len(injWarns), injWarns)
+	}
+	if err := SaveConfigFull(filepath.Join(dir, "badsave.json"), ConfigData{
+		Hosts: []HostConfig{{Target: "-oProxyCommand=evil"}},
+	}); err == nil {
+		t.Fatal("HM-3 expected SaveConfigFull to reject hostile host target")
+	}
+
+	// HM-4 & HM-6: Duplicate host dedup (config + flag + double add) and override preservation on remove.
+	app := NewAppState(nil, nil)
+	app.LocalSystemdScope = "off"
+	app.EphemeralSSHHosts = []string{"prod-1", "ephem-2"}
+	if added, err := app.UpsertConfigHost("prod-1", "First"); err != nil || !added {
+		t.Fatalf("UpsertConfigHost add failed: added=%v err=%v", added, err)
+	}
+	if added, err := app.UpsertConfigHost("prod-1", "Updated"); err != nil || added {
+		t.Fatalf("HM-6 duplicate UpsertConfigHost should update in place: added=%v err=%v", added, err)
+	}
+	mergedHosts := app.MergedSSHHosts()
+	if len(mergedHosts) != 2 || mergedHosts[0] != "prod-1" || mergedHosts[1] != "ephem-2" {
+		t.Fatalf("HM-6 expected deduplicated [prod-1 ephem-2], got %v", mergedHosts)
+	}
+	if app.HostLabel("ssh:prod-1") != "Updated" {
+		t.Fatalf("expected HostLabel Updated, got %q", app.HostLabel("ssh:prod-1"))
+	}
+
+	// Attach an override to ssh:prod-1, remove prod-1 from config, verify override remains intact (HM-4).
+	k := JobKey{Source: "ssh:prod-1", ID: "cron:job1"}
+	app.Overrides[k] = JobOverride{Alias: "Keep Override", HasAlias: true, Color: "#10B981"}
+	app.EphemeralSSHHosts = nil
+	app.Jobs = []JobSpec{{ID: "cron:job1", Source: "ssh:prod-1", Title: "t", Schedule: NewNoneSchedule()}}
+	if removed, err := app.RemoveConfigHost("prod-1"); err != nil || !removed {
+		t.Fatalf("RemoveConfigHost failed: removed=%v err=%v", removed, err)
+	}
+	if len(app.Jobs) != 0 {
+		t.Fatalf("expected removed host jobs dropped from active timeline, got %d", len(app.Jobs))
+	}
+	if app.Overrides[k].Alias != "Keep Override" {
+		t.Fatalf("HM-4 violated: removing host deleted its saved override: %+v", app.Overrides)
+	}
+	// Re-adding prod-1 reattaches the saved override automatically.
+	if _, err := app.UpsertConfigHost("prod-1", ""); err != nil {
+		t.Fatal(err)
+	}
+	eff := app.EffectiveJob(JobSpec{ID: "cron:job1", Source: "ssh:prod-1", Title: "raw"})
+	if eff.DisplayName() != "Keep Override" || eff.DisplayColor() != "#10B981" {
+		t.Fatalf("HM-4 re-added host did not reattach override: name=%q color=%q", eff.DisplayName(), eff.DisplayColor())
+	}
+
+	// HM-5: Bounded connection test classifies errors and honors context cancellation.
+	cases := []struct {
+		name   string
+		stderr string
+		code   int
+		want   SSHTestKind
+	}{
+		{"host_key", "Host key verification failed.\n", 255, SSHTestHostKey},
+		{"auth", "Permission denied (publickey).\n", 255, SSHTestAuthFailed},
+		{"no_bin", "bash: crolendar: command not found\n", 127, SSHTestNoCrolendar},
+		{"unreach", "ssh: connect to host x port 22: Connection refused\n", 255, SSHTestUnreachable},
+	}
+	for _, tc := range cases {
+		res := testSSHHostWithRunner(context.Background(), "box-1", func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+			return nil, false, tc.stderr, tc.code, errors.New("exit")
+		})
+		if res.Kind != tc.want {
+			t.Fatalf("HM-5 (%s) expected kind %q, got %q (%s)", tc.name, tc.want, res.Kind, res.Summary)
+		}
+	}
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	timeoutRes := testSSHHostWithRunner(cancelCtx, "slow-box", func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+		<-ctx.Done()
+		return nil, false, "", -1, ctx.Err()
+	})
+	if timeoutRes.Kind != SSHTestTimeout {
+		t.Fatalf("HM-5 expected timeout classification, got %q (%s)", timeoutRes.Kind, timeoutRes.Summary)
 	}
 }

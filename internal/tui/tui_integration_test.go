@@ -285,3 +285,158 @@ func TestBubbleTeaAsyncProviderRefreshAndBoundedErrorViews(t *testing.T) {
 		t.Fatalf("empty error Settings overflowed 44x14: got %dx%d", lipgloss.Width(outSettings), lipgloss.Height(outSettings))
 	}
 }
+
+func TestBubbleTeaHostsAddRelabelRemovePersistAndFailedTestSave(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	store, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := core.NewAppState(nil, nil)
+	app.LocalSystemdScope = "off"
+	app.AttachConfigStore(store)
+	// Seed a per-job override for the remote host to prove HM-4 preservation across remove/re-add.
+	ovKey := core.JobKey{Source: "ssh:prod-eu", ID: "cron:b1"}
+	app.Overrides[ovKey] = core.JobOverride{Alias: "EU Backup", HasAlias: true, Color: "#0052D4"}
+
+	m := NewModel(context.Background(), app)
+	// Inject a failing host-key probe to prove a host that fails its live test can STILL be saved (HM-5).
+	m.hostTester = func(ctx context.Context, target string) core.SSHTestResult {
+		return core.SSHTestResult{
+			Target:  target,
+			Kind:    core.SSHTestHostKey,
+			Summary: "host-key: SSH host key verification failed (check known_hosts)",
+			Err:     errors.New("host key verification failed"),
+		}
+	}
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
+	m = next.(Model)
+
+	// Jump to view 6 (Hosts) and start Add flow ('a').
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
+	m = next.(Model)
+	if m.view.state != viewHosts {
+		t.Fatalf("expected viewHosts after pressing 6, got %v", m.view.state)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = next.(Model)
+	if m.view.hostsState != 1 {
+		t.Fatalf("expected hostsState=1, got %d", m.view.hostsState)
+	}
+	// Reject hostile input inline (HM-3).
+	m.view.input.SetValue("-oProxyCommand=evil")
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if m.view.hostsState != 1 || m.view.hostsError == "" {
+		t.Fatalf("expected inline rejection of hostile target, got state=%d err=%q", m.view.hostsState, m.view.hostsError)
+	}
+
+	// Enter valid target + label -> triggers async testSSHHostCmd.
+	m.view.input.SetValue("prod-eu")
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if m.view.hostsState != 2 {
+		t.Fatalf("expected hostsState=2, got %d", m.view.hostsState)
+	}
+	m.view.input.SetValue("EU Web")
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if m.view.hostsState != 3 || !m.view.hostsTesting || cmd == nil {
+		t.Fatalf("expected hostsState=3 with async test cmd, got state=%d testing=%v cmd=%v", m.view.hostsState, m.view.hostsTesting, cmd != nil)
+	}
+	// Deliver async test result (failed host-key probe) -> UI shows status and still allows Enter to save!
+	testMsg := cmd()
+	next, _ = m.Update(testMsg)
+	m = next.(Model)
+	if m.view.hostsTesting || m.view.hostsTestResult == nil || m.view.hostsTestResult.Kind != core.SSHTestHostKey {
+		t.Fatalf("expected host-key test result displayed, got %+v", m.view.hostsTestResult)
+	}
+	if v := m.View(); !strings.Contains(v, "host-key") {
+		t.Fatalf("expected classified host-key status in Add confirmation view")
+	}
+
+	// Save host despite failed test -> persists v2 config with both overrides and host.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if len(m.app.ConfigHosts) != 1 || m.app.ConfigHosts[0].Target != "prod-eu" || m.app.ConfigHosts[0].Label != "EU Web" {
+		t.Fatalf("expected saved ConfigHosts [{prod-eu EU Web}], got %+v", m.app.ConfigHosts)
+	}
+	if err := store.CloseAndFlush(); err != nil {
+		t.Fatalf("CloseAndFlush failed: %v", err)
+	}
+
+	// Relabel via 'e' -> "EU Primary", check sidebar displays "@EU Primary".
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	m = next.(Model)
+	m.view.input.SetValue("EU Primary")
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if err := store.CloseAndFlush(); err != nil {
+		t.Fatalf("CloseAndFlush after relabel failed: %v", err)
+	}
+	if sb := renderSidebar(m, 32); !strings.Contains(sb, "@EU Primary") {
+		t.Fatalf("expected sidebar to display @EU Primary, got:\n%s", sb)
+	}
+
+	// Simulate fresh relaunch with NO --ssh flags pointing at the same config.json.
+	store2, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app2 := core.NewAppState(nil, nil)
+	app2.LocalSystemdScope = "off"
+	app2.AttachConfigStore(store2)
+	if err := app2.RebuildProviders(); err != nil {
+		t.Fatalf("RebuildProviders on relaunch failed: %v", err)
+	}
+	if len(app2.ConfigHosts) != 1 || app2.ConfigHosts[0].Target != "prod-eu" || app2.ConfigHosts[0].Label != "EU Primary" {
+		t.Fatalf("expected relaunch with zero flags to load persisted host, got %+v", app2.ConfigHosts)
+	}
+	if app2.Overrides[ovKey].Alias != "EU Backup" {
+		t.Fatalf("expected relaunch to preserve overrides alongside hosts, got %+v", app2.Overrides)
+	}
+	foundSSHProv := false
+	for _, p := range app2.Providers {
+		if p.Name() == "ssh:prod-eu" {
+			foundSSHProv = true
+		}
+	}
+	if !foundSSHProv {
+		t.Fatalf("expected ssh:prod-eu provider wired automatically on zero-flag relaunch")
+	}
+
+	// Remove host via 'd' -> persists removal while keeping job override intact (HM-4).
+	m2 := NewModel(context.Background(), app2)
+	next, _ = m2.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
+	m2 = next.(Model)
+	next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
+	m2 = next.(Model)
+	next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m2 = next.(Model)
+	if len(m2.app.ConfigHosts) != 0 {
+		t.Fatalf("expected ConfigHosts empty after remove, got %+v", m2.app.ConfigHosts)
+	}
+	if !strings.Contains(m2.view.hostsNotice, "overrides preserved") {
+		t.Fatalf("HM-4 expected UI notice confirming overrides preserved, got %q", m2.view.hostsNotice)
+	}
+	if m2.app.Overrides[ovKey].Alias != "EU Backup" {
+		t.Fatalf("HM-4 violated: override deleted on host removal")
+	}
+	if err := store2.CloseAndFlush(); err != nil {
+		t.Fatalf("CloseAndFlush after remove failed: %v", err)
+	}
+
+	// Verify 44x14 minimum-size rendering across Hosts list and add wizard.
+	next, _ = m2.Update(tea.WindowSizeMsg{Width: minTermWidth, Height: minTermHeight})
+	m2 = next.(Model)
+	if v := m2.View(); lipgloss.Width(v) > minTermWidth || lipgloss.Height(v) > minTermHeight {
+		t.Fatalf("Hosts list overflowed 44x14: %dx%d", lipgloss.Width(v), lipgloss.Height(v))
+	}
+	next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m2 = next.(Model)
+	if v := m2.View(); lipgloss.Width(v) > minTermWidth || lipgloss.Height(v) > minTermHeight {
+		t.Fatalf("Hosts add wizard overflowed 44x14: %dx%d", lipgloss.Width(v), lipgloss.Height(v))
+	}
+}

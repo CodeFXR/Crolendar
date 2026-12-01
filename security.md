@@ -299,6 +299,14 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Added `maxTotalLoadedJobs = 10000` aggregate cap with warning in `ProviderLoader.Load` (`internal/core/providers.go`).
 - **Regression Tests:** Expanded `TestSSHTransportTR5SchemaSkewAndMalformedDumpRejected` (case-folded duplicate keys), `TestSSHTransportTR7RemoteTimezonePreservedUnderDecisionB` (`CRON_TZ=Local` round-trip), and added `TestProviderLoaderAggregateTotalJobCap` (`internal/core/provider_ssh_test.go`).
 
+### SEC-33: Step 2.6 In-UI SSH Host Management & Config Schema v1 -> v2 Hardening (2026-11-30)
+- **Risk / Gap:** Persisting SSH hosts in XDG `config.json` introduces config-borne SSH injection (`HM-3`), schema migration data loss (`HM-1`), corrupt-`hosts` clobbering of existing overrides (`HM-2`), override loss on host removal (`HM-4`), UI hangs during connection testing (`HM-5`), duplicate host providers across config + `--ssh` flags (`HM-6`), and recursive SSH risk if `--dump` loaded configured hosts.
+- **Fix:**
+  - Upgraded XDG config schema v1 -> v2 (`internal/core/config.go`) storing ONLY validated SSH `target` + sanitized display `label` (never credentials, key paths, ports, or jump-host settings), loading v1 files seamlessly with empty hosts, upgrading on save without dropping overrides (`HM-1`), and setting `HostsCorrupt = true` on malformed `hosts` so overrides still load while disk writes pause to prevent clobbering (`HM-2`).
+  - Validated every config-loaded and saved host target through `ValidateSSHHost` (`HM-3`), deduplicated persisted + ephemeral `--ssh` hosts via `MergedSSHHosts` (`HM-6`), preserved per-job overrides on `RemoveConfigHost` (`HM-4`), and kept `--dump` strictly local-only (never reading `ConfigHosts`).
+  - Added bounded async `TestSSHHost` (`5s` timeout, `4 MiB` stdout cap, classified `ok`/`host-key`/`auth-failed`/`no-crolendar`/`unreachable`/`timeout`/`bad-output` outcomes — `HM-5`) and the dedicated `Hosts` view (`6`, `internal/tui/ui_hosts.go`) supporting add (even when live test fails), relabel, live test, and remove with atomic v2 persistence.
+- **Regression Tests:** Added `TestConfigV2HostsMigrationCorruptGuardAndHM1ToHM6` (`internal/core/config_test.go`) and `TestBubbleTeaHostsAddRelabelRemovePersistAndFailedTestSave` (`internal/tui/tui_integration_test.go`).
+
 ---
 
 ## 3. Verification Gate

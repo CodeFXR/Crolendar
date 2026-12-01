@@ -1,21 +1,28 @@
 package core
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // AppState holds client-agnostic application data and service references
-// (jobs, providers, reload status, XDG config store, and user display overrides).
-// Any frontend (TUI, HTTP/GUI server, MCP server, headless CLI) operates on AppState
-// without depending on terminal or Bubble Tea types.
+// (jobs, providers, reload status, XDG config store, persisted SSH hosts, and
+// user display overrides). Any frontend (TUI, HTTP/GUI server, MCP server,
+// headless CLI) operates on AppState without depending on terminal or Bubble Tea types.
 type AppState struct {
-	Jobs             []JobSpec
-	Providers        []JobProvider
-	ProviderLoader   *ProviderLoader
-	ProviderStatuses []ProviderStatus
-	ConfigStore      *ConfigStore
-	ConfigLoadFailed bool
-	ConfigErr        string
-	ConfigWarnings   []string
-	Overrides        map[JobKey]JobOverride
+	Jobs              []JobSpec
+	Providers         []JobProvider
+	ProviderLoader    *ProviderLoader
+	ProviderStatuses  []ProviderStatus
+	ConfigStore       *ConfigStore
+	ConfigLoadFailed  bool
+	ConfigErr         string
+	ConfigWarnings    []string
+	Overrides         map[JobKey]JobOverride
+	ConfigHosts       []HostConfig
+	EphemeralSSHHosts []string
+	LocalCrontabPath  string
+	LocalSystemdScope string
 }
 
 // NewAppState initializes a client-agnostic AppState for the given initial jobs and providers.
@@ -28,31 +35,190 @@ func NewAppState(jobs []JobSpec, providers []JobProvider) AppState {
 	}
 }
 
-// AttachConfigStore loads persisted overrides from store into AppState.
-// Corrupt or unreadable config files mark ConfigLoadFailed so subsequent edits
-// never clobber the user's file on disk.
+// AttachConfigStore loads persisted overrides and SSH hosts from store into AppState.
+// Corrupt or unreadable config files (or malformed hosts entries per HM-2) mark
+// ConfigLoadFailed so subsequent edits never clobber the user's file on disk.
 func (s *AppState) AttachConfigStore(store *ConfigStore) {
 	if store == nil {
 		return
 	}
 	s.ConfigStore = store
-	overrides, warnings, err := store.Load()
+	data, warnings, err := store.LoadFull()
 	if err != nil {
 		s.ConfigLoadFailed = true
 		s.ConfigErr = SanitizeText(err.Error())
 		return
 	}
-	s.ConfigLoadFailed = false
-	s.ConfigErr = ""
 	s.ConfigWarnings = warnings
-	if len(overrides) > 0 {
+	if len(data.Overrides) > 0 {
 		if s.Overrides == nil {
-			s.Overrides = make(map[JobKey]JobOverride, len(overrides))
+			s.Overrides = make(map[JobKey]JobOverride, len(data.Overrides))
 		}
-		for k, v := range overrides {
+		for k, v := range data.Overrides {
 			s.Overrides[k] = v
 		}
 	}
+	if data.HostsCorrupt {
+		// HM-2: keep valid overrides loaded, empty host list, warn clearly,
+		// and pause disk writes so the user's file is never clobbered.
+		s.ConfigHosts = nil
+		s.ConfigLoadFailed = true
+		s.ConfigErr = "config hosts field is malformed; fix config file before saving"
+		return
+	}
+	s.ConfigLoadFailed = false
+	s.ConfigErr = ""
+	s.ConfigHosts = cloneHosts(data.Hosts)
+}
+
+// ConfigSnapshot returns a detached snapshot of persisted overrides and SSH hosts
+// for atomic ConfigStore writes. Ephemeral --ssh flag hosts are excluded.
+func (s AppState) ConfigSnapshot() ConfigData {
+	return ConfigData{
+		Overrides: cloneOverrides(s.Overrides),
+		Hosts:     cloneHosts(s.ConfigHosts),
+	}
+}
+
+// MergedSSHHosts returns the validated, deduplicated union of persisted ConfigHosts
+// and ephemeral --ssh flag hosts (HM-6).
+func (s AppState) MergedSSHHosts() []string {
+	raw := make([]string, 0, len(s.ConfigHosts)+len(s.EphemeralSSHHosts))
+	for _, h := range s.ConfigHosts {
+		raw = append(raw, h.Target)
+	}
+	raw = append(raw, s.EphemeralSSHHosts...)
+	hosts, err := NormalizeSSHHosts(raw)
+	if err != nil {
+		// ConfigHosts and EphemeralSSHHosts are individually validated; guard against >maxSSHHosts cap.
+		seen := make(map[string]struct{}, maxSSHHosts)
+		out := make([]string, 0, maxSSHHosts)
+		for _, target := range raw {
+			target = strings.TrimSpace(target)
+			if ValidateSSHHost(target) != nil {
+				continue
+			}
+			if _, dup := seen[target]; dup {
+				continue
+			}
+			if len(out) >= maxSSHHosts {
+				break
+			}
+			seen[target] = struct{}{}
+			out = append(out, target)
+		}
+		return out
+	}
+	return hosts
+}
+
+// IsEphemeralHost reports whether target was supplied via --ssh for this session
+// and is not stored in ConfigHosts.
+func (s AppState) IsEphemeralHost(target string) bool {
+	for _, h := range s.ConfigHosts {
+		if h.Target == target {
+			return false
+		}
+	}
+	for _, h := range s.EphemeralSSHHosts {
+		if h == target {
+			return true
+		}
+	}
+	return false
+}
+
+// HostLabel returns the sanitized display label for a source name (e.g. "ssh:prod-1").
+// If a custom label is configured for that host, it is returned; otherwise the host target.
+func (s AppState) HostLabel(source string) string {
+	clean := SanitizeText(source)
+	if !strings.HasPrefix(clean, sshSourcePrefix) {
+		return clean
+	}
+	target := strings.TrimPrefix(clean, sshSourcePrefix)
+	for _, h := range s.ConfigHosts {
+		if h.Target == target && h.Label != "" {
+			return SanitizeText(h.Label)
+		}
+	}
+	return target
+}
+
+// RebuildProviders reconstructs AppState.Providers and AppState.ProviderLoader from
+// LocalCrontabPath, LocalSystemdScope, and MergedSSHHosts().
+func (s *AppState) RebuildProviders() error {
+	providers, err := BuildProvidersWithSSH(s.LocalCrontabPath, s.LocalSystemdScope, s.MergedSSHHosts())
+	if err != nil {
+		return err
+	}
+	s.Providers = providers
+	s.ProviderLoader = NewProviderLoader(providers)
+	return nil
+}
+
+// UpsertConfigHost adds a validated SSH host or updates its label if already configured (HM-6),
+// then rebuilds providers.
+func (s *AppState) UpsertConfigHost(target, label string) (added bool, err error) {
+	target = strings.TrimSpace(target)
+	if err := ValidateSSHHost(target); err != nil {
+		return false, err
+	}
+	cleanLabel := trimToRunes(sanitizeText(label), maxHostLabelRunes)
+	for i := range s.ConfigHosts {
+		if s.ConfigHosts[i].Target == target {
+			s.ConfigHosts[i].Label = cleanLabel
+			return false, s.RebuildProviders()
+		}
+	}
+	if len(s.ConfigHosts) >= maxSSHHosts {
+		return false, fmt.Errorf("configured host cap (%d) reached", maxSSHHosts)
+	}
+	s.ConfigHosts = append(s.ConfigHosts, HostConfig{Target: target, Label: cleanLabel})
+	return true, s.RebuildProviders()
+}
+
+// RemoveConfigHost removes target from ConfigHosts while preserving any per-job
+// overrides keyed under ssh:<target> (HM-4), drops its in-memory jobs unless
+// still active via --ssh, and rebuilds providers.
+func (s *AppState) RemoveConfigHost(target string) (removed bool, err error) {
+	target = strings.TrimSpace(target)
+	idx := -1
+	for i, h := range s.ConfigHosts {
+		if h.Target == target {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false, nil
+	}
+	s.ConfigHosts = append(s.ConfigHosts[:idx], s.ConfigHosts[idx+1:]...)
+
+	stillEphemeral := false
+	for _, eh := range s.EphemeralSSHHosts {
+		if eh == target {
+			stillEphemeral = true
+			break
+		}
+	}
+	if !stillEphemeral {
+		sourceName := sshSourcePrefix + target
+		keptJobs := make([]JobSpec, 0, len(s.Jobs))
+		for _, j := range s.Jobs {
+			if j.Source != sourceName {
+				keptJobs = append(keptJobs, j)
+			}
+		}
+		s.Jobs = keptJobs
+		keptStatuses := make([]ProviderStatus, 0, len(s.ProviderStatuses))
+		for _, st := range s.ProviderStatuses {
+			if st.Name != sourceName {
+				keptStatuses = append(keptStatuses, st)
+			}
+		}
+		s.ProviderStatuses = keptStatuses
+	}
+	return true, s.RebuildProviders()
 }
 
 // ApplyReload applies a ProviderLoadResult to AppState, preserving last-known
