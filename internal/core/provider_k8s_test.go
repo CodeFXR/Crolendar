@@ -823,4 +823,8 @@ func TestK8sHardeningSEC39_DumpInvalidTZOverflowDeadlineIncompleteJobHistory(t *
 	if resEmptyCJ.History == nil || resEmptyCJ.History.Availability != HistoryPartial {
 		t.Fatalf("SEC-40 expected HistoryPartial when Job was skipped in zero-CronJob namespace, got %+v", resEmptyCJ.History)
 	}
+	// Equal/future wall-clock timestamps must return false without uint64 underflow.
+	if jobSmall.IsOccurrenceDeadlineAffected(now, now) || jobSmall.IsOccurrenceDeadlineAffected(now.Add(10*time.Second), now) {
+		t.Fatal("equal or future occurrence must never be marked deadline-affected")
+	}
 }

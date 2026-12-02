@@ -361,8 +361,8 @@ This document records all security vulnerabilities and functional/layout bugs id
 ### SEC-40: Step 4 Second-Pass Audit Hardening — Exact `uint64` Deadline Elapsed Math & Zero-CronJob Namespace Skipped-Job Partial Status (2026-12-02)
 - **Risk / Gap:** Second-pass local read-only audits (`codex`, `copilot`) of `e3c60c9` identified two edge cases: (1) `IsOccurrenceDeadlineAffected` fell back to signed `refTime.Unix() - occ.Unix()`, which can overflow `int64` when comparing extreme `time.Time` values spanning more than `math.MaxInt64` seconds; (2) `K8sProvider.loadNamespace` did not mark `res.partialErr = true` when a `Job` failed strict decoding (`jSkipped > 0`) or failed in a namespace containing zero CronJobs, allowing aggregate status to report `HistoryAvailable`.
 - **Fix:**
-  - Rewrote `JobSpec.IsOccurrenceDeadlineAffected` (`internal/core/types.go`) using exact two's-complement unsigned `uint64` seconds/nanoseconds subtraction, eliminating all `time.Duration` and signed `int64` overflow/wrap paths across the full `time.Time` range.
-  - Updated the zero-CronJob branch of `K8sProvider.loadNamespace` (`internal/core/provider_k8s.go`) to set `res.partialErr = true` / `res.timedOut = true` on skipped or failed `Job` listings.
+  - Rewrote `JobSpec.IsOccurrenceDeadlineAffected` (`internal/core/types.go`) to compare wall-clock seconds/nanoseconds directly (eliminating monotonic-vs-wall-clock underflow on backward wall steps) and compute elapsed time using exact unsigned `uint64` arithmetic across the full `time.Time` range.
+  - Updated the zero-CronJob branch of `K8sProvider.loadNamespace` (`internal/core/provider_k8s.go`) to set `res.partialErr = true` / `res.timedOut = true` on skipped or failed `Job` listings, and enforced per-namespace `maxCJs` capping inside `listK8sCronJobsInNS`.
 - **Regression Tests:** Expanded `TestK8sHardeningSEC39_DumpInvalidTZOverflowDeadlineIncompleteJobHistory` (`internal/core/provider_k8s_test.go`) with extreme `time.Unix(-1<<62, 0)` vs `time.Unix(1<<62, 500)` deadline assertions and a zero-CronJob skipped-Job namespace fixture.
 
 ---

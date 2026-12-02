@@ -345,18 +345,22 @@ func (j JobSpec) IsDeadlineConstrained() bool {
 
 // IsOccurrenceDeadlineAffected reports whether a scheduled occurrence falls outside
 // the job's startingDeadlineSeconds window relative to refTime (K-4: scheduled, not certain).
-// Uses unsigned two's-complement seconds/nanoseconds subtraction so extreme time.Time
-// values and arbitrarily large int64 deadlines can never overflow or wrap.
+// Compares wall-clock seconds/nanoseconds directly (ignoring monotonic readings so backward
+// wall-clock steps cannot underflow) with unsigned uint64 math across the full int64 range.
 func (j JobSpec) IsOccurrenceDeadlineAffected(occ, refTime time.Time) bool {
 	if j.StartingDeadlineSeconds == nil || *j.StartingDeadlineSeconds < 0 {
 		return false
 	}
-	if occ.IsZero() || refTime.IsZero() || !occ.Before(refTime) {
+	if occ.IsZero() || refTime.IsZero() {
 		return false
 	}
 	occSec, occNano := occ.Unix(), occ.Nanosecond()
 	refSec, refNano := refTime.Unix(), refTime.Nanosecond()
-	// Because occ.Before(refTime), refSec >= occSec; unsigned subtraction is exact across full int64 range.
+	if refSec < occSec || (refSec == occSec && refNano <= occNano) {
+		return false
+	}
+	// Guaranteed refSec > occSec || (refSec == occSec && refNano > occNano);
+	// unsigned subtraction is exact across the full int64 Unix range with zero underflow/overflow.
 	diffSec := uint64(refSec) - uint64(occSec)
 	var diffNano int
 	if refNano < occNano {

@@ -470,7 +470,7 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 					results[idx] = k8sNSResult{namespace: ns, timedOut: true}
 					continue
 				}
-				results[idx] = p.loadNamespace(workCtx, batchClient, ns, pageSize, maxPages, maxJobsNS, now)
+				results[idx] = p.loadNamespace(workCtx, batchClient, ns, pageSize, maxPages, maxCJs, maxJobsNS, now)
 			}
 		}()
 	}
@@ -650,11 +650,11 @@ func listK8sNamespaces(ctx context.Context, coreClient rest.Interface, pageSize,
 	return namespaces, truncated, skipped, warnings, nil
 }
 
-func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxJobsNS int, now time.Time) k8sNSResult {
+func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxCJs, maxJobsNS int, now time.Time) k8sNSResult {
 	res := k8sNSResult{namespace: ns}
 
 	// 1. List batch/v1 CronJobs in ns (paginated, strict per-object decoding per K-8/K-10/K-11).
-	cronJobs, cjTrunc, cjSkipped, cjWarns, cjErr := listK8sCronJobsInNS(ctx, batchClient, ns, pageSize, maxPages)
+	cronJobs, cjTrunc, cjSkipped, cjWarns, cjErr := listK8sCronJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxCJs)
 	res.skippedCount += cjSkipped
 	res.warnings = append(res.warnings, cjWarns...)
 	if cjTrunc {
@@ -946,7 +946,7 @@ func makeK8sJobID(ns, name string) string {
 	return truncateUTF8Bytes(raw, maxJobKeyBytes-len(suffix)) + suffix
 }
 
-func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages int) (out []k8sSafeCronJob, truncated bool, skipped int, warnings []string, err error) {
+func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxCJs int) (out []k8sSafeCronJob, truncated bool, skipped int, warnings []string, err error) {
 	cont := ""
 	for page := 0; page < maxPages; page++ {
 		if ctx.Err() != nil {
@@ -967,9 +967,14 @@ func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns str
 		// K-10: reject API/kind skew rather than guess-parsing.
 		if (env.APIVersion != "" && env.APIVersion != "batch/v1") || (env.Kind != "" && env.Kind != "CronJobList") {
 			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: unsupported CronJobList version/kind %q/%q (expected batch/v1 CronJobList)", SanitizeText(ns), SanitizeText(env.APIVersion), SanitizeText(env.Kind)))
-			return out, false, skipped + len(env.Items), warnings, nil
+			return out, len(out) > 0, skipped + len(env.Items), warnings, nil
 		}
 		for _, rawItem := range env.Items {
+			if maxCJs > 0 && len(out) >= maxCJs {
+				truncated = true
+				warnings = append(warnings, fmt.Sprintf("k8s namespace %s: cronjobs capped at %d", SanitizeText(ns), maxCJs))
+				return out, truncated, skipped, warnings, nil
+			}
 			cj, decWarn, ok := decodeStrictCronJob(rawItem, ns)
 			if decWarn != "" {
 				warnings = append(warnings, decWarn)
