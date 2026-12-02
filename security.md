@@ -365,6 +365,14 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Updated the zero-CronJob branch of `K8sProvider.loadNamespace` (`internal/core/provider_k8s.go`) to set `res.partialErr = true` / `res.timedOut = true` on skipped or failed `Job` listings, and enforced per-namespace `maxCJs` capping inside `listK8sCronJobsInNS`.
 - **Regression Tests:** Expanded `TestK8sHardeningSEC39_DumpInvalidTZOverflowDeadlineIncompleteJobHistory` (`internal/core/provider_k8s_test.go`) with extreme `time.Unix(-1<<62, 0)` vs `time.Unix(1<<62, 500)` deadline assertions and a zero-CronJob skipped-Job namespace fixture.
 
+### SEC-41: Step 5 Own-Jobs XDG Store & Read-Only Stdio MCP Server (`M-1`..`M-9`) (2026-12-02)
+- **Risk / Gap:** Introducing Crolendar-native jobs and an agent-facing MCP server introduces write-creep risks (`M-1`), prompt injection via attacker-shaped job titles/commands (`M-2`), unbounded query DoS (`M-3`), slow/dead remote sources hanging agent tool calls (`M-4`), occurrence engine divergence (`M-5`), corrupt own-jobs store breaking or clobbering state (`M-6`), cross-source identity collisions (`M-7`), stdout protocol framing corruption (`M-8`), and schema skew (`M-9`).
+- **Fix:**
+  - Added dedicated XDG own-jobs store and `OwnJobsProvider` (`internal/core/provider_own.go`, `$XDG_CONFIG_HOME/crolendar/jobs.json`) reusing `openConfigFileReadOnly` (held-dirFD `O_NOFOLLOW|O_NONBLOCK`, symlink/FIFO/world-writable refusal, `4 MiB` / `2000`-job caps) and `writeConfigFileAtomic` (`0600`), normalizing `Source = "crolendar"` / `Owner = "crolendar"` (`M-7`), stripping stale imported history, validating per entry (`HM-2`), ignoring unknown fields from newer versions (`M-9`), and degrading corrupt files to empty + warning without ever clobbering disk (`M-6`).
+  - Added standalone read-only client package `internal/mcp` (`server.go`, zero TUI imports; zero MCP imports in `internal/core`) using pinned official `github.com/modelcontextprotocol/go-sdk v1.9.0` over stdio (`crolendar mcp --config ... --jobs ...`, stderr-only diagnostics `M-8`, strictly config-scoped with no widened flag extras).
+  - Registered four strictly read-only annotated tools (`list_sources`, `list_jobs`, `next_runs`, `get_run_history`) returning versioned (`schema_version == 1`) structured JSON with defense-in-depth `SanitizeText` + byte caps and zero free-text instructional prose (`M-2`), bounded defaults & hard caps (`M-3`), bounded `6s` call timeout + TR-4 partial retention (`M-4`), core `JobSpec.OccurrencesInRange` only (`M-5`), and zero reachable save/write functions (`M-1`).
+- **Regression Tests:** Added `internal/core/provider_own_test.go`, `internal/mcp/server_test.go` (static AST no-write proof, live SHA-256 hash proof across full stdio session, `M-1`..`M-9`, dump equivalence, prompt-injection sanitization probe), and `TestOwnJobsRenderInTUIAgendaSidebarAndInspector` (`internal/tui/ui_test.go`).
+
 ---
 
 ## 3. Verification Gate

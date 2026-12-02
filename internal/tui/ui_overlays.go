@@ -99,6 +99,10 @@ func (m Model) sourceEntries() []sourceEntry {
 	}
 
 	for _, st := range m.app.ProviderStatuses {
+		// Hide empty own-jobs source from sidebar until jobs, warnings, or errors exist.
+		if st.Name == core.OwnJobsSource && st.Count == 0 && st.Err == nil && len(st.Warnings) == 0 {
+			continue
+		}
 		e := addOrGet(st.Name)
 		if e == nil {
 			continue
@@ -563,7 +567,9 @@ func renderInspectorOverlay(m Model, availWidth, bodyHeight int) string {
 			}
 		} else if hist.Availability == core.HistoryUnavailable || hist.Availability == "" {
 			// J-1: distinct unavailable state vs no runs recorded.
-			if job.SourceKind() == core.SourceKindCluster {
+			if job.Source == core.OwnJobsSource {
+				lastRunDisplay = "No run history available (own job; no executor)"
+			} else if job.SourceKind() == core.SourceKindCluster {
 				lastRunDisplay = "No run history available (cluster jobs unavailable)"
 			} else {
 				lastRunDisplay = "No run history available (journald unavailable)"
@@ -608,11 +614,15 @@ func renderInspectorOverlay(m Model, availWidth, bodyHeight int) string {
 		if policy := job.PolicySummary(); policy != "" {
 			lines = append(lines, field("Policy", policy))
 		}
+		histLine := formatHistorySummaryLine(hist)
+		if job.Source == core.OwnJobsSource {
+			histLine = "Own jobs (no executor yet)"
+		}
 		lines = append(lines,
 			field("Timezone", tzDisplay),
 			field("Next Run", nextDisplay),
 			field("Last Run", lastRunDisplay),
-			field("History", formatHistorySummaryLine(hist)),
+			field("History", histLine),
 			field("Ref", job.RawSourceRef),
 			field("Color", colorHex),
 			lipgloss.NewStyle().Foreground(borderGray).Render(strings.Repeat("─", innerW)),

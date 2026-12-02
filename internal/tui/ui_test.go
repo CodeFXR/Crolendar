@@ -1389,3 +1389,57 @@ func TestK8sClusterSidebarTaxonomyNamespaceFilterSuspendedPolicyAndPrunedHistory
 		t.Fatalf("K-2 expected 'Invalid / unknown' for empty K8s timezone in Inspector, got:\n%s", inspBadTZ)
 	}
 }
+
+func TestOwnJobsRenderInTUIAgendaSidebarAndInspector(t *testing.T) {
+	day := time.Date(2026, 6, 15, 0, 0, 0, 0, time.Local)
+	jobs := []core.JobSpec{
+		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
+			ID:            "ny-report",
+			Source:        core.OwnJobsSource,
+			Owner:         core.OwnJobsSource,
+			Title:         "Daily NY Report",
+			RawSchedule:   "30 6 * * *",
+			ScheduleLabel: "30 6 * * *",
+			TimeZone:      "America/New_York",
+			Color:         "#7D56F4",
+			Schedule:      mustCronSched(t, "30 6 * * *", "America/New_York"),
+		},
+		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
+			ID:            "paused-sync",
+			Source:        core.OwnJobsSource,
+			Owner:         core.OwnJobsSource,
+			Title:         "Paused Warehouse Sync",
+			RawSchedule:   "0 2 * * *",
+			ScheduleLabel: "0 2 * * * (suspended)",
+			TimeZone:      "UTC",
+			Suspended:     true,
+			Color:         "#7D56F4",
+			Schedule:      mustCronSched(t, "0 2 * * *", "UTC"),
+		},
+	}
+	app := core.NewAppState(jobs, nil)
+	app.ProviderStatuses = []core.ProviderStatus{
+		{Name: core.OwnJobsSource, Kind: core.SourceKindLocal, Count: 2, History: &core.HistorySummary{Availability: core.HistoryUnavailable}},
+	}
+	m := NewModel(context.Background(), app)
+	m.view.cursor = day
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = next.(Model)
+
+	agendaOut := ansi.Strip(m.View())
+	if !strings.Contains(agendaOut, "crolendar") || !strings.Contains(agendaOut, "Daily NY Report") {
+		t.Fatalf("expected own job + crolendar source in TUI Agenda/Sidebar, got:\n%s", agendaOut)
+	}
+	if !strings.Contains(agendaOut, "Suspended (1): Paused Warehouse Sync") {
+		t.Fatalf("expected suspended own job summary in Agenda, got:\n%s", agendaOut)
+	}
+
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	m = next.(Model)
+	insp := ansi.Strip(m.View())
+	if !strings.Contains(insp, "own job; no executor") || !strings.Contains(insp, "Own jobs (no executor yet)") {
+		t.Fatalf("expected honest own-jobs history message in Inspector, got:\n%s", insp)
+	}
+}

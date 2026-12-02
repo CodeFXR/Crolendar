@@ -27,6 +27,7 @@ type AppState struct {
 	KubeConfigPath       string
 	LocalCrontabPath     string
 	LocalSystemdScope    string
+	LocalJobsPath        string
 	historyEnricher      HistoryEnricher
 }
 
@@ -187,6 +188,7 @@ func (s *AppState) RebuildProviders() error {
 		SSHHosts:       s.MergedSSHHosts(),
 		KubeConfigPath: s.KubeConfigPath,
 		KubeContext:    s.EffectiveKubeContext(),
+		JobsPath:       s.LocalJobsPath,
 	})
 	if err != nil {
 		return err
@@ -200,9 +202,13 @@ func (s *AppState) RebuildProviders() error {
 }
 
 // HistorySummaryForSource returns the run-history availability summary for a
-// given job's Source (ProviderStatus.History for ssh:<host> and k8s:<context>,
-// or AppState.LocalHistory for local cron/systemd sources).
+// given job's Source (ProviderStatus.History for ssh:<host>, k8s:<context>,
+// and crolendar own jobs; or AppState.LocalHistory for local cron/systemd).
 func (s AppState) HistorySummaryForSource(source string) HistorySummary {
+	if source == OwnJobsSource {
+		// Own jobs have no executor yet (Step 9): always honestly unavailable.
+		return HistorySummary{Availability: HistoryUnavailable}
+	}
 	kind := ClassifySourceKind(source)
 	if kind == SourceKindHost || kind == SourceKindCluster {
 		for _, st := range s.ProviderStatuses {
@@ -376,22 +382,25 @@ func (s AppState) HasDuplicateKey(key JobKey) bool {
 	return false
 }
 
-// ProviderBuildOptions configures the read-only local, SSH, and Kubernetes providers.
+// ProviderBuildOptions configures the read-only local, own-jobs, SSH, and Kubernetes providers.
 type ProviderBuildOptions struct {
 	CrontabPath    string
 	SystemdScope   string
 	SSHHosts       []string
 	KubeConfigPath string
 	KubeContext    string
+	JobsPath       string
+	DisableOwnJobs bool
 }
 
 // BuildProviders constructs the configured read-only local job providers from
-// CLI options (crontab file path and systemd scope), with Kubernetes disabled.
+// CLI options (crontab file path and systemd scope), with Kubernetes and own jobs disabled.
 func BuildProviders(crontabPath, systemdRaw string) ([]JobProvider, error) {
 	return BuildProvidersWithOptions(ProviderBuildOptions{
-		CrontabPath:  crontabPath,
-		SystemdScope: systemdRaw,
-		KubeContext:  "off",
+		CrontabPath:    crontabPath,
+		SystemdScope:   systemdRaw,
+		KubeContext:    "off",
+		DisableOwnJobs: true,
 	})
 }
 
@@ -399,14 +408,15 @@ func BuildProviders(crontabPath, systemdRaw string) ([]JobProvider, error) {
 // plus one concurrent SSHProvider per validated remote host target.
 func BuildProvidersWithSSH(crontabPath, systemdRaw string, sshHosts []string) ([]JobProvider, error) {
 	return BuildProvidersWithOptions(ProviderBuildOptions{
-		CrontabPath:  crontabPath,
-		SystemdScope: systemdRaw,
-		SSHHosts:     sshHosts,
-		KubeContext:  "off",
+		CrontabPath:    crontabPath,
+		SystemdScope:   systemdRaw,
+		SSHHosts:       sshHosts,
+		KubeContext:    "off",
+		DisableOwnJobs: true,
 	})
 }
 
-// BuildProvidersWithOptions constructs the configured read-only local (cron/systemd),
+// BuildProvidersWithOptions constructs the configured read-only local (cron/systemd/crolendar),
 // remote SSH host, and Kubernetes cluster providers.
 func BuildProvidersWithOptions(opts ProviderBuildOptions) ([]JobProvider, error) {
 	explicitSystemd := strings.TrimSpace(opts.SystemdScope) != ""
@@ -426,6 +436,15 @@ func BuildProvidersWithOptions(opts ProviderBuildOptions) ([]JobProvider, error)
 			providers = append(providers, NewSystemdProvider(SystemdScopeAuto, false))
 		}
 	}
+
+	ownEnabled := !opts.DisableOwnJobs
+	if ownEnabled && strings.TrimSpace(opts.CrontabPath) != "" && strings.TrimSpace(opts.JobsPath) == "" {
+		ownEnabled = false
+	}
+	if ownEnabled {
+		providers = append(providers, NewOwnJobsProvider(opts.JobsPath))
+	}
+
 	for _, host := range hosts {
 		sp, err := NewSSHProvider(host)
 		if err != nil {

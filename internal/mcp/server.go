@@ -1,0 +1,851 @@
+package mcpserver
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"crolendar/internal/core"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	defaultListJobsLimit       = 100
+	maxListJobsLimit           = 500
+	defaultNextRunsCount       = 20
+	maxNextRunsCount           = 200
+	defaultNextRunsHorizonDays = 7
+	maxNextRunsHorizonDays     = 90
+	defaultHistoryLimit        = 50
+	maxHistoryLimit            = 200
+	maxFilterInputBytes        = 256
+	maxMCPWarnings             = 20
+	defaultCallTimeout         = 6 * time.Second
+)
+
+// Options configures the read-only Crolendar MCP server.
+// No write paths or config-save references exist anywhere in this package (M-1).
+type Options struct {
+	Version        string
+	Loader         *core.ProviderLoader
+	Overrides      map[core.JobKey]core.JobOverride
+	ConfigHosts    []core.HostConfig
+	ConfigWarnings []string
+	ConfigErr      string
+	CallTimeout    time.Duration
+	NowFn          func() time.Time
+}
+
+// NewFromConfig builds read-only MCP Options using the exact same config and
+// own-jobs store rules as the TUI — configured hosts and cluster only, with no
+// flag-only extras or widened ssh/kubeconfig access.
+func NewFromConfig(version, configPath, jobsPath string) (Options, error) {
+	resolvedCfg, err := core.ResolveConfigPath(configPath)
+	if err != nil {
+		if strings.TrimSpace(configPath) != "" {
+			return Options{}, err
+		}
+	}
+
+	var cfgData core.ConfigData
+	var cfgWarnings []string
+	var cfgErr string
+	if resolvedCfg != "" {
+		data, warns, loadErr := core.LoadConfigFull(resolvedCfg)
+		if loadErr != nil {
+			if strings.TrimSpace(configPath) != "" {
+				return Options{}, fmt.Errorf("config error: %w", loadErr)
+			}
+			cfgErr = core.SanitizeText(loadErr.Error())
+		} else {
+			cfgData = data
+			cfgWarnings = warns
+			if data.HostsCorrupt {
+				cfgErr = "config hosts field is malformed; configured hosts ignored"
+			} else if data.KubeContextCorrupt {
+				cfgErr = "config kube_context field is malformed; cluster ignored"
+			}
+		}
+	}
+
+	var sshHosts []string
+	for _, h := range cfgData.Hosts {
+		sshHosts = append(sshHosts, h.Target)
+	}
+	providers, err := core.BuildProvidersWithOptions(core.ProviderBuildOptions{
+		SSHHosts:    sshHosts,
+		KubeContext: cfgData.KubeContext,
+		JobsPath:    strings.TrimSpace(jobsPath),
+	})
+	if err != nil {
+		return Options{}, err
+	}
+
+	return Options{
+		Version:        version,
+		Loader:         core.NewProviderLoaderWithHistory(providers, core.NewJournalHistoryProvider()),
+		Overrides:      cfgData.Overrides,
+		ConfigHosts:    cfgData.Hosts,
+		ConfigWarnings: cfgWarnings,
+		ConfigErr:      cfgErr,
+	}, nil
+}
+
+// Server wraps the official modelcontextprotocol/go-sdk read-only MCP server
+// over core.ProviderLoader with TR-4 last-known retention across partial failures (M-4).
+type Server struct {
+	mcpServer      *mcp.Server
+	loader         *core.ProviderLoader
+	overrides      map[core.JobKey]core.JobOverride
+	configHosts    []core.HostConfig
+	configWarnings []string
+	configErr      string
+	callTimeout    time.Duration
+	nowFn          func() time.Time
+
+	mu       sync.Mutex
+	prevJobs []core.JobSpec
+}
+
+// NewServer constructs a read-only Crolendar MCP server registering all four
+// read-only tools: list_sources, list_jobs, next_runs, and get_run_history.
+func NewServer(opts Options) *Server {
+	ver := strings.TrimSpace(opts.Version)
+	if ver == "" {
+		ver = "dev"
+	}
+	timeout := opts.CallTimeout
+	if timeout <= 0 {
+		timeout = defaultCallTimeout
+	}
+	nowFn := opts.NowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	s := &Server{
+		loader:         opts.Loader,
+		overrides:      opts.Overrides,
+		configHosts:    opts.ConfigHosts,
+		configWarnings: opts.ConfigWarnings,
+		configErr:      opts.ConfigErr,
+		callTimeout:    timeout,
+		nowFn:          nowFn,
+	}
+
+	srv := mcp.NewServer(&mcp.Implementation{
+		Name:    "crolendar",
+		Title:   "Crolendar Read-Only Timeline Server",
+		Version: ver,
+	}, nil)
+
+	boolFalse := false
+	readOnlyAnn := &mcp.ToolAnnotations{
+		ReadOnlyHint:    true,
+		DestructiveHint: &boolFalse,
+		IdempotentHint:  true,
+		OpenWorldHint:   &boolFalse,
+	}
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "list_sources",
+		Title:       "List Sources",
+		Description: "List configured schedule sources (local, SSH hosts, Kubernetes cluster, own jobs) and per-source load status.",
+		Annotations: readOnlyAnn,
+	}, s.handleListSources)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "list_jobs",
+		Title:       "List Jobs",
+		Description: "List structured JobSpecs across sources with optional source, host, cluster, namespace, text filters and bounded limit.",
+		Annotations: readOnlyAnn,
+	}, s.handleListJobs)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "next_runs",
+		Title:       "Next Runs",
+		Description: "Compute the next N occurrence instants for one job or all jobs within a bounded horizon using the core occurrence engine.",
+		Annotations: readOnlyAnn,
+	}, s.handleNextRuns)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_run_history",
+		Title:       "Get Run History",
+		Description: "Return recorded run history where supported (journald systemd/cron, Kubernetes Jobs) and honest empty status where unsupported (plain cron, own jobs).",
+		Annotations: readOnlyAnn,
+	}, s.handleGetRunHistory)
+
+	s.mcpServer = srv
+	return s
+}
+
+// MCPServer exposes the underlying official SDK *mcp.Server (for in-memory or IO transport tests).
+func (s *Server) MCPServer() *mcp.Server {
+	return s.mcpServer
+}
+
+// RunStdio runs the read-only MCP server exclusively over stdin/stdout (M-8).
+// Standard library logging is directed to stderr so stdout carries only MCP protocol frames.
+func (s *Server) RunStdio(ctx context.Context) error {
+	log.SetOutput(os.Stderr)
+	return s.mcpServer.Run(ctx, &mcp.StdioTransport{})
+}
+
+// RunIO runs the read-only MCP server over explicit reader/writer streams (used in tests).
+func (s *Server) RunIO(ctx context.Context, r io.ReadCloser, w io.WriteCloser) error {
+	return s.mcpServer.Run(ctx, &mcp.IOTransport{Reader: r, Writer: w})
+}
+
+type loadedSnapshot struct {
+	jobs     []core.JobSpec
+	statuses []core.ProviderStatus
+	history  core.HistorySummary
+	partial  bool
+	warnings []string
+}
+
+func (s *Server) loadSnapshot(ctx context.Context) loadedSnapshot {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	loadCtx, cancel := context.WithTimeout(ctx, s.callTimeout)
+	defer cancel()
+
+	var res core.ProviderLoadResult
+	if s.loader != nil {
+		res = s.loader.Load(loadCtx)
+	}
+
+	s.mu.Lock()
+	merged := core.MergeReloadJobs(s.prevJobs, res)
+	s.prevJobs = merged
+	s.mu.Unlock()
+
+	var warnings []string
+	partial := false
+	if s.configErr != "" {
+		partial = true
+		warnings = append(warnings, "config: "+core.SanitizeText(s.configErr))
+	}
+	for _, w := range s.configWarnings {
+		warnings = append(warnings, core.SanitizeText(w))
+	}
+	for _, st := range res.Statuses {
+		if st.Err != nil {
+			partial = true
+			warnings = append(warnings, fmt.Sprintf("%s: %s", core.SanitizeText(st.Name), core.SanitizeText(st.Err.Error())))
+		}
+		for _, w := range st.Warnings {
+			warnings = append(warnings, core.SanitizeText(w))
+		}
+	}
+	for _, w := range res.History.Warnings {
+		warnings = append(warnings, core.SanitizeText(w))
+	}
+
+	// Apply configured display overrides (read-only) and sanitize every JobSpec for M-2.
+	effective := make([]core.JobSpec, 0, len(merged))
+	for _, j := range merged {
+		if j.HasStableKey() {
+			if ov, ok := s.overrides[j.Key()]; ok {
+				if ov.HasAlias {
+					j.Alias = ov.Alias
+				}
+				if ov.Color != "" {
+					j.Color = ov.Color
+				}
+			}
+		}
+		effective = append(effective, sanitizeJobSpecForMCP(j))
+	}
+
+	return loadedSnapshot{
+		jobs:     effective,
+		statuses: res.Statuses,
+		history:  res.History,
+		partial:  partial,
+		warnings: capWarnings(warnings),
+	}
+}
+
+func (s *Server) hostLabelForTarget(target string) string {
+	for _, h := range s.configHosts {
+		if h.Target == target && strings.TrimSpace(h.Label) != "" {
+			return core.SanitizeText(h.Label)
+		}
+	}
+	return ""
+}
+
+// -----------------------------------------------------------------------------
+// Tool 1: list_sources
+// -----------------------------------------------------------------------------
+
+type ListSourcesInput struct{}
+
+type SourceStatusItem struct {
+	Name         string               `json:"name"`
+	Kind         core.SourceKind      `json:"kind"`
+	Label        string               `json:"label,omitempty"`
+	Count        int                  `json:"count"`
+	SkippedCount int                  `json:"skipped_count,omitempty"`
+	Status       string               `json:"status"`
+	Error        string               `json:"error,omitempty"`
+	Warnings     []string             `json:"warnings,omitempty"`
+	History      *core.HistorySummary `json:"history,omitempty"`
+}
+
+type ListSourcesOutput struct {
+	SchemaVersion int                 `json:"schema_version"`
+	Sources       []SourceStatusItem  `json:"sources"`
+	LocalHistory  core.HistorySummary `json:"local_history"`
+	Partial       bool                `json:"partial,omitempty"`
+	Warnings      []string            `json:"warnings,omitempty"`
+}
+
+func (s *Server) handleListSources(ctx context.Context, _ *mcp.CallToolRequest, _ ListSourcesInput) (*mcp.CallToolResult, ListSourcesOutput, error) {
+	snap := s.loadSnapshot(ctx)
+
+	items := make([]SourceStatusItem, 0, len(snap.statuses))
+	for _, st := range snap.statuses {
+		kind := st.Kind
+		if kind == "" {
+			kind = core.ClassifySourceKind(st.Name)
+		}
+		status := "ok"
+		errStr := ""
+		if st.Err != nil {
+			status = "error"
+			errStr = truncateBytes(core.SanitizeText(st.Err.Error()), 512)
+		} else if len(st.Warnings) > 0 {
+			status = "warning"
+		}
+		label := ""
+		if kind == core.SourceKindHost {
+			label = s.hostLabelForTarget(strings.TrimPrefix(st.Name, "ssh:"))
+		}
+		var histCopy *core.HistorySummary
+		if st.History != nil {
+			h := sanitizeHistoryForMCP(*st.History)
+			histCopy = &h
+		}
+		items = append(items, SourceStatusItem{
+			Name:         truncateBytes(core.SanitizeText(st.Name), 256),
+			Kind:         kind,
+			Label:        truncateBytes(label, 128),
+			Count:        st.Count,
+			SkippedCount: st.SkippedCount,
+			Status:       status,
+			Error:        errStr,
+			Warnings:     capWarnings(st.Warnings),
+			History:      histCopy,
+		})
+	}
+
+	localHist := sanitizeHistoryForMCP(snap.history)
+	if localHist.Availability == "" {
+		localHist.Availability = core.HistoryUnavailable
+	}
+
+	return nil, ListSourcesOutput{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		Sources:       items,
+		LocalHistory:  localHist,
+		Partial:       snap.partial,
+		Warnings:      snap.warnings,
+	}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Tool 2: list_jobs
+// -----------------------------------------------------------------------------
+
+type ListJobsInput struct {
+	Source    string `json:"source,omitempty" jsonschema:"Filter by exact source name (cron, systemd, crolendar, ssh:<host>, k8s:<ctx>) or source kind (local, host, cluster)."`
+	Host      string `json:"host,omitempty" jsonschema:"Filter by SSH host target or configured host label."`
+	Cluster   string `json:"cluster,omitempty" jsonschema:"Filter by Kubernetes cluster context name."`
+	Namespace string `json:"namespace,omitempty" jsonschema:"Filter by Kubernetes namespace."`
+	Text      string `json:"text,omitempty" jsonschema:"Case-insensitive substring filter across title, alias, id, raw_schedule, and namespace."`
+	Limit     int    `json:"limit,omitempty" jsonschema:"Maximum jobs to return (default 100, hard cap 500)."`
+}
+
+type ListJobsOutput struct {
+	SchemaVersion int            `json:"schema_version"`
+	Jobs          []core.JobSpec `json:"jobs"`
+	TotalMatched  int            `json:"total_matched"`
+	Limit         int            `json:"limit"`
+	Truncated     bool           `json:"truncated,omitempty"`
+	Partial       bool           `json:"partial,omitempty"`
+	Warnings      []string       `json:"warnings,omitempty"`
+}
+
+func (s *Server) handleListJobs(ctx context.Context, _ *mcp.CallToolRequest, in ListJobsInput) (*mcp.CallToolResult, ListJobsOutput, error) {
+	snap := s.loadSnapshot(ctx)
+
+	limit := in.Limit
+	if limit <= 0 {
+		limit = defaultListJobsLimit
+	}
+	if limit > maxListJobsLimit {
+		limit = maxListJobsLimit
+	}
+
+	srcFilter := clampFilter(in.Source)
+	hostFilter := clampFilter(in.Host)
+	clusterFilter := clampFilter(in.Cluster)
+	nsFilter := clampFilter(in.Namespace)
+	textFilter := strings.ToLower(clampFilter(in.Text))
+
+	matched := make([]core.JobSpec, 0, min(len(snap.jobs), limit))
+	totalMatched := 0
+	for _, j := range snap.jobs {
+		if !s.matchesJobFilters(j, srcFilter, hostFilter, clusterFilter, nsFilter, textFilter) {
+			continue
+		}
+		totalMatched++
+		if len(matched) < limit {
+			matched = append(matched, j)
+		}
+	}
+
+	return nil, ListJobsOutput{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		Jobs:          matched,
+		TotalMatched:  totalMatched,
+		Limit:         limit,
+		Truncated:     totalMatched > len(matched),
+		Partial:       snap.partial,
+		Warnings:      snap.warnings,
+	}, nil
+}
+
+func (s *Server) matchesJobFilters(j core.JobSpec, srcFilter, hostFilter, clusterFilter, nsFilter, textLower string) bool {
+	if srcFilter != "" {
+		switch strings.ToLower(srcFilter) {
+		case string(core.SourceKindLocal), string(core.SourceKindHost), string(core.SourceKindCluster):
+			if string(j.SourceKind()) != strings.ToLower(srcFilter) && j.Source != srcFilter {
+				return false
+			}
+		default:
+			if j.Source != srcFilter {
+				return false
+			}
+		}
+	}
+	if hostFilter != "" {
+		if j.SourceKind() != core.SourceKindHost {
+			return false
+		}
+		target := strings.TrimPrefix(j.Source, "ssh:")
+		want := strings.TrimPrefix(hostFilter, "ssh:")
+		label := s.hostLabelForTarget(target)
+		if target != want && !strings.EqualFold(label, want) {
+			return false
+		}
+	}
+	if clusterFilter != "" {
+		if j.SourceKind() != core.SourceKindCluster {
+			return false
+		}
+		ctxName := strings.TrimPrefix(j.Source, "k8s:")
+		want := strings.TrimPrefix(clusterFilter, "k8s:")
+		if ctxName != want {
+			return false
+		}
+	}
+	if nsFilter != "" && j.Namespace != nsFilter {
+		return false
+	}
+	if textLower != "" {
+		haystack := strings.ToLower(strings.Join([]string{j.Title, j.Alias, j.ID, j.RawSchedule, j.Namespace}, "\x00"))
+		if !strings.Contains(haystack, textLower) {
+			return false
+		}
+	}
+	return true
+}
+
+// -----------------------------------------------------------------------------
+// Tool 3: next_runs (M-5: core occurrence engine ONLY)
+// -----------------------------------------------------------------------------
+
+type NextRunsInput struct {
+	Source      string `json:"source,omitempty" jsonschema:"Optional source name filter (e.g. cron, systemd, crolendar, ssh:<host>, k8s:<ctx>)."`
+	ID          string `json:"id,omitempty" jsonschema:"Optional job ID filter (combine with source to target a single job)."`
+	Count       int    `json:"count,omitempty" jsonschema:"Maximum occurrence instants to return (default 20, hard cap 200)."`
+	HorizonDays int    `json:"horizon_days,omitempty" jsonschema:"Lookahead horizon in days (default 7, hard cap 90)."`
+	From        string `json:"from,omitempty" jsonschema:"Optional RFC3339 start timestamp (defaults to current time)."`
+}
+
+type NextRunItem struct {
+	RunAt               time.Time `json:"run_at"`
+	Source              string    `json:"source"`
+	ID                  string    `json:"id"`
+	Title               string    `json:"title"`
+	Namespace           string    `json:"namespace,omitempty"`
+	TimeZone            string    `json:"timezone,omitempty"`
+	DeadlineConstrained bool      `json:"deadline_constrained,omitempty"`
+}
+
+type NextRunsOutput struct {
+	SchemaVersion int           `json:"schema_version"`
+	From          time.Time     `json:"from"`
+	Until         time.Time     `json:"until"`
+	HorizonDays   int           `json:"horizon_days"`
+	Runs          []NextRunItem `json:"runs"`
+	Truncated     bool          `json:"truncated,omitempty"`
+	Partial       bool          `json:"partial,omitempty"`
+	Warnings      []string      `json:"warnings,omitempty"`
+}
+
+func (s *Server) handleNextRuns(ctx context.Context, _ *mcp.CallToolRequest, in NextRunsInput) (*mcp.CallToolResult, NextRunsOutput, error) {
+	snap := s.loadSnapshot(ctx)
+
+	count := in.Count
+	if count <= 0 {
+		count = defaultNextRunsCount
+	}
+	if count > maxNextRunsCount {
+		count = maxNextRunsCount
+	}
+
+	horizonDays := in.HorizonDays
+	if horizonDays <= 0 {
+		horizonDays = defaultNextRunsHorizonDays
+	}
+	if horizonDays > maxNextRunsHorizonDays {
+		horizonDays = maxNextRunsHorizonDays
+	}
+
+	fromTime := s.nowFn()
+	if rawFrom := clampFilter(in.From); rawFrom != "" {
+		parsed, err := time.Parse(time.RFC3339, rawFrom)
+		if err != nil {
+			return nil, NextRunsOutput{}, fmt.Errorf("invalid from timestamp (expected RFC3339): %w", err)
+		}
+		fromTime = parsed
+	}
+	untilTime := fromTime.AddDate(0, 0, horizonDays)
+
+	srcFilter := clampFilter(in.Source)
+	idFilter := clampFilter(in.ID)
+
+	// M-5: compute occurrences strictly via core.JobSpec.OccurrencesInRange.
+	runs := make([]NextRunItem, 0, count)
+	truncated := false
+	for _, j := range snap.jobs {
+		if srcFilter != "" && j.Source != srcFilter {
+			continue
+		}
+		if idFilter != "" && j.ID != idFilter {
+			continue
+		}
+		if j.Suspended || j.Schedule.Kind == core.ScheduleNone || j.Schedule.Kind == "" {
+			continue
+		}
+		occs := j.OccurrencesInRange(fromTime, untilTime)
+		if len(occs) > count {
+			truncated = true
+			occs = occs[:count]
+		}
+		for _, ts := range occs {
+			runs = append(runs, NextRunItem{
+				RunAt:               ts,
+				Source:              j.Source,
+				ID:                  j.ID,
+				Title:               j.DisplayName(),
+				Namespace:           j.Namespace,
+				TimeZone:            j.TimeZone,
+				DeadlineConstrained: j.IsDeadlineConstrained(),
+			})
+		}
+	}
+
+	sort.Slice(runs, func(i, j int) bool {
+		if !runs[i].RunAt.Equal(runs[j].RunAt) {
+			return runs[i].RunAt.Before(runs[j].RunAt)
+		}
+		if runs[i].Source != runs[j].Source {
+			return runs[i].Source < runs[j].Source
+		}
+		return runs[i].ID < runs[j].ID
+	})
+	if len(runs) > count {
+		truncated = true
+		runs = runs[:count]
+	}
+
+	return nil, NextRunsOutput{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		From:          fromTime.UTC(),
+		Until:         untilTime.UTC(),
+		HorizonDays:   horizonDays,
+		Runs:          runs,
+		Truncated:     truncated,
+		Partial:       snap.partial,
+		Warnings:      snap.warnings,
+	}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Tool 4: get_run_history
+// -----------------------------------------------------------------------------
+
+type GetRunHistoryInput struct {
+	Source string `json:"source,omitempty" jsonschema:"Optional source name filter (e.g. systemd, cron, crolendar, ssh:<host>, k8s:<ctx>)."`
+	ID     string `json:"id,omitempty" jsonschema:"Optional job ID filter."`
+	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum job history entries to return (default 50, hard cap 200)."`
+}
+
+type JobHistoryEntry struct {
+	Source             string                   `json:"source"`
+	ID                 string                   `json:"id"`
+	Title              string                   `json:"title"`
+	Namespace          string                   `json:"namespace,omitempty"`
+	Availability       core.HistoryAvailability `json:"availability"`
+	HistoryState       string                   `json:"history_state"`
+	LastRun            *core.RunRecord          `json:"last_run,omitempty"`
+	Runs               []core.RunRecord         `json:"runs"`
+	LastScheduleTime   *time.Time               `json:"last_schedule_time,omitempty"`
+	LastSuccessfulTime *time.Time               `json:"last_successful_time,omitempty"`
+}
+
+type GetRunHistoryOutput struct {
+	SchemaVersion    int               `json:"schema_version"`
+	Entries          []JobHistoryEntry `json:"entries"`
+	UnattributedRuns int               `json:"unattributed_runs,omitempty"`
+	Truncated        bool              `json:"truncated,omitempty"`
+	Partial          bool              `json:"partial,omitempty"`
+	Warnings         []string          `json:"warnings,omitempty"`
+}
+
+func (s *Server) handleGetRunHistory(ctx context.Context, _ *mcp.CallToolRequest, in GetRunHistoryInput) (*mcp.CallToolResult, GetRunHistoryOutput, error) {
+	snap := s.loadSnapshot(ctx)
+
+	limit := in.Limit
+	if limit <= 0 {
+		limit = defaultHistoryLimit
+	}
+	if limit > maxHistoryLimit {
+		limit = maxHistoryLimit
+	}
+
+	srcFilter := clampFilter(in.Source)
+	idFilter := clampFilter(in.ID)
+
+	statusHist := make(map[string]core.HistorySummary, len(snap.statuses))
+	unattrTotal := snap.history.UnattributedRuns
+	for _, st := range snap.statuses {
+		if st.History != nil {
+			statusHist[st.Name] = *st.History
+			if st.Name != core.OwnJobsSource {
+				unattrTotal += st.History.UnattributedRuns
+			}
+		}
+	}
+
+	histForSource := func(source string) core.HistorySummary {
+		if source == core.OwnJobsSource {
+			return core.HistorySummary{Availability: core.HistoryUnavailable}
+		}
+		kind := core.ClassifySourceKind(source)
+		if kind == core.SourceKindHost || kind == core.SourceKindCluster {
+			if h, ok := statusHist[source]; ok {
+				return h
+			}
+			return core.HistorySummary{Availability: core.HistoryUnavailable}
+		}
+		if snap.history.Availability == "" {
+			return core.HistorySummary{Availability: core.HistoryUnavailable}
+		}
+		return snap.history
+	}
+
+	entries := make([]JobHistoryEntry, 0, min(len(snap.jobs), limit))
+	totalMatched := 0
+	for _, j := range snap.jobs {
+		if srcFilter != "" && j.Source != srcFilter {
+			continue
+		}
+		if idFilter != "" && j.ID != idFilter {
+			continue
+		}
+		totalMatched++
+		if len(entries) >= limit {
+			continue
+		}
+
+		h := histForSource(j.Source)
+		avail := h.Availability
+		if avail == "" {
+			avail = core.HistoryUnavailable
+		}
+
+		runs := make([]core.RunRecord, 0, len(j.RecentRuns))
+		if len(j.RecentRuns) > 0 {
+			runs = append(runs, j.RecentRuns...)
+		} else if j.LastRun != nil {
+			runs = append(runs, *j.LastRun)
+		}
+
+		state := classifyHistoryState(j, h)
+		entries = append(entries, JobHistoryEntry{
+			Source:             j.Source,
+			ID:                 j.ID,
+			Title:              j.DisplayName(),
+			Namespace:          j.Namespace,
+			Availability:       avail,
+			HistoryState:       state,
+			LastRun:            j.LastRun,
+			Runs:               runs,
+			LastScheduleTime:   j.LastScheduleTime,
+			LastSuccessfulTime: j.LastSuccessfulTime,
+		})
+	}
+
+	return nil, GetRunHistoryOutput{
+		SchemaVersion:    core.CurrentJobSpecSchemaVersion,
+		Entries:          entries,
+		UnattributedRuns: unattrTotal,
+		Truncated:        totalMatched > len(entries),
+		Partial:          snap.partial,
+		Warnings:         snap.warnings,
+	}, nil
+}
+
+func classifyHistoryState(j core.JobSpec, h core.HistorySummary) string {
+	if j.Source == core.OwnJobsSource {
+		return "no_executor"
+	}
+	if j.LastRun != nil || len(j.RecentRuns) > 0 {
+		return "recorded"
+	}
+	if j.HistoryPruned {
+		return "pruned"
+	}
+	if h.Availability == "" || h.Availability == core.HistoryUnavailable {
+		return "unavailable"
+	}
+	if j.HistoryNotCovered || !mcpSourceCovered(j, h) {
+		return "partial_uncovered"
+	}
+	return "no_runs"
+}
+
+func mcpSourceCovered(j core.JobSpec, h core.HistorySummary) bool {
+	if len(h.CoveredSources) == 0 {
+		return false
+	}
+	want := ""
+	switch {
+	case j.Source == "systemd":
+		want = "systemd"
+	case j.Source == "cron":
+		want = "cron"
+	case j.SourceKind() == core.SourceKindCluster:
+		want = "kubernetes"
+	}
+	if want == "" {
+		return true
+	}
+	for _, s := range h.CoveredSources {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// -----------------------------------------------------------------------------
+// Defense-in-Depth Sanitization & Bounds (M-2)
+// -----------------------------------------------------------------------------
+
+func sanitizeJobSpecForMCP(j core.JobSpec) core.JobSpec {
+	if j.SchemaVersion == 0 {
+		j.SchemaVersion = core.CurrentJobSpecSchemaVersion
+	}
+	j.ID = truncateBytes(core.SanitizeText(j.ID), 256)
+	j.Source = truncateBytes(core.SanitizeText(j.Source), 256)
+	j.Title = truncateBytes(core.SanitizeText(j.Title), 1024)
+	j.Alias = truncateBytes(core.SanitizeText(j.Alias), 1024)
+	j.Owner = truncateBytes(core.SanitizeText(j.Owner), 256)
+	j.Namespace = truncateBytes(core.SanitizeText(j.Namespace), 256)
+	j.TargetUnit = truncateBytes(core.SanitizeText(j.TargetUnit), 256)
+	j.RawSchedule = truncateBytes(core.SanitizeText(j.RawSchedule), 1024)
+	j.RawSourceRef = truncateBytes(core.SanitizeText(j.RawSourceRef), 1024)
+	j.ScheduleLabel = truncateBytes(core.SanitizeText(j.ScheduleLabel), 1024)
+	j.TimeZone = truncateBytes(core.SanitizeText(j.TimeZone), 128)
+	j.Color = truncateBytes(core.SanitizeText(j.Color), 32)
+	return j
+}
+
+func sanitizeHistoryForMCP(h core.HistorySummary) core.HistorySummary {
+	out := h
+	if len(h.CoveredSources) > 0 {
+		out.CoveredSources = make([]string, len(h.CoveredSources))
+		for i, s := range h.CoveredSources {
+			out.CoveredSources[i] = truncateBytes(core.SanitizeText(s), 64)
+		}
+	}
+	if len(h.UnattributedByNamespace) > 0 {
+		out.UnattributedByNamespace = make(map[string]int, len(h.UnattributedByNamespace))
+		for k, v := range h.UnattributedByNamespace {
+			if clean := truncateBytes(core.SanitizeText(k), 256); clean != "" && v >= 0 {
+				out.UnattributedByNamespace[clean] = v
+			}
+		}
+	}
+	out.Warnings = capWarnings(h.Warnings)
+	return out
+}
+
+func clampFilter(s string) string {
+	return truncateBytes(core.SanitizeText(strings.TrimSpace(s)), maxFilterInputBytes)
+}
+
+func capWarnings(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(raw), maxMCPWarnings)+1)
+	suppressed := 0
+	for _, w := range raw {
+		clean := truncateBytes(core.SanitizeText(w), 512)
+		if clean == "" {
+			continue
+		}
+		if len(out) < maxMCPWarnings {
+			out = append(out, clean)
+		} else {
+			suppressed++
+		}
+	}
+	if suppressed > 0 {
+		out = append(out, fmt.Sprintf("... and %d more warning(s) suppressed", suppressed))
+	}
+	return out
+}
+
+func truncateBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) == 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
+}

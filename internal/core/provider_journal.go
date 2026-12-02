@@ -137,8 +137,9 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 	var localCronIdxs []int
 
 	for i, j := range outJobs {
-		if strings.HasPrefix(j.Source, sshSourcePrefix) || strings.HasPrefix(j.Source, k8sSourcePrefix) {
-			// Remote SSH jobs bring history via --dump; Kubernetes CronJobs bring history from batch/v1 Jobs.
+		if strings.HasPrefix(j.Source, sshSourcePrefix) || strings.HasPrefix(j.Source, k8sSourcePrefix) || j.Source == OwnJobsSource {
+			// Remote SSH jobs bring history via --dump; Kubernetes CronJobs bring history from
+			// batch/v1 Jobs; Crolendar own jobs have no executor yet (Step 9).
 			continue
 		}
 		outJobs[i].HistoryNotCovered = false

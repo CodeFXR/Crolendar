@@ -5,9 +5,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
 
 	"crolendar/internal/core"
+	mcpserver "crolendar/internal/mcp"
 	"crolendar/internal/tui"
 )
 
@@ -25,7 +27,44 @@ func (s *stringSliceFlag) Set(val string) error {
 	return nil
 }
 
+func runMCP(args []string) int {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	cfgPath := fs.String("config", "", "Path to config JSON file (default: $XDG_CONFIG_HOME/crolendar/config.json)")
+	jobsPath := fs.String("jobs", "", "Path to own-jobs JSON file (default: $XDG_CONFIG_HOME/crolendar/jobs.json)")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "crolendar mcp error: unexpected positional arguments\n")
+		return 2
+	}
+
+	opts, err := mcpserver.NewFromConfig(version, *cfgPath, *jobsPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar mcp error: %v\n", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	srv := mcpserver.NewServer(opts)
+	if err := srv.RunStdio(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar mcp error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func run() (exitCode int) {
+	if len(os.Args) > 1 && os.Args[1] == "mcp" {
+		return runMCP(os.Args[2:])
+	}
+
 	demo := flag.Bool("demo", false, "Populate UI with sample scheduled jobs")
 	crontabPath := flag.String("crontab", "", "Read user-format crontab file path (5 fields, read-only; focuses on cron unless --systemd is also set)")
 	systemdScope := flag.String("systemd", "", "systemd timers scope: auto, all, user, system, or off (default: auto when --crontab is unset)")
@@ -35,6 +74,7 @@ func run() (exitCode int) {
 	kubeConfigPath := flag.String("kubeconfig", "", "Path to kubeconfig file (default: $KUBECONFIG or ~/.kube/config)")
 	dumpMode := flag.Bool("dump", false, "Headless mode: write local JobSpec JSON envelope to stdout and exit")
 	configPath := flag.String("config", "", "Path to config JSON file (default: $XDG_CONFIG_HOME/crolendar/config.json)")
+	jobsPath := flag.String("jobs", "", "Path to Crolendar own-jobs JSON file (default: $XDG_CONFIG_HOME/crolendar/jobs.json)")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
@@ -84,6 +124,7 @@ func run() (exitCode int) {
 				SystemdScope:   *systemdScope,
 				KubeConfigPath: *kubeConfigPath,
 				KubeContext:    trimmedKubeCtx,
+				JobsPath:       strings.TrimSpace(*jobsPath),
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
@@ -107,6 +148,7 @@ func run() (exitCode int) {
 		app.EphemeralSSHHosts = normalizedHosts
 		app.EphemeralKubeContext = trimmedKubeCtx
 		app.KubeConfigPath = strings.TrimSpace(*kubeConfigPath)
+		app.LocalJobsPath = strings.TrimSpace(*jobsPath)
 	}
 
 	explicitConfig := strings.TrimSpace(*configPath) != ""
