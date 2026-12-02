@@ -307,6 +307,13 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Added bounded async `TestSSHHost` (`5s` timeout, `4 MiB` stdout cap, classified `ok`/`host-key`/`auth-failed`/`no-crolendar`/`unreachable`/`timeout`/`bad-output` outcomes — `HM-5`) and the dedicated `Hosts` view (`6`, `internal/tui/ui_hosts.go`) supporting add (even when live test fails), relabel, live test, and remove with atomic v2 persistence.
 - **Regression Tests:** Added `TestConfigV2HostsMigrationCorruptGuardAndHM1ToHM6` (`internal/core/config_test.go`) and `TestBubbleTeaHostsAddRelabelRemovePersistAndFailedTestSave` (`internal/tui/tui_integration_test.go`).
 
+### SEC-34: Step 2.6 Local Audit Fixes — Non-Clobber Guard on Rejected Config Hosts & 44x14 Add Confirmation Layout (2026-12-02)
+- **Risk / Gap:** Independent read-only local audits (`codex`, `copilot`) of `ac9977c` identified two gaps: (1) a config file with valid JSON but an invalid/rejected SSH target warned and skipped the entry without setting `ConfigLoadFailed`, allowing a subsequent Settings or Hosts save to rewrite the file and silently delete the hand-edited entry (`HM-2`); (2) at the minimum `44x14` terminal size, the Hosts Add step-3 confirmation card could clip the live connection test status and `[Enter] Save` hint.
+- **Fix:**
+  - Added `ConfigData.HostsRejected` (`internal/core/config.go`) and updated `AppState.AttachConfigStore` (`internal/core/app_state.go`) to set `ConfigLoadFailed = true` whenever any host entry was rejected during load, preserving valid hosts/overrides in memory while pausing disk writes until the user fixes the config file.
+  - Added compact layout budgeting (`bodyHeight < 18`) in `renderHostsView` (`internal/tui/ui_hosts.go`) so `Target`, live `Status`, and `[Enter] Save` remain visible without clipping at `44x14`.
+- **Regression Tests:** Expanded `TestConfigV2HostsMigrationCorruptGuardAndHM1ToHM6` (`internal/core/config_test.go`) and `TestBubbleTeaHostsAddRelabelRemovePersistAndFailedTestSave` (`internal/tui/tui_integration_test.go`).
+
 ---
 
 ## 3. Verification Gate

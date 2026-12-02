@@ -492,6 +492,18 @@ func TestConfigV2HostsMigrationCorruptGuardAndHM1ToHM6(t *testing.T) {
 	if len(injCfg.Hosts) != 1 || injCfg.Hosts[0].Target != "prod-web-1" || strings.Contains(injCfg.Hosts[0].Label, "\x1b") {
 		t.Fatalf("HM-3 expected only sanitized prod-web-1, got %+v", injCfg.Hosts)
 	}
+	if !injCfg.HostsRejected {
+		t.Fatal("HM-2/HM-3 expected HostsRejected=true when invalid SSH targets were skipped")
+	}
+	injStore, err := NewConfigStore(injPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	injApp := NewAppState(nil, nil)
+	injApp.AttachConfigStore(injStore)
+	if !injApp.ConfigLoadFailed || len(injApp.ConfigHosts) != 1 {
+		t.Fatalf("HM-2 expected AttachConfigStore to pause writes while keeping valid hosts in-memory: failed=%v hosts=%+v", injApp.ConfigLoadFailed, injApp.ConfigHosts)
+	}
 	if len(injWarns) < 8 {
 		t.Fatalf("HM-3 expected 8 rejection warnings, got %d: %v", len(injWarns), injWarns)
 	}

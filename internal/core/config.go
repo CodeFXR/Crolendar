@@ -38,9 +38,10 @@ type HostConfig struct {
 
 // ConfigData represents the full persisted Crolendar configuration (overrides + SSH hosts).
 type ConfigData struct {
-	Overrides    map[JobKey]JobOverride
-	Hosts        []HostConfig
-	HostsCorrupt bool
+	Overrides     map[JobKey]JobOverride
+	Hosts         []HostConfig
+	HostsCorrupt  bool // true when a malformed hosts field was encountered (empty hosts + pause disk writes: HM-2)
+	HostsRejected bool // true when any host entry failed ValidateSSHHost (rejected safely + pause disk writes so file is never clobbered)
 }
 
 type configFileData struct {
@@ -424,6 +425,7 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	hasOverrides := false
 	hasHosts := false
 	hostsCorrupt := false
+	hostsRejected := false
 	versionVal := 0
 	overrides := make(map[JobKey]JobOverride)
 	var hosts []HostConfig
@@ -575,6 +577,7 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 				}
 				target := strings.TrimSpace(hc.Target)
 				if err := ValidateSSHHost(target); err != nil {
+					hostsRejected = true
 					addWarn(fmt.Sprintf("config host entry %d: rejected invalid ssh target %q", i+1, sanitizeText(target)))
 					continue
 				}
@@ -621,9 +624,10 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 		warnings = append(warnings, formatSuppressedWarnings(suppressed))
 	}
 	return ConfigData{
-		Overrides:    overrides,
-		Hosts:        hosts,
-		HostsCorrupt: hostsCorrupt,
+		Overrides:     overrides,
+		Hosts:         hosts,
+		HostsCorrupt:  hostsCorrupt,
+		HostsRejected: hostsRejected,
 	}, warnings, nil
 }
 

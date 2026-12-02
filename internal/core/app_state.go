@@ -66,9 +66,16 @@ func (s *AppState) AttachConfigStore(store *ConfigStore) {
 		s.ConfigErr = "config hosts field is malformed; fix config file before saving"
 		return
 	}
+	s.ConfigHosts = cloneHosts(data.Hosts)
+	if data.HostsRejected {
+		// Keep valid hosts & overrides loaded in memory, but pause disk writes
+		// so rejected entries in the user's config file are never silently clobbered.
+		s.ConfigLoadFailed = true
+		s.ConfigErr = "config contains invalid ssh host entry; fix config file before saving"
+		return
+	}
 	s.ConfigLoadFailed = false
 	s.ConfigErr = ""
-	s.ConfigHosts = cloneHosts(data.Hosts)
 }
 
 // ConfigSnapshot returns a detached snapshot of persisted overrides and SSH hosts

@@ -428,7 +428,7 @@ func TestBubbleTeaHostsAddRelabelRemovePersistAndFailedTestSave(t *testing.T) {
 		t.Fatalf("CloseAndFlush after remove failed: %v", err)
 	}
 
-	// Verify 44x14 minimum-size rendering across Hosts list and add wizard.
+	// Verify 44x14 minimum-size rendering across Hosts list, add wizard step 1, and add confirmation step 3.
 	next, _ = m2.Update(tea.WindowSizeMsg{Width: minTermWidth, Height: minTermHeight})
 	m2 = next.(Model)
 	if v := m2.View(); lipgloss.Width(v) > minTermWidth || lipgloss.Height(v) > minTermHeight {
@@ -438,5 +438,21 @@ func TestBubbleTeaHostsAddRelabelRemovePersistAndFailedTestSave(t *testing.T) {
 	m2 = next.(Model)
 	if v := m2.View(); lipgloss.Width(v) > minTermWidth || lipgloss.Height(v) > minTermHeight {
 		t.Fatalf("Hosts add wizard overflowed 44x14: %dx%d", lipgloss.Width(v), lipgloss.Height(v))
+	}
+	m2.view.hostsState = 3
+	m2.view.hostsDraftTarget = "prod-eu"
+	m2.view.hostsTesting = false
+	m2.view.hostsTestResult = &core.SSHTestResult{
+		Target:  "prod-eu",
+		Kind:    core.SSHTestHostKey,
+		Summary: "host-key: SSH host key verification failed",
+	}
+	vStep3 := m2.View()
+	if lipgloss.Width(vStep3) > minTermWidth || lipgloss.Height(vStep3) > minTermHeight {
+		t.Fatalf("Hosts add confirmation overflowed 44x14: %dx%d", lipgloss.Width(vStep3), lipgloss.Height(vStep3))
+	}
+	plainStep3 := ansi.Strip(vStep3)
+	if !strings.Contains(plainStep3, "host-key") || !strings.Contains(plainStep3, "Save") {
+		t.Fatalf("Hosts add confirmation at 44x14 clipped status or Save hint:\n%s", plainStep3)
 	}
 }

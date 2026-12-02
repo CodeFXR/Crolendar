@@ -90,10 +90,15 @@ func formatHostStatusSummary(r hostRow) (string, lipgloss.Style, string) {
 }
 
 func renderHostsView(m Model, availWidth, bodyHeight int) string {
+	compact := bodyHeight < 18
+	headerPad := 1
+	if compact {
+		headerPad = 0
+	}
 	header := viewTitleStyle.
 		Width(availWidth).
-		PaddingTop(1).
-		PaddingBottom(1).
+		PaddingTop(headerPad).
+		PaddingBottom(headerPad).
 		Render(truncateWidth("Sources & Remote SSH Hosts", availWidth))
 	headerLines := lipgloss.Height(header)
 
@@ -105,25 +110,27 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 	var topBlocks []string
 	topBlocks = append(topBlocks, header)
 
-	// Local sources summary bar
-	localParts := []string{}
-	for _, e := range m.sourceEntries() {
-		if !e.IsRemote {
-			localParts = append(localParts, fmt.Sprintf("%s (%d)", e.Display, e.Count))
+	if !compact || m.view.hostsState == 0 {
+		// Local sources summary bar
+		localParts := []string{}
+		for _, e := range m.sourceEntries() {
+			if !e.IsRemote {
+				localParts = append(localParts, fmt.Sprintf("%s (%d)", e.Display, e.Count))
+			}
 		}
+		localSummary := "Local: none"
+		if len(localParts) > 0 {
+			localSummary = "Local: " + strings.Join(localParts, "  ·  ")
+		}
+		topBlocks = append(topBlocks,
+			mutedTextStyle.PaddingLeft(2).Render(truncateWidth(localSummary, maxLineWidth)),
+		)
 	}
-	localSummary := "Local: none"
-	if len(localParts) > 0 {
-		localSummary = "Local: " + strings.Join(localParts, "  ·  ")
-	}
-	topBlocks = append(topBlocks,
-		mutedTextStyle.PaddingLeft(2).Render(truncateWidth(localSummary, maxLineWidth)),
-	)
 
 	if m.app.ConfigErr != "" {
 		msg := fmt.Sprintf("config error: %s", core.SanitizeText(m.app.ConfigErr))
 		topBlocks = append(topBlocks, errorTextStyle.PaddingLeft(2).Render(truncateWidth(msg, maxLineWidth)))
-	} else if len(m.app.ConfigWarnings) > 0 {
+	} else if len(m.app.ConfigWarnings) > 0 && (!compact || m.view.hostsState == 0) {
 		msg := fmt.Sprintf("config: %d warning(s) (%s)", len(m.app.ConfigWarnings), core.SanitizeText(m.app.ConfigWarnings[0]))
 		topBlocks = append(topBlocks, warnTextStyle.PaddingLeft(2).Render(truncateWidth(msg, maxLineWidth)))
 	}
@@ -137,6 +144,9 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 	// Add-host wizard panel (steps 1..3)
 	if m.view.hostsState >= 1 && m.view.hostsState <= 3 {
 		cardW := availWidth - 4
+		if compact {
+			cardW = availWidth - 2
+		}
 		if cardW > 72 {
 			cardW = 72
 		}
@@ -149,23 +159,37 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 		}
 
 		var formLines []string
-		formLines = append(formLines,
-			lipgloss.NewStyle().Foreground(purple).Bold(true).Render(truncateWidth("Add SSH Host (alias or user@host)", innerW)),
-			mutedTextStyle.Render(truncateWidth("Uses ~/.ssh/config & ssh-agent (no credentials stored).", innerW)),
-			"",
-		)
+		if compact {
+			formLines = append(formLines,
+				lipgloss.NewStyle().Foreground(purple).Bold(true).Render(truncateWidth("Add SSH Host", innerW)),
+			)
+		} else {
+			formLines = append(formLines,
+				lipgloss.NewStyle().Foreground(purple).Bold(true).Render(truncateWidth("Add SSH Host (alias or user@host)", innerW)),
+				mutedTextStyle.Render(truncateWidth("Uses ~/.ssh/config & ssh-agent (no credentials stored).", innerW)),
+				"",
+			)
+		}
 		if m.view.hostsState == 1 {
 			formLines = append(formLines,
 				ansi.Truncate("Target: "+m.view.input.View(), innerW, ""),
-				"",
-				mutedTextStyle.Render(truncateWidth("[Enter] Next (label)  [Esc] Cancel", innerW)),
+			)
+			if !compact {
+				formLines = append(formLines, "")
+			}
+			formLines = append(formLines,
+				mutedTextStyle.Render(truncateWidth("[Enter] Next  [Esc] Cancel", innerW)),
 			)
 		} else if m.view.hostsState == 2 {
 			formLines = append(formLines,
 				lipgloss.NewStyle().Foreground(softWhite).Render(truncateWidth("Target: "+m.view.hostsDraftTarget, innerW)),
 				ansi.Truncate("Label:  "+m.view.input.View(), innerW, ""),
-				"",
-				mutedTextStyle.Render(truncateWidth("[Enter] Test connection  [Esc] Cancel", innerW)),
+			)
+			if !compact {
+				formLines = append(formLines, "")
+			}
+			formLines = append(formLines,
+				mutedTextStyle.Render(truncateWidth("[Enter] Test  [Esc] Cancel", innerW)),
 			)
 		} else {
 			labelDisp := m.view.hostsDraftLabel
@@ -174,11 +198,15 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 			}
 			formLines = append(formLines,
 				lipgloss.NewStyle().Foreground(softWhite).Render(truncateWidth("Target: "+m.view.hostsDraftTarget, innerW)),
-				lipgloss.NewStyle().Foreground(softWhite).Render(truncateWidth("Label:  "+labelDisp, innerW)),
-				"",
 			)
+			if !compact {
+				formLines = append(formLines,
+					lipgloss.NewStyle().Foreground(softWhite).Render(truncateWidth("Label:  "+labelDisp, innerW)),
+					"",
+				)
+			}
 			if m.view.hostsTesting {
-				formLines = append(formLines, warnTextStyle.Render(truncateWidth("Status: testing read-only crolendar --dump over SSH...", innerW)))
+				formLines = append(formLines, warnTextStyle.Render(truncateWidth("Status: testing SSH...", innerW)))
 			} else if m.view.hostsTestResult != nil {
 				res := m.view.hostsTestResult
 				stStyle := errorTextStyle
@@ -186,13 +214,15 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 					stStyle = okTextStyle
 				}
 				formLines = append(formLines, stStyle.Render(truncateWidth("Status: "+res.Summary, innerW)))
-				if res.Kind != core.SSHTestOK {
+				if !compact && res.Kind != core.SSHTestOK {
 					formLines = append(formLines, mutedTextStyle.Render(truncateWidth("You can still save this host now and troubleshoot later.", innerW)))
 				}
 			}
+			if !compact {
+				formLines = append(formLines, "")
+			}
 			formLines = append(formLines,
-				"",
-				mutedTextStyle.Render(truncateWidth("[Enter] Save host  [t] Retry test  [Esc] Cancel", innerW)),
+				mutedTextStyle.Render(truncateWidth("[Enter] Save  [t] Retry  [Esc] Cancel", innerW)),
 			)
 		}
 
@@ -203,7 +233,11 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 			Padding(0, 1).
 			Render(lipgloss.JoinVertical(lipgloss.Left, formLines...))
 
-		topBlocks = append(topBlocks, "", lipgloss.NewStyle().PaddingLeft(2).Render(card))
+		if compact {
+			topBlocks = append(topBlocks, lipgloss.NewStyle().PaddingLeft(1).Render(card))
+		} else {
+			topBlocks = append(topBlocks, "", lipgloss.NewStyle().PaddingLeft(2).Render(card))
+		}
 		return lipgloss.NewStyle().
 			Width(availWidth).
 			Height(bodyHeight).
