@@ -29,8 +29,8 @@ const (
 	viewMonth
 	viewWeek
 	viewDay
-	viewSettings
 	viewHosts
+	viewSettings
 	viewCount
 )
 
@@ -574,11 +574,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "4":
 			return m.switchView(viewDay, true), nil
 		case "5":
-			return m.switchView(viewSettings, false), nil
-		case "6":
 			m = m.switchView(viewHosts, false)
 			m.view.focusGrid = true
 			return m, nil
+		case "6":
+			return m.switchView(viewSettings, false), nil
 		case "r":
 			if len(m.app.Providers) > 0 && !m.view.loading {
 				m.view.loadGen++

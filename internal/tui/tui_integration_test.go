@@ -314,11 +314,11 @@ func TestBubbleTeaHostsAddRelabelRemovePersistAndFailedTestSave(t *testing.T) {
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 	m = next.(Model)
 
-	// Jump to view 6 (Hosts) and start Add flow ('a').
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
+	// Jump to view 5 (Hosts) and start Add flow ('a').
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}})
 	m = next.(Model)
 	if m.view.state != viewHosts {
-		t.Fatalf("expected viewHosts after pressing 6, got %v", m.view.state)
+		t.Fatalf("expected viewHosts after pressing 5, got %v", m.view.state)
 	}
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
 	m = next.(Model)
@@ -411,7 +411,7 @@ func TestBubbleTeaHostsAddRelabelRemovePersistAndFailedTestSave(t *testing.T) {
 	m2 := NewModel(context.Background(), app2)
 	next, _ = m2.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 	m2 = next.(Model)
-	next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
+	next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}})
 	m2 = next.(Model)
 	next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 	m2 = next.(Model)

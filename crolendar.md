@@ -90,7 +90,7 @@ crolendar/
 | Scope | Key | Action |
 |---|---|---|
 | Global | `Tab` | Toggle focus between Sidebar and Grid |
-| Global | `1` – `6` | Jump directly to Agenda, Month, Week, Day, Settings, or Hosts |
+| Global | `1` – `6` | Jump directly to Agenda, Month, Week, Day, Hosts, or Settings |
 | Global | `t` | Jump cursor to Today (calendar views) |
 | Global | `f` / `F` | Cycle active source / SSH host filter forward / backward |
 | Global | `0` | Reset source / SSH host filter to All |

@@ -55,8 +55,8 @@ func renderSidebar(m Model, bodyHeight int) string {
 		{name: "Month", icon: "◈", key: "2"},
 		{name: "Week", icon: "▤", key: "3"},
 		{name: "Day", icon: "○", key: "4"},
-		{name: "Settings", icon: "◇", key: "5"},
-		{name: "Hosts", icon: "◎", key: "6"},
+		{name: "Hosts", icon: "◎", key: "5"},
+		{name: "Settings", icon: "◇", key: "6"},
 	}
 
 	var lines []string
@@ -163,7 +163,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 		if overflow > 0 {
 			srcLines = append(srcLines, mutedTextStyle.Render(fmt.Sprintf("  +%d more", overflow)))
 		} else if !hasRemote && len(entries)+1 <= availSourceRows {
-			srcLines = append(srcLines, mutedTextStyle.Render("  6: + Add host"))
+			srcLines = append(srcLines, mutedTextStyle.Render("  5: + Add host"))
 		}
 		srcBlock := lipgloss.NewStyle().
 			Width(sidebarWidth).
