@@ -7,8 +7,32 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 )
+
+// SourceKind classifies every job source into the three-tier taxonomy (U-2, DECIDED 2026-12-02):
+// Local (cron, systemd), Host (ssh:<target>), and Cluster (k8s:<context>).
+type SourceKind string
+
+const (
+	SourceKindLocal   SourceKind = "local"
+	SourceKindHost    SourceKind = "host"
+	SourceKindCluster SourceKind = "cluster"
+)
+
+// ClassifySourceKind maps a provider or job Source identifier to its typed SourceKind.
+func ClassifySourceKind(source string) SourceKind {
+	clean := sanitizeText(source)
+	switch {
+	case strings.HasPrefix(clean, sshSourcePrefix):
+		return SourceKindHost
+	case strings.HasPrefix(clean, k8sSourcePrefix):
+		return SourceKindCluster
+	default:
+		return SourceKindLocal
+	}
+}
 
 const (
 	CurrentJobSpecSchemaVersion = 1
@@ -58,45 +82,59 @@ type JobProvider interface {
 // single core occurrence engine on JobSpec.Schedule.
 // Duration > 0 extends each occurrence across overlapped hour/day cells up to MaxDurationLookback.
 type JobSpec struct {
-	SchemaVersion     int           `json:"schema_version"`
-	ID                string        `json:"id"`
-	Source            string        `json:"source"`
-	Title             string        `json:"title"`
-	Alias             string        `json:"alias,omitempty"`
-	Owner             string        `json:"owner,omitempty"`
-	TargetUnit        string        `json:"target_unit,omitempty"`
-	RawSchedule       string        `json:"raw_schedule,omitempty"`
-	RawSourceRef      string        `json:"raw_source_ref,omitempty"`
-	ScheduleLabel     string        `json:"schedule_label,omitempty"`
-	TimeZone          string        `json:"timezone,omitempty"`
-	Duration          time.Duration `json:"duration,omitempty"`
-	NextRun           *time.Time    `json:"next_run,omitempty"`
-	LastRun           *RunRecord    `json:"last_run,omitempty"`
-	RecentRuns        []RunRecord   `json:"recent_runs,omitempty"`
-	HistoryNotCovered bool          `json:"history_not_covered,omitempty"`
-	Color             string        `json:"color,omitempty"`
-	Schedule          Schedule      `json:"schedule"`
+	SchemaVersion           int           `json:"schema_version"`
+	ID                      string        `json:"id"`
+	Source                  string        `json:"source"`
+	Title                   string        `json:"title"`
+	Alias                   string        `json:"alias,omitempty"`
+	Owner                   string        `json:"owner,omitempty"`
+	Namespace               string        `json:"namespace,omitempty"`
+	TargetUnit              string        `json:"target_unit,omitempty"`
+	RawSchedule             string        `json:"raw_schedule,omitempty"`
+	RawSourceRef            string        `json:"raw_source_ref,omitempty"`
+	ScheduleLabel           string        `json:"schedule_label,omitempty"`
+	TimeZone                string        `json:"timezone,omitempty"`
+	Duration                time.Duration `json:"duration,omitempty"`
+	NextRun                 *time.Time    `json:"next_run,omitempty"`
+	LastRun                 *RunRecord    `json:"last_run,omitempty"`
+	RecentRuns              []RunRecord   `json:"recent_runs,omitempty"`
+	HistoryNotCovered       bool          `json:"history_not_covered,omitempty"`
+	HistoryPruned           bool          `json:"history_pruned,omitempty"`
+	LastScheduleTime        *time.Time    `json:"last_schedule_time,omitempty"`
+	LastSuccessfulTime      *time.Time    `json:"last_successful_time,omitempty"`
+	Suspended               bool          `json:"suspended,omitempty"`
+	ConcurrencyPolicy       string        `json:"concurrency_policy,omitempty"`
+	StartingDeadlineSeconds *int64        `json:"starting_deadline_seconds,omitempty"`
+	Color                   string        `json:"color,omitempty"`
+	Schedule                Schedule      `json:"schedule"`
 }
 
 type jobSpecJSON struct {
-	SchemaVersion     int           `json:"schema_version"`
-	ID                string        `json:"id"`
-	Source            string        `json:"source"`
-	Title             string        `json:"title"`
-	Alias             string        `json:"alias,omitempty"`
-	Owner             string        `json:"owner,omitempty"`
-	TargetUnit        string        `json:"target_unit,omitempty"`
-	RawSchedule       string        `json:"raw_schedule,omitempty"`
-	RawSourceRef      string        `json:"raw_source_ref,omitempty"`
-	ScheduleLabel     string        `json:"schedule_label,omitempty"`
-	TimeZone          string        `json:"timezone,omitempty"`
-	Duration          time.Duration `json:"duration,omitempty"`
-	NextRun           *time.Time    `json:"next_run,omitempty"`
-	LastRun           *RunRecord    `json:"last_run,omitempty"`
-	RecentRuns        []RunRecord   `json:"recent_runs,omitempty"`
-	HistoryNotCovered bool          `json:"history_not_covered,omitempty"`
-	Color             string        `json:"color,omitempty"`
-	Schedule          *Schedule     `json:"schedule"`
+	SchemaVersion           int           `json:"schema_version"`
+	ID                      string        `json:"id"`
+	Source                  string        `json:"source"`
+	Title                   string        `json:"title"`
+	Alias                   string        `json:"alias,omitempty"`
+	Owner                   string        `json:"owner,omitempty"`
+	Namespace               string        `json:"namespace,omitempty"`
+	TargetUnit              string        `json:"target_unit,omitempty"`
+	RawSchedule             string        `json:"raw_schedule,omitempty"`
+	RawSourceRef            string        `json:"raw_source_ref,omitempty"`
+	ScheduleLabel           string        `json:"schedule_label,omitempty"`
+	TimeZone                string        `json:"timezone,omitempty"`
+	Duration                time.Duration `json:"duration,omitempty"`
+	NextRun                 *time.Time    `json:"next_run,omitempty"`
+	LastRun                 *RunRecord    `json:"last_run,omitempty"`
+	RecentRuns              []RunRecord   `json:"recent_runs,omitempty"`
+	HistoryNotCovered       bool          `json:"history_not_covered,omitempty"`
+	HistoryPruned           bool          `json:"history_pruned,omitempty"`
+	LastScheduleTime        *time.Time    `json:"last_schedule_time,omitempty"`
+	LastSuccessfulTime      *time.Time    `json:"last_successful_time,omitempty"`
+	Suspended               bool          `json:"suspended,omitempty"`
+	ConcurrencyPolicy       string        `json:"concurrency_policy,omitempty"`
+	StartingDeadlineSeconds *int64        `json:"starting_deadline_seconds,omitempty"`
+	Color                   string        `json:"color,omitempty"`
+	Schedule                *Schedule     `json:"schedule"`
 }
 
 const (
@@ -148,6 +186,9 @@ func (j JobSpec) MarshalJSON() ([]byte, error) {
 	if len(j.TargetUnit) > maxJobKeyBytes {
 		return nil, fmt.Errorf("job_spec target_unit exceeds %d-byte limit", maxJobKeyBytes)
 	}
+	if err := validateJobSpecK8sFields(j.Namespace, j.ConcurrencyPolicy, j.StartingDeadlineSeconds, j.Suspended, j.NextRun); err != nil {
+		return nil, err
+	}
 	if j.LastRun != nil {
 		if err := validateRunRecord(*j.LastRun); err != nil {
 			return nil, fmt.Errorf("invalid job_spec last_run: %w", err)
@@ -166,24 +207,31 @@ func (j JobSpec) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	data, err := json.Marshal(jobSpecJSON{
-		SchemaVersion:     ver,
-		ID:                j.ID,
-		Source:            j.Source,
-		Title:             j.Title,
-		Alias:             j.Alias,
-		Owner:             j.Owner,
-		TargetUnit:        j.TargetUnit,
-		RawSchedule:       j.RawSchedule,
-		RawSourceRef:      j.RawSourceRef,
-		ScheduleLabel:     j.ScheduleLabel,
-		TimeZone:          j.TimeZone,
-		Duration:          j.Duration,
-		NextRun:           j.NextRun,
-		LastRun:           j.LastRun,
-		RecentRuns:        j.RecentRuns,
-		HistoryNotCovered: j.HistoryNotCovered,
-		Color:             j.Color,
-		Schedule:          &validSched,
+		SchemaVersion:           ver,
+		ID:                      j.ID,
+		Source:                  j.Source,
+		Title:                   j.Title,
+		Alias:                   j.Alias,
+		Owner:                   j.Owner,
+		Namespace:               j.Namespace,
+		TargetUnit:              j.TargetUnit,
+		RawSchedule:             j.RawSchedule,
+		RawSourceRef:            j.RawSourceRef,
+		ScheduleLabel:           j.ScheduleLabel,
+		TimeZone:                j.TimeZone,
+		Duration:                j.Duration,
+		NextRun:                 j.NextRun,
+		LastRun:                 j.LastRun,
+		RecentRuns:              j.RecentRuns,
+		HistoryNotCovered:       j.HistoryNotCovered,
+		HistoryPruned:           j.HistoryPruned,
+		LastScheduleTime:        j.LastScheduleTime,
+		LastSuccessfulTime:      j.LastSuccessfulTime,
+		Suspended:               j.Suspended,
+		ConcurrencyPolicy:       j.ConcurrencyPolicy,
+		StartingDeadlineSeconds: j.StartingDeadlineSeconds,
+		Color:                   j.Color,
+		Schedule:                &validSched,
 	})
 	if err != nil {
 		return nil, err
@@ -221,6 +269,9 @@ func (j *JobSpec) UnmarshalJSON(data []byte) error {
 	if len(raw.TargetUnit) > maxJobKeyBytes {
 		return fmt.Errorf("job_spec target_unit exceeds %d-byte limit", maxJobKeyBytes)
 	}
+	if err := validateJobSpecK8sFields(raw.Namespace, raw.ConcurrencyPolicy, raw.StartingDeadlineSeconds, raw.Suspended, raw.NextRun); err != nil {
+		return err
+	}
 	if raw.LastRun != nil {
 		if err := validateRunRecord(*raw.LastRun); err != nil {
 			return fmt.Errorf("invalid job_spec last_run: %w", err)
@@ -235,26 +286,86 @@ func (j *JobSpec) UnmarshalJSON(data []byte) error {
 		}
 	}
 	*j = JobSpec{
-		SchemaVersion:     raw.SchemaVersion,
-		ID:                raw.ID,
-		Source:            raw.Source,
-		Title:             raw.Title,
-		Alias:             raw.Alias,
-		Owner:             raw.Owner,
-		TargetUnit:        raw.TargetUnit,
-		RawSchedule:       raw.RawSchedule,
-		RawSourceRef:      raw.RawSourceRef,
-		ScheduleLabel:     raw.ScheduleLabel,
-		TimeZone:          raw.TimeZone,
-		Duration:          raw.Duration,
-		NextRun:           raw.NextRun,
-		LastRun:           raw.LastRun,
-		RecentRuns:        raw.RecentRuns,
-		HistoryNotCovered: raw.HistoryNotCovered,
-		Color:             raw.Color,
-		Schedule:          *raw.Schedule,
+		SchemaVersion:           raw.SchemaVersion,
+		ID:                      raw.ID,
+		Source:                  raw.Source,
+		Title:                   raw.Title,
+		Alias:                   raw.Alias,
+		Owner:                   raw.Owner,
+		Namespace:               raw.Namespace,
+		TargetUnit:              raw.TargetUnit,
+		RawSchedule:             raw.RawSchedule,
+		RawSourceRef:            raw.RawSourceRef,
+		ScheduleLabel:           raw.ScheduleLabel,
+		TimeZone:                raw.TimeZone,
+		Duration:                raw.Duration,
+		NextRun:                 raw.NextRun,
+		LastRun:                 raw.LastRun,
+		RecentRuns:              raw.RecentRuns,
+		HistoryNotCovered:       raw.HistoryNotCovered,
+		HistoryPruned:           raw.HistoryPruned,
+		LastScheduleTime:        raw.LastScheduleTime,
+		LastSuccessfulTime:      raw.LastSuccessfulTime,
+		Suspended:               raw.Suspended,
+		ConcurrencyPolicy:       raw.ConcurrencyPolicy,
+		StartingDeadlineSeconds: raw.StartingDeadlineSeconds,
+		Color:                   raw.Color,
+		Schedule:                *raw.Schedule,
 	}
 	return nil
+}
+
+func validateJobSpecK8sFields(ns, policy string, deadline *int64, suspended bool, nextRun *time.Time) error {
+	if len(ns) > maxJobSpecOwnerBytes {
+		return fmt.Errorf("job_spec namespace exceeds %d-byte limit", maxJobSpecOwnerBytes)
+	}
+	switch policy {
+	case "", "Allow", "Forbid", "Replace":
+	default:
+		return fmt.Errorf("invalid job_spec concurrency_policy %q", SanitizeText(policy))
+	}
+	if deadline != nil && *deadline < 0 {
+		return errors.New("job_spec starting_deadline_seconds must be non-negative")
+	}
+	if suspended && nextRun != nil && !nextRun.IsZero() {
+		return errors.New("suspended job_spec must not carry a next_run timestamp")
+	}
+	return nil
+}
+
+// SourceKind returns the typed SourceKind (Local, Host, Cluster) for j (U-2).
+func (j JobSpec) SourceKind() SourceKind {
+	return ClassifySourceKind(j.Source)
+}
+
+// IsDeadlineConstrained reports whether j specifies a startingDeadlineSeconds (K-4).
+func (j JobSpec) IsDeadlineConstrained() bool {
+	return j.StartingDeadlineSeconds != nil && *j.StartingDeadlineSeconds >= 0
+}
+
+// IsOccurrenceDeadlineAffected reports whether a scheduled occurrence falls outside
+// the job's startingDeadlineSeconds window relative to refTime (K-4: scheduled, not certain).
+func (j JobSpec) IsOccurrenceDeadlineAffected(occ, refTime time.Time) bool {
+	if j.StartingDeadlineSeconds == nil || *j.StartingDeadlineSeconds < 0 {
+		return false
+	}
+	if occ.IsZero() || refTime.IsZero() {
+		return false
+	}
+	cutoff := refTime.Add(-time.Duration(*j.StartingDeadlineSeconds) * time.Second)
+	return occ.Before(cutoff)
+}
+
+// PolicySummary formats Kubernetes concurrencyPolicy and startingDeadlineSeconds cleanly (K-4).
+func (j JobSpec) PolicySummary() string {
+	var parts []string
+	if p := sanitizeText(j.ConcurrencyPolicy); p != "" {
+		parts = append(parts, p)
+	}
+	if j.StartingDeadlineSeconds != nil && *j.StartingDeadlineSeconds >= 0 {
+		parts = append(parts, fmt.Sprintf("deadline %ds (scheduled, not certain)", *j.StartingDeadlineSeconds))
+	}
+	return strings.Join(parts, " · ")
 }
 
 // Key returns the stable source-namespaced identifier for settings mapping.
@@ -331,8 +442,14 @@ func (j JobSpec) DisplaySchedule() string {
 }
 
 // DisplaySource returns a sanitized source tag (empty if none).
+// For Kubernetes cluster jobs, appends "/<namespace>" so namespace is always visible (K-9).
 func (j JobSpec) DisplaySource() string {
-	return sanitizeText(j.Source)
+	src := sanitizeText(j.Source)
+	ns := sanitizeText(j.Namespace)
+	if ns != "" && strings.HasPrefix(src, k8sSourcePrefix) {
+		return src + "/" + ns
+	}
+	return src
 }
 
 // DisplayColor returns a validated #RRGGBB hex color or the default accent color.
@@ -355,13 +472,21 @@ func (j JobSpec) clampedDuration() time.Duration {
 
 // HasOccurrenceInRange reports whether the job has at least one occurrence inside
 // half-open [start, end) via the single core occurrence engine.
+// Suspended jobs never produce upcoming occurrences (K-3).
 func (j JobSpec) HasOccurrenceInRange(start, end time.Time) bool {
+	if j.Suspended {
+		return false
+	}
 	return j.Schedule.HasOccurrenceInRange(start, end, j.Location())
 }
 
 // OccurrencesInRange returns chronological occurrences inside half-open [start, end)
 // via the single core occurrence engine, capped at MaxOccurrencesPerQuery.
+// Suspended jobs never produce upcoming occurrences (K-3).
 func (j JobSpec) OccurrencesInRange(start, end time.Time) []time.Time {
+	if j.Suspended {
+		return nil
+	}
 	return j.Schedule.OccurrencesInRange(start, end, j.Location())
 }
 

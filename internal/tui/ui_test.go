@@ -1160,3 +1160,162 @@ func TestJournalHistoryMonthFailuresAndInspectorStates(t *testing.T) {
 		t.Fatalf("SEC-37 expected 'partial journald coverage' for uncovered systemd job, got:\n%s", inspSysdPartial)
 	}
 }
+
+func TestK8sClusterSidebarTaxonomyNamespaceFilterSuspendedPolicyAndPrunedHistory(t *testing.T) {
+	day := time.Date(2026, 6, 15, 0, 0, 0, 0, time.Local)
+	nextRun := time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC)
+	prunedSched := time.Date(2026, 6, 14, 1, 0, 0, 0, time.UTC)
+	deadline := int64(60)
+
+	jobs := []core.JobSpec{
+		{
+			SchemaVersion:           core.CurrentJobSpecSchemaVersion,
+			ID:                      "payments/billing-sync",
+			Source:                  "k8s:prod",
+			Namespace:               "payments",
+			Owner:                   "payments",
+			Title:                   "billing-sync",
+			RawSchedule:             "0 9 * * *",
+			ScheduleLabel:           "payments · 0 9 * * *",
+			TimeZone:                "UTC",
+			NextRun:                 &nextRun,
+			ConcurrencyPolicy:       "Forbid",
+			StartingDeadlineSeconds: &deadline,
+			Color:                   "#0284C7",
+			Schedule:                mustCronSched(t, "0 9 * * *", "UTC"),
+		},
+		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
+			ID:            "payments/nightly-cleanup",
+			Source:        "k8s:prod",
+			Namespace:     "payments",
+			Owner:         "payments",
+			Title:         "nightly-cleanup",
+			RawSchedule:   "30 3 * * *",
+			ScheduleLabel: "payments · 30 3 * * * (suspended)",
+			TimeZone:      "UTC",
+			Suspended:     true,
+			Color:         "#0284C7",
+			Schedule:      mustCronSched(t, "30 3 * * *", "UTC"),
+		},
+		{
+			SchemaVersion:    core.CurrentJobSpecSchemaVersion,
+			ID:               "ops/db-vacuum",
+			Source:           "k8s:prod",
+			Namespace:        "ops",
+			Owner:            "ops",
+			Title:            "db-vacuum",
+			RawSchedule:      "0 2 * * *",
+			ScheduleLabel:    "ops · 0 2 * * *",
+			TimeZone:         "UTC",
+			HistoryPruned:    true,
+			LastScheduleTime: &prunedSched,
+			Color:            "#0284C7",
+			Schedule:         mustCronSched(t, "0 2 * * *", "UTC"),
+		},
+	}
+
+	app := core.NewAppState(jobs, nil)
+	app.ProviderStatuses = []core.ProviderStatus{
+		{
+			Name:  "k8s:prod",
+			Kind:  core.SourceKindCluster,
+			Count: 3,
+			History: &core.HistorySummary{
+				Availability:            core.HistoryAvailable,
+				CoveredSources:          []string{"kubernetes"},
+				UnattributedRuns:        2,
+				UnattributedByNamespace: map[string]int{"payments": 2},
+			},
+		},
+	}
+
+	m := NewModel(context.Background(), app)
+	m.view.cursor = day
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = next.(Model)
+
+	// U-2: One sidebar entry per cluster regardless of namespace count (2 namespaces -> 1 entry).
+	entries := m.sourceEntries()
+	if len(entries) != 1 || entries[0].Name != "k8s:prod" || entries[0].Kind != core.SourceKindCluster || entries[0].Count != 3 {
+		t.Fatalf("U-2 expected 1 cluster sidebar entry with 3 jobs, got %+v", entries)
+	}
+
+	// Agenda view shows active scheduled jobs with [sched] badge AND suspended summary without scheduling nightly-cleanup.
+	agendaOut := ansi.Strip(m.View())
+	if !strings.Contains(agendaOut, "SOURCES / CLUSTERS") || !strings.Contains(agendaOut, "k8s:prod") {
+		t.Fatalf("expected SOURCES / CLUSTERS and k8s:prod in sidebar, got:\n%s", agendaOut)
+	}
+	if !strings.Contains(agendaOut, "[sched]") {
+		t.Fatalf("K-4 expected [sched] deadline indicator in Agenda, got:\n%s", agendaOut)
+	}
+	if !strings.Contains(agendaOut, "Suspended (1): nightly-cleanup") {
+		t.Fatalf("K-3 expected Suspended summary line in Agenda, got:\n%s", agendaOut)
+	}
+
+	// Namespace filter ('n') cycles inside cluster namespaces (ops -> payments -> All) and '0' resets.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m = next.(Model)
+	if m.view.sourceFilter != "k8s:prod" || m.view.namespaceFilter != "ops" || len(m.visibleJobs()) != 1 {
+		t.Fatalf("expected namespace filter 'ops' (1 job), got src=%q ns=%q jobs=%d", m.view.sourceFilter, m.view.namespaceFilter, len(m.visibleJobs()))
+	}
+	if !strings.Contains(m.formatFilterSuffix(), "k8s:prod/ops") {
+		t.Fatalf("expected filter suffix k8s:prod/ops, got %q", m.formatFilterSuffix())
+	}
+
+	// Inspect ops/db-vacuum -> K-6 must show "History pruned", NOT "No runs recorded".
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	m = next.(Model)
+	inspOps := ansi.Strip(m.View())
+	if !strings.Contains(inspOps, "History pruned") || strings.Contains(inspOps, "No runs recorded") {
+		t.Fatalf("K-6 expected 'History pruned' in Inspector, got:\n%s", inspOps)
+	}
+	if !strings.Contains(inspOps, "k8s jobs") || !strings.Contains(inspOps, "2 unattributed") {
+		t.Fatalf("expected k8s jobs history summary + 2 unattributed, got:\n%s", inspOps)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+
+	// Step to payments namespace -> inspect billing-sync (K-4 policy/deadline) and Settings inspect suspended job (K-3).
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m = next.(Model)
+	if m.view.namespaceFilter != "payments" {
+		t.Fatalf("expected namespaceFilter 'payments', got %q", m.view.namespaceFilter)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	m = next.(Model)
+	inspPay := ansi.Strip(m.View())
+	if !strings.Contains(inspPay, "Forbid") || !strings.Contains(inspPay, "scheduled, not certain") || !strings.Contains(inspPay, "deadline 60s") {
+		t.Fatalf("K-4 expected Forbid + deadline 60s (scheduled, not certain) in Inspector, got:\n%s", inspPay)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+
+	// Switch to Settings (6), select suspended job (index 1), inspect -> K-3 "None (suspended)".
+	m = m.switchView(viewSettings, true)
+	m.view.settingsCursor = 1
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	m = next.(Model)
+	inspSusp := ansi.Strip(m.View())
+	if !strings.Contains(inspSusp, "Suspended") || !strings.Contains(inspSusp, "None (suspended)") {
+		t.Fatalf("K-3 expected Suspended + None (suspended) in Inspector, got:\n%s", inspSusp)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+
+	// Verify 44x14 compact bounds across Agenda + Inspector with K8s cluster jobs.
+	m = m.switchView(viewAgenda, false)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})
+	m = next.(Model)
+	if m.view.sourceFilter != "" || m.view.namespaceFilter != "" {
+		t.Fatalf("expected '0' to reset both filters, got src=%q ns=%q", m.view.sourceFilter, m.view.namespaceFilter)
+	}
+	next, _ = m.Update(tea.WindowSizeMsg{Width: minTermWidth, Height: minTermHeight})
+	m = next.(Model)
+	minOut := m.View()
+	if lipgloss.Width(minOut) > minTermWidth || lipgloss.Height(minOut) > minTermHeight {
+		t.Fatalf("K8s Agenda overflowed 44x14: %dx%d", lipgloss.Width(minOut), lipgloss.Height(minOut))
+	}
+}

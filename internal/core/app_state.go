@@ -10,21 +10,24 @@ import (
 // user display overrides). Any frontend (TUI, HTTP/GUI server, MCP server,
 // headless CLI) operates on AppState without depending on terminal or Bubble Tea types.
 type AppState struct {
-	Jobs              []JobSpec
-	Providers         []JobProvider
-	ProviderLoader    *ProviderLoader
-	ProviderStatuses  []ProviderStatus
-	LocalHistory      HistorySummary
-	ConfigStore       *ConfigStore
-	ConfigLoadFailed  bool
-	ConfigErr         string
-	ConfigWarnings    []string
-	Overrides         map[JobKey]JobOverride
-	ConfigHosts       []HostConfig
-	EphemeralSSHHosts []string
-	LocalCrontabPath  string
-	LocalSystemdScope string
-	historyEnricher   HistoryEnricher
+	Jobs                 []JobSpec
+	Providers            []JobProvider
+	ProviderLoader       *ProviderLoader
+	ProviderStatuses     []ProviderStatus
+	LocalHistory         HistorySummary
+	ConfigStore          *ConfigStore
+	ConfigLoadFailed     bool
+	ConfigErr            string
+	ConfigWarnings       []string
+	Overrides            map[JobKey]JobOverride
+	ConfigHosts          []HostConfig
+	EphemeralSSHHosts    []string
+	ConfigKubeContext    string
+	EphemeralKubeContext string
+	KubeConfigPath       string
+	LocalCrontabPath     string
+	LocalSystemdScope    string
+	historyEnricher      HistoryEnricher
 }
 
 // NewAppState initializes a client-agnostic AppState for the given initial jobs and providers.
@@ -69,6 +72,7 @@ func (s *AppState) AttachConfigStore(store *ConfigStore) {
 		return
 	}
 	s.ConfigHosts = cloneHosts(data.Hosts)
+	s.ConfigKubeContext = data.KubeContext
 	if data.HostsRejected {
 		// Keep valid hosts & overrides loaded in memory, but pause disk writes
 		// so rejected entries in the user's config file are never silently clobbered.
@@ -76,17 +80,37 @@ func (s *AppState) AttachConfigStore(store *ConfigStore) {
 		s.ConfigErr = "config contains invalid ssh host entry; fix config file before saving"
 		return
 	}
+	if data.KubeContextCorrupt {
+		s.ConfigLoadFailed = true
+		s.ConfigErr = "config kube_context field is malformed; fix config file before saving"
+		return
+	}
+	if data.KubeContextRejected {
+		s.ConfigLoadFailed = true
+		s.ConfigErr = "config contains invalid kube_context entry; fix config file before saving"
+		return
+	}
 	s.ConfigLoadFailed = false
 	s.ConfigErr = ""
 }
 
-// ConfigSnapshot returns a detached snapshot of persisted overrides and SSH hosts
-// for atomic ConfigStore writes. Ephemeral --ssh flag hosts are excluded.
+// ConfigSnapshot returns a detached snapshot of persisted overrides, SSH hosts,
+// and optional kube_context for atomic ConfigStore writes. Ephemeral flags are excluded.
 func (s AppState) ConfigSnapshot() ConfigData {
 	return ConfigData{
-		Overrides: cloneOverrides(s.Overrides),
-		Hosts:     cloneHosts(s.ConfigHosts),
+		Overrides:   cloneOverrides(s.Overrides),
+		Hosts:       cloneHosts(s.ConfigHosts),
+		KubeContext: s.ConfigKubeContext,
 	}
+}
+
+// EffectiveKubeContext returns the active Kubernetes context selection:
+// --kube-context flag overrides config kube_context.
+func (s AppState) EffectiveKubeContext() string {
+	if ctx := strings.TrimSpace(s.EphemeralKubeContext); ctx != "" {
+		return ctx
+	}
+	return strings.TrimSpace(s.ConfigKubeContext)
 }
 
 // MergedSSHHosts returns the validated, deduplicated union of persisted ConfigHosts
@@ -154,10 +178,16 @@ func (s AppState) HostLabel(source string) string {
 }
 
 // RebuildProviders reconstructs AppState.Providers and AppState.ProviderLoader from
-// LocalCrontabPath, LocalSystemdScope, and MergedSSHHosts(), attaching the local
-// journald history enricher (which quietly reports unavailable when absent: J-1).
+// LocalCrontabPath, LocalSystemdScope, MergedSSHHosts(), and EffectiveKubeContext(),
+// attaching the local journald history enricher (which quietly reports unavailable when absent: J-1).
 func (s *AppState) RebuildProviders() error {
-	providers, err := BuildProvidersWithSSH(s.LocalCrontabPath, s.LocalSystemdScope, s.MergedSSHHosts())
+	providers, err := BuildProvidersWithOptions(ProviderBuildOptions{
+		CrontabPath:    s.LocalCrontabPath,
+		SystemdScope:   s.LocalSystemdScope,
+		SSHHosts:       s.MergedSSHHosts(),
+		KubeConfigPath: s.KubeConfigPath,
+		KubeContext:    s.EffectiveKubeContext(),
+	})
 	if err != nil {
 		return err
 	}
@@ -169,11 +199,12 @@ func (s *AppState) RebuildProviders() error {
 	return nil
 }
 
-// HistorySummaryForSource returns the journal history availability summary for a
-// given job's Source (either remote host's ProviderStatus.History for ssh:<host>
+// HistorySummaryForSource returns the run-history availability summary for a
+// given job's Source (ProviderStatus.History for ssh:<host> and k8s:<context>,
 // or AppState.LocalHistory for local cron/systemd sources).
 func (s AppState) HistorySummaryForSource(source string) HistorySummary {
-	if strings.HasPrefix(source, sshSourcePrefix) {
+	kind := ClassifySourceKind(source)
+	if kind == SourceKindHost || kind == SourceKindCluster {
 		for _, st := range s.ProviderStatuses {
 			if st.Name == source && st.History != nil {
 				return *st.History
@@ -345,29 +376,53 @@ func (s AppState) HasDuplicateKey(key JobKey) bool {
 	return false
 }
 
+// ProviderBuildOptions configures the read-only local, SSH, and Kubernetes providers.
+type ProviderBuildOptions struct {
+	CrontabPath    string
+	SystemdScope   string
+	SSHHosts       []string
+	KubeConfigPath string
+	KubeContext    string
+}
+
 // BuildProviders constructs the configured read-only local job providers from
-// CLI options (crontab file path and systemd scope).
+// CLI options (crontab file path and systemd scope), with Kubernetes disabled.
 func BuildProviders(crontabPath, systemdRaw string) ([]JobProvider, error) {
-	return BuildProvidersWithSSH(crontabPath, systemdRaw, nil)
+	return BuildProvidersWithOptions(ProviderBuildOptions{
+		CrontabPath:  crontabPath,
+		SystemdScope: systemdRaw,
+		KubeContext:  "off",
+	})
 }
 
 // BuildProvidersWithSSH constructs the configured read-only local job providers
 // plus one concurrent SSHProvider per validated remote host target.
 func BuildProvidersWithSSH(crontabPath, systemdRaw string, sshHosts []string) ([]JobProvider, error) {
-	explicitSystemd := strings.TrimSpace(systemdRaw) != ""
-	scope, err := ParseSystemdScope(systemdRaw)
+	return BuildProvidersWithOptions(ProviderBuildOptions{
+		CrontabPath:  crontabPath,
+		SystemdScope: systemdRaw,
+		SSHHosts:     sshHosts,
+		KubeContext:  "off",
+	})
+}
+
+// BuildProvidersWithOptions constructs the configured read-only local (cron/systemd),
+// remote SSH host, and Kubernetes cluster providers.
+func BuildProvidersWithOptions(opts ProviderBuildOptions) ([]JobProvider, error) {
+	explicitSystemd := strings.TrimSpace(opts.SystemdScope) != ""
+	scope, err := ParseSystemdScope(opts.SystemdScope)
 	if err != nil {
 		return nil, err
 	}
-	hosts, err := NormalizeSSHHosts(sshHosts)
+	hosts, err := NormalizeSSHHosts(opts.SSHHosts)
 	if err != nil {
 		return nil, err
 	}
-	providers := []JobProvider{NewCronProvider(crontabPath)}
+	providers := []JobProvider{NewCronProvider(opts.CrontabPath)}
 	if scope != SystemdScopeOff {
 		if explicitSystemd {
 			providers = append(providers, NewSystemdProvider(scope, scope != SystemdScopeAuto))
-		} else if strings.TrimSpace(crontabPath) == "" {
+		} else if strings.TrimSpace(opts.CrontabPath) == "" {
 			providers = append(providers, NewSystemdProvider(SystemdScopeAuto, false))
 		}
 	}
@@ -377,6 +432,23 @@ func BuildProvidersWithSSH(crontabPath, systemdRaw string, sshHosts []string) ([
 			return nil, err
 		}
 		providers = append(providers, sp)
+	}
+
+	kubeCtx := strings.TrimSpace(opts.KubeContext)
+	kubeEnabled := !strings.EqualFold(kubeCtx, "off")
+	// When --crontab <file> is explicitly set without --kube-context, focus on the crontab file
+	// (matching --systemd auto behavior).
+	if kubeEnabled && kubeCtx == "" && strings.TrimSpace(opts.CrontabPath) != "" && strings.TrimSpace(opts.KubeConfigPath) == "" {
+		kubeEnabled = false
+	}
+	if kubeEnabled {
+		kp, err := NewK8sProvider(opts.KubeConfigPath, kubeCtx)
+		if err != nil {
+			return nil, err
+		}
+		if kp != nil {
+			providers = append(providers, kp)
+		}
 	}
 	return providers, nil
 }

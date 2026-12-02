@@ -31,6 +31,8 @@ func run() (exitCode int) {
 	systemdScope := flag.String("systemd", "", "systemd timers scope: auto, all, user, system, or off (default: auto when --crontab is unset)")
 	var sshHosts stringSliceFlag
 	flag.Var(&sshHosts, "ssh", "Remote SSH host alias or user@host to query via read-only `crolendar --dump` (repeatable or comma-separated)")
+	kubeContext := flag.String("kube-context", "", "Kubernetes kubeconfig context name, 'auto', or 'off' (read-only CronJobs & Jobs)")
+	kubeConfigPath := flag.String("kubeconfig", "", "Path to kubeconfig file (default: $KUBECONFIG or ~/.kube/config)")
 	dumpMode := flag.Bool("dump", false, "Headless mode: write local JobSpec JSON envelope to stdout and exit")
 	configPath := flag.String("config", "", "Path to config JSON file (default: $XDG_CONFIG_HOME/crolendar/config.json)")
 	showVersion := flag.Bool("version", false, "Print version and exit")
@@ -59,6 +61,17 @@ func run() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "crolendar error: cannot combine --demo with --ssh\n")
 		return 1
 	}
+	trimmedKubeCtx := strings.TrimSpace(*kubeContext)
+	if trimmedKubeCtx != "" && !strings.EqualFold(trimmedKubeCtx, "off") && !strings.EqualFold(trimmedKubeCtx, "auto") {
+		if err := core.ValidateKubeContext(trimmedKubeCtx); err != nil {
+			fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
+			return 1
+		}
+	}
+	if *demo && (trimmedKubeCtx != "" && !strings.EqualFold(trimmedKubeCtx, "off")) {
+		fmt.Fprintf(os.Stderr, "crolendar error: cannot combine --demo with --kube-context\n")
+		return 1
+	}
 
 	appCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -66,7 +79,12 @@ func run() (exitCode int) {
 	if *dumpMode {
 		var providers []core.JobProvider
 		if !*demo {
-			providers, err = core.BuildProviders(*crontabPath, *systemdScope)
+			providers, err = core.BuildProvidersWithOptions(core.ProviderBuildOptions{
+				CrontabPath:    *crontabPath,
+				SystemdScope:   *systemdScope,
+				KubeConfigPath: *kubeConfigPath,
+				KubeContext:    trimmedKubeCtx,
+			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
 				return 1
@@ -87,6 +105,8 @@ func run() (exitCode int) {
 		app.LocalCrontabPath = *crontabPath
 		app.LocalSystemdScope = *systemdScope
 		app.EphemeralSSHHosts = normalizedHosts
+		app.EphemeralKubeContext = trimmedKubeCtx
+		app.KubeConfigPath = strings.TrimSpace(*kubeConfigPath)
 	}
 
 	explicitConfig := strings.TrimSpace(*configPath) != ""

@@ -36,18 +36,22 @@ type HostConfig struct {
 	Label  string `json:"label,omitempty"`
 }
 
-// ConfigData represents the full persisted Crolendar configuration (overrides + SSH hosts).
+// ConfigData represents the full persisted Crolendar configuration (overrides + SSH hosts + optional K8s context).
 type ConfigData struct {
-	Overrides     map[JobKey]JobOverride
-	Hosts         []HostConfig
-	HostsCorrupt  bool // true when a malformed hosts field was encountered (empty hosts + pause disk writes: HM-2)
-	HostsRejected bool // true when any host entry failed ValidateSSHHost (rejected safely + pause disk writes so file is never clobbered)
+	Overrides           map[JobKey]JobOverride
+	Hosts               []HostConfig
+	KubeContext         string
+	HostsCorrupt        bool // true when a malformed hosts field was encountered (empty hosts + pause disk writes: HM-2)
+	HostsRejected       bool // true when any host entry failed ValidateSSHHost (rejected safely + pause disk writes so file is never clobbered)
+	KubeContextCorrupt  bool // true when a malformed/duplicate kube_context field was encountered
+	KubeContextRejected bool // true when kube_context failed ValidateKubeContext
 }
 
 type configFileData struct {
-	Version   int                   `json:"version"`
-	Overrides []configOverrideEntry `json:"overrides"`
-	Hosts     []HostConfig          `json:"hosts,omitempty"`
+	Version     int                   `json:"version"`
+	Overrides   []configOverrideEntry `json:"overrides"`
+	Hosts       []HostConfig          `json:"hosts,omitempty"`
+	KubeContext string                `json:"kube_context,omitempty"`
 }
 
 type configOverrideEntry struct {
@@ -146,8 +150,9 @@ func (s *ConfigStore) EnqueueFull(gen uint64, data ConfigData) {
 		return
 	}
 	snap := ConfigData{
-		Overrides: cloneOverrides(data.Overrides),
-		Hosts:     cloneHosts(data.Hosts),
+		Overrides:   cloneOverrides(data.Overrides),
+		Hosts:       cloneHosts(data.Hosts),
+		KubeContext: strings.TrimSpace(data.KubeContext),
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -429,6 +434,10 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	versionVal := 0
 	overrides := make(map[JobKey]JobOverride)
 	var hosts []HostConfig
+	var kubeContext string
+	hasKubeContext := false
+	kubeContextCorrupt := false
+	kubeContextRejected := false
 	seenHosts := make(map[string]struct{})
 	processed := 0
 	capWarned := false
@@ -597,6 +606,48 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 				hosts = append(hosts, HostConfig{Target: target, Label: label})
 			}
 
+		case "kube_context":
+			if hasKubeContext {
+				kubeContextCorrupt = true
+				kubeContext = ""
+				addWarn("config kube_context: duplicate field; ignored and disk writes paused until fixed")
+				if err := skipJSONValue(dec); err != nil {
+					return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
+				}
+				continue
+			}
+			hasKubeContext = true
+			var rawCtx json.RawMessage
+			if err := dec.Decode(&rawCtx); err != nil {
+				return ConfigData{}, nil, fmt.Errorf("invalid config kube_context JSON syntax: %w", err)
+			}
+			trimmedCtx := bytes.TrimSpace(rawCtx)
+			if bytes.Equal(trimmedCtx, []byte("null")) {
+				continue
+			}
+			var ctxStr string
+			if err := json.Unmarshal(trimmedCtx, &ctxStr); err != nil {
+				kubeContextCorrupt = true
+				kubeContext = ""
+				addWarn("config kube_context field is malformed (expected string); ignored and disk writes paused until fixed")
+				continue
+			}
+			ctxStr = strings.TrimSpace(ctxStr)
+			if ctxStr == "" {
+				continue
+			}
+			if strings.EqualFold(ctxStr, "off") || strings.EqualFold(ctxStr, "auto") {
+				kubeContext = strings.ToLower(ctxStr)
+				continue
+			}
+			if err := ValidateKubeContext(ctxStr); err != nil {
+				kubeContextRejected = true
+				kubeContext = ""
+				addWarn(fmt.Sprintf("config kube_context: rejected invalid context %q", sanitizeText(ctxStr)))
+				continue
+			}
+			kubeContext = ctxStr
+
 		default:
 			if err := skipJSONValue(dec); err != nil {
 				return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
@@ -619,15 +670,21 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	if hostsCorrupt {
 		hosts = nil
 	}
+	if kubeContextCorrupt {
+		kubeContext = ""
+	}
 
 	if suppressed > 0 {
 		warnings = append(warnings, formatSuppressedWarnings(suppressed))
 	}
 	return ConfigData{
-		Overrides:     overrides,
-		Hosts:         hosts,
-		HostsCorrupt:  hostsCorrupt,
-		HostsRejected: hostsRejected,
+		Overrides:           overrides,
+		Hosts:               hosts,
+		KubeContext:         kubeContext,
+		HostsCorrupt:        hostsCorrupt,
+		HostsRejected:       hostsRejected,
+		KubeContextCorrupt:  kubeContextCorrupt,
+		KubeContextRejected: kubeContextRejected,
 	}, warnings, nil
 }
 
@@ -731,10 +788,20 @@ func SaveConfigFull(path string, data ConfigData) error {
 		})
 	}
 
+	cleanKubeCtx := strings.TrimSpace(data.KubeContext)
+	if cleanKubeCtx != "" && !strings.EqualFold(cleanKubeCtx, "off") && !strings.EqualFold(cleanKubeCtx, "auto") {
+		if err := ValidateKubeContext(cleanKubeCtx); err != nil {
+			return fmt.Errorf("cannot persist invalid kube_context %q: %w", sanitizeText(cleanKubeCtx), err)
+		}
+	} else if cleanKubeCtx != "" {
+		cleanKubeCtx = strings.ToLower(cleanKubeCtx)
+	}
+
 	payload := configFileData{
-		Version:   currentConfigVersion,
-		Overrides: entries,
-		Hosts:     cleanHosts,
+		Version:     currentConfigVersion,
+		Overrides:   entries,
+		Hosts:       cleanHosts,
+		KubeContext: cleanKubeCtx,
 	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {

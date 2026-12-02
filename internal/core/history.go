@@ -16,6 +16,7 @@ const (
 
 	maxHistoryCoveredSources = 16
 	maxHistoryWarnings       = 20
+	maxHistoryNamespaces     = 200
 )
 
 // RunOutcome classifies the observed outcome of a recorded job execution (J-7).
@@ -51,13 +52,14 @@ const (
 // HistorySummary reports journal coverage, unattributed cron run counts (J-3),
 // scan truncation (J-6), and non-fatal warnings for a local or remote host.
 type HistorySummary struct {
-	Availability     HistoryAvailability `json:"availability"`
-	CoveredSources   []string            `json:"covered_sources,omitempty"`
-	UnattributedRuns int                 `json:"unattributed_runs,omitempty"`
-	Truncated        bool                `json:"truncated,omitempty"`
-	TruncatedCount   int                 `json:"truncated_count,omitempty"`
-	WindowDays       int                 `json:"window_days,omitempty"`
-	Warnings         []string            `json:"warnings,omitempty"`
+	Availability            HistoryAvailability `json:"availability"`
+	CoveredSources          []string            `json:"covered_sources,omitempty"`
+	UnattributedRuns        int                 `json:"unattributed_runs,omitempty"`
+	UnattributedByNamespace map[string]int      `json:"unattributed_by_namespace,omitempty"`
+	Truncated               bool                `json:"truncated,omitempty"`
+	TruncatedCount          int                 `json:"truncated_count,omitempty"`
+	WindowDays              int                 `json:"window_days,omitempty"`
+	Warnings                []string            `json:"warnings,omitempty"`
 }
 
 // HistoryEnricher attaches observed run history onto loaded JobSpecs without
@@ -111,6 +113,26 @@ func validateHistorySummary(h *HistorySummary) error {
 			return errors.New("history covered_source exceeds 64-byte limit")
 		}
 		h.CoveredSources[i] = SanitizeText(src)
+	}
+	if len(h.UnattributedByNamespace) > maxHistoryNamespaces {
+		return fmt.Errorf("history unattributed_by_namespace exceeds %d cap", maxHistoryNamespaces)
+	}
+	if len(h.UnattributedByNamespace) > 0 {
+		cleanMap := make(map[string]int, len(h.UnattributedByNamespace))
+		for ns, count := range h.UnattributedByNamespace {
+			if len(ns) == 0 || len(ns) > maxJobSpecOwnerBytes {
+				return errors.New("invalid history unattributed_by_namespace key")
+			}
+			if count < 0 {
+				return errors.New("negative count in history unattributed_by_namespace")
+			}
+			cleanNS := SanitizeText(ns)
+			if cleanNS == "" {
+				return errors.New("empty sanitized namespace in history unattributed_by_namespace")
+			}
+			cleanMap[cleanNS] = count
+		}
+		h.UnattributedByNamespace = cleanMap
 	}
 	if len(h.Warnings) > maxHistoryWarnings+1 {
 		h.Warnings = sanitizeAndCapWarnings(h.Warnings)

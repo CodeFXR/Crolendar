@@ -1,0 +1,1273 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8sjson "k8s.io/apimachinery/pkg/runtime/serializer/json"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+)
+
+const (
+	k8sSourcePrefix        = "k8s:"
+	k8sDefaultColor        = "#0284C7"
+	maxK8sContextLen       = 200 // leaves "k8s:" prefix well inside maxJobKeyBytes (256)
+	maxK8sNamespaces       = 200
+	maxK8sPageSize         = 200
+	maxK8sPagesPerList     = 10
+	maxK8sCronJobsTotal    = 2000
+	maxK8sJobsPerNamespace = 2000
+	maxK8sWorkers          = 4
+	maxK8sResponseBytes    = 8 * 1024 * 1024 // 8 MiB hard per-page response cap (K-8)
+	k8sSoftDeadlineMargin  = 400 * time.Millisecond
+)
+
+var (
+	k8sStrictCodec = k8sjson.NewSerializerWithOptions(
+		k8sjson.DefaultMetaFactory,
+		scheme.Scheme,
+		scheme.Scheme,
+		k8sjson.SerializerOptions{Strict: true},
+	)
+	k8sCronJobGVK = schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "CronJob"}
+	k8sJobGVK     = schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
+)
+
+// ValidateKubeContext validates a kubeconfig context name for safe storage,
+// JobKey namespacing (k8s:<context>), and display. Context names are never
+// passed to a shell; printable non-whitespace ASCII (including ARN slashes/colons)
+// up to 200 bytes is accepted.
+func ValidateKubeContext(name string) error {
+	if name == "" {
+		return errors.New("kube context must not be empty")
+	}
+	if len(name) > maxK8sContextLen {
+		return fmt.Errorf("kube context exceeds %d-byte limit", maxK8sContextLen)
+	}
+	if name == "." || name == ".." {
+		return fmt.Errorf("invalid kube context %q", SanitizeText(name))
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c < 0x21 || c > 0x7E {
+			return fmt.Errorf("invalid character in kube context %q", SanitizeText(name))
+		}
+	}
+	return nil
+}
+
+// ResolveKubeConfig resolves a read-only Kubernetes rest.Config from kubeconfigPath
+// (or standard $KUBECONFIG / ~/.kube/config rules) for requestedContext.
+//
+// Modes:
+//   - "off": explicitly disabled (available=false, err=nil).
+//   - "" or "auto": quietly unavailable if no kubeconfig file exists or current-context is empty.
+//   - "<context>": validates context name and requires it to exist in kubeconfig.
+//
+// Crolendar never prompts interactively or stores kubeconfig credentials.
+func ResolveKubeConfig(kubeconfigPath, requestedContext string) (restCfg *rest.Config, contextName string, defaultNS string, available bool, err error) {
+	req := strings.TrimSpace(requestedContext)
+	if strings.EqualFold(req, "off") {
+		return nil, "", "", false, nil
+	}
+	autoMode := req == "" || strings.EqualFold(req, "auto")
+	if !autoMode {
+		if err := ValidateKubeContext(req); err != nil {
+			return nil, "", "", false, err
+		}
+	}
+
+	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+	explicitPath := strings.TrimSpace(kubeconfigPath)
+	if explicitPath != "" {
+		loadingRules.ExplicitPath = explicitPath
+	}
+
+	// In auto mode, avoid errors or network calls when no kubeconfig file exists on disk.
+	if autoMode {
+		hasFile := false
+		for _, candidate := range loadingRules.GetLoadingPrecedence() {
+			if candidate == "" {
+				continue
+			}
+			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+				hasFile = true
+				break
+			}
+		}
+		if !hasFile {
+			return nil, "", "", false, nil
+		}
+	}
+
+	overrides := &clientcmd.ConfigOverrides{}
+	if !autoMode {
+		overrides.CurrentContext = req
+	}
+	clientCfg := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides)
+	rawCfg, err := clientCfg.RawConfig()
+	if err != nil {
+		if autoMode && os.IsNotExist(err) {
+			return nil, "", "", false, nil
+		}
+		return nil, "", "", false, fmt.Errorf("load kubeconfig: %w", err)
+	}
+
+	if autoMode {
+		contextName = strings.TrimSpace(rawCfg.CurrentContext)
+		if contextName == "" {
+			return nil, "", "", false, nil
+		}
+		if err := ValidateKubeContext(contextName); err != nil {
+			return nil, "", "", false, fmt.Errorf("kubeconfig current-context: %w", err)
+		}
+	} else {
+		contextName = req
+		if _, ok := rawCfg.Contexts[contextName]; !ok {
+			return nil, "", "", false, fmt.Errorf("kubeconfig context %q not found", SanitizeText(contextName))
+		}
+	}
+
+	ns, _, nsErr := clientCfg.Namespace()
+	if nsErr != nil || strings.TrimSpace(ns) == "" {
+		ns = "default"
+	}
+	defaultNS = strings.TrimSpace(ns)
+
+	restCfg, err = clientCfg.ClientConfig()
+	if err != nil {
+		return nil, "", "", false, fmt.Errorf("build kubernetes client config for context %q: %w", SanitizeText(contextName), err)
+	}
+	restCfg.Timeout = defaultProviderTimeout
+	if restCfg.QPS == 0 {
+		restCfg.QPS = 25
+	}
+	if restCfg.Burst == 0 {
+		restCfg.Burst = 50
+	}
+	return restCfg, contextName, defaultNS, true, nil
+}
+
+// K8sProvider is a read-only JobProvider that lists batch/v1 CronJobs and owned
+// batch/v1 Jobs from one Kubernetes kubeconfig context (one cluster = one source).
+type K8sProvider struct {
+	contextName    string
+	defaultNS      string
+	kubeconfigPath string
+	restCfg        *rest.Config
+	initErr        error
+	nowFn          func() time.Time
+
+	// Overridable limits for deterministic testing (zero uses production defaults).
+	maxNamespaces    int
+	maxPageSize      int
+	maxPagesPerList  int
+	maxCronJobsTotal int
+	maxJobsPerNS     int
+	workers          int
+
+	clientOnce  sync.Once
+	coreClient  rest.Interface
+	batchClient rest.Interface
+	clientErr   error
+}
+
+// NewK8sProvider creates a read-only Kubernetes provider for the given kubeconfig
+// path and context name. Returns (nil, nil) when Kubernetes is disabled or no
+// kubeconfig is present in auto mode (quiet unavailable state).
+func NewK8sProvider(kubeconfigPath, requestedContext string) (*K8sProvider, error) {
+	req := strings.TrimSpace(requestedContext)
+	if strings.EqualFold(req, "off") {
+		return nil, nil
+	}
+	restCfg, ctxName, defaultNS, available, err := ResolveKubeConfig(kubeconfigPath, req)
+	if err != nil {
+		// In explicit context mode, return a provider that surfaces the error cleanly
+		// inside ProviderLoader rather than crashing local/SSH startup.
+		if req != "" && !strings.EqualFold(req, "auto") {
+			if vErr := ValidateKubeContext(req); vErr != nil {
+				return nil, vErr
+			}
+			return &K8sProvider{
+				contextName:    req,
+				defaultNS:      "default",
+				kubeconfigPath: kubeconfigPath,
+				initErr:        err,
+				nowFn:          time.Now,
+			}, nil
+		}
+		// In auto mode with a broken kubeconfig, surface a provider error on k8s:auto.
+		return &K8sProvider{
+			contextName:    "kubeconfig",
+			defaultNS:      "default",
+			kubeconfigPath: kubeconfigPath,
+			initErr:        err,
+			nowFn:          time.Now,
+		}, nil
+	}
+	if !available {
+		return nil, nil
+	}
+	return NewK8sProviderFromRESTConfig(ctxName, defaultNS, restCfg)
+}
+
+// NewK8sProviderFromRESTConfig constructs a read-only K8sProvider from an explicit
+// client-go *rest.Config (used by both production kubeconfig loading and real-HTTP
+// fake API server fixtures).
+func NewK8sProviderFromRESTConfig(contextName, defaultNS string, restCfg *rest.Config) (*K8sProvider, error) {
+	ctxName := strings.TrimSpace(contextName)
+	if err := ValidateKubeContext(ctxName); err != nil {
+		return nil, err
+	}
+	if restCfg == nil {
+		return nil, errors.New("kubernetes rest config must not be nil")
+	}
+	cfgCopy := rest.CopyConfig(restCfg)
+	if cfgCopy.Timeout == 0 {
+		cfgCopy.Timeout = defaultProviderTimeout
+	}
+	if cfgCopy.QPS == 0 {
+		cfgCopy.QPS = 25
+	}
+	if cfgCopy.Burst == 0 {
+		cfgCopy.Burst = 50
+	}
+	ns := strings.TrimSpace(defaultNS)
+	if ns == "" {
+		ns = "default"
+	}
+	return &K8sProvider{
+		contextName: ctxName,
+		defaultNS:   ns,
+		restCfg:     cfgCopy,
+		nowFn:       time.Now,
+	}, nil
+}
+
+// Name returns the cluster source identifier "k8s:<context>" (one cluster = one source, U-2/K-9).
+func (p *K8sProvider) Name() string {
+	return k8sSourcePrefix + p.contextName
+}
+
+func (p *K8sProvider) ensureClients() (coreClient, batchClient rest.Interface, err error) {
+	if p.initErr != nil {
+		return nil, nil, p.initErr
+	}
+	p.clientOnce.Do(func() {
+		cs, cErr := kubernetes.NewForConfig(p.restCfg)
+		if cErr != nil {
+			p.clientErr = fmt.Errorf("create kubernetes client: %w", cErr)
+			return
+		}
+		p.coreClient = cs.CoreV1().RESTClient()
+		p.batchClient = cs.BatchV1().RESTClient()
+	})
+	return p.coreClient, p.batchClient, p.clientErr
+}
+
+func (p *K8sProvider) effectiveLimits() (maxNS, pageSize, maxPages, maxCJs, maxJobsNS, workers int) {
+	maxNS = p.maxNamespaces
+	if maxNS <= 0 {
+		maxNS = maxK8sNamespaces
+	}
+	pageSize = p.maxPageSize
+	if pageSize <= 0 {
+		pageSize = maxK8sPageSize
+	}
+	maxPages = p.maxPagesPerList
+	if maxPages <= 0 {
+		maxPages = maxK8sPagesPerList
+	}
+	maxCJs = p.maxCronJobsTotal
+	if maxCJs <= 0 {
+		maxCJs = maxK8sCronJobsTotal
+	}
+	maxJobsNS = p.maxJobsPerNS
+	if maxJobsNS <= 0 {
+		maxJobsNS = maxK8sJobsPerNamespace
+	}
+	workers = p.workers
+	if workers <= 0 {
+		workers = maxK8sWorkers
+	}
+	return
+}
+
+type k8sRawListEnvelope struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Metadata   struct {
+		Continue string `json:"continue"`
+	} `json:"metadata"`
+	Items []json.RawMessage `json:"items"`
+}
+
+type k8sNamespaceItemMeta struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Metadata   struct {
+		Name string `json:"name"`
+	} `json:"metadata"`
+}
+
+// Safe, secret-free CronJob metadata extracted immediately after strict decoding (K-11).
+// Spec.JobTemplate (pod spec, env, secrets, command/args) is intentionally discarded.
+type k8sSafeCronJob struct {
+	Name                       string
+	Namespace                  string
+	UID                        string
+	Schedule                   string
+	TimeZone                   string
+	HasTimeZone                bool
+	Suspend                    bool
+	ConcurrencyPolicy          string
+	StartingDeadlineSeconds    *int64
+	SuccessfulJobsHistoryLimit *int32
+	FailedJobsHistoryLimit     *int32
+	LastScheduleTime           *time.Time
+	LastSuccessfulTime         *time.Time
+}
+
+// Safe, secret-free Job run metadata extracted immediately after strict decoding (K-5/K-6/K-11).
+type k8sSafeJob struct {
+	Name              string
+	Namespace         string
+	OwnerCronJobUIDs  []string
+	ControllerUID     string
+	StartTime         *time.Time
+	CompletionTime    *time.Time
+	CreationTimestamp time.Time
+	Active            int32
+	Succeeded         int32
+	Failed            int32
+	CompleteCondition bool
+	FailedCondition   bool
+}
+
+type k8sNSResult struct {
+	namespace      string
+	jobs           []JobSpec
+	warnings       []string
+	skippedCount   int
+	strayCount     int
+	forbidden      bool
+	partialErr     bool
+	truncated      bool
+	truncatedCount int
+	timedOut       bool
+	historyCovered bool
+	perJobDropped  int
+}
+
+// ListJobs queries the configured Kubernetes cluster read-only for all readable
+// namespaces' batch/v1 CronJobs and owned batch/v1 Jobs, honoring K-1..K-11.
+func (p *K8sProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	coreClient, batchClient, err := p.ensureClients()
+	if err != nil {
+		return ProviderResult{}, err
+	}
+
+	// Reserve a small margin before ProviderLoader's hard deadline so large/slow clusters
+	// can return partial namespace data cleanly instead of losing everything on timeout (K-8).
+	workCtx := ctx
+	var workCancel context.CancelFunc
+	if dl, ok := ctx.Deadline(); ok {
+		remaining := time.Until(dl)
+		if remaining > 2*k8sSoftDeadlineMargin {
+			workCtx, workCancel = context.WithDeadline(ctx, dl.Add(-k8sSoftDeadlineMargin))
+			defer workCancel()
+		}
+	}
+
+	maxNS, pageSize, maxPages, maxCJs, maxJobsNS, workers := p.effectiveLimits()
+	now := time.Now()
+	if p.nowFn != nil {
+		now = p.nowFn()
+	}
+
+	var topWarnings []string
+	topTruncated := false
+	topTruncatedCount := 0
+	topPartialErr := false
+	topSkipped := 0
+
+	// 1. Discover readable namespaces (paginated, bounded per K-8; 403 falls back cleanly per K-7).
+	namespaces, nsTrunc, nsSkipped, nsWarn, nsErr := listK8sNamespaces(workCtx, coreClient, pageSize, maxPages, maxNS)
+	topSkipped += nsSkipped
+	if len(nsWarn) > 0 {
+		topWarnings = append(topWarnings, nsWarn...)
+	}
+	if nsTrunc {
+		topTruncated = true
+		topTruncatedCount += len(namespaces)
+	}
+	if nsErr != nil {
+		if apierrors.IsForbidden(nsErr) {
+			// K-7: cluster-wide namespace listing denied -> warn and fall back to context namespace.
+			topPartialErr = true
+			topWarnings = append(topWarnings, fmt.Sprintf("k8s: cluster-wide namespace list forbidden; falling back to namespace %s", SanitizeText(p.defaultNS)))
+			namespaces = []string{p.defaultNS}
+		} else {
+			return ProviderResult{}, fmt.Errorf("k8s context %s: %s", SanitizeText(p.contextName), sanitizeK8sErr(nsErr))
+		}
+	}
+	if len(namespaces) == 0 {
+		return ProviderResult{
+			Warnings:     sanitizeAndCapWarnings(topWarnings),
+			SkippedCount: topSkipped,
+			History: &HistorySummary{
+				Availability:   HistoryAvailable,
+				CoveredSources: []string{"kubernetes"},
+				Warnings:       sanitizeAndCapWarnings(topWarnings),
+			},
+		}, nil
+	}
+	sort.Strings(namespaces)
+
+	// 2. Query CronJobs + Jobs per namespace using bounded worker pool (K-7, K-8).
+	results := make([]k8sNSResult, len(namespaces))
+	if workers > len(namespaces) {
+		workers = len(namespaces)
+	}
+	nsIdxCh := make(chan int, len(namespaces))
+	for i := range namespaces {
+		nsIdxCh <- i
+	}
+	close(nsIdxCh)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range nsIdxCh {
+				ns := namespaces[idx]
+				if workCtx.Err() != nil {
+					results[idx] = k8sNSResult{namespace: ns, timedOut: true}
+					continue
+				}
+				results[idx] = p.loadNamespace(workCtx, batchClient, ns, pageSize, maxPages, maxJobsNS, now)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// 3. Aggregate deterministically in namespace order, respecting maxK8sCronJobsTotal (K-8).
+	var allJobs []JobSpec
+	warnings := append([]string{}, topWarnings...)
+	skipped := topSkipped
+	unattributedTotal := 0
+	unattributedByNS := make(map[string]int)
+	truncated := topTruncated
+	truncatedCount := topTruncatedCount
+	timedOutNS := 0
+	forbiddenNS := 0
+	partialErrNS := 0
+	coveredNS := 0
+	perJobDroppedTotal := 0
+	jobCapReached := false
+
+	for _, r := range results {
+		skipped += r.skippedCount
+		warnings = append(warnings, r.warnings...)
+		if r.timedOut {
+			timedOutNS++
+		}
+		if r.forbidden {
+			forbiddenNS++
+		}
+		if r.partialErr {
+			partialErrNS++
+		}
+		if r.truncated {
+			truncated = true
+			truncatedCount += r.truncatedCount
+		}
+		if r.historyCovered {
+			coveredNS++
+		}
+		perJobDroppedTotal += r.perJobDropped
+		if r.strayCount > 0 {
+			unattributedTotal += r.strayCount
+			unattributedByNS[r.namespace] = r.strayCount
+		}
+		for _, j := range r.jobs {
+			if len(allJobs) >= maxCJs {
+				if !jobCapReached {
+					jobCapReached = true
+					truncated = true
+					truncatedCount += len(allJobs)
+					warnings = append(warnings, fmt.Sprintf("k8s: truncated at %d CronJobs (cluster has more)", maxCJs))
+				}
+				break
+			}
+			allJobs = append(allJobs, j)
+		}
+	}
+
+	if timedOutNS > 0 {
+		truncated = true
+		warnings = append(warnings, fmt.Sprintf("k8s: timed out after %d/%d namespaces; showing partial cluster data", len(namespaces)-timedOutNS, len(namespaces)))
+	}
+	if perJobDroppedTotal > 0 {
+		truncated = true
+		warnings = append(warnings, fmt.Sprintf("k8s: job history capped at %d runs/CronJob (%d older omitted)", MaxRunRecordsPerJob, perJobDroppedTotal))
+	}
+
+	// If every single namespace timed out or failed with zero loaded jobs and zero accessible
+	// namespaces, surface an error only when the cluster was unreachable (not pure 403 RBAC).
+	if len(allJobs) == 0 && timedOutNS == len(namespaces) && forbiddenNS == 0 {
+		return ProviderResult{}, fmt.Errorf("k8s context %s: timed out listing cluster CronJobs", SanitizeText(p.contextName))
+	}
+
+	histAvail := HistoryAvailable
+	if coveredNS == 0 && (forbiddenNS > 0 || partialErrNS > 0 || timedOutNS > 0) {
+		histAvail = HistoryPartial
+	} else if topPartialErr || forbiddenNS > 0 || partialErrNS > 0 || timedOutNS > 0 || truncated {
+		histAvail = HistoryPartial
+	}
+
+	var unattrMap map[string]int
+	if len(unattributedByNS) > 0 {
+		unattrMap = unattributedByNS
+	}
+	coveredSources := []string{}
+	if coveredNS > 0 || (len(allJobs) == 0 && forbiddenNS == 0 && partialErrNS == 0 && timedOutNS == 0) {
+		coveredSources = []string{"kubernetes"}
+	}
+
+	cleanWarnings := sanitizeAndCapWarnings(warnings)
+	histSummary := &HistorySummary{
+		Availability:            histAvail,
+		CoveredSources:          coveredSources,
+		UnattributedRuns:        unattributedTotal,
+		UnattributedByNamespace: unattrMap,
+		Truncated:               truncated,
+		TruncatedCount:          truncatedCount,
+		Warnings:                cleanWarnings,
+	}
+
+	return ProviderResult{
+		Jobs:         allJobs,
+		Warnings:     cleanWarnings,
+		SkippedCount: skipped,
+		History:      histSummary,
+	}, nil
+}
+
+func listK8sNamespaces(ctx context.Context, coreClient rest.Interface, pageSize, maxPages, maxNS int) (namespaces []string, truncated bool, skipped int, warnings []string, err error) {
+	seen := make(map[string]struct{})
+	cont := ""
+	for page := 0; page < maxPages; page++ {
+		if ctx.Err() != nil {
+			if len(namespaces) > 0 {
+				truncated = true
+				warnings = append(warnings, fmt.Sprintf("k8s: namespace discovery timed out at %d namespaces", len(namespaces)))
+				return namespaces, truncated, skipped, warnings, nil
+			}
+			return nil, false, skipped, warnings, ctx.Err()
+		}
+		raw, getErr := doK8sRawList(ctx, coreClient, "", "namespaces", pageSize, cont)
+		if getErr != nil {
+			if len(namespaces) > 0 {
+				warnings = append(warnings, fmt.Sprintf("k8s: namespace pagination stopped early: %s", sanitizeK8sErr(getErr)))
+				truncated = true
+				return namespaces, truncated, skipped, warnings, nil
+			}
+			return nil, false, skipped, warnings, getErr
+		}
+		if len(raw) > maxK8sResponseBytes {
+			return nil, false, skipped, warnings, fmt.Errorf("namespace list response exceeds %d-byte cap", maxK8sResponseBytes)
+		}
+		var env k8sRawListEnvelope
+		if uErr := json.Unmarshal(raw, &env); uErr != nil {
+			return nil, false, skipped, warnings, fmt.Errorf("invalid namespace list JSON: %w", uErr)
+		}
+		if (env.APIVersion != "" && env.APIVersion != "v1") || (env.Kind != "" && env.Kind != "NamespaceList") {
+			return nil, false, skipped, warnings, fmt.Errorf("unexpected namespace list version/kind %q/%q", SanitizeText(env.APIVersion), SanitizeText(env.Kind))
+		}
+		for _, itemRaw := range env.Items {
+			var meta k8sNamespaceItemMeta
+			if uErr := json.Unmarshal(itemRaw, &meta); uErr != nil {
+				skipped++
+				warnings = append(warnings, "k8s: skipped unparseable namespace entry")
+				continue
+			}
+			name := strings.TrimSpace(meta.Metadata.Name)
+			if name == "" || len(name) > maxJobSpecOwnerBytes {
+				skipped++
+				continue
+			}
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			if len(namespaces) >= maxNS {
+				truncated = true
+				warnings = append(warnings, fmt.Sprintf("k8s: truncated at %d namespaces (cluster has more)", maxNS))
+				return namespaces, truncated, skipped, warnings, nil
+			}
+			seen[name] = struct{}{}
+			namespaces = append(namespaces, name)
+		}
+		if env.Metadata.Continue == "" {
+			return namespaces, truncated, skipped, warnings, nil
+		}
+		if env.Metadata.Continue == cont {
+			truncated = true
+			warnings = append(warnings, "k8s: namespace pagination token repeated; stopping")
+			return namespaces, truncated, skipped, warnings, nil
+		}
+		cont = env.Metadata.Continue
+	}
+	if cont != "" {
+		truncated = true
+		warnings = append(warnings, fmt.Sprintf("k8s: namespace pagination cap (%d pages) reached", maxPages))
+	}
+	return namespaces, truncated, skipped, warnings, nil
+}
+
+func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxJobsNS int, now time.Time) k8sNSResult {
+	res := k8sNSResult{namespace: ns}
+
+	// 1. List batch/v1 CronJobs in ns (paginated, strict per-object decoding per K-8/K-10/K-11).
+	cronJobs, cjTrunc, cjSkipped, cjWarns, cjErr := listK8sCronJobsInNS(ctx, batchClient, ns, pageSize, maxPages)
+	res.skippedCount += cjSkipped
+	res.warnings = append(res.warnings, cjWarns...)
+	if cjTrunc {
+		res.truncated = true
+		res.truncatedCount += len(cronJobs)
+	}
+	if cjErr != nil {
+		if apierrors.IsForbidden(cjErr) {
+			res.forbidden = true
+			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing cronjobs)", SanitizeText(ns)))
+			return res
+		}
+		if errors.Is(cjErr, context.DeadlineExceeded) || errors.Is(cjErr, context.Canceled) || ctx.Err() != nil {
+			res.timedOut = true
+			if len(cronJobs) == 0 {
+				return res
+			}
+		} else {
+			res.partialErr = true
+			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: cronjobs list failed: %s", SanitizeText(ns), sanitizeK8sErr(cjErr)))
+			if len(cronJobs) == 0 {
+				return res
+			}
+		}
+	}
+	if len(cronJobs) == 0 {
+		// Still inspect Jobs? Only count stray Jobs if Jobs list is readable without failing empty namespaces.
+		jobsInNS, jTrunc, jSkipped, jWarns, jErr := listK8sJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxJobsNS)
+		res.skippedCount += jSkipped
+		res.warnings = append(res.warnings, jWarns...)
+		if jTrunc {
+			res.truncated = true
+			res.truncatedCount += len(jobsInNS)
+		}
+		if jErr == nil {
+			res.historyCovered = true
+			res.strayCount = len(jobsInNS)
+		} else if apierrors.IsForbidden(jErr) {
+			res.forbidden = true
+			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs)", SanitizeText(ns)))
+		}
+		return res
+	}
+
+	// 2. List batch/v1 Jobs in ns for run history (K-5, K-6, K-7).
+	jobsInNS, jTrunc, jSkipped, jWarns, jErr := listK8sJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxJobsNS)
+	res.skippedCount += jSkipped
+	res.warnings = append(res.warnings, jWarns...)
+	if jTrunc {
+		res.truncated = true
+		res.truncatedCount += len(jobsInNS)
+	}
+	jobsHistoryUncovered := false
+	if jErr != nil {
+		jobsHistoryUncovered = true
+		if apierrors.IsForbidden(jErr) {
+			res.forbidden = true
+			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs; run history unavailable)", SanitizeText(ns)))
+		} else if errors.Is(jErr, context.DeadlineExceeded) || errors.Is(jErr, context.Canceled) || ctx.Err() != nil {
+			res.timedOut = true
+		} else {
+			res.partialErr = true
+			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: jobs list failed: %s", SanitizeText(ns), sanitizeK8sErr(jErr)))
+		}
+	} else {
+		res.historyCovered = true
+	}
+
+	// 3. Match Jobs strictly by ownerReference UID (K-5); never by name prefix!
+	cjIndexByUID := make(map[string]int, len(cronJobs))
+	for i, cj := range cronJobs {
+		if cj.UID != "" {
+			cjIndexByUID[cj.UID] = i
+		}
+	}
+	runsByCJIdx := make(map[int][]RunRecord)
+	if !jobsHistoryUncovered {
+		for _, job := range jobsInNS {
+			matchedIdx := -1
+			// Prefer controller ownerReference UID if present.
+			if job.ControllerUID != "" {
+				if idx, ok := cjIndexByUID[job.ControllerUID]; ok {
+					matchedIdx = idx
+				}
+			}
+			if matchedIdx < 0 {
+				for _, uid := range job.OwnerCronJobUIDs {
+					if idx, ok := cjIndexByUID[uid]; ok {
+						matchedIdx = idx
+						break
+					}
+				}
+			}
+			if matchedIdx < 0 {
+				// K-5 / Open Call #4: stray or dangling-owner Job -> count per namespace, never attach or create row.
+				res.strayCount++
+				continue
+			}
+			if rec, ok := k8sJobToRunRecord(job); ok {
+				runsByCJIdx[matchedIdx] = append(runsByCJIdx[matchedIdx], rec)
+			}
+		}
+	}
+
+	// 4. Build declarative JobSpecs from safe CronJob metadata (K-1..K-4, K-6, K-9, K-11).
+	sort.Slice(cronJobs, func(i, j int) bool { return cronJobs[i].Name < cronJobs[j].Name })
+	// Rebuild UID->sorted index map? We already matched using original indices, so preserve runs via UID!
+	runsByUID := make(map[string][]RunRecord, len(runsByCJIdx))
+	for uid, origIdx := range cjIndexByUID {
+		if r := runsByCJIdx[origIdx]; len(r) > 0 {
+			runsByUID[uid] = r
+		}
+	}
+
+	res.jobs = make([]JobSpec, 0, len(cronJobs))
+	for _, cj := range cronJobs {
+		spec, warns, dropped := p.buildCronJobSpec(cj, runsByUID[cj.UID], jobsHistoryUncovered, now)
+		res.warnings = append(res.warnings, warns...)
+		res.perJobDropped += dropped
+		res.jobs = append(res.jobs, spec)
+	}
+	return res
+}
+
+func (p *K8sProvider) buildCronJobSpec(cj k8sSafeCronJob, rawRuns []RunRecord, historyUncovered bool, now time.Time) (JobSpec, []string, int) {
+	var warns []string
+	ns := SanitizeText(cj.Namespace)
+	name := SanitizeText(cj.Name)
+	rawSched := strings.TrimSpace(cj.Schedule)
+
+	// K-2: spec.timeZone vs controller default (UTC, never viewer's local timezone).
+	effectiveTZ := "UTC"
+	tzValid := true
+	if cj.HasTimeZone {
+		tzCandidate := strings.TrimSpace(cj.TimeZone)
+		if tzCandidate == "Local" {
+			tzValid = false
+			warns = append(warns, fmt.Sprintf("k8s %s/%s: invalid spec.timeZone %q (cannot use Local)", ns, name, SanitizeText(tzCandidate)))
+		} else {
+			normTZ, _, tzErr := validateTimeZone(tzCandidate)
+			if tzErr != nil || normTZ == "" || normTZ == "Local" {
+				tzValid = false
+				warns = append(warns, fmt.Sprintf("k8s %s/%s: unknown spec.timeZone %q; schedule occurrences omitted", ns, name, SanitizeText(tzCandidate)))
+			} else {
+				effectiveTZ = normTZ
+			}
+		}
+	}
+
+	// K-4: validate concurrencyPolicy & startingDeadlineSeconds.
+	policy := ""
+	switch cj.ConcurrencyPolicy {
+	case "":
+		policy = "Allow"
+	case "Allow", "Forbid", "Replace":
+		policy = cj.ConcurrencyPolicy
+	default:
+		warns = append(warns, fmt.Sprintf("k8s %s/%s: unknown concurrencyPolicy %q ignored", ns, name, SanitizeText(cj.ConcurrencyPolicy)))
+	}
+	var deadlinePtr *int64
+	if cj.StartingDeadlineSeconds != nil {
+		if *cj.StartingDeadlineSeconds < 0 {
+			warns = append(warns, fmt.Sprintf("k8s %s/%s: negative startingDeadlineSeconds ignored", ns, name))
+		} else {
+			v := *cj.StartingDeadlineSeconds
+			deadlinePtr = &v
+		}
+	}
+
+	// K-1: parse spec.schedule via the audited 5-field cron parser (B-1/B-2/B-4 preserved).
+	sched := Schedule{Kind: ScheduleNone}
+	var nextRun *time.Time
+	schedLabel := fmt.Sprintf("%s · %s", ns, SanitizeText(rawSched))
+
+	if !tzValid {
+		effectiveTZ = ""
+		schedLabel = fmt.Sprintf("%s · %s (invalid TZ)", ns, SanitizeText(rawSched))
+	} else {
+		parsed, sErr := NewCronSchedule(rawSched, effectiveTZ)
+		if sErr != nil {
+			// K-1: unparseable schedule is a warning on that CronJob, never silently dropped.
+			warns = append(warns, fmt.Sprintf("k8s %s/%s: unsupported schedule %q: %s", ns, name, SanitizeText(rawSched), SanitizeText(sErr.Error())))
+			schedLabel = fmt.Sprintf("%s · %s (unparseable)", ns, SanitizeText(rawSched))
+		} else {
+			sched = parsed
+			if cj.Suspend {
+				// K-3: suspended job stays visible with schedule shown and NO NextRun.
+				schedLabel = fmt.Sprintf("%s · %s (suspended)", ns, SanitizeText(rawSched))
+			} else {
+				loc, lErr := time.LoadLocation(effectiveTZ)
+				if lErr != nil {
+					loc = time.UTC
+				}
+				if nr, ok := sched.NextOccurrence(now, loc); ok && !nr.IsZero() {
+					nrCopy := nr
+					nextRun = &nrCopy
+				}
+			}
+		}
+	}
+
+	// K-5 & K-6: attach matched Job RunRecords and detect cluster-pruned history.
+	cleanRuns, dropped := normalizeJobRuns(rawRuns)
+	var lastRun *RunRecord
+	var duration time.Duration
+	if len(cleanRuns) > 0 {
+		lr := cleanRuns[0]
+		lastRun = &lr
+		// D-1 / J-5: only completed runs with positive duration feed Duration overlap.
+		for _, r := range cleanRuns {
+			if r.HasDuration && r.End != nil && r.Duration > 0 {
+				d := r.Duration
+				if d > MaxDurationLookback {
+					d = MaxDurationLookback
+				}
+				duration = d
+				break
+			}
+		}
+	}
+
+	historyPruned := false
+	if !historyUncovered {
+		zeroRetention := cj.SuccessfulJobsHistoryLimit != nil && *cj.SuccessfulJobsHistoryLimit == 0 &&
+			cj.FailedJobsHistoryLimit != nil && *cj.FailedJobsHistoryLimit == 0
+		if len(cleanRuns) == 0 {
+			if cj.LastScheduleTime != nil || cj.LastSuccessfulTime != nil || zeroRetention {
+				historyPruned = true
+			}
+		} else {
+			// If CronJob status records a schedule time strictly newer than our newest
+			// retained Job (e.g., history limit pruned it), flag pruned.
+			if cj.LastScheduleTime != nil && cj.LastScheduleTime.After(cleanRuns[0].Start.Add(2*time.Minute)) {
+				historyPruned = true
+			} else if zeroRetention {
+				historyPruned = true
+			}
+		}
+	}
+
+	return JobSpec{
+		SchemaVersion:           CurrentJobSpecSchemaVersion,
+		ID:                      makeK8sJobID(ns, name),
+		Source:                  p.Name(),
+		Title:                   name, // K-11: CronJob name only, never pod command/args or env!
+		Owner:                   ns,
+		Namespace:               ns,
+		RawSchedule:             rawSched,
+		RawSourceRef:            truncateUTF8Bytes(p.Name()+"/"+ns+"/"+name, maxJobSpecRawSourceRefBytes),
+		ScheduleLabel:           schedLabel,
+		TimeZone:                effectiveTZ,
+		Duration:                duration,
+		NextRun:                 nextRun,
+		LastRun:                 lastRun,
+		RecentRuns:              cleanRuns,
+		HistoryNotCovered:       historyUncovered,
+		HistoryPruned:           historyPruned,
+		LastScheduleTime:        cj.LastScheduleTime,
+		LastSuccessfulTime:      cj.LastSuccessfulTime,
+		Suspended:               cj.Suspend,
+		ConcurrencyPolicy:       policy,
+		StartingDeadlineSeconds: deadlinePtr,
+		Color:                   k8sDefaultColor,
+		Schedule:                sched,
+	}, warns, dropped
+}
+
+func makeK8sJobID(ns, name string) string {
+	raw := ns + "/" + name
+	if len(raw) <= maxJobKeyBytes {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	suffix := "-" + hex.EncodeToString(sum[:8])
+	return truncateUTF8Bytes(raw, maxJobKeyBytes-len(suffix)) + suffix
+}
+
+func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages int) (out []k8sSafeCronJob, truncated bool, skipped int, warnings []string, err error) {
+	cont := ""
+	for page := 0; page < maxPages; page++ {
+		if ctx.Err() != nil {
+			return out, len(out) > 0, skipped, warnings, ctx.Err()
+		}
+		raw, getErr := doK8sRawList(ctx, batchClient, ns, "cronjobs", pageSize, cont)
+		if getErr != nil {
+			return out, len(out) > 0, skipped, warnings, getErr
+		}
+		if len(raw) > maxK8sResponseBytes {
+			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: cronjobs page exceeded %d-byte cap", SanitizeText(ns), maxK8sResponseBytes))
+			return out, true, skipped, warnings, nil
+		}
+		var env k8sRawListEnvelope
+		if uErr := json.Unmarshal(raw, &env); uErr != nil {
+			return out, len(out) > 0, skipped, warnings, fmt.Errorf("malformed CronJobList JSON: %w", uErr)
+		}
+		// K-10: reject API/kind skew rather than guess-parsing.
+		if (env.APIVersion != "" && env.APIVersion != "batch/v1") || (env.Kind != "" && env.Kind != "CronJobList") {
+			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: unsupported CronJobList version/kind %q/%q (expected batch/v1 CronJobList)", SanitizeText(ns), SanitizeText(env.APIVersion), SanitizeText(env.Kind)))
+			return out, false, skipped + len(env.Items), warnings, nil
+		}
+		for _, rawItem := range env.Items {
+			cj, decWarn, ok := decodeStrictCronJob(rawItem, ns)
+			if decWarn != "" {
+				warnings = append(warnings, decWarn)
+			}
+			if !ok {
+				skipped++
+				continue
+			}
+			out = append(out, cj)
+		}
+		if env.Metadata.Continue == "" {
+			return out, truncated, skipped, warnings, nil
+		}
+		if env.Metadata.Continue == cont {
+			truncated = true
+			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: cronjobs pagination token repeated; stopping", SanitizeText(ns)))
+			return out, truncated, skipped, warnings, nil
+		}
+		cont = env.Metadata.Continue
+	}
+	if cont != "" {
+		truncated = true
+		warnings = append(warnings, fmt.Sprintf("k8s namespace %s: cronjobs pagination cap (%d pages) reached", SanitizeText(ns), maxPages))
+	}
+	return out, truncated, skipped, warnings, nil
+}
+
+func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxJobs int) (out []k8sSafeJob, truncated bool, skipped int, warnings []string, err error) {
+	cont := ""
+	for page := 0; page < maxPages; page++ {
+		if ctx.Err() != nil {
+			return out, len(out) > 0, skipped, warnings, ctx.Err()
+		}
+		raw, getErr := doK8sRawList(ctx, batchClient, ns, "jobs", pageSize, cont)
+		if getErr != nil {
+			return out, len(out) > 0, skipped, warnings, getErr
+		}
+		if len(raw) > maxK8sResponseBytes {
+			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: jobs page exceeded %d-byte cap", SanitizeText(ns), maxK8sResponseBytes))
+			return out, true, skipped, warnings, nil
+		}
+		var env k8sRawListEnvelope
+		if uErr := json.Unmarshal(raw, &env); uErr != nil {
+			return out, len(out) > 0, skipped, warnings, fmt.Errorf("malformed JobList JSON: %w", uErr)
+		}
+		// K-10: reject API/kind skew rather than guess-parsing.
+		if (env.APIVersion != "" && env.APIVersion != "batch/v1") || (env.Kind != "" && env.Kind != "JobList") {
+			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: unsupported JobList version/kind %q/%q (expected batch/v1 JobList)", SanitizeText(ns), SanitizeText(env.APIVersion), SanitizeText(env.Kind)))
+			return out, false, skipped + len(env.Items), warnings, nil
+		}
+		for _, rawItem := range env.Items {
+			if len(out) >= maxJobs {
+				truncated = true
+				warnings = append(warnings, fmt.Sprintf("k8s namespace %s: job history truncated at %d Jobs", SanitizeText(ns), maxJobs))
+				return out, truncated, skipped, warnings, nil
+			}
+			job, decWarn, ok := decodeStrictJob(rawItem, ns)
+			if decWarn != "" {
+				warnings = append(warnings, decWarn)
+			}
+			if !ok {
+				skipped++
+				continue
+			}
+			out = append(out, job)
+		}
+		if env.Metadata.Continue == "" {
+			return out, truncated, skipped, warnings, nil
+		}
+		if env.Metadata.Continue == cont {
+			truncated = true
+			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: jobs pagination token repeated; stopping", SanitizeText(ns)))
+			return out, truncated, skipped, warnings, nil
+		}
+		cont = env.Metadata.Continue
+	}
+	if cont != "" {
+		truncated = true
+		warnings = append(warnings, fmt.Sprintf("k8s namespace %s: jobs pagination cap (%d pages) reached", SanitizeText(ns), maxPages))
+	}
+	return out, truncated, skipped, warnings, nil
+}
+
+func doK8sRawList(ctx context.Context, client rest.Interface, ns, resource string, limit int, cont string) ([]byte, error) {
+	req := client.Get().Resource(resource).Param("limit", strconv.Itoa(limit))
+	if ns != "" {
+		req = req.Namespace(ns)
+	}
+	if cont != "" {
+		req = req.Param("continue", cont)
+	}
+	rc, err := req.Stream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, maxK8sResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func checkItemVersionKind(raw []byte, expectedAPI, expectedKind string) (nameHint string, err error) {
+	var probe struct {
+		APIVersion string `json:"apiVersion"`
+		Kind       string `json:"kind"`
+		Metadata   struct {
+			Name string `json:"name"`
+		} `json:"metadata"`
+	}
+	if uErr := json.Unmarshal(raw, &probe); uErr != nil {
+		return "", uErr
+	}
+	nameHint = SanitizeText(probe.Metadata.Name)
+	if probe.APIVersion != "" && probe.APIVersion != expectedAPI {
+		return nameHint, fmt.Errorf("apiVersion %q != %q", SanitizeText(probe.APIVersion), expectedAPI)
+	}
+	if probe.Kind != "" && probe.Kind != expectedKind {
+		return nameHint, fmt.Errorf("kind %q != %q", SanitizeText(probe.Kind), expectedKind)
+	}
+	return nameHint, nil
+}
+
+// decodeStrictCronJob decodes a single batch/v1 CronJob strictly (K-10) and extracts
+// ONLY safe schedule/identity/status fields, discarding JobTemplate completely (K-11).
+func decodeStrictCronJob(raw []byte, fallbackNS string) (k8sSafeCronJob, string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return k8sSafeCronJob{}, fmt.Sprintf("k8s namespace %s: skipped empty CronJob entry", SanitizeText(fallbackNS)), false
+	}
+	nameHint, vkErr := checkItemVersionKind(trimmed, "batch/v1", "CronJob")
+	if vkErr != nil {
+		return k8sSafeCronJob{}, fmt.Sprintf("k8s %s/%s: skipped skewed CronJob: %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), SanitizeText(vkErr.Error())), false
+	}
+	var cj batchv1.CronJob
+	_, gvk, err := k8sStrictCodec.Decode(trimmed, &k8sCronJobGVK, &cj)
+	if err != nil {
+		// K-10: unknown field, duplicate key, or malformed type -> warn + skip object, never guess-parse.
+		if runtime.IsStrictDecodingError(err) {
+			return k8sSafeCronJob{}, fmt.Sprintf("k8s %s/%s: skipped CronJob due to strict schema skew: %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), sanitizeK8sErr(err)), false
+		}
+		return k8sSafeCronJob{}, fmt.Sprintf("k8s %s/%s: skipped unparseable CronJob: %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), sanitizeK8sErr(err)), false
+	}
+	if gvk != nil && (gvk.Group != "batch" || gvk.Version != "v1" || gvk.Kind != "CronJob") {
+		return k8sSafeCronJob{}, fmt.Sprintf("k8s %s/%s: skipped CronJob with unexpected GVK %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), SanitizeText(gvk.String())), false
+	}
+	name := strings.TrimSpace(cj.Name)
+	if name == "" {
+		return k8sSafeCronJob{}, fmt.Sprintf("k8s namespace %s: skipped CronJob missing metadata.name", SanitizeText(fallbackNS)), false
+	}
+	ns := strings.TrimSpace(cj.Namespace)
+	if ns == "" {
+		ns = fallbackNS
+	}
+
+	safe := k8sSafeCronJob{
+		Name:              name,
+		Namespace:         ns,
+		UID:               string(cj.UID),
+		Schedule:          cj.Spec.Schedule,
+		Suspend:           cj.Spec.Suspend != nil && *cj.Spec.Suspend,
+		ConcurrencyPolicy: string(cj.Spec.ConcurrencyPolicy),
+	}
+	if cj.Spec.TimeZone != nil && strings.TrimSpace(*cj.Spec.TimeZone) != "" {
+		safe.TimeZone = *cj.Spec.TimeZone
+		safe.HasTimeZone = true
+	}
+	if cj.Spec.StartingDeadlineSeconds != nil {
+		v := *cj.Spec.StartingDeadlineSeconds
+		safe.StartingDeadlineSeconds = &v
+	}
+	if cj.Spec.SuccessfulJobsHistoryLimit != nil {
+		v := *cj.Spec.SuccessfulJobsHistoryLimit
+		safe.SuccessfulJobsHistoryLimit = &v
+	}
+	if cj.Spec.FailedJobsHistoryLimit != nil {
+		v := *cj.Spec.FailedJobsHistoryLimit
+		safe.FailedJobsHistoryLimit = &v
+	}
+	if cj.Status.LastScheduleTime != nil && !cj.Status.LastScheduleTime.Time.IsZero() {
+		t := cj.Status.LastScheduleTime.Time.UTC()
+		safe.LastScheduleTime = &t
+	}
+	if cj.Status.LastSuccessfulTime != nil && !cj.Status.LastSuccessfulTime.Time.IsZero() {
+		t := cj.Status.LastSuccessfulTime.Time.UTC()
+		safe.LastSuccessfulTime = &t
+	}
+	// Spec.JobTemplate is dropped here; it never leaves this function (K-11).
+	return safe, "", true
+}
+
+// decodeStrictJob decodes a single batch/v1 Job strictly (K-10) and extracts ONLY
+// ownerReference UIDs and execution timestamps/status, discarding PodSpec (K-11).
+func decodeStrictJob(raw []byte, fallbackNS string) (k8sSafeJob, string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return k8sSafeJob{}, "", false
+	}
+	nameHint, vkErr := checkItemVersionKind(trimmed, "batch/v1", "Job")
+	if vkErr != nil {
+		return k8sSafeJob{}, fmt.Sprintf("k8s %s/%s: skipped skewed Job: %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), SanitizeText(vkErr.Error())), false
+	}
+	var job batchv1.Job
+	_, gvk, err := k8sStrictCodec.Decode(trimmed, &k8sJobGVK, &job)
+	if err != nil {
+		return k8sSafeJob{}, fmt.Sprintf("k8s %s/%s: skipped unparseable Job: %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), sanitizeK8sErr(err)), false
+	}
+	if gvk != nil && (gvk.Group != "batch" || gvk.Version != "v1" || gvk.Kind != "Job") {
+		return k8sSafeJob{}, fmt.Sprintf("k8s %s/%s: skipped Job with unexpected GVK %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), SanitizeText(gvk.String())), false
+	}
+	ns := strings.TrimSpace(job.Namespace)
+	if ns == "" {
+		ns = fallbackNS
+	}
+	safe := k8sSafeJob{
+		Name:              strings.TrimSpace(job.Name),
+		Namespace:         ns,
+		CreationTimestamp: job.CreationTimestamp.Time.UTC(),
+		Active:            job.Status.Active,
+		Succeeded:         job.Status.Succeeded,
+		Failed:            job.Status.Failed,
+	}
+	for _, ref := range job.OwnerReferences {
+		if ref.Kind == "CronJob" && ref.UID != "" {
+			uid := string(ref.UID)
+			safe.OwnerCronJobUIDs = append(safe.OwnerCronJobUIDs, uid)
+			if ref.Controller != nil && *ref.Controller && safe.ControllerUID == "" {
+				safe.ControllerUID = uid
+			}
+		}
+	}
+	if job.Status.StartTime != nil && !job.Status.StartTime.Time.IsZero() {
+		t := job.Status.StartTime.Time.UTC()
+		safe.StartTime = &t
+	}
+	if job.Status.CompletionTime != nil && !job.Status.CompletionTime.Time.IsZero() {
+		t := job.Status.CompletionTime.Time.UTC()
+		safe.CompletionTime = &t
+	}
+	for _, cond := range job.Status.Conditions {
+		if cond.Status != corev1.ConditionTrue {
+			continue
+		}
+		if cond.Type == batchv1.JobComplete {
+			safe.CompleteCondition = true
+		} else if cond.Type == batchv1.JobFailed {
+			safe.FailedCondition = true
+		}
+	}
+	return safe, "", true
+}
+
+func k8sJobToRunRecord(job k8sSafeJob) (RunRecord, bool) {
+	var start time.Time
+	hasStartTime := false
+	if job.StartTime != nil && !job.StartTime.IsZero() {
+		start = *job.StartTime
+		hasStartTime = true
+	} else if !job.CreationTimestamp.IsZero() {
+		start = job.CreationTimestamp
+	} else {
+		return RunRecord{}, false
+	}
+
+	outcome := RunOutcomeUnknown
+	switch {
+	case job.FailedCondition:
+		outcome = RunOutcomeFailure
+	case job.CompleteCondition:
+		outcome = RunOutcomeSuccess
+	case job.Active == 0 && job.Failed > 0 && job.Succeeded == 0:
+		outcome = RunOutcomeFailure
+	case job.Active == 0 && job.Succeeded > 0 && job.Failed == 0:
+		outcome = RunOutcomeSuccess
+	}
+
+	rec := RunRecord{
+		Start:   start.UTC(),
+		Outcome: outcome,
+	}
+	// J-5 / K-6: only attach End & Duration when BOTH StartTime and CompletionTime exist.
+	if hasStartTime && job.CompletionTime != nil && !job.CompletionTime.IsZero() && !job.CompletionTime.Before(start) {
+		endCopy := job.CompletionTime.UTC()
+		dur := endCopy.Sub(start)
+		if dur > MaxDurationLookback {
+			dur = MaxDurationLookback
+		}
+		if dur < 0 {
+			dur = 0
+		}
+		rec.End = &endCopy
+		rec.Duration = dur
+		rec.HasDuration = true
+	}
+	return rec, true
+}
+
+func fallbackName(s, def string) string {
+	if s != "" {
+		return s
+	}
+	return def
+}
+
+func sanitizeK8sErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return truncateUTF8Bytes(SanitizeText(urlErr.Err.Error()), 200)
+	}
+	return truncateUTF8Bytes(SanitizeText(err.Error()), 200)
+}

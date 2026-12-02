@@ -32,7 +32,9 @@ crolendar/
 │   │   ├── history.go                # Secret-free RunRecord, HistorySummary, HistoryEnricher, and Decision B day failure indexers
 │   │   ├── provider_journal.go       # Read-only systemd-journald enricher via bounded journalctl (systemd units + cronie/anacron)
 │   │   ├── provider_journal_test.go  # Golden test suite covering J-1..J-9 and remote --dump history transport
-│   │   ├── config.go                 # XDG config path resolution, JSON schema v1 load/save, ConfigStore serialization
+│   │   ├── provider_k8s.go           # Read-only Kubernetes CronJobs + owned Jobs adapter via client-go (batch/v1, K-1..K-11)
+│   │   ├── provider_k8s_test.go      # Golden test suite covering K-1..K-11, real HTTP cluster fixture, RBAC 403, skew & --dump
+│   │   ├── config.go                 # XDG config path resolution, JSON schema v2 (overrides, SSH hosts, kube_context), ConfigStore
 │   │   ├── config_unix.go            # Unix held-dirFD O_NOFOLLOW/O_NONBLOCK open, 0700/0600 atomic temp+fsync+rename write
 │   │   ├── config_other.go           # Non-Unix os.OpenRoot config open and atomic write helpers
 │   │   ├── config_test.go            # XDG resolution, round-trip, sanitization, and ConfigStore concurrency/retry tests
@@ -67,7 +69,8 @@ crolendar/
 ## 2. Current Architecture
 
 ### 2.1 Thin CLI & Client-Agnostic Core (`main.go`, `internal/core`)
-- `main.go` is a thin entrypoint handling CLI flags (`--crontab <path>`, `--systemd <auto|all|user|system|off>`, `--ssh <host>` repeatable/comma-separated, `--dump`, `--config <path>`, `--demo`, `--version`), constructing `core.AppState` + `core.ConfigStore` + `core.BuildProvidersWithSSH(...)`, and invoking either headless `core.RunDump(...)` (`--dump`) or `tui.Run(...)`.
+- `main.go` is a thin entrypoint handling CLI flags (`--crontab <path>`, `--systemd <auto|all|user|system|off>`, `--ssh <host>` repeatable/comma-separated, `--kube-context <name|auto|off>`, `--kubeconfig <path>`, `--dump`, `--config <path>`, `--demo`, `--version`), constructing `core.AppState` + `core.ConfigStore` + `core.BuildProvidersWithOptions(...)`, and invoking either headless `core.RunDump(...)` (`--dump`) or `tui.Run(...)`.
+- **Source-Kind Taxonomy (`U-2`, DECIDED 2026-12-02):** `core.SourceKind` formalizes three source tiers (`SourceKindLocal`, `SourceKindHost`, `SourceKindCluster`). One Kubernetes cluster is one sidebar entry (`k8s:<context>`) regardless of namespace count, with namespaces filtered inside the cluster (`n`/`N`/`0`).
 - `internal/core` has **zero Charmbracelet/TUI dependencies** (compiler-enforced, verified via `go list`).
 - **Declarative `JobSpec` & Single Engine (`internal/core/types.go`, `internal/core/schedule.go`):** Every provider emits pure JSON-serializable `core.JobSpec` (`SchemaVersion == 1`, zero function fields) carrying a declarative `core.Schedule` (`none`, `cron`, `calendar`, `once`). One core occurrence engine evaluates Vixie cron (including DOM/DOW OR/AND semantics), `systemd.time(7)` `OnCalendar` (shorthands, reverse `~` month-end days, microsecond fractional steps, O(1) sparse year/month jumps), and explicit one-shot instants with earlier-fold DST, strict timezone precedence (`per-expression OnCalendar TZ > Schedule.TimeZone > JobSpec.TimeZone > time.Local`), `MaxSearchDays` (100-year civil-day bound), `MaxOccurrencesPerQuery` (`100000`), and strict symmetric JSON validation (`64 KiB` wire cap, unknown-field rejection, metadata bounds).
 - **Unified Provider Contract (`internal/core/types.go`, `internal/core/providers.go`):** `JobProvider` (`Name() string`, `ListJobs(ctx context.Context) (ProviderResult, error)`) returns jobs, warnings, and skipped counts in one struct. `ProviderLoader` executes adapters concurrently with per-provider timeouts, panic recovery (`lastName` fallback), collision-free namespace disambiguation, and `JobKey{Source, ID}` deduplication.
@@ -95,8 +98,9 @@ crolendar/
 | Global | `Tab` | Toggle focus between Sidebar and Grid |
 | Global | `1` – `6` | Jump directly to Agenda, Month, Week, Day, Hosts, or Settings |
 | Global | `t` | Jump cursor to Today (calendar views) |
-| Global | `f` / `F` | Cycle active source / SSH host filter forward / backward |
-| Global | `0` | Reset source / SSH host filter to All |
+| Global | `f` / `F` | Cycle active source / SSH host / cluster filter forward / backward |
+| Global | `n` / `N` | Cycle cluster namespace filter forward / backward |
+| Global | `0` | Reset source / host / cluster / namespace filter to All |
 | Global | `i` | Toggle Job Inspector overlay (`j`/`k` steps jobs, `Esc`/`i` closes) |
 | Global | `?` | Toggle Keyboard Reference help overlay (`Esc`/`?` closes) |
 | Global | `r` | Reload active local and SSH job providers asynchronously |
@@ -145,7 +149,7 @@ go build -o crolendar .
   2. **systemd Timers (Complete):** Pure-Go `systemd.time(7)` `OnCalendar` parser + batched `systemctl show` + `systemctl list-timers --all --output=json` with pre-v245 `list-units --type=timer` fallback (`provider_systemd.go`) supporting `user` and `system` scopes (`user:<unit>` / `system:<unit>` length-capped stable IDs, shorthands + TZ, `~` reverse month-end separator syntax, fractional seconds/steps, combined calendar + monotonic triggers, inactive timer suppression, explicit earlier-fold DST, zero-alloc `HasOccurrenceInRange`, and silent auto-skip on non-systemd distros like Alpine/Void/containers/macOS/Windows).
   3. **SSH Transport & Headless `--dump` (Complete):** Read-only per-host `SSHProvider` (`--ssh <host>`) invoking the system `ssh` binary with fixed non-interpolated argv (`StrictHostKeyChecking=yes`, `BatchMode=yes`, `ClearAllForwardings=yes`, `-T -n -- <host> "crolendar --dump"`), 4 MiB hard stdout cap, strict `DumpEnvelope` v1 validation (`rejectDuplicateJSONKeys`, `DisallowUnknownFields`, schema version check), remote `HostTimeZone` preservation under Decision B (`TR-7`), host-namespaced `JobKey`s (`Source="ssh:<host>"`, `ID="<remoteSource>:<remoteID>"`), and golden tests `TR-1`..`TR-9`.
   4. **Journal / Run History (Complete):** Read-only `systemd-journald` enricher (`provider_journal.go`) via bounded `journalctl` (`--since=-31d`, `-n 2000`, `4 MiB` cap) attaching secret-free `RunRecord`s (last run, outcome, completed duration) to systemd units (exact `TargetUnit` + `INVOCATION_ID` match) and cron jobs (`cronie`/Vixie + `anacron`, exact non-ambiguous match with `UnattributedRuns` reporting), surfacing failures in Month/Agenda views and distinct unavailable vs. no-runs-recorded states in Job Inspector (`i`), and riding automatically over `--dump` / SSH transport.
-  5. **Kubernetes CronJobs (Planned):** Read-only cluster/context CronJob schedule visualization (`kubectl` or `client-go`) with namespace filtering.
+  5. **Kubernetes CronJobs (Complete):** Read-only `client-go` provider (`provider_k8s.go`) listing `batch/v1` `CronJobs` and owned `batch/v1` `Jobs` across all readable namespaces for one kubeconfig context (`--kube-context` / `config.json` `kube_context`, quiet unavailable state when no kubeconfig exists). Formalizes `U-2` (`SourceKindLocal` / `SourceKindHost` / `SourceKindCluster`, one cluster = one sidebar entry with in-cluster `n`/`N` namespace filter, DECIDED 2026-12-02), maps `spec.schedule` via the audited 5-field cron engine (`K-1`), honors `spec.timeZone` vs. controller UTC default under Decision B (`K-2`), surfaces `spec.suspend` without upcoming runs (`K-3`), exposes `concurrencyPolicy` + `startingDeadlineSeconds` (`K-4`), matches Jobs strictly by `ownerReference.UID` with per-namespace stray counts (`K-5`), distinguishes cluster-pruned history via `status.lastScheduleTime`/`lastSuccessfulTime` (`K-6`), isolates `403 Forbidden` namespaces (`K-7`), bounds pagination/timeouts with partial degradation (`K-8`), namespaces identities as `k8s:<context>` / `<namespace>/<name>` (`K-9`), strictly decodes `batch/v1` objects to warn+skip skew (`K-10`), and discards `jobTemplate` pod specs/env/secrets completely (`K-11`).
 - Phase 2 TUI Polish (Complete): sidebar `SOURCES / HOSTS` live health & filter panel (`f`/`F`/`0`), active filter badges in view headers, Job Inspector overlay (`i`), Keyboard Reference overlay (`?`), Day-view same-hour overlap highlighting, and Settings custom-override markers.
 
 ### Phase 3: Persistence, Job Management & Inspection (In Progress)

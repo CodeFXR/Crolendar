@@ -1,0 +1,698 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"k8s.io/client-go/rest"
+)
+
+func writeK8sJSON(w http.ResponseWriter, status int, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body))
+}
+
+func k8sForbiddenStatus(resource, ns string) string {
+	return fmt.Sprintf(`{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"%s is forbidden in namespace %s","reason":"Forbidden","code":403}`, resource, ns)
+}
+
+func TestK8sRealClusterFixtureAndTrapsK1ToK6K9K11(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	runStart := time.Date(2026, 6, 15, 2, 0, 0, 0, time.UTC)
+	runEnd := runStart.Add(45 * time.Second)
+	failStart := time.Date(2026, 6, 14, 2, 0, 0, 0, time.UTC)
+	prunedSched := time.Date(2026, 6, 15, 1, 0, 0, 0, time.UTC)
+	prunedOK := time.Date(2026, 6, 15, 1, 0, 12, 0, time.UTC)
+
+	secretValue := "SUPER_SECRET_DB_PASS_998877"
+	secretArg := "--api-token=SECRET_ARG_DO_NOT_LEAK"
+	secretCmd := "/usr/local/bin/secret-payment-worker"
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{
+			"apiVersion":"v1","kind":"NamespaceList","metadata":{},
+			"items":[
+				{"metadata":{"name":"payments"}},
+				{"metadata":{"name":"ops"}},
+				{"metadata":{"name":"analytics"}}
+			]
+		}`)
+	})
+
+	// Namespace: payments (timezone set, policy+deadline, secrets in jobTemplate, suspended job, owned+stray jobs)
+	mux.HandleFunc("/apis/batch/v1/namespaces/payments/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, fmt.Sprintf(`{
+			"apiVersion":"batch/v1","kind":"CronJobList","metadata":{},
+			"items":[
+				{
+					"metadata":{"name":"billing-sync","namespace":"payments","uid":"uid-pay-billing"},
+					"spec":{
+						"schedule":"0 9 * * *",
+						"timeZone":"America/New_York",
+						"concurrencyPolicy":"Forbid",
+						"startingDeadlineSeconds":60,
+						"successfulJobsHistoryLimit":3,
+						"failedJobsHistoryLimit":1,
+						"jobTemplate":{
+							"spec":{
+								"template":{
+									"spec":{
+										"containers":[{
+											"name":"worker",
+											"image":"example/billing:v1",
+											"command":["%s"],
+											"args":["%s"],
+											"env":[
+												{"name":"DB_PASSWORD","value":"%s"},
+												{"name":"API_KEY","valueFrom":{"secretKeyRef":{"name":"billing-creds","key":"api-key"}}}
+											]
+										}]
+									}
+								}
+							}
+						}
+					},
+					"status":{"lastScheduleTime":"%s","lastSuccessfulTime":"%s"}
+				},
+				{
+					"metadata":{"name":"nightly-cleanup","namespace":"payments","uid":"uid-pay-cleanup"},
+					"spec":{
+						"schedule":"30 3 * * *",
+						"suspend":true,
+						"jobTemplate":{"spec":{"template":{"spec":{"containers":[{"name":"c","image":"busybox"}]}}}}
+					}
+				}
+			]
+		}`, secretCmd, secretArg, secretValue, runStart.Format(time.RFC3339), runEnd.Format(time.RFC3339)))
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/payments/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, fmt.Sprintf(`{
+			"apiVersion":"batch/v1","kind":"JobList","metadata":{},
+			"items":[
+				{
+					"metadata":{
+						"name":"billing-sync-286001",
+						"namespace":"payments",
+						"ownerReferences":[{"apiVersion":"batch/v1","kind":"CronJob","name":"billing-sync","uid":"uid-pay-billing","controller":true}]
+					},
+					"status":{
+						"startTime":"%s",
+						"completionTime":"%s",
+						"succeeded":1,
+						"conditions":[{"type":"Complete","status":"True"}]
+					}
+				},
+				{
+					"metadata":{
+						"name":"billing-sync-286000",
+						"namespace":"payments",
+						"ownerReferences":[{"apiVersion":"batch/v1","kind":"CronJob","name":"billing-sync","uid":"uid-pay-billing","controller":true}]
+					},
+					"status":{
+						"startTime":"%s",
+						"failed":1,
+						"conditions":[{"type":"Failed","status":"True"}]
+					}
+				},
+				{
+					"metadata":{
+						"name":"billing-sync-999999",
+						"namespace":"payments",
+						"ownerReferences":[{"apiVersion":"batch/v1","kind":"CronJob","name":"billing-sync","uid":"uid-dangling-other","controller":true}]
+					},
+					"status":{"startTime":"%s","completionTime":"%s","succeeded":1,"conditions":[{"type":"Complete","status":"True"}]}
+				},
+				{
+					"metadata":{"name":"manual-one-off-migration","namespace":"payments"},
+					"status":{"startTime":"%s","completionTime":"%s","succeeded":1,"conditions":[{"type":"Complete","status":"True"}]}
+				}
+			]
+		}`, runStart.Format(time.RFC3339), runEnd.Format(time.RFC3339),
+			failStart.Format(time.RFC3339),
+			runStart.Format(time.RFC3339), runEnd.Format(time.RFC3339),
+			runStart.Format(time.RFC3339), runEnd.Format(time.RFC3339)))
+	})
+
+	// Namespace: ops (duplicate name billing-sync K-9, pruned history K-6, impossible Feb 30 K-1, bad sched K-1, unknown TZ K-2)
+	mux.HandleFunc("/apis/batch/v1/namespaces/ops/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, fmt.Sprintf(`{
+			"apiVersion":"batch/v1","kind":"CronJobList","metadata":{},
+			"items":[
+				{
+					"metadata":{"name":"billing-sync","namespace":"ops","uid":"uid-ops-billing"},
+					"spec":{
+						"schedule":"0 1 * * *",
+						"successfulJobsHistoryLimit":1,
+						"jobTemplate":{"spec":{"template":{"spec":{"containers":[{"name":"c","image":"busybox"}]}}}}
+					},
+					"status":{"lastScheduleTime":"%s","lastSuccessfulTime":"%s"}
+				},
+				{
+					"metadata":{"name":"impossible-feb30","namespace":"ops","uid":"uid-ops-feb30"},
+					"spec":{
+						"schedule":"0 0 30 2 *",
+						"jobTemplate":{"spec":{"template":{"spec":{"containers":[{"name":"c","image":"busybox"}]}}}}
+					}
+				},
+				{
+					"metadata":{"name":"bad-schedule","namespace":"ops","uid":"uid-ops-badsched"},
+					"spec":{
+						"schedule":"not-a-valid-cron-expr",
+						"jobTemplate":{"spec":{"template":{"spec":{"containers":[{"name":"c","image":"busybox"}]}}}}
+					}
+				},
+				{
+					"metadata":{"name":"bad-tz","namespace":"ops","uid":"uid-ops-badtz"},
+					"spec":{
+						"schedule":"0 5 * * *",
+						"timeZone":"Mars/Olympus_Mons",
+						"jobTemplate":{"spec":{"template":{"spec":{"containers":[{"name":"c","image":"busybox"}]}}}}
+					}
+				}
+			]
+		}`, prunedSched.Format(time.RFC3339), prunedOK.Format(time.RFC3339)))
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/ops/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","metadata":{},"items":[]}`)
+	})
+
+	// Namespace: analytics (never ran K-6)
+	mux.HandleFunc("/apis/batch/v1/namespaces/analytics/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{
+			"apiVersion":"batch/v1","kind":"CronJobList","metadata":{},
+			"items":[
+				{
+					"metadata":{"name":"never-ran","namespace":"analytics","uid":"uid-ana-never"},
+					"spec":{
+						"schedule":"@daily",
+						"jobTemplate":{"spec":{"template":{"spec":{"containers":[{"name":"c","image":"busybox"}]}}}}
+					}
+				}
+			]
+		}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/analytics/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","metadata":{},"items":[]}`)
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	p, err := NewK8sProviderFromRESTConfig("prod-cluster", "default", &rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatalf("NewK8sProviderFromRESTConfig: %v", err)
+	}
+	p.nowFn = func() time.Time { return now }
+
+	loader := NewProviderLoaderWithHistory([]JobProvider{p}, NewJournalHistoryProvider())
+	loadRes := loader.Load(context.Background())
+
+	if len(loadRes.Statuses) != 1 || loadRes.Statuses[0].Err != nil {
+		t.Fatalf("expected 1 healthy k8s status, got %+v", loadRes.Statuses)
+	}
+	st := loadRes.Statuses[0]
+	if st.Kind != SourceKindCluster || st.Name != "k8s:prod-cluster" {
+		t.Fatalf("U-2 expected SourceKindCluster k8s:prod-cluster, got kind=%q name=%q", st.Kind, st.Name)
+	}
+	if len(loadRes.Jobs) != 7 {
+		t.Fatalf("expected 7 CronJobs (none dropped), got %d: %+v", len(loadRes.Jobs), loadRes.Jobs)
+	}
+
+	byID := make(map[string]JobSpec, len(loadRes.Jobs))
+	for _, j := range loadRes.Jobs {
+		byID[j.ID] = j
+	}
+
+	// K-2, K-4, K-5, K-9, K-11 on payments/billing-sync
+	payBilling := byID["payments/billing-sync"]
+	if payBilling.TimeZone != "America/New_York" || payBilling.Namespace != "payments" || payBilling.DisplaySource() != "k8s:prod-cluster/payments" {
+		t.Fatalf("K-2/K-9 mismatch on payments/billing-sync: tz=%q ns=%q disp=%q", payBilling.TimeZone, payBilling.Namespace, payBilling.DisplaySource())
+	}
+	if payBilling.ConcurrencyPolicy != "Forbid" || payBilling.StartingDeadlineSeconds == nil || *payBilling.StartingDeadlineSeconds != 60 {
+		t.Fatalf("K-4 policy/deadline mismatch: policy=%q deadline=%v", payBilling.ConcurrencyPolicy, payBilling.StartingDeadlineSeconds)
+	}
+	if !payBilling.IsOccurrenceDeadlineAffected(now.Add(-2*time.Minute), now) || payBilling.IsOccurrenceDeadlineAffected(now.Add(-30*time.Second), now) {
+		t.Fatal("K-4 IsOccurrenceDeadlineAffected returned unexpected result")
+	}
+	if payBilling.LastRun == nil || payBilling.LastRun.Outcome != RunOutcomeSuccess || !payBilling.LastRun.HasDuration || payBilling.LastRun.Duration != 45*time.Second {
+		t.Fatalf("K-5/K-6 expected completed success run (45s), got %+v", payBilling.LastRun)
+	}
+	if len(payBilling.RecentRuns) != 2 {
+		t.Fatalf("K-5 expected exactly 2 UID-owned runs (dangling UID & stray excluded), got %d: %+v", len(payBilling.RecentRuns), payBilling.RecentRuns)
+	}
+	if payBilling.RecentRuns[1].Outcome != RunOutcomeFailure || payBilling.RecentRuns[1].HasDuration || payBilling.RecentRuns[1].End != nil {
+		t.Fatalf("J-5/K-6 expected failed run without completionTime to keep HasDuration=false, got %+v", payBilling.RecentRuns[1])
+	}
+
+	// K-5 / Open Call #4: 2 stray/dangling Jobs counted per namespace, never attached or rows.
+	if st.History == nil || st.History.UnattributedRuns != 2 || st.History.UnattributedByNamespace["payments"] != 2 {
+		t.Fatalf("K-5 expected 2 unattributed jobs in payments, got %+v", st.History)
+	}
+
+	// K-3: suspended job stays visible with schedule shown, NO NextRun, zero occurrences.
+	susp := byID["payments/nightly-cleanup"]
+	if !susp.Suspended || susp.NextRun != nil || susp.TimeZone != "UTC" {
+		t.Fatalf("K-3/K-2 suspended job mismatch: suspended=%v next=%v tz=%q", susp.Suspended, susp.NextRun, susp.TimeZone)
+	}
+	if susp.HasOccurrenceInRange(now, now.AddDate(0, 1, 0)) || len(susp.OccurrencesInRange(now, now.AddDate(0, 1, 0))) != 0 {
+		t.Fatal("K-3 suspended CronJob must never produce calendar occurrences")
+	}
+	if susp.Schedule.Kind != ScheduleCron || susp.RawSchedule != "30 3 * * *" {
+		t.Fatalf("K-3 suspended CronJob must preserve schedule data, got kind=%q raw=%q", susp.Schedule.Kind, susp.RawSchedule)
+	}
+
+	// K-9: same CronJob name in ops namespace is distinct key + K-6 pruned history.
+	opsBilling := byID["ops/billing-sync"]
+	if opsBilling.Key() == payBilling.Key() || opsBilling.DisplaySource() != "k8s:prod-cluster/ops" {
+		t.Fatalf("K-9 namespace key collision: pay=%+v ops=%+v", payBilling.Key(), opsBilling.Key())
+	}
+	if !opsBilling.HistoryPruned || opsBilling.LastRun != nil || opsBilling.LastScheduleTime == nil || opsBilling.LastSuccessfulTime == nil {
+		t.Fatalf("K-6 expected HistoryPruned=true with status timestamps and nil LastRun, got %+v", opsBilling)
+	}
+	if opsBilling.TimeZone != "UTC" {
+		t.Fatalf("K-2 unset spec.timeZone must default to UTC, got %q", opsBilling.TimeZone)
+	}
+
+	// K-6: never-ran job is NOT marked pruned.
+	neverRan := byID["analytics/never-ran"]
+	if neverRan.HistoryPruned || neverRan.LastRun != nil || neverRan.LastScheduleTime != nil {
+		t.Fatalf("K-6 never-ran job must not be marked HistoryPruned, got %+v", neverRan)
+	}
+
+	// K-1: impossible Feb 30 produces zero occurrences & nil NextRun (B-1/B-2/B-4).
+	feb30 := byID["ops/impossible-feb30"]
+	if feb30.NextRun != nil || feb30.HasOccurrenceInRange(now, now.AddDate(5, 0, 0)) {
+		t.Fatalf("K-1/B-1 Feb 30 schedule must never fire, got next=%v", feb30.NextRun)
+	}
+
+	// K-1: bad schedule is NOT silently dropped; emits warning.
+	badSched := byID["ops/bad-schedule"]
+	if badSched.Schedule.Kind != ScheduleNone || badSched.NextRun != nil {
+		t.Fatalf("K-1 bad-schedule should degrade to ScheduleNone, got %+v", badSched)
+	}
+
+	// K-2: unknown spec.timeZone is NOT silently guessed as UTC; emits warning.
+	badTZ := byID["ops/bad-tz"]
+	if badTZ.TimeZone != "" || badTZ.Schedule.Kind != ScheduleNone || badTZ.NextRun != nil {
+		t.Fatalf("K-2 unknown spec.timeZone must not guess UTC, got tz=%q sched=%+v", badTZ.TimeZone, badTZ.Schedule)
+	}
+	joinedWarns := strings.Join(st.Warnings, "\n")
+	if !strings.Contains(joinedWarns, "ops/bad-schedule") || !strings.Contains(joinedWarns, "ops/bad-tz") {
+		t.Fatalf("K-1/K-2 expected warnings for bad-schedule and bad-tz, got: %s", joinedWarns)
+	}
+
+	// K-11: zero secrets, env values, or pod command/args anywhere in JobSpec or DumpEnvelope JSON.
+	env, err := BuildDumpEnvelope(loadRes, "UTC", now)
+	if err != nil {
+		t.Fatalf("BuildDumpEnvelope: %v", err)
+	}
+	blob, err := EncodeDumpEnvelope(env)
+	if err != nil {
+		t.Fatalf("EncodeDumpEnvelope: %v", err)
+	}
+	wireStr := string(blob)
+	for _, forbidden := range []string{secretValue, secretArg, secretCmd, "billing-creds", "DB_PASSWORD"} {
+		if strings.Contains(wireStr, forbidden) {
+			t.Fatalf("K-11 secret/pod-spec token %q leaked into JobSpec/DumpEnvelope JSON!", forbidden)
+		}
+	}
+
+	// K-9 across two clusters: same namespace/name in cluster-b has distinct JobKey.
+	p2, _ := NewK8sProviderFromRESTConfig("staging-cluster", "default", &rest.Config{Host: srv.URL})
+	p2.nowFn = func() time.Time { return now }
+	res2 := NewProviderLoader([]JobProvider{p, p2}).Load(context.Background())
+	keys := make(map[JobKey]bool)
+	for _, j := range res2.Jobs {
+		if keys[j.Key()] {
+			t.Fatalf("K-9 duplicate JobKey across clusters: %+v", j.Key())
+		}
+		keys[j.Key()] = true
+	}
+	if len(res2.Jobs) != 14 {
+		t.Fatalf("K-9 expected 14 distinct jobs across 2 clusters, got %d", len(res2.Jobs))
+	}
+}
+
+func TestK8sTrapK7_ForbiddenNamespaceAndFallback(t *testing.T) {
+	// 1. One forbidden namespace + one Jobs-only forbidden namespace + one healthy namespace.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[{"metadata":{"name":"good"}},{"metadata":{"name":"restricted"}},{"metadata":{"name":"cron-only"}}]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/restricted/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusForbidden, k8sForbiddenStatus("cronjobs", "restricted"))
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/good/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[{"metadata":{"name":"ok-job","namespace":"good","uid":"u1"},"spec":{"schedule":"0 * * * *"}}]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/good/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/cron-only/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[{"metadata":{"name":"no-job-rbac","namespace":"cron-only","uid":"u2"},"spec":{"schedule":"0 2 * * *"}}]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/cron-only/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusForbidden, k8sForbiddenStatus("jobs", "cron-only"))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	p, _ := NewK8sProviderFromRESTConfig("rbac-cluster", "default", &rest.Config{Host: srv.URL})
+	res, err := p.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("K-7 forbidden namespace must not fail whole cluster: %v", err)
+	}
+	if len(res.Jobs) != 2 {
+		t.Fatalf("K-7 expected 2 jobs from good & cron-only namespaces, got %d", len(res.Jobs))
+	}
+	warnText := strings.Join(res.Warnings, "\n")
+	if !strings.Contains(warnText, "restricted") || !strings.Contains(warnText, "cron-only") {
+		t.Fatalf("K-7 expected warnings naming both forbidden namespaces, got: %s", warnText)
+	}
+	var cronOnlyJob JobSpec
+	for _, j := range res.Jobs {
+		if j.Namespace == "cron-only" {
+			cronOnlyJob = j
+		}
+	}
+	if !cronOnlyJob.HistoryNotCovered {
+		t.Fatal("K-7 expected HistoryNotCovered=true when Jobs list is 403 in cron-only namespace")
+	}
+	if res.History == nil || res.History.Availability != HistoryPartial {
+		t.Fatalf("K-7 expected HistoryPartial on forbidden namespaces, got %+v", res.History)
+	}
+
+	// 2. Cluster-wide namespace list 403 -> falls back cleanly to context default namespace.
+	mux2 := http.NewServeMux()
+	mux2.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusForbidden, k8sForbiddenStatus("namespaces", ""))
+	})
+	mux2.HandleFunc("/apis/batch/v1/namespaces/team-a/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[{"metadata":{"name":"team-job","namespace":"team-a","uid":"ua"},"spec":{"schedule":"0 6 * * *"}}]}`)
+	})
+	mux2.HandleFunc("/apis/batch/v1/namespaces/team-a/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+	})
+	srv2 := httptest.NewServer(mux2)
+	defer srv2.Close()
+
+	p2, _ := NewK8sProviderFromRESTConfig("scoped-cluster", "team-a", &rest.Config{Host: srv2.URL})
+	res2, err := p2.ListJobs(context.Background())
+	if err != nil || len(res2.Jobs) != 1 || res2.Jobs[0].ID != "team-a/team-job" {
+		t.Fatalf("K-7 fallback to context namespace failed: err=%v jobs=%+v", err, res2.Jobs)
+	}
+	if !strings.Contains(strings.Join(res2.Warnings, "\n"), "team-a") {
+		t.Fatalf("K-7 expected fallback warning naming team-a, got %+v", res2.Warnings)
+	}
+}
+
+func TestK8sTrapK8_PaginationBoundsAndSlowServerDegradation(t *testing.T) {
+	// 1. Multi-page pagination across continue tokens + CronJob total cap truncation.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("continue") {
+		case "":
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","metadata":{"continue":"ns-p2"},"items":[{"metadata":{"name":"ns-a"}}]}`)
+		default:
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","metadata":{},"items":[{"metadata":{"name":"ns-b"}}]}`)
+		}
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/ns-a/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("continue") {
+		case "":
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","metadata":{"continue":"cj-p2"},"items":[{"metadata":{"name":"j1","namespace":"ns-a","uid":"1"},"spec":{"schedule":"0 1 * * *"}}]}`)
+		default:
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","metadata":{},"items":[{"metadata":{"name":"j2","namespace":"ns-a","uid":"2"},"spec":{"schedule":"0 2 * * *"}}]}`)
+		}
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/ns-a/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/ns-b/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[{"metadata":{"name":"j3","namespace":"ns-b","uid":"3"},"spec":{"schedule":"0 3 * * *"}}]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/ns-b/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	p, _ := NewK8sProviderFromRESTConfig("paged-cluster", "default", &rest.Config{Host: srv.URL})
+	p.maxPageSize = 1
+	p.maxCronJobsTotal = 2 // cap at 2 of 3 CronJobs to test K-8 truncation
+	res, err := p.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("K-8 paginated list failed: %v", err)
+	}
+	if len(res.Jobs) != 2 {
+		t.Fatalf("K-8 expected cap at 2 CronJobs, got %d", len(res.Jobs))
+	}
+	if res.History == nil || !res.History.Truncated || res.History.Availability != HistoryPartial {
+		t.Fatalf("K-8 expected Truncated+Partial when CronJob cap hit, got %+v", res.History)
+	}
+
+	// 2. Slow API server degrades to partial data within bounded ctx deadline (no hang).
+	muxSlow := http.NewServeMux()
+	muxSlow.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[{"metadata":{"name":"a-fast"}},{"metadata":{"name":"z-slow"}}]}`)
+	})
+	muxSlow.HandleFunc("/apis/batch/v1/namespaces/a-fast/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[{"metadata":{"name":"fast-job","namespace":"a-fast","uid":"f1"},"spec":{"schedule":"0 1 * * *"}}]}`)
+	})
+	muxSlow.HandleFunc("/apis/batch/v1/namespaces/a-fast/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+	})
+	muxSlow.HandleFunc("/apis/batch/v1/namespaces/z-slow/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	})
+	srvSlow := httptest.NewServer(muxSlow)
+	defer srvSlow.Close()
+
+	pSlow, _ := NewK8sProviderFromRESTConfig("slow-cluster", "default", &rest.Config{Host: srvSlow.URL, Timeout: 3 * time.Second})
+	pSlow.workers = 1 // process a-fast first, then z-slow hits ctx deadline
+	ctxSlow, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	resSlow, err := pSlow.ListJobs(ctxSlow)
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("K-8 slow cluster hung beyond ctx bound: %v", elapsed)
+	}
+	if err != nil {
+		t.Fatalf("K-8 expected partial data instead of total failure, got err=%v", err)
+	}
+	if len(resSlow.Jobs) != 1 || resSlow.Jobs[0].ID != "a-fast/fast-job" {
+		t.Fatalf("K-8 expected a-fast/fast-job preserved on partial timeout, got %+v", resSlow.Jobs)
+	}
+	if resSlow.History == nil || !resSlow.History.Truncated || resSlow.History.Availability != HistoryPartial {
+		t.Fatalf("K-8 expected Truncated+Partial on partial timeout, got %+v", resSlow.History)
+	}
+
+	// 3. Unreachable API server produces error on cluster provider without blanking local jobs.
+	pDead, _ := NewK8sProviderFromRESTConfig("dead-cluster", "default", &rest.Config{Host: "http://127.0.0.1:1", Timeout: 200 * time.Millisecond})
+	localStub := &k8sTestStubProvider{name: "cron", jobs: []JobSpec{{SchemaVersion: 1, ID: "local-1", Source: "cron", Title: "/bin/true", Schedule: mustCron(t, "0 1 * * *", "UTC")}}}
+	loadDead := NewProviderLoader([]JobProvider{localStub, pDead}).Load(context.Background())
+	if len(loadDead.Jobs) != 1 || loadDead.Jobs[0].ID != "local-1" {
+		t.Fatalf("unreachable cluster must not blank local jobs: %+v", loadDead.Jobs)
+	}
+	if loadDead.Statuses[1].Err == nil {
+		t.Fatal("expected error status on unreachable cluster")
+	}
+}
+
+func TestK8sTrapK10_VersionSkewAndUnknownFieldsRejected(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[{"metadata":{"name":"skew-list"}},{"metadata":{"name":"skew-item"}}]}`)
+	})
+	// Entire list served as legacy batch/v1beta1 -> rejected with warning, not guess-parsed.
+	mux.HandleFunc("/apis/batch/v1/namespaces/skew-list/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1beta1","kind":"CronJobList","items":[{"metadata":{"name":"legacy","namespace":"skew-list"},"spec":{"schedule":"0 1 * * *"}}]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/skew-list/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+	})
+	// One item has unknown field, sibling item is valid batch/v1 CronJob -> only skewed item skipped!
+	mux.HandleFunc("/apis/batch/v1/namespaces/skew-item/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{
+			"apiVersion":"batch/v1","kind":"CronJobList",
+			"items":[
+				{"metadata":{"name":"unknown-field-job","namespace":"skew-item","uid":"bad1"},"spec":{"schedule":"0 1 * * *","brandNewUnknownField":true}},
+				{"metadata":{"name":"valid-sibling","namespace":"skew-item","uid":"ok1"},"spec":{"schedule":"0 4 * * *"}}
+			]
+		}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/skew-item/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	p, _ := NewK8sProviderFromRESTConfig("skew-cluster", "default", &rest.Config{Host: srv.URL})
+	res, err := p.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("K-10 version skew should warn+skip, not crash: %v", err)
+	}
+	if len(res.Jobs) != 1 || res.Jobs[0].ID != "skew-item/valid-sibling" {
+		t.Fatalf("K-10 expected only valid-sibling to survive, got %+v", res.Jobs)
+	}
+	if res.SkippedCount < 2 {
+		t.Fatalf("K-10 expected >=2 skipped objects (v1beta1 + unknown field), got %d", res.SkippedCount)
+	}
+	warnText := strings.Join(res.Warnings, "\n")
+	if !strings.Contains(warnText, "batch/v1beta1") || !strings.Contains(warnText, "unknown-field-job") {
+		t.Fatalf("K-10 expected warnings for v1beta1 and unknown-field-job, got: %s", warnText)
+	}
+}
+
+func TestK8sTransportDumpWithAndWithoutKubeconfigAndConfigKubeContext(t *testing.T) {
+	// 1. Acceptance Criterion #4: host with NO kubeconfig -> quiet unavailable state, dump succeeds untouched.
+	tmpDir := t.TempDir()
+	missingKC := filepath.Join(tmpDir, "nonexistent-kubeconfig")
+	t.Setenv("KUBECONFIG", missingKC)
+
+	providersNoKC, err := BuildProvidersWithOptions(ProviderBuildOptions{
+		CrontabPath:  filepath.Join(tmpDir, "empty.cron"),
+		SystemdScope: "off",
+		KubeContext:  "auto",
+	})
+	if err != nil {
+		t.Fatalf("missing kubeconfig in auto mode must not error: %v", err)
+	}
+	for _, pr := range providersNoKC {
+		if strings.HasPrefix(pr.Name(), k8sSourcePrefix) {
+			t.Fatalf("expected no K8s provider when kubeconfig is absent, got %q", pr.Name())
+		}
+	}
+
+	// 2. Acceptance Criterion #4: remote host WITH kubeconfig -> --dump carries K8s JobSpecs over existing envelope!
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[{"metadata":{"name":"prod"}}]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/prod/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[{"metadata":{"name":"db-vacuum","namespace":"prod","uid":"u-vac"},"spec":{"schedule":"0 3 * * *","timeZone":"Europe/Berlin","concurrencyPolicy":"Forbid","startingDeadlineSeconds":120}}]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/prod/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	kcPath := filepath.Join(tmpDir, "kubeconfig")
+	kcYAML := fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: remote-k8s
+clusters:
+- name: c1
+  cluster:
+    server: %s
+contexts:
+- name: remote-k8s
+  context:
+    cluster: c1
+    user: u1
+users:
+- name: u1
+  user: {}
+`, srv.URL)
+	if err := os.WriteFile(kcPath, []byte(kcYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	kp, err := NewK8sProvider(kcPath, "auto")
+	if err != nil || kp == nil || kp.Name() != "k8s:remote-k8s" {
+		t.Fatalf("expected k8s:remote-k8s from kubeconfig, got kp=%v err=%v", kp, err)
+	}
+	var dumpBuf bytes.Buffer
+	if err := RunDump(context.Background(), []JobProvider{kp}, false, &dumpBuf); err != nil {
+		t.Fatalf("RunDump with K8sProvider failed: %v", err)
+	}
+	sshProv, _ := NewSSHProvider("bastion")
+	sshProv.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+		return dumpBuf.Bytes(), false, "", 0, nil
+	}
+	sshRes, err := sshProv.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("SSHProvider decoding remote K8s dump failed: %v", err)
+	}
+	if len(sshRes.Jobs) != 1 || sshRes.Jobs[0].Namespace != "prod" || sshRes.Jobs[0].ConcurrencyPolicy != "Forbid" || sshRes.Jobs[0].TimeZone != "Europe/Berlin" {
+		t.Fatalf("remote K8s JobSpec lost fields over --dump transport: %+v", sshRes.Jobs)
+	}
+
+	// 3. Config v2 kube_context persistence, validation, and corrupt-config non-clobber guard.
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	if err := SaveConfigFull(cfgPath, ConfigData{
+		Overrides:   map[JobKey]JobOverride{{Source: "k8s:remote-k8s", ID: "prod/db-vacuum"}: {Alias: "Vacuum", HasAlias: true, Color: "#10B981"}},
+		KubeContext: "arn:aws:eks:us-east-1:123456789012:cluster/prod",
+	}); err != nil {
+		t.Fatalf("SaveConfigFull with kube_context failed: %v", err)
+	}
+	loaded, warns, err := LoadConfigFull(cfgPath)
+	if err != nil || len(warns) != 0 || loaded.KubeContext != "arn:aws:eks:us-east-1:123456789012:cluster/prod" {
+		t.Fatalf("LoadConfigFull kube_context round-trip failed: data=%+v warns=%v err=%v", loaded, warns, err)
+	}
+	// Malformed kube_context pauses disk writes without dropping overrides.
+	if err := os.WriteFile(cfgPath, []byte(`{"version":2,"overrides":[],"kube_context":["bad"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewAppState(nil, nil)
+	app.AttachConfigStore(store)
+	if !app.ConfigLoadFailed || !strings.Contains(app.ConfigErr, "kube_context") {
+		t.Fatalf("expected ConfigLoadFailed on malformed kube_context, got failed=%v err=%q", app.ConfigLoadFailed, app.ConfigErr)
+	}
+	// Reject control characters / spaces in kube_context.
+	if err := ValidateKubeContext("bad context"); err == nil {
+		t.Fatal("expected space in kube_context to be rejected")
+	}
+	if err := ValidateKubeContext("bad\x1bctx"); err == nil {
+		t.Fatal("expected escape char in kube_context to be rejected")
+	}
+}
+
+type k8sTestStubProvider struct {
+	name string
+	jobs []JobSpec
+}
+
+func (s *k8sTestStubProvider) Name() string { return s.name }
+func (s *k8sTestStubProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
+	return ProviderResult{Jobs: s.jobs}, nil
+}
+
+// Verify ValidateKubeContext JSON marshaling guard on suspended job with next_run.
+func TestJobSpecSuspendedCannotCarryNextRunInJSON(t *testing.T) {
+	now := time.Now().UTC()
+	bad := JobSpec{
+		SchemaVersion: 1,
+		ID:            "ns/susp",
+		Source:        "k8s:prod",
+		Title:         "susp",
+		Suspended:     true,
+		NextRun:       &now,
+		Schedule:      mustCron(t, "0 1 * * *", "UTC"),
+	}
+	if _, err := json.Marshal(bad); err == nil {
+		t.Fatal("K-3 expected MarshalJSON to reject suspended JobSpec with non-nil NextRun")
+	}
+}

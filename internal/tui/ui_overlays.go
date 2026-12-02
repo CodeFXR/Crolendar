@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 type sourceEntry struct {
 	Name     string
 	Display  string
+	Kind     core.SourceKind
 	Count    int
 	HasErr   bool
 	HasWarn  bool
@@ -21,46 +23,79 @@ type sourceEntry struct {
 
 func (m Model) formatSourceDisplay(name string) string {
 	clean := core.SanitizeText(name)
-	if strings.HasPrefix(clean, "ssh:") {
+	switch core.ClassifySourceKind(clean) {
+	case core.SourceKindHost:
 		return "@" + m.app.HostLabel(clean)
+	case core.SourceKindCluster:
+		return clean
+	default:
+		if clean == "" {
+			return "other"
+		}
+		return clean
 	}
-	if clean == "" {
-		return "other"
-	}
-	return clean
 }
 
-// sourceEntries returns a deterministic ordered list of active sources and remote hosts
-// (local sources first, then remote SSH hosts), with live job counts and health state.
+// sourceEntries returns a deterministic ordered list of active sources under the
+// three-tier U-2 taxonomy (Local -> Hosts -> Clusters; one entry per cluster regardless
+// of namespace count, DECIDED 2026-12-02), with live job counts and health state.
 func (m Model) sourceEntries() []sourceEntry {
-	indexByName := make(map[string]int)
 	var localEntries []sourceEntry
-	var remoteEntries []sourceEntry
+	var hostEntries []sourceEntry
+	var clusterEntries []sourceEntry
+	indexByName := make(map[string]struct {
+		kind core.SourceKind
+		idx  int
+	})
 
 	addOrGet := func(rawName string) *sourceEntry {
 		name := core.SanitizeText(rawName)
 		if name == "" {
 			return nil
 		}
-		if idx, ok := indexByName[name]; ok {
-			if idx >= 0 {
-				return &localEntries[idx]
+		if loc, ok := indexByName[name]; ok {
+			switch loc.kind {
+			case core.SourceKindHost:
+				return &hostEntries[loc.idx]
+			case core.SourceKindCluster:
+				return &clusterEntries[loc.idx]
+			default:
+				return &localEntries[loc.idx]
 			}
-			return &remoteEntries[-idx-1]
 		}
+		kind := core.ClassifySourceKind(name)
 		entry := sourceEntry{
 			Name:     name,
 			Display:  m.formatSourceDisplay(name),
-			IsRemote: strings.HasPrefix(name, "ssh:"),
+			Kind:     kind,
+			IsRemote: kind == core.SourceKindHost || kind == core.SourceKindCluster,
 		}
-		if entry.IsRemote {
-			remoteEntries = append(remoteEntries, entry)
-			indexByName[name] = -len(remoteEntries)
-			return &remoteEntries[len(remoteEntries)-1]
+		switch kind {
+		case core.SourceKindHost:
+			hostEntries = append(hostEntries, entry)
+			idx := len(hostEntries) - 1
+			indexByName[name] = struct {
+				kind core.SourceKind
+				idx  int
+			}{kind: kind, idx: idx}
+			return &hostEntries[idx]
+		case core.SourceKindCluster:
+			clusterEntries = append(clusterEntries, entry)
+			idx := len(clusterEntries) - 1
+			indexByName[name] = struct {
+				kind core.SourceKind
+				idx  int
+			}{kind: kind, idx: idx}
+			return &clusterEntries[idx]
+		default:
+			localEntries = append(localEntries, entry)
+			idx := len(localEntries) - 1
+			indexByName[name] = struct {
+				kind core.SourceKind
+				idx  int
+			}{kind: kind, idx: idx}
+			return &localEntries[idx]
 		}
-		localEntries = append(localEntries, entry)
-		indexByName[name] = len(localEntries) - 1
-		return &localEntries[len(localEntries)-1]
 	}
 
 	for _, st := range m.app.ProviderStatuses {
@@ -88,29 +123,64 @@ func (m Model) sourceEntries() []sourceEntry {
 		}
 	}
 
-	out := make([]sourceEntry, 0, len(localEntries)+len(remoteEntries))
+	out := make([]sourceEntry, 0, len(localEntries)+len(hostEntries)+len(clusterEntries))
 	out = append(out, localEntries...)
-	out = append(out, remoteEntries...)
+	out = append(out, hostEntries...)
+	out = append(out, clusterEntries...)
 	return out
 }
 
-// visibleJobs returns the jobs active under the current sidebar source/host filter.
+// clusterNamespaces returns the sorted unique namespaces available under the
+// current source filter (or across all cluster jobs when viewing All sources).
+func (m Model) clusterNamespaces() []string {
+	seen := make(map[string]struct{})
+	for _, j := range m.app.Jobs {
+		if m.view.sourceFilter != "" && core.SanitizeText(j.Source) != m.view.sourceFilter {
+			continue
+		}
+		if ns := core.SanitizeText(j.Namespace); ns != "" {
+			seen[ns] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for ns := range seen {
+		out = append(out, ns)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// visibleJobs returns the jobs active under the current sidebar source/host/cluster
+// and optional cluster namespace filter.
 func (m Model) visibleJobs() []core.JobSpec {
-	if m.view.sourceFilter == "" {
+	if m.view.sourceFilter == "" && m.view.namespaceFilter == "" {
 		return m.app.Jobs
 	}
 	filtered := make([]core.JobSpec, 0, len(m.app.Jobs))
 	for _, j := range m.app.Jobs {
-		if core.SanitizeText(j.Source) == m.view.sourceFilter {
-			filtered = append(filtered, j)
+		if m.view.sourceFilter != "" && core.SanitizeText(j.Source) != m.view.sourceFilter {
+			continue
 		}
+		if m.view.namespaceFilter != "" && core.SanitizeText(j.Namespace) != m.view.namespaceFilter {
+			continue
+		}
+		filtered = append(filtered, j)
 	}
 	return filtered
 }
 
 func (m Model) formatFilterSuffix() string {
-	if m.view.sourceFilter == "" {
+	if m.view.sourceFilter == "" && m.view.namespaceFilter == "" {
 		return ""
+	}
+	if m.view.sourceFilter != "" && m.view.namespaceFilter != "" {
+		return "  ·  " + m.formatSourceDisplay(m.view.sourceFilter) + "/" + m.view.namespaceFilter
+	}
+	if m.view.namespaceFilter != "" {
+		return "  ·  ns:" + m.view.namespaceFilter
 	}
 	return "  ·  " + m.formatSourceDisplay(m.view.sourceFilter)
 }
@@ -119,6 +189,7 @@ func (m *Model) cycleSourceFilter(delta int) {
 	entries := m.sourceEntries()
 	if len(entries) == 0 {
 		m.view.sourceFilter = ""
+		m.view.namespaceFilter = ""
 		return
 	}
 	// Cycle order: "" (All), entries[0].Name, entries[1].Name, ...
@@ -138,19 +209,60 @@ func (m *Model) cycleSourceFilter(delta int) {
 	} else {
 		m.view.sourceFilter = entries[next-1].Name
 	}
+	m.view.namespaceFilter = ""
+	m.view.inspectorIdx = 0
+}
+
+func (m *Model) cycleNamespaceFilter(delta int) {
+	namespaces := m.clusterNamespaces()
+	if len(namespaces) == 0 {
+		m.view.namespaceFilter = ""
+		return
+	}
+	total := len(namespaces) + 1
+	cur := 0
+	if m.view.namespaceFilter != "" {
+		for i, ns := range namespaces {
+			if ns == m.view.namespaceFilter {
+				cur = i + 1
+				break
+			}
+		}
+	}
+	next := (cur + delta%total + total) % total
+	if next == 0 {
+		m.view.namespaceFilter = ""
+	} else {
+		m.view.namespaceFilter = namespaces[next-1]
+	}
 	m.view.inspectorIdx = 0
 }
 
 func (m *Model) reconcileSourceFilter() {
-	if m.view.sourceFilter == "" {
-		return
-	}
-	for _, e := range m.sourceEntries() {
-		if e.Name == m.view.sourceFilter {
-			return
+	if m.view.sourceFilter != "" {
+		found := false
+		for _, e := range m.sourceEntries() {
+			if e.Name == m.view.sourceFilter {
+				found = true
+				break
+			}
+		}
+		if !found {
+			m.view.sourceFilter = ""
 		}
 	}
-	m.view.sourceFilter = ""
+	if m.view.namespaceFilter != "" {
+		found := false
+		for _, ns := range m.clusterNamespaces() {
+			if ns == m.view.namespaceFilter {
+				found = true
+				break
+			}
+		}
+		if !found {
+			m.view.namespaceFilter = ""
+		}
+	}
 }
 
 func (m Model) inspectableJobs() []core.JobSpec {
@@ -201,7 +313,8 @@ func renderHelpOverlay(availWidth, bodyHeight int) string {
 		row("[ / ] or H/L", "Previous / next week (Week/Day)"),
 		row("t", "Jump to Today (or test host in Hosts view)"),
 		sectionStyle.Render("Sources, Hosts & Inspection"),
-		row("f / F", "Cycle source / SSH host filter"),
+		row("f / F", "Cycle source / host / cluster filter"),
+		row("n / N", "Cycle cluster namespace filter"),
 		row("0", "Reset filter to All sources"),
 		row("i", "Inspect selected day or Settings job"),
 		row("a / e / d", "Add / relabel / remove SSH host (Hosts view)"),
@@ -264,7 +377,9 @@ func formatHistorySummaryLine(h core.HistorySummary) string {
 		return "No run history available (journald unavailable)"
 	default:
 		base := "journald"
-		if len(h.CoveredSources) > 0 {
+		if len(h.CoveredSources) == 1 && h.CoveredSources[0] == "kubernetes" {
+			base = "k8s jobs"
+		} else if len(h.CoveredSources) > 0 {
 			base = "journald: " + strings.Join(h.CoveredSources, ", ")
 		}
 		if h.Availability == core.HistoryPartial {
@@ -307,6 +422,8 @@ func sourceHistoryCovered(job core.JobSpec, hist core.HistorySummary) bool {
 		want = "systemd"
 	case job.Source == "cron":
 		want = "cron"
+	case job.SourceKind() == core.SourceKindCluster:
+		want = "kubernetes"
 	case strings.HasPrefix(job.Source, "ssh:"):
 		if job.TargetUnit != "" || strings.HasPrefix(strings.ToLower(job.RawSourceRef), "systemd") {
 			want = "systemd"
@@ -379,8 +496,15 @@ func renderInspectorOverlay(m Model, availWidth, bodyHeight int) string {
 			tzDisplay = "Local (" + time.Local.String() + ")"
 		}
 		nextDisplay := "—"
-		if job.NextRun != nil && !job.NextRun.IsZero() {
+		if job.Suspended {
+			// K-3: suspended CronJobs never show a NextRun.
+			nextDisplay = "None (suspended)"
+		} else if job.NextRun != nil && !job.NextRun.IsZero() {
 			nextDisplay = job.NextRun.In(time.Local).Format("Mon 2006-01-02 15:04:05 MST")
+			if job.IsDeadlineConstrained() {
+				// K-4: mark deadline-constrained occurrences as scheduled, not certain.
+				nextDisplay += fmt.Sprintf(" (scheduled, deadline %ds)", *job.StartingDeadlineSeconds)
+			}
 		}
 		schedKind := string(job.Schedule.Kind)
 		if schedKind == "" {
@@ -408,12 +532,43 @@ func renderInspectorOverlay(m Model, availWidth, bodyHeight int) string {
 					lastRunDisplay += fmt.Sprintf("  (%d runs)", len(job.RecentRuns))
 				}
 			}
+			if job.HistoryPruned {
+				lastRunDisplay += "  (history pruned)"
+			}
+		} else if job.HistoryPruned {
+			// K-6: cluster history limits GC'd Job objects — distinct from "never ran".
+			var prunedParts []string
+			if job.LastScheduleTime != nil && !job.LastScheduleTime.IsZero() {
+				prunedParts = append(prunedParts, "last sched "+job.LastScheduleTime.In(time.Local).Format("Jan 02 15:04 MST"))
+			}
+			if job.LastSuccessfulTime != nil && !job.LastSuccessfulTime.IsZero() {
+				prunedParts = append(prunedParts, "last ok "+job.LastSuccessfulTime.In(time.Local).Format("Jan 02 15:04 MST"))
+			}
+			if len(prunedParts) > 0 {
+				lastRunDisplay = "History pruned (" + strings.Join(prunedParts, ", ") + ")"
+			} else {
+				lastRunDisplay = "History pruned (cluster retention limit 0)"
+			}
 		} else if hist.Availability == core.HistoryUnavailable || hist.Availability == "" {
 			// J-1: distinct unavailable state vs no runs recorded.
-			lastRunDisplay = "No run history available (journald unavailable)"
+			if job.SourceKind() == core.SourceKindCluster {
+				lastRunDisplay = "No run history available (cluster jobs unavailable)"
+			} else {
+				lastRunDisplay = "No run history available (journald unavailable)"
+			}
 		} else if !sourceHistoryCovered(job, hist) {
-			// J-2 / J-9: uncovered source under partial coverage must not claim "No runs recorded".
-			lastRunDisplay = "No run history available (partial journald coverage)"
+			// J-2 / J-9 / K-7: uncovered source under partial coverage must not claim "No runs recorded".
+			if job.SourceKind() == core.SourceKindCluster {
+				lastRunDisplay = "No run history available (partial cluster coverage)"
+			} else {
+				lastRunDisplay = "No run history available (partial journald coverage)"
+			}
+		} else if job.SourceKind() == core.SourceKindCluster {
+			if hist.Availability == core.HistoryPartial {
+				lastRunDisplay = "No runs recorded (partial cluster history)"
+			} else {
+				lastRunDisplay = "No runs recorded (cluster Job history)"
+			}
 		} else if hist.Availability == core.HistoryPartial {
 			lastRunDisplay = fmt.Sprintf("No runs recorded (last %dd; partial history)", max(hist.WindowDays, core.DefaultHistoryWindowDays))
 		} else {
@@ -434,6 +589,14 @@ func renderInspectorOverlay(m Model, availWidth, bodyHeight int) string {
 			field("Schedule", job.DisplaySchedule()),
 			field("Raw", job.RawSchedule),
 			field("Kind", schedKind),
+		)
+		if job.Suspended {
+			lines = append(lines, field("State", "Suspended (no upcoming runs)"))
+		}
+		if policy := job.PolicySummary(); policy != "" {
+			lines = append(lines, field("Policy", policy))
+		}
+		lines = append(lines,
 			field("Timezone", tzDisplay),
 			field("Next Run", nextDisplay),
 			field("Last Run", lastRunDisplay),

@@ -137,7 +137,8 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 	var localCronIdxs []int
 
 	for i, j := range outJobs {
-		if strings.HasPrefix(j.Source, sshSourcePrefix) {
+		if strings.HasPrefix(j.Source, sshSourcePrefix) || strings.HasPrefix(j.Source, k8sSourcePrefix) {
+			// Remote SSH jobs bring history via --dump; Kubernetes CronJobs bring history from batch/v1 Jobs.
 			continue
 		}
 		outJobs[i].HistoryNotCovered = false

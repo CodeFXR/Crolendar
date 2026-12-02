@@ -431,6 +431,42 @@ func (s Schedule) OccurrencesInRange(start, end time.Time, fallbackLoc *time.Loc
 	return mergeRuleOccurrences(rules, s.Instants, start, end, schedLoc)
 }
 
+// NextOccurrence returns the earliest occurrence of s at or after after within
+// an 8-year horizon (covering leap-day Feb 29 schedules) using the single core
+// occurrence engine. Returns (zero, false) for ScheduleNone or impossible dates (B-1).
+func (s Schedule) NextOccurrence(after time.Time, fallbackLoc *time.Location) (time.Time, bool) {
+	if s.Kind == "" || s.Kind == ScheduleNone || after.IsZero() {
+		return time.Time{}, false
+	}
+	horizon := after.AddDate(8, 0, 1)
+	var best time.Time
+	hasBest := false
+	consider := func(ts time.Time) {
+		if ts.IsZero() || ts.Before(after) {
+			return
+		}
+		if !hasBest || ts.Before(best) {
+			best = ts
+			hasBest = true
+		}
+	}
+	for _, ts := range s.Instants {
+		consider(ts)
+	}
+	if s.Kind == ScheduleOnce {
+		return best, hasBest
+	}
+	schedLoc := s.effectiveScheduleLoc(fallbackLoc)
+	rules := s.resolvedRules()
+	for i := range rules {
+		c := newCalendarCursor(&rules[i], after, horizon, schedLoc)
+		if ts, ok := c.next(); ok {
+			consider(ts)
+		}
+	}
+	return best, hasBest
+}
+
 // -----------------------------------------------------------------------------
 // Unified Core Occurrence Engine (Vixie Cron + systemd.time(7) OnCalendar)
 // -----------------------------------------------------------------------------

@@ -19,6 +19,7 @@ const (
 // ProviderStatus reports the load outcome of a single JobProvider.
 type ProviderStatus struct {
 	Name         string
+	Kind         SourceKind
 	Count        int
 	SkippedCount int
 	Warnings     []string
@@ -165,6 +166,7 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 		if out.err != nil {
 			res.Statuses = append(res.Statuses, ProviderStatus{
 				Name:         sourceName,
+				Kind:         ClassifySourceKind(sourceName),
 				SkippedCount: out.skippedCount,
 				Warnings:     warnings,
 				Err:          out.err,
@@ -194,6 +196,7 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 			item.Title = truncateUTF8Bytes(item.Title, maxJobSpecTitleBytes)
 			item.Alias = truncateUTF8Bytes(item.Alias, maxJobSpecAliasBytes)
 			item.Owner = truncateUTF8Bytes(item.Owner, maxJobSpecOwnerBytes)
+			item.Namespace = truncateUTF8Bytes(item.Namespace, maxJobSpecOwnerBytes)
 			item.RawSchedule = truncateUTF8Bytes(item.RawSchedule, maxJobSpecRawScheduleBytes)
 			item.RawSourceRef = truncateUTF8Bytes(item.RawSourceRef, maxJobSpecRawSourceRefBytes)
 			item.ScheduleLabel = truncateUTF8Bytes(item.ScheduleLabel, maxJobSpecScheduleLabelBytes)
@@ -221,6 +224,7 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 
 		res.Statuses = append(res.Statuses, ProviderStatus{
 			Name:         sourceName,
+			Kind:         ClassifySourceKind(sourceName),
 			Count:        added,
 			SkippedCount: out.skippedCount,
 			Warnings:     warnings,

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 
+	"crolendar/internal/core"
+
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -88,16 +90,21 @@ func renderSidebar(m Model, bodyHeight int) string {
 	entries := m.sourceEntries()
 	availSourceRows := bodyHeight - usedLines - 4 // blank + header + separator + "All" row
 	if len(entries) > 0 && availSourceRows >= 1 {
-		hasRemote := false
+		hasHost := false
+		hasCluster := false
 		for _, e := range entries {
-			if e.IsRemote {
-				hasRemote = true
-				break
+			if e.Kind == core.SourceKindHost {
+				hasHost = true
+			} else if e.Kind == core.SourceKindCluster {
+				hasCluster = true
 			}
 		}
 		srcTitle := "SOURCES"
-		if hasRemote {
+		switch {
+		case hasHost && !hasCluster:
 			srcTitle = "SOURCES / HOSTS"
+		case hasCluster && !hasHost:
+			srcTitle = "SOURCES / CLUSTERS"
 		}
 		srcHeader := lipgloss.NewStyle().
 			Width(sidebarWidth).
@@ -162,7 +169,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 		}
 		if overflow > 0 {
 			srcLines = append(srcLines, mutedTextStyle.Render(fmt.Sprintf("  +%d more", overflow)))
-		} else if !hasRemote && len(entries)+1 <= availSourceRows {
+		} else if !hasHost && !hasCluster && len(entries)+1 <= availSourceRows {
 			srcLines = append(srcLines, mutedTextStyle.Render("  5: + Add host"))
 		}
 		srcBlock := lipgloss.NewStyle().

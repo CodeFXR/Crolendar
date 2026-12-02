@@ -19,7 +19,7 @@ const (
 	CurrentDumpSchemaVersion = 1
 
 	maxDumpJSONBytes     = 4 * 1024 * 1024 // 4 MiB hard stdout cap
-	maxDumpJobs          = 4000            // cron (2000) + systemd (2000)
+	maxDumpJobs          = 6000            // cron (2000) + systemd (2000) + k8s (2000)
 	maxDumpStatuses      = 64
 	maxDumpWarnings      = 64
 	maxDumpJSONDepth     = 32
@@ -28,11 +28,13 @@ const (
 
 // DumpProviderStatus is the JSON-serializable mirror of ProviderStatus inside a DumpEnvelope.
 type DumpProviderStatus struct {
-	Name         string   `json:"name"`
-	Count        int      `json:"count"`
-	SkippedCount int      `json:"skipped_count,omitempty"`
-	Warnings     []string `json:"warnings,omitempty"`
-	Error        string   `json:"error,omitempty"`
+	Name         string          `json:"name"`
+	Kind         SourceKind      `json:"kind,omitempty"`
+	Count        int             `json:"count"`
+	SkippedCount int             `json:"skipped_count,omitempty"`
+	Warnings     []string        `json:"warnings,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	History      *HistorySummary `json:"history,omitempty"`
 }
 
 // DumpEnvelope is the versioned stdout wire format produced by `crolendar --dump`
@@ -139,12 +141,19 @@ func BuildDumpEnvelope(res ProviderLoadResult, hostTZ string, now time.Time) (Du
 		if st.Err != nil {
 			errMsg = truncateUTF8Bytes(SanitizeText(st.Err.Error()), maxDumpErrorMsgBytes)
 		}
+		var stHist *HistorySummary
+		if st.History != nil {
+			hCopy := *st.History
+			stHist = &hCopy
+		}
 		statuses = append(statuses, DumpProviderStatus{
 			Name:         truncateUTF8Bytes(SanitizeText(st.Name), maxJobKeyBytes),
+			Kind:         st.Kind,
 			Count:        st.Count,
 			SkippedCount: st.SkippedCount,
 			Warnings:     sanitizeAndCapWarnings(st.Warnings),
 			Error:        errMsg,
+			History:      stHist,
 		})
 	}
 
@@ -196,6 +205,11 @@ func EncodeDumpEnvelope(env DumpEnvelope) ([]byte, error) {
 	}
 	if err := validateHistorySummary(env.History); err != nil {
 		return nil, fmt.Errorf("invalid dump history summary: %w", err)
+	}
+	for i := range env.Statuses {
+		if err := validateHistorySummary(env.Statuses[i].History); err != nil {
+			return nil, fmt.Errorf("invalid dump status[%d] history summary: %w", i, err)
+		}
 	}
 	data, err := json.Marshal(env)
 	if err != nil {
@@ -258,6 +272,11 @@ func DecodeDumpEnvelope(data []byte) (DumpEnvelope, error) {
 	}
 	if err := validateHistorySummary(env.History); err != nil {
 		return DumpEnvelope{}, fmt.Errorf("invalid remote history summary: %w", err)
+	}
+	for i := range env.Statuses {
+		if err := validateHistorySummary(env.Statuses[i].History); err != nil {
+			return DumpEnvelope{}, fmt.Errorf("invalid remote status[%d] history summary: %w", i, err)
+		}
 	}
 
 	// Defense-in-depth for TR-7: reject "Local" (which would silently use the

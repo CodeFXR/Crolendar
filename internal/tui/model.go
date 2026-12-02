@@ -102,7 +102,8 @@ type ViewState struct {
 	hostLastResults      map[string]core.SSHTestResult
 	hostsError           string
 	hostsNotice          string
-	sourceFilter         string // "" means All sources; otherwise matches JobSpec.Source (e.g. "cron", "systemd", "ssh:host")
+	sourceFilter         string // "" means All sources; otherwise matches JobSpec.Source (e.g. "cron", "systemd", "ssh:host", "k8s:ctx")
+	namespaceFilter      string // "" means All namespaces; filters inside cluster jobs (U-2)
 	showHelp             bool
 	showInspector        bool
 	inspectorIdx         int
@@ -558,9 +559,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cycleSourceFilter(-1)
 			m = updateViewContent(m)
 			return m, nil
+		case "n":
+			if len(m.clusterNamespaces()) > 0 {
+				m.cycleNamespaceFilter(1)
+				m = updateViewContent(m)
+			}
+			return m, nil
+		case "N":
+			if len(m.clusterNamespaces()) > 0 {
+				m.cycleNamespaceFilter(-1)
+				m = updateViewContent(m)
+			}
+			return m, nil
 		case "0":
-			if m.view.sourceFilter != "" {
+			if m.view.sourceFilter != "" || m.view.namespaceFilter != "" {
 				m.view.sourceFilter = ""
+				m.view.namespaceFilter = ""
 				m.view.inspectorIdx = 0
 				m = updateViewContent(m)
 			}

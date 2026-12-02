@@ -169,26 +169,49 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 		maxEventLines = 1
 	}
 
+	var suspendedNames []string
+	for _, j := range visible {
+		if j.Suspended {
+			eff := m.app.EffectiveJob(j)
+			suspendedNames = append(suspendedNames, eff.DisplayName())
+		}
+	}
+
+	maxLineWidth := availWidth - 4
+	if maxLineWidth < 8 {
+		maxLineWidth = 8
+	}
+
 	var jobBlock string
 	if len(selectedJobs) == 0 {
-		jobBlock = mutedTextStyle.Render("No scheduled events")
+		if len(suspendedNames) > 0 && maxEventLines >= 2 {
+			suspSummary := fmt.Sprintf("Suspended (%d): %s (no upcoming runs)", len(suspendedNames), strings.Join(suspendedNames, ", "))
+			jobBlock = lipgloss.JoinVertical(
+				lipgloss.Left,
+				mutedTextStyle.Render("No scheduled events"),
+				warnTextStyle.Render(truncateWidth(suspSummary, maxLineWidth)),
+			)
+		} else {
+			jobBlock = mutedTextStyle.Render("No scheduled events")
+		}
 	} else {
 		var lines []string
+		effMaxEvents := maxEventLines
+		showSuspLine := len(suspendedNames) > 0 && maxEventLines >= 3
+		if showSuspLine {
+			effMaxEvents = maxEventLines - 1
+		}
 		limit := len(selectedJobs)
 		overflow := 0
 		inlineSuffix := ""
-		if limit > maxEventLines {
-			if maxEventLines > 1 {
-				limit = maxEventLines - 1
+		if limit > effMaxEvents {
+			if effMaxEvents > 1 {
+				limit = effMaxEvents - 1
 				overflow = len(selectedJobs) - limit
 			} else {
 				limit = 1
 				inlineSuffix = fmt.Sprintf(" (+%d more)", len(selectedJobs)-1)
 			}
-		}
-		maxLineWidth := availWidth - 4
-		if maxLineWidth < 8 {
-			maxLineWidth = 8
 		}
 		for i := 0; i < limit; i++ {
 			j := m.app.EffectiveJob(selectedJobs[i])
@@ -196,6 +219,9 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 			meta := j.DisplaySchedule()
 			if src := j.DisplaySource(); src != "" {
 				meta = fmt.Sprintf("[%s] %s", src, meta)
+			}
+			if j.IsDeadlineConstrained() {
+				meta = meta + " [sched]"
 			}
 			if runBadge := formatCompactRunBadge(j, m.view.cursor); runBadge != "" {
 				meta = meta + "  " + runBadge
@@ -219,6 +245,10 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 		}
 		if overflow > 0 {
 			lines = append(lines, mutedTextStyle.Render(truncateWidth(fmt.Sprintf("+%d more", overflow), maxLineWidth)))
+		}
+		if showSuspLine {
+			suspSummary := fmt.Sprintf("Suspended (%d): %s (no upcoming runs)", len(suspendedNames), strings.Join(suspendedNames, ", "))
+			lines = append(lines, warnTextStyle.Render(truncateWidth(suspSummary, maxLineWidth)))
 		}
 		jobBlock = lipgloss.JoinVertical(lipgloss.Left, lines...)
 	}
