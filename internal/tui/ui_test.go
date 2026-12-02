@@ -1123,4 +1123,40 @@ func TestJournalHistoryMonthFailuresAndInspectorStates(t *testing.T) {
 	if !strings.Contains(inspPartial, "partial journald coverage") || !strings.Contains(inspPartial, "partial (journald: systemd)") {
 		t.Fatalf("expected Inspector to display partial journald coverage & summary, got:\n%s", inspPartial)
 	}
+
+	// 4. Partial coverage WITHIN systemd (SEC-37): system scope covered ("systemd" in CoveredSources),
+	//    but user-scope or omitted-cap job has HistoryNotCovered=true -> must NOT say "No runs recorded".
+	uncoveredSysdJob := core.JobSpec{
+		SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+		ID:                "user:omitted.timer",
+		Source:            "systemd",
+		Owner:             "user",
+		Title:             "omitted.timer",
+		TargetUnit:        "omitted.service",
+		HistoryNotCovered: true,
+		RawSchedule:       "daily",
+		ScheduleLabel:     "user · daily",
+		Color:             "#0F766E",
+		Schedule:          mustCronSched(t, "0 5 * * *", ""),
+	}
+	appSysdPartial := core.NewAppState([]core.JobSpec{uncoveredSysdJob}, nil)
+	appSysdPartial.LocalHistory = core.HistorySummary{
+		Availability:   core.HistoryPartial,
+		CoveredSources: []string{"systemd"},
+		Warnings:       []string{"journald user: user journal inaccessible"},
+		WindowDays:     31,
+	}
+	msp := NewModel(context.Background(), appSysdPartial)
+	msp.view.cursor = day
+	next, _ = msp.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	msp = next.(Model)
+	next, _ = msp.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	msp = next.(Model)
+	inspSysdPartial := ansi.Strip(msp.View())
+	if strings.Contains(inspSysdPartial, "No runs recorded") {
+		t.Fatalf("SEC-37 uncovered systemd job must not claim 'No runs recorded', got:\n%s", inspSysdPartial)
+	}
+	if !strings.Contains(inspSysdPartial, "partial journald coverage") {
+		t.Fatalf("SEC-37 expected 'partial journald coverage' for uncovered systemd job, got:\n%s", inspSysdPartial)
+	}
 }

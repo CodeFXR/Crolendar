@@ -58,43 +58,45 @@ type JobProvider interface {
 // single core occurrence engine on JobSpec.Schedule.
 // Duration > 0 extends each occurrence across overlapped hour/day cells up to MaxDurationLookback.
 type JobSpec struct {
-	SchemaVersion int           `json:"schema_version"`
-	ID            string        `json:"id"`
-	Source        string        `json:"source"`
-	Title         string        `json:"title"`
-	Alias         string        `json:"alias,omitempty"`
-	Owner         string        `json:"owner,omitempty"`
-	TargetUnit    string        `json:"target_unit,omitempty"`
-	RawSchedule   string        `json:"raw_schedule,omitempty"`
-	RawSourceRef  string        `json:"raw_source_ref,omitempty"`
-	ScheduleLabel string        `json:"schedule_label,omitempty"`
-	TimeZone      string        `json:"timezone,omitempty"`
-	Duration      time.Duration `json:"duration,omitempty"`
-	NextRun       *time.Time    `json:"next_run,omitempty"`
-	LastRun       *RunRecord    `json:"last_run,omitempty"`
-	RecentRuns    []RunRecord   `json:"recent_runs,omitempty"`
-	Color         string        `json:"color,omitempty"`
-	Schedule      Schedule      `json:"schedule"`
+	SchemaVersion     int           `json:"schema_version"`
+	ID                string        `json:"id"`
+	Source            string        `json:"source"`
+	Title             string        `json:"title"`
+	Alias             string        `json:"alias,omitempty"`
+	Owner             string        `json:"owner,omitempty"`
+	TargetUnit        string        `json:"target_unit,omitempty"`
+	RawSchedule       string        `json:"raw_schedule,omitempty"`
+	RawSourceRef      string        `json:"raw_source_ref,omitempty"`
+	ScheduleLabel     string        `json:"schedule_label,omitempty"`
+	TimeZone          string        `json:"timezone,omitempty"`
+	Duration          time.Duration `json:"duration,omitempty"`
+	NextRun           *time.Time    `json:"next_run,omitempty"`
+	LastRun           *RunRecord    `json:"last_run,omitempty"`
+	RecentRuns        []RunRecord   `json:"recent_runs,omitempty"`
+	HistoryNotCovered bool          `json:"history_not_covered,omitempty"`
+	Color             string        `json:"color,omitempty"`
+	Schedule          Schedule      `json:"schedule"`
 }
 
 type jobSpecJSON struct {
-	SchemaVersion int           `json:"schema_version"`
-	ID            string        `json:"id"`
-	Source        string        `json:"source"`
-	Title         string        `json:"title"`
-	Alias         string        `json:"alias,omitempty"`
-	Owner         string        `json:"owner,omitempty"`
-	TargetUnit    string        `json:"target_unit,omitempty"`
-	RawSchedule   string        `json:"raw_schedule,omitempty"`
-	RawSourceRef  string        `json:"raw_source_ref,omitempty"`
-	ScheduleLabel string        `json:"schedule_label,omitempty"`
-	TimeZone      string        `json:"timezone,omitempty"`
-	Duration      time.Duration `json:"duration,omitempty"`
-	NextRun       *time.Time    `json:"next_run,omitempty"`
-	LastRun       *RunRecord    `json:"last_run,omitempty"`
-	RecentRuns    []RunRecord   `json:"recent_runs,omitempty"`
-	Color         string        `json:"color,omitempty"`
-	Schedule      *Schedule     `json:"schedule"`
+	SchemaVersion     int           `json:"schema_version"`
+	ID                string        `json:"id"`
+	Source            string        `json:"source"`
+	Title             string        `json:"title"`
+	Alias             string        `json:"alias,omitempty"`
+	Owner             string        `json:"owner,omitempty"`
+	TargetUnit        string        `json:"target_unit,omitempty"`
+	RawSchedule       string        `json:"raw_schedule,omitempty"`
+	RawSourceRef      string        `json:"raw_source_ref,omitempty"`
+	ScheduleLabel     string        `json:"schedule_label,omitempty"`
+	TimeZone          string        `json:"timezone,omitempty"`
+	Duration          time.Duration `json:"duration,omitempty"`
+	NextRun           *time.Time    `json:"next_run,omitempty"`
+	LastRun           *RunRecord    `json:"last_run,omitempty"`
+	RecentRuns        []RunRecord   `json:"recent_runs,omitempty"`
+	HistoryNotCovered bool          `json:"history_not_covered,omitempty"`
+	Color             string        `json:"color,omitempty"`
+	Schedule          *Schedule     `json:"schedule"`
 }
 
 const (
@@ -164,23 +166,24 @@ func (j JobSpec) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	data, err := json.Marshal(jobSpecJSON{
-		SchemaVersion: ver,
-		ID:            j.ID,
-		Source:        j.Source,
-		Title:         j.Title,
-		Alias:         j.Alias,
-		Owner:         j.Owner,
-		TargetUnit:    j.TargetUnit,
-		RawSchedule:   j.RawSchedule,
-		RawSourceRef:  j.RawSourceRef,
-		ScheduleLabel: j.ScheduleLabel,
-		TimeZone:      j.TimeZone,
-		Duration:      j.Duration,
-		NextRun:       j.NextRun,
-		LastRun:       j.LastRun,
-		RecentRuns:    j.RecentRuns,
-		Color:         j.Color,
-		Schedule:      &validSched,
+		SchemaVersion:     ver,
+		ID:                j.ID,
+		Source:            j.Source,
+		Title:             j.Title,
+		Alias:             j.Alias,
+		Owner:             j.Owner,
+		TargetUnit:        j.TargetUnit,
+		RawSchedule:       j.RawSchedule,
+		RawSourceRef:      j.RawSourceRef,
+		ScheduleLabel:     j.ScheduleLabel,
+		TimeZone:          j.TimeZone,
+		Duration:          j.Duration,
+		NextRun:           j.NextRun,
+		LastRun:           j.LastRun,
+		RecentRuns:        j.RecentRuns,
+		HistoryNotCovered: j.HistoryNotCovered,
+		Color:             j.Color,
+		Schedule:          &validSched,
 	})
 	if err != nil {
 		return nil, err
@@ -232,23 +235,24 @@ func (j *JobSpec) UnmarshalJSON(data []byte) error {
 		}
 	}
 	*j = JobSpec{
-		SchemaVersion: raw.SchemaVersion,
-		ID:            raw.ID,
-		Source:        raw.Source,
-		Title:         raw.Title,
-		Alias:         raw.Alias,
-		Owner:         raw.Owner,
-		TargetUnit:    raw.TargetUnit,
-		RawSchedule:   raw.RawSchedule,
-		RawSourceRef:  raw.RawSourceRef,
-		ScheduleLabel: raw.ScheduleLabel,
-		TimeZone:      raw.TimeZone,
-		Duration:      raw.Duration,
-		NextRun:       raw.NextRun,
-		LastRun:       raw.LastRun,
-		RecentRuns:    raw.RecentRuns,
-		Color:         raw.Color,
-		Schedule:      *raw.Schedule,
+		SchemaVersion:     raw.SchemaVersion,
+		ID:                raw.ID,
+		Source:            raw.Source,
+		Title:             raw.Title,
+		Alias:             raw.Alias,
+		Owner:             raw.Owner,
+		TargetUnit:        raw.TargetUnit,
+		RawSchedule:       raw.RawSchedule,
+		RawSourceRef:      raw.RawSourceRef,
+		ScheduleLabel:     raw.ScheduleLabel,
+		TimeZone:          raw.TimeZone,
+		Duration:          raw.Duration,
+		NextRun:           raw.NextRun,
+		LastRun:           raw.LastRun,
+		RecentRuns:        raw.RecentRuns,
+		HistoryNotCovered: raw.HistoryNotCovered,
+		Color:             raw.Color,
+		Schedule:          *raw.Schedule,
 	}
 	return nil
 }

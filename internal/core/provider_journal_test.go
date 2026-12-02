@@ -601,3 +601,103 @@ func TestJournalHardeningSEC36_OversizedLineUnitCapPerJobCapBatchRetentionAndStr
 		t.Fatalf("expected UNIT_RESULT=start-limit-hit -> failure, got %+v", jobs5[3].LastRun)
 	}
 }
+
+func TestJournalHardeningSEC37_PerJobCoverageCacheInvalidationRawLineCapAndJobExecCondition(t *testing.T) {
+	base := time.Date(2026, 5, 11, 0, 0, 0, 0, time.UTC)
+
+	newTestProvider := func(fn journalRunnerFunc) *JournalHistoryProvider {
+		p := NewJournalHistoryProvider()
+		p.runner = fn
+		p.currentUser = "alice"
+		return p
+	}
+
+	// 1. Per-job HistoryNotCovered: system succeeds while user fails, AND omitted unit (>200 cap).
+	p1 := newTestProvider(func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "--user") {
+			return nil, false, "user journal inaccessible", errors.New("exit status 1")
+		}
+		return nil, false, "", nil
+	})
+	jobs1, sum1 := p1.EnrichJobs(context.Background(), []JobSpec{
+		{SchemaVersion: 1, ID: "system:ok.timer", Source: "systemd", Owner: "system", TargetUnit: "ok.service"},
+		{SchemaVersion: 1, ID: "user:fail.timer", Source: "systemd", Owner: "user", TargetUnit: "fail.service"},
+	})
+	if jobs1[0].HistoryNotCovered {
+		t.Fatal("expected queried system job to be covered")
+	}
+	if !jobs1[1].HistoryNotCovered {
+		t.Fatal("expected failed user-scope job to have HistoryNotCovered=true even though systemd is in CoveredSources")
+	}
+	if sum1.Availability != HistoryPartial {
+		t.Fatalf("expected HistoryPartial, got %+v", sum1)
+	}
+	// Verify HistoryNotCovered survives JSON wire round-trip (remote --dump parity).
+	jobs1[1].Title = "fail.timer"
+	jobs1[1].Schedule = mustCron(t, "0 2 * * *", "UTC")
+	rawJob, err := json.Marshal(jobs1[1])
+	if err != nil {
+		t.Fatalf("marshal job with HistoryNotCovered failed: %v", err)
+	}
+	var decJob JobSpec
+	if err := json.Unmarshal(rawJob, &decJob); err != nil || !decJob.HistoryNotCovered {
+		t.Fatalf("expected HistoryNotCovered=true after JSON round-trip, err=%v got=%+v", err, decJob)
+	}
+
+	// 2. Stale cache invalidation: run -> clean empty query -> transient failure MUST NOT resurrect expired run.
+	phase := 1
+	p2 := newTestProvider(func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+		switch phase {
+		case 1:
+			return []byte(
+				journalJSONLine(map[string]string{"UNIT": "aging.service", "MESSAGE_ID": sdMsgUnitStarting, "INVOCATION_ID": "inv-old", "__REALTIME_TIMESTAMP": usecStr(base)}) + "\n" +
+					journalJSONLine(map[string]string{"UNIT": "aging.service", "MESSAGE_ID": sdMsgUnitStopped, "INVOCATION_ID": "inv-old", "MESSAGE": "Deactivated successfully.", "__REALTIME_TIMESTAMP": usecStr(base.Add(2 * time.Second))}) + "\n",
+			), false, "", nil
+		case 2:
+			// Clean, non-truncated query with zero runs (old run aged out of 31d window).
+			return nil, false, "", nil
+		default:
+			// Subsequent transient failure must NOT resurrect inv-old!
+			return nil, false, "temporary I/O error", errors.New("exit status 1")
+		}
+	})
+	agingJobs := []JobSpec{{SchemaVersion: 1, ID: "system:aging.timer", Source: "systemd", Owner: "system", TargetUnit: "aging.service"}}
+	jRun1, _ := p2.EnrichJobs(context.Background(), agingJobs)
+	if jRun1[0].LastRun == nil {
+		t.Fatal("phase 1 expected run")
+	}
+	phase = 2
+	jRun2, _ := p2.EnrichJobs(context.Background(), agingJobs)
+	if jRun2[0].LastRun != nil {
+		t.Fatalf("phase 2 expected empty runs, got %+v", jRun2[0].LastRun)
+	}
+	phase = 3
+	jRun3, _ := p2.EnrichJobs(context.Background(), agingJobs)
+	if jRun3[0].LastRun != nil {
+		t.Fatalf("phase 3 transient failure resurrected stale cached run: %+v", jRun3[0].LastRun)
+	}
+	if !jRun3[0].HistoryNotCovered {
+		t.Fatal("phase 3 failed query should mark job HistoryNotCovered=true")
+	}
+
+	// 3. Raw line >512 KiB with padded whitespace triggers oversized truncation BEFORE TrimSpace,
+	//    and JOB_RESULT=exec-condition is ignored (not a failure).
+	paddedOversized := strings.Repeat(" ", maxJournalLineBytes+64) + `{"UNIT":"pad.service"}`
+	execCondLine := journalJSONLine(map[string]string{
+		"UNIT": "pad.service", "JOB_RESULT": "exec-condition", "INVOCATION_ID": "inv-jc",
+		"__REALTIME_TIMESTAMP": usecStr(base),
+	})
+	p3 := newTestProvider(func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+		return []byte(paddedOversized + "\n" + execCondLine + "\n"), false, "", nil
+	})
+	j3, sum3 := p3.EnrichJobs(context.Background(), []JobSpec{
+		{SchemaVersion: 1, ID: "system:pad.timer", Source: "systemd", Owner: "system", TargetUnit: "pad.service"},
+	})
+	if !sum3.Truncated || sum3.Availability != HistoryPartial {
+		t.Fatalf("expected raw padded >512KiB line to trigger Truncated+Partial, got %+v", sum3)
+	}
+	if j3[0].LastRun != nil {
+		t.Fatalf("expected JOB_RESULT=exec-condition to be ignored, got %+v", j3[0].LastRun)
+	}
+}

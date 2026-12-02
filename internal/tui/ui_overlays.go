@@ -295,6 +295,9 @@ func formatHistorySummaryLine(h core.HistorySummary) string {
 }
 
 func sourceHistoryCovered(job core.JobSpec, hist core.HistorySummary) bool {
+	if job.HistoryNotCovered {
+		return false
+	}
 	if len(hist.CoveredSources) == 0 {
 		return false
 	}

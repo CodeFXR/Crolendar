@@ -332,6 +332,14 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Updated `formatHistorySummaryLine` and `renderInspectorOverlay` (`internal/tui/ui_overlays.go`) to display `partial (...)` + sanitized warning summary and check `sourceHistoryCovered(job, hist)` so uncovered sources render `"No run history available (partial journald coverage)"` instead of `"No runs recorded"`.
 - **Regression Tests:** Added `TestJournalHardeningSEC36_OversizedLineUnitCapPerJobCapBatchRetentionAndStrictResults` (`internal/core/provider_journal_test.go`) and expanded `TestJournalHistoryMonthFailuresAndInspectorStates` (`internal/tui/ui_test.go`).
 
+### SEC-37: Step 3 Re-Audit Hardening — Per-Job History Coverage, Stale Cache Invalidation, Raw Line Cap & `JOB_RESULT=exec-condition` (2026-12-02)
+- **Risk / Gap:** Second-pass local read-only audits (`codex`, `copilot`) of `dfd0697` identified four residual edge cases: (1) systemd coverage was tracked only at the coarse `"systemd"` source level, so a job from a failed user scope, failed batch, or omitted >200-unit cap could still display `"No runs recorded"` in Job Inspector when another systemd batch succeeded; (2) `JournalHistoryProvider.lastHistory` updated only jobs with returned runs, so a clean non-truncated empty query (after old runs aged past 31d) failed to evict stale cache entries, allowing a later transient failure to resurrect expired runs; (3) `parseJournalJSONLines` checked the `512 KiB` line limit after `bytes.TrimSpace`, allowing whitespace-padded lines over `512 KiB` to bypass truncation reporting; (4) `JOB_RESULT=exec-condition` was not ignored alongside `UNIT_RESULT=exec-condition`.
+- **Fix:**
+  - Added optional `HistoryNotCovered bool` (`json:"history_not_covered,omitempty"`) to `JobSpec` (`internal/core/types.go`), set per-job by `JournalHistoryProvider.EnrichJobs` (`internal/core/provider_journal.go`) for failed/unavailable batches, omitted units, or invalid targets, preserved across `--dump` JSON transport, and checked first in `sourceHistoryCovered` (`internal/tui/ui_overlays.go`).
+  - Tracked cleanly queried (non-error, non-truncated) jobs in `JournalHistoryProvider.EnrichJobs` and evicted stale `p.lastHistory[key]` entries whenever a clean query confirmed zero runs.
+  - Enforced `len(rawLine) > maxJournalLineBytes` before `bytes.TrimSpace` in `parseJournalJSONLines` and ignored `JOB_RESULT=exec-condition` in `buildSystemdUnitRuns`.
+- **Regression Tests:** Added `TestJournalHardeningSEC37_PerJobCoverageCacheInvalidationRawLineCapAndJobExecCondition` (`internal/core/provider_journal_test.go`) and expanded `TestJournalHistoryMonthFailuresAndInspectorStates` (`internal/tui/ui_test.go`) for partial coverage within `systemd`.
+
 ---
 
 ## 3. Verification Gate

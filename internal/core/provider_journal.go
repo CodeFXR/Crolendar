@@ -129,16 +129,18 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 	// carry their own history from remote --dump).
 	sysUnitsByScope := map[string][]string{"system": nil, "user": nil}
 	seenUnit := map[string]map[string]bool{"system": {}, "user": {}}
+	includedUnit := map[string]map[string]bool{"system": {}, "user": {}}
 	sysJobIndexByScopeUnit := map[string]map[string][]int{"system": {}, "user": {}}
 	omittedUnits := 0
 
 	cronIdxByCmd := make(map[string][]int)
-	hasLocalCron := false
+	var localCronIdxs []int
 
 	for i, j := range outJobs {
 		if strings.HasPrefix(j.Source, sshSourcePrefix) {
 			continue
 		}
+		outJobs[i].HistoryNotCovered = false
 		if j.Source == "systemd" {
 			scope := j.Owner
 			if scope != "user" && scope != "system" {
@@ -155,19 +157,26 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 					seenUnit[scope][unit] = true
 					if len(sysUnitsByScope[scope]) < maxJournalTotalUnits {
 						sysUnitsByScope[scope] = append(sysUnitsByScope[scope], unit)
+						includedUnit[scope][unit] = true
 					} else {
 						omittedUnits++
 					}
 				}
+				if !includedUnit[scope][unit] {
+					outJobs[i].HistoryNotCovered = true
+				}
+			} else {
+				outJobs[i].HistoryNotCovered = true
 			}
 		} else if j.Source == cronProviderSource {
-			hasLocalCron = true
+			localCronIdxs = append(localCronIdxs, i)
 			cmd := normalizeCronMatchCommand(j.Title)
 			if cmd != "" {
 				cronIdxByCmd[cmd] = append(cronIdxByCmd[cmd], i)
 			}
 		}
 	}
+	hasLocalCron := len(localCronIdxs) > 0
 
 	summary := HistorySummary{
 		Availability: HistoryUnavailable,
@@ -191,6 +200,7 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 	queryTruncated := false
 	skippedOversizedLines := 0
 	runsByJobIdx := make(map[int][]RunRecord)
+	cleanQueriedJobIdx := make(map[int]bool)
 
 	sinceArg := fmt.Sprintf("-%dd", windowDays)
 	linesArg := strconv.Itoa(maxLines)
@@ -231,6 +241,11 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 			totalQueries++
 			stdout, byteTrunc, stderr, err := runner(ctx, args...)
 			if err != nil {
+				for _, u := range batch {
+					for _, jobIdx := range sysJobIndexByScopeUnit[scope][u] {
+						outJobs[jobIdx].HistoryNotCovered = true
+					}
+				}
 				if isJournalUnavailable(err, stderr) {
 					unavailQueries++
 				} else {
@@ -245,6 +260,7 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 			succeededQueries++
 			systemdCovered = true
 			events, lineCount, oversized := parseJournalJSONLines(stdout)
+			batchTruncated := byteTrunc || lineCount >= maxLines || oversized > 0
 			if oversized > 0 {
 				skippedOversizedLines += oversized
 				summary.Truncated = true
@@ -253,6 +269,13 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 				queryTruncated = true
 				summary.Truncated = true
 				summary.TruncatedCount += lineCount
+			}
+			if !batchTruncated {
+				for _, u := range batch {
+					for _, jobIdx := range sysJobIndexByScopeUnit[scope][u] {
+						cleanQueriedJobIdx[jobIdx] = true
+					}
+				}
 			}
 			byUnit := buildSystemdUnitRuns(events, scope)
 			for unit, runs := range byUnit {
@@ -285,6 +308,9 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 		totalQueries++
 		stdout, byteTrunc, stderr, err := runner(ctx, args...)
 		if err != nil {
+			for _, jobIdx := range localCronIdxs {
+				outJobs[jobIdx].HistoryNotCovered = true
+			}
 			if isJournalUnavailable(err, stderr) {
 				unavailQueries++
 			} else {
@@ -296,6 +322,7 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 			succeededQueries++
 			addCovered("cron")
 			events, lineCount, oversized := parseJournalJSONLines(stdout)
+			cronTruncated := byteTrunc || lineCount >= maxLines || oversized > 0
 			if oversized > 0 {
 				skippedOversizedLines += oversized
 				summary.Truncated = true
@@ -304,6 +331,11 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 				queryTruncated = true
 				summary.Truncated = true
 				summary.TruncatedCount += lineCount
+			}
+			if !cronTruncated {
+				for _, jobIdx := range localCronIdxs {
+					cleanQueriedJobIdx[jobIdx] = true
+				}
 			}
 			cronRuns, unattributed := buildCronRuns(events, cronIdxByCmd, p.currentUser)
 			summary.UnattributedRuns += unattributed
@@ -321,6 +353,7 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 
 	// Attach sorted, deduplicated, capped RunRecords to each job and update retention cache.
 	perJobDropped := 0
+	hasRuns := make(map[int]bool, len(runsByJobIdx))
 	p.mu.Lock()
 	if p.lastHistory == nil {
 		p.lastHistory = make(map[JobKey][]RunRecord)
@@ -333,6 +366,7 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 		if len(clean) == 0 {
 			continue
 		}
+		hasRuns[jobIdx] = true
 		outJobs[jobIdx].RecentRuns = clean
 		lr := clean[0]
 		outJobs[jobIdx].LastRun = &lr
@@ -353,6 +387,12 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 			cp := make([]RunRecord, len(clean))
 			copy(cp, clean)
 			p.lastHistory[outJobs[jobIdx].Key()] = cp
+		}
+	}
+	// Invalidate stale cached history when a clean, non-truncated query confirmed zero runs.
+	for jobIdx := range cleanQueriedJobIdx {
+		if !hasRuns[jobIdx] && outJobs[jobIdx].HasStableKey() {
+			delete(p.lastHistory, outJobs[jobIdx].Key())
 		}
 	}
 	p.mu.Unlock()
@@ -474,16 +514,17 @@ func parseJournalJSONLines(raw []byte) ([]journalEvent, int, int) {
 			rawLine = rem
 			rem = nil
 		}
+		// J-6: enforce 512 KiB cap on the raw line BEFORE trimming whitespace.
+		if len(rawLine) > maxJournalLineBytes {
+			lineCount++
+			oversizedCount++
+			continue
+		}
 		line := bytes.TrimSpace(rawLine)
 		if len(line) == 0 {
 			continue
 		}
 		lineCount++
-		// J-6: skip any single line exceeding 512 KiB without aborting remaining records.
-		if len(line) > maxJournalLineBytes {
-			oversizedCount++
-			continue
-		}
 		var obj map[string]any
 		if err := json.Unmarshal(line, &obj); err != nil {
 			continue
@@ -624,7 +665,8 @@ func buildSystemdUnitRuns(events []journalEvent, scope string) map[string][]RunR
 		}
 
 		// Ignore skipped condition checks (no actual run executed).
-		if ev.UnitResult == "exec-condition" || ev.UnitResult == "skipped" || ev.JobResult == "skipped" ||
+		if ev.UnitResult == "exec-condition" || ev.UnitResult == "skipped" ||
+			ev.JobResult == "exec-condition" || ev.JobResult == "skipped" ||
 			(ev.MessageID == sdMsgUnitStarted && strings.Contains(strings.ToLower(ev.Message), "skipped, unmet condition")) {
 			continue
 		}
