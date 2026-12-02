@@ -263,20 +263,63 @@ func formatHistorySummaryLine(h core.HistorySummary) string {
 	case "", core.HistoryUnavailable:
 		return "No run history available (journald unavailable)"
 	default:
-		parts := []string{}
+		base := "journald"
 		if len(h.CoveredSources) > 0 {
-			parts = append(parts, "journald: "+strings.Join(h.CoveredSources, ", "))
-		} else {
-			parts = append(parts, "journald")
+			base = "journald: " + strings.Join(h.CoveredSources, ", ")
 		}
+		if h.Availability == core.HistoryPartial {
+			base = "partial (" + base + ")"
+		}
+		parts := []string{base}
 		if h.UnattributedRuns > 0 {
 			parts = append(parts, fmt.Sprintf("%d unattributed", h.UnattributedRuns))
 		}
 		if h.Truncated {
-			parts = append(parts, fmt.Sprintf("truncated at %d", h.TruncatedCount))
+			if h.TruncatedCount > 0 {
+				parts = append(parts, fmt.Sprintf("truncated at %d", h.TruncatedCount))
+			} else {
+				parts = append(parts, "truncated")
+			}
+		}
+		if h.Availability == core.HistoryPartial && len(h.Warnings) > 0 {
+			w := core.SanitizeText(h.Warnings[0])
+			if w != "" {
+				if len(h.Warnings) > 1 {
+					w += fmt.Sprintf(" (+%d more)", len(h.Warnings)-1)
+				}
+				parts = append(parts, w)
+			}
 		}
 		return strings.Join(parts, " · ")
 	}
+}
+
+func sourceHistoryCovered(job core.JobSpec, hist core.HistorySummary) bool {
+	if len(hist.CoveredSources) == 0 {
+		return false
+	}
+	want := ""
+	switch {
+	case job.Source == "systemd":
+		want = "systemd"
+	case job.Source == "cron":
+		want = "cron"
+	case strings.HasPrefix(job.Source, "ssh:"):
+		if job.TargetUnit != "" || strings.HasPrefix(strings.ToLower(job.RawSourceRef), "systemd") {
+			want = "systemd"
+		} else if strings.HasPrefix(strings.ToLower(job.RawSourceRef), "crontab") || strings.HasPrefix(job.ID, "cron:") {
+			want = "cron"
+		}
+	}
+	if want == "" {
+		return true
+	}
+	for _, s := range hist.CoveredSources {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }
 
 func renderInspectorOverlay(m Model, availWidth, bodyHeight int) string {
@@ -365,6 +408,11 @@ func renderInspectorOverlay(m Model, availWidth, bodyHeight int) string {
 		} else if hist.Availability == core.HistoryUnavailable || hist.Availability == "" {
 			// J-1: distinct unavailable state vs no runs recorded.
 			lastRunDisplay = "No run history available (journald unavailable)"
+		} else if !sourceHistoryCovered(job, hist) {
+			// J-2 / J-9: uncovered source under partial coverage must not claim "No runs recorded".
+			lastRunDisplay = "No run history available (partial journald coverage)"
+		} else if hist.Availability == core.HistoryPartial {
+			lastRunDisplay = fmt.Sprintf("No runs recorded (last %dd; partial history)", max(hist.WindowDays, core.DefaultHistoryWindowDays))
 		} else {
 			lastRunDisplay = fmt.Sprintf("No runs recorded (last %dd)", max(hist.WindowDays, core.DefaultHistoryWindowDays))
 		}

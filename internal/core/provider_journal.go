@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -18,6 +17,7 @@ import (
 
 const (
 	maxJournalBytes         = 4 * 1024 * 1024 // 4 MiB hard stdout cap per query (J-6)
+	maxJournalLineBytes     = 512 * 1024      // 512 KiB cap per JSON line (J-6)
 	maxJournalStderrBytes   = 64 * 1024
 	maxJournalLinesPerQuery = 2000 // --lines cap per query (J-6)
 	maxJournalUnitsPerBatch = 40
@@ -130,6 +130,7 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 	sysUnitsByScope := map[string][]string{"system": nil, "user": nil}
 	seenUnit := map[string]map[string]bool{"system": {}, "user": {}}
 	sysJobIndexByScopeUnit := map[string]map[string][]int{"system": {}, "user": {}}
+	omittedUnits := 0
 
 	cronIdxByCmd := make(map[string][]int)
 	hasLocalCron := false
@@ -150,9 +151,13 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 			unit := resolveSystemdTargetUnit(j)
 			if unit != "" && isValidSystemdUnitName(unit) {
 				sysJobIndexByScopeUnit[scope][unit] = append(sysJobIndexByScopeUnit[scope][unit], i)
-				if !seenUnit[scope][unit] && len(sysUnitsByScope[scope]) < maxJournalTotalUnits {
+				if !seenUnit[scope][unit] {
 					seenUnit[scope][unit] = true
-					sysUnitsByScope[scope] = append(sysUnitsByScope[scope], unit)
+					if len(sysUnitsByScope[scope]) < maxJournalTotalUnits {
+						sysUnitsByScope[scope] = append(sysUnitsByScope[scope], unit)
+					} else {
+						omittedUnits++
+					}
 				}
 			}
 		} else if j.Source == cronProviderSource {
@@ -183,12 +188,14 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 	unavailQueries := 0
 	failedQueries := 0
 	succeededQueries := 0
+	queryTruncated := false
+	skippedOversizedLines := 0
 	runsByJobIdx := make(map[int][]RunRecord)
 
 	sinceArg := fmt.Sprintf("-%dd", windowDays)
 	linesArg := strconv.Itoa(maxLines)
 
-	// 1. Systemd scopes (system + user), each isolated per J-9.
+	// 1. Systemd scopes (system + user), each batch isolated per J-9.
 	systemdCovered := false
 	for _, scope := range []string{"system", "user"} {
 		units := sysUnitsByScope[scope]
@@ -200,8 +207,6 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 		if scope == "user" {
 			scopeFlag = "--user"
 		}
-		scopeSucceeded := false
-		scopeFailed := false
 		for start := 0; start < len(units); start += maxJournalUnitsPerBatch {
 			end := start + maxJournalUnitsPerBatch
 			if end > len(units) {
@@ -209,10 +214,12 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 			}
 			batch := units[start:end]
 			args := make([]string, 0, 12+2*len(batch))
+			// Request only manager lifecycle fields (UNIT/USER_UNIT), never _SYSTEMD_UNIT,
+			// so untrusted service stdout/stderr lines cannot forge lifecycle transitions.
 			args = append(args,
 				"--no-pager",
 				"--output=json",
-				"--output-fields=UNIT,USER_UNIT,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,MESSAGE_ID,EXIT_CODE,EXIT_STATUS,JOB_RESULT,JOB_TYPE,UNIT_RESULT,INVOCATION_ID,_BOOT_ID,__REALTIME_TIMESTAMP,__MONOTONIC_TIMESTAMP,SYSLOG_IDENTIFIER,MESSAGE",
+				"--output-fields=UNIT,USER_UNIT,MESSAGE_ID,EXIT_CODE,EXIT_STATUS,JOB_RESULT,JOB_TYPE,UNIT_RESULT,INVOCATION_ID,_BOOT_ID,__REALTIME_TIMESTAMP,__MONOTONIC_TIMESTAMP,SYSLOG_IDENTIFIER,MESSAGE",
 				"--since="+sinceArg,
 				"-n", linesArg,
 				scopeFlag,
@@ -228,17 +235,22 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 					unavailQueries++
 				} else {
 					failedQueries++
-					scopeFailed = true
 					warnings = append(warnings, fmt.Sprintf("journald %s: %s", scope, sanitizeJournalErr(stderr, err)))
+					// J-9: retain last-known history for the exact units in this failed batch.
+					p.applyRetainedBatchRuns(outJobs, sysJobIndexByScopeUnit[scope], batch, runsByJobIdx)
 				}
 				continue
 			}
 
 			succeededQueries++
-			scopeSucceeded = true
 			systemdCovered = true
-			events, lineCount := parseJournalJSONLines(stdout)
+			events, lineCount, oversized := parseJournalJSONLines(stdout)
+			if oversized > 0 {
+				skippedOversizedLines += oversized
+				summary.Truncated = true
+			}
 			if byteTrunc || lineCount >= maxLines {
+				queryTruncated = true
 				summary.Truncated = true
 				summary.TruncatedCount += lineCount
 			}
@@ -248,10 +260,6 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 					runsByJobIdx[jobIdx] = append(runsByJobIdx[jobIdx], runs...)
 				}
 			}
-		}
-		// J-9: if a scope failed transiently, retain last-known history for that scope's jobs.
-		if scopeFailed && !scopeSucceeded {
-			p.applyRetainedRuns(outJobs, sysJobIndexByScopeUnit[scope], runsByJobIdx)
 		}
 	}
 	if systemdCovered {
@@ -287,8 +295,13 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 		} else {
 			succeededQueries++
 			addCovered("cron")
-			events, lineCount := parseJournalJSONLines(stdout)
+			events, lineCount, oversized := parseJournalJSONLines(stdout)
+			if oversized > 0 {
+				skippedOversizedLines += oversized
+				summary.Truncated = true
+			}
 			if byteTrunc || lineCount >= maxLines {
+				queryTruncated = true
 				summary.Truncated = true
 				summary.TruncatedCount += lineCount
 			}
@@ -300,20 +313,23 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 		}
 	}
 
-	// If no eligible local jobs existed, probe journal availability lightly?
-	// Keep zero subprocess overhead when there are 0 local jobs: leave Unavailable.
+	// If no eligible local jobs existed, keep zero subprocess overhead and leave Unavailable.
 	if totalQueries == 0 {
 		summary.Availability = HistoryUnavailable
 		return outJobs, summary
 	}
 
 	// Attach sorted, deduplicated, capped RunRecords to each job and update retention cache.
+	perJobDropped := 0
 	p.mu.Lock()
 	if p.lastHistory == nil {
 		p.lastHistory = make(map[JobKey][]RunRecord)
 	}
 	for jobIdx, runs := range runsByJobIdx {
-		clean := normalizeJobRuns(runs)
+		clean, dropped := normalizeJobRuns(runs)
+		if dropped > 0 {
+			perJobDropped += dropped
+		}
 		if len(clean) == 0 {
 			continue
 		}
@@ -341,8 +357,24 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 	}
 	p.mu.Unlock()
 
-	if summary.Truncated {
-		warnings = append(warnings, fmt.Sprintf("journal history truncated at %d entries (%dd window)", summary.TruncatedCount, windowDays))
+	if omittedUnits > 0 {
+		summary.Truncated = true
+		warnings = append(warnings, fmt.Sprintf("journald: %d systemd unit(s) omitted (cap %d/scope)", omittedUnits, maxJournalTotalUnits))
+	}
+	if skippedOversizedLines > 0 {
+		summary.Truncated = true
+		warnings = append(warnings, fmt.Sprintf("journald: skipped %d oversized log entry(ies)", skippedOversizedLines))
+	}
+	if queryTruncated {
+		if summary.TruncatedCount > 0 {
+			warnings = append(warnings, fmt.Sprintf("journal history truncated at %d entries (%dd window)", summary.TruncatedCount, windowDays))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("journal history truncated (%dd window)", windowDays))
+		}
+	}
+	if perJobDropped > 0 {
+		summary.Truncated = true
+		warnings = append(warnings, fmt.Sprintf("journal history capped at %d runs/job (%d older omitted)", MaxRunRecordsPerJob, perJobDropped))
 	}
 	summary.CoveredSources = covered
 	summary.Warnings = sanitizeAndCapWarnings(warnings)
@@ -352,7 +384,7 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 		summary.Availability = HistoryUnavailable
 	case succeededQueries == 0 && failedQueries > 0:
 		summary.Availability = HistoryPartial
-	case failedQueries > 0 || summary.Truncated || unavailQueries > 0:
+	case failedQueries > 0 || summary.Truncated || unavailQueries > 0 || omittedUnits > 0:
 		summary.Availability = HistoryPartial
 	default:
 		summary.Availability = HistoryAvailable
@@ -361,11 +393,11 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 	return outJobs, summary
 }
 
-func (p *JournalHistoryProvider) applyRetainedRuns(jobs []JobSpec, unitMap map[string][]int, dst map[int][]RunRecord) {
+func (p *JournalHistoryProvider) applyRetainedBatchRuns(jobs []JobSpec, unitMap map[string][]int, batch []string, dst map[int][]RunRecord) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, idxs := range unitMap {
-		for _, idx := range idxs {
+	for _, unit := range batch {
+		for _, idx := range unitMap[unit] {
 			if jobs[idx].HasStableKey() {
 				if prev, ok := p.lastHistory[jobs[idx].Key()]; ok && len(prev) > 0 {
 					dst[idx] = append(dst[idx], prev...)
@@ -410,8 +442,6 @@ func sanitizeJournalErr(stderr string, err error) string {
 type journalEvent struct {
 	Unit         string
 	UserUnit     string
-	SysdUnit     string
-	SysdUserUnit string
 	MessageID    string
 	ExitCode     string
 	ExitStatus   string
@@ -427,20 +457,33 @@ type journalEvent struct {
 	HasMono      bool
 }
 
-func parseJournalJSONLines(raw []byte) ([]journalEvent, int) {
+func parseJournalJSONLines(raw []byte) ([]journalEvent, int, int) {
 	if len(raw) == 0 {
-		return nil, 0
+		return nil, 0, 0
 	}
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 64*1024), 512*1024)
 	var events []journalEvent
 	lineCount := 0
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+	oversizedCount := 0
+	rem := raw
+	for len(rem) > 0 {
+		var rawLine []byte
+		if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
+			rawLine = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			rawLine = rem
+			rem = nil
+		}
+		line := bytes.TrimSpace(rawLine)
 		if len(line) == 0 {
 			continue
 		}
 		lineCount++
+		// J-6: skip any single line exceeding 512 KiB without aborting remaining records.
+		if len(line) > maxJournalLineBytes {
+			oversizedCount++
+			continue
+		}
 		var obj map[string]any
 		if err := json.Unmarshal(line, &obj); err != nil {
 			continue
@@ -453,8 +496,6 @@ func parseJournalJSONLines(raw []byte) ([]journalEvent, int) {
 		ev := journalEvent{
 			Unit:         jsonFieldString(obj["UNIT"]),
 			UserUnit:     jsonFieldString(obj["USER_UNIT"]),
-			SysdUnit:     jsonFieldString(obj["_SYSTEMD_UNIT"]),
-			SysdUserUnit: jsonFieldString(obj["_SYSTEMD_USER_UNIT"]),
 			MessageID:    strings.ToLower(jsonFieldString(obj["MESSAGE_ID"])),
 			ExitCode:     strings.ToLower(jsonFieldString(obj["EXIT_CODE"])),
 			ExitStatus:   strings.TrimSpace(jsonFieldString(obj["EXIT_STATUS"])),
@@ -475,7 +516,7 @@ func parseJournalJSONLines(raw []byte) ([]journalEvent, int) {
 		}
 		events = append(events, ev)
 	}
-	return events, lineCount
+	return events, lineCount, oversizedCount
 }
 
 func jsonFieldString(v any) string {
@@ -583,7 +624,8 @@ func buildSystemdUnitRuns(events []journalEvent, scope string) map[string][]RunR
 		}
 
 		// Ignore skipped condition checks (no actual run executed).
-		if ev.MessageID == sdMsgUnitStarted && strings.Contains(strings.ToLower(ev.Message), "skipped, unmet condition") {
+		if ev.UnitResult == "exec-condition" || ev.UnitResult == "skipped" || ev.JobResult == "skipped" ||
+			(ev.MessageID == sdMsgUnitStarted && strings.Contains(strings.ToLower(ev.Message), "skipped, unmet condition")) {
 			continue
 		}
 
@@ -680,12 +722,18 @@ func classifySystemdEvent(ev journalEvent) (isFail, isSuccess, isTerminal bool) 
 		return true, false, true
 	}
 
-	// 2. Explicit UNIT_RESULT field (systemd structured outcome).
+	// 2. Explicit UNIT_RESULT field (systemd structured outcome, J-7 strict classification).
 	if ev.UnitResult != "" {
-		if ev.UnitResult == "success" {
+		switch ev.UnitResult {
+		case "success":
 			return false, true, true
+		case "exit-code", "signal", "core-dump", "watchdog", "timeout",
+			"start-limit-hit", "resources", "oom-kill", "protocol", "failed":
+			return true, false, true
+		default:
+			// Unrecognized or non-failure result: terminal, outcome unknown (J-7).
+			return false, false, true
 		}
-		return true, false, true
 	}
 
 	// 3. Explicit EXIT_CODE / EXIT_STATUS fields (process exit / killed / dumped).
@@ -707,15 +755,18 @@ func classifySystemdEvent(ev journalEvent) (isFail, isSuccess, isTerminal bool) 
 		}
 	}
 
-	// 4. Explicit JOB_RESULT field.
+	// 4. Explicit JOB_RESULT field (J-7 strict classification).
 	if ev.JobResult != "" {
-		if ev.JobResult == "done" {
+		switch ev.JobResult {
+		case "done":
 			if ev.JobType == "start" || ev.MessageID == sdMsgUnitStarted {
 				return false, true, true
 			}
-		} else {
-			// failed, timeout, canceled, dependency, etc.
+		case "failed", "timeout", "dependency", "invalid", "assert", "unsupported":
 			return true, false, true
+		default:
+			// e.g. canceled, collected, once -> terminal, outcome unknown (J-7).
+			return false, false, true
 		}
 	}
 
@@ -942,9 +993,9 @@ func buildCronRuns(events []journalEvent, cronIdxByCmd map[string][]int, current
 	return out, unattributed
 }
 
-func normalizeJobRuns(runs []RunRecord) []RunRecord {
+func normalizeJobRuns(runs []RunRecord) ([]RunRecord, int) {
 	if len(runs) == 0 {
-		return nil
+		return nil, 0
 	}
 	valid := make([]RunRecord, 0, len(runs))
 	for _, r := range runs {
@@ -953,7 +1004,7 @@ func normalizeJobRuns(runs []RunRecord) []RunRecord {
 		}
 	}
 	if len(valid) == 0 {
-		return nil
+		return nil, 0
 	}
 	// Newest first.
 	sort.Slice(valid, func(i, j int) bool {
@@ -963,17 +1014,23 @@ func normalizeJobRuns(runs []RunRecord) []RunRecord {
 		// Prefer failure > success > unknown on identical start timestamp.
 		return outcomeRank(valid[i].Outcome) > outcomeRank(valid[j].Outcome)
 	})
-	dedup := valid[:0]
+	dedup := make([]RunRecord, 0, min(len(valid), MaxRunRecordsPerJob))
+	dropped := 0
+	var lastKept RunRecord
+	hasLast := false
 	for _, r := range valid {
-		if len(dedup) > 0 && dedup[len(dedup)-1].Start.Equal(r.Start) && dedup[len(dedup)-1].Outcome == r.Outcome {
+		if hasLast && lastKept.Start.Equal(r.Start) && lastKept.Outcome == r.Outcome {
 			continue
 		}
-		dedup = append(dedup, r)
-		if len(dedup) >= MaxRunRecordsPerJob {
-			break
+		lastKept = r
+		hasLast = true
+		if len(dedup) < MaxRunRecordsPerJob {
+			dedup = append(dedup, r)
+		} else {
+			dropped++
 		}
 	}
-	return dedup
+	return dedup, dropped
 }
 
 func outcomeRank(o RunOutcome) int {

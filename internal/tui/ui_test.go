@@ -1100,4 +1100,27 @@ func TestJournalHistoryMonthFailuresAndInspectorStates(t *testing.T) {
 	if !strings.Contains(inspUnavail, "No run history available") {
 		t.Fatalf("J-1 expected 'No run history available' when journald is unavailable, got:\n%s", inspUnavail)
 	}
+
+	// 3. Partial journald coverage (SEC-36): systemd covered, cron failed -> inspecting cron job
+	//    must NOT falsely say "No runs recorded"; must show partial coverage and warning.
+	appPartial := core.NewAppState([]core.JobSpec{noRunJob}, nil)
+	appPartial.LocalHistory = core.HistorySummary{
+		Availability:   core.HistoryPartial,
+		CoveredSources: []string{"systemd"},
+		Warnings:       []string{"journald cron: permission denied"},
+		WindowDays:     31,
+	}
+	mp := NewModel(context.Background(), appPartial)
+	mp.view.cursor = day
+	next, _ = mp.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	mp = next.(Model)
+	next, _ = mp.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	mp = next.(Model)
+	inspPartial := ansi.Strip(mp.View())
+	if strings.Contains(inspPartial, "No runs recorded") {
+		t.Fatalf("partial coverage for uncovered cron source must not claim 'No runs recorded', got:\n%s", inspPartial)
+	}
+	if !strings.Contains(inspPartial, "partial journald coverage") || !strings.Contains(inspPartial, "partial (journald: systemd)") {
+		t.Fatalf("expected Inspector to display partial journald coverage & summary, got:\n%s", inspPartial)
+	}
 }

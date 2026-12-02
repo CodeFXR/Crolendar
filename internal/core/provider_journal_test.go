@@ -457,3 +457,147 @@ func TestJournalTransportRidesFree(t *testing.T) {
 		t.Fatalf("expected remote HistoryUnavailable, got %+v", res2.History)
 	}
 }
+
+func TestJournalHardeningSEC36_OversizedLineUnitCapPerJobCapBatchRetentionAndStrictResults(t *testing.T) {
+	base := time.Date(2026, 5, 10, 0, 0, 0, 0, time.UTC)
+
+	newTestProvider := func(fn journalRunnerFunc) *JournalHistoryProvider {
+		p := NewJournalHistoryProvider()
+		p.runner = fn
+		p.currentUser = "alice"
+		return p
+	}
+
+	// 1. Oversized (>512 KiB) JSON line is skipped without aborting subsequent valid events,
+	//    and sets Truncated + HistoryPartial (J-6).
+	oversized := `{"UNIT":"a.service","MESSAGE":"` + strings.Repeat("x", maxJournalLineBytes+1024) + `","__REALTIME_TIMESTAMP":"1778371200000000"}`
+	validStart := journalJSONLine(map[string]string{
+		"UNIT": "a.service", "MESSAGE_ID": sdMsgUnitStarting, "INVOCATION_ID": "inv-ok",
+		"__REALTIME_TIMESTAMP": usecStr(base),
+	})
+	validStop := journalJSONLine(map[string]string{
+		"UNIT": "a.service", "MESSAGE_ID": sdMsgUnitStopped, "INVOCATION_ID": "inv-ok",
+		"MESSAGE":              "Deactivated successfully.",
+		"__REALTIME_TIMESTAMP": usecStr(base.Add(2 * time.Second)),
+	})
+	p1 := newTestProvider(func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+		return []byte(oversized + "\n" + validStart + "\n" + validStop + "\n"), false, "", nil
+	})
+	jobs1, sum1 := p1.EnrichJobs(context.Background(), []JobSpec{
+		{SchemaVersion: 1, ID: "system:a.timer", Source: "systemd", Owner: "system", TargetUnit: "a.service"},
+	})
+	if jobs1[0].LastRun == nil || jobs1[0].LastRun.Outcome != RunOutcomeSuccess || jobs1[0].LastRun.Duration != 2*time.Second {
+		t.Fatalf("expected valid event after oversized line to parse, got %+v", jobs1[0].LastRun)
+	}
+	if !sum1.Truncated || sum1.Availability != HistoryPartial {
+		t.Fatalf("expected Truncated+Partial when oversized line skipped, got %+v", sum1)
+	}
+
+	// 2. Per-job >10 run cap sets Truncated + warning (J-6).
+	var twelveRuns []string
+	for i := 0; i < 12; i++ {
+		st := base.Add(time.Duration(i) * time.Hour)
+		inv := fmt.Sprintf("inv-%d", i)
+		twelveRuns = append(twelveRuns,
+			journalJSONLine(map[string]string{"UNIT": "busy.service", "MESSAGE_ID": sdMsgUnitStarting, "INVOCATION_ID": inv, "__REALTIME_TIMESTAMP": usecStr(st)}),
+			journalJSONLine(map[string]string{"UNIT": "busy.service", "MESSAGE_ID": sdMsgUnitStopped, "INVOCATION_ID": inv, "MESSAGE": "Deactivated successfully.", "__REALTIME_TIMESTAMP": usecStr(st.Add(time.Second))}),
+		)
+	}
+	p2 := newTestProvider(func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+		return []byte(strings.Join(twelveRuns, "\n") + "\n"), false, "", nil
+	})
+	jobs2, sum2 := p2.EnrichJobs(context.Background(), []JobSpec{
+		{SchemaVersion: 1, ID: "system:busy.timer", Source: "systemd", Owner: "system", TargetUnit: "busy.service"},
+	})
+	if len(jobs2[0].RecentRuns) != MaxRunRecordsPerJob {
+		t.Fatalf("expected %d runs capped per job, got %d", MaxRunRecordsPerJob, len(jobs2[0].RecentRuns))
+	}
+	if !sum2.Truncated || sum2.Availability != HistoryPartial {
+		t.Fatalf("expected Truncated+Partial when per-job cap dropped runs, got %+v", sum2)
+	}
+
+	// 3. >200 units per scope reports omitted units + Truncated + Partial (J-6).
+	manyJobs := make([]JobSpec, 0, maxJournalTotalUnits+3)
+	for i := 0; i < maxJournalTotalUnits+3; i++ {
+		manyJobs = append(manyJobs, JobSpec{
+			SchemaVersion: 1, ID: fmt.Sprintf("system:u%03d.timer", i),
+			Source: "systemd", Owner: "system", TargetUnit: fmt.Sprintf("u%03d.service", i),
+		})
+	}
+	p3 := newTestProvider(func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+		return nil, false, "", nil
+	})
+	_, sum3 := p3.EnrichJobs(context.Background(), manyJobs)
+	if !sum3.Truncated || sum3.Availability != HistoryPartial {
+		t.Fatalf("expected Truncated+Partial when units exceed %d cap, got %+v", maxJournalTotalUnits, sum3)
+	}
+
+	// 4. Per-batch partial systemd failure retains cached runs for the failed batch (J-9).
+	batchJobs := make([]JobSpec, 0, maxJournalUnitsPerBatch+2)
+	for i := 0; i < maxJournalUnitsPerBatch+2; i++ {
+		batchJobs = append(batchJobs, JobSpec{
+			SchemaVersion: 1, ID: fmt.Sprintf("system:b%03d.timer", i),
+			Source: "systemd", Owner: "system", TargetUnit: fmt.Sprintf("b%03d.service", i),
+		})
+	}
+	lastUnit := fmt.Sprintf("b%03d.service", maxJournalUnitsPerBatch+1)
+	failBatch2 := false
+	p4 := newTestProvider(func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, lastUnit) {
+			if failBatch2 {
+				return nil, false, "temporary I/O timeout", errors.New("exit status 1")
+			}
+			return []byte(
+				journalJSONLine(map[string]string{"UNIT": lastUnit, "MESSAGE_ID": sdMsgUnitStarting, "INVOCATION_ID": "inv-b2", "__REALTIME_TIMESTAMP": usecStr(base)}) + "\n" +
+					journalJSONLine(map[string]string{"UNIT": lastUnit, "MESSAGE_ID": sdMsgUnitStopped, "INVOCATION_ID": "inv-b2", "MESSAGE": "Deactivated successfully.", "__REALTIME_TIMESTAMP": usecStr(base.Add(3 * time.Second))}) + "\n",
+			), false, "", nil
+		}
+		return []byte(
+			journalJSONLine(map[string]string{"UNIT": "b000.service", "MESSAGE_ID": sdMsgUnitStarting, "INVOCATION_ID": "inv-b1", "__REALTIME_TIMESTAMP": usecStr(base)}) + "\n" +
+				journalJSONLine(map[string]string{"UNIT": "b000.service", "MESSAGE_ID": sdMsgUnitStopped, "INVOCATION_ID": "inv-b1", "MESSAGE": "Deactivated successfully.", "__REALTIME_TIMESTAMP": usecStr(base.Add(1 * time.Second))}) + "\n",
+		), false, "", nil
+	})
+	_, _ = p4.EnrichJobs(context.Background(), batchJobs)
+	failBatch2 = true
+	jobs4, sum4 := p4.EnrichJobs(context.Background(), batchJobs)
+	if jobs4[0].LastRun == nil || jobs4[0].LastRun.Duration != 1*time.Second {
+		t.Fatalf("expected batch 1 fresh run, got %+v", jobs4[0].LastRun)
+	}
+	if jobs4[len(jobs4)-1].LastRun == nil || jobs4[len(jobs4)-1].LastRun.Duration != 3*time.Second {
+		t.Fatalf("J-9 expected batch 2 retained run when batch 1 succeeds and batch 2 fails, got %+v", jobs4[len(jobs4)-1].LastRun)
+	}
+	if sum4.Availability != HistoryPartial {
+		t.Fatalf("expected HistoryPartial on partial batch failure, got %+v", sum4)
+	}
+
+	// 5. Strict UNIT_RESULT / JOB_RESULT classification (J-7):
+	//    exec-condition/skipped ignored; canceled/unrecognized -> unknown; start-limit-hit -> failure.
+	evLines := strings.Join([]string{
+		journalJSONLine(map[string]string{"UNIT": "cond.service", "UNIT_RESULT": "exec-condition", "INVOCATION_ID": "inv-cond", "__REALTIME_TIMESTAMP": usecStr(base)}),
+		journalJSONLine(map[string]string{"UNIT": "cancel.service", "JOB_RESULT": "canceled", "INVOCATION_ID": "inv-can", "__REALTIME_TIMESTAMP": usecStr(base)}),
+		journalJSONLine(map[string]string{"UNIT": "future.service", "UNIT_RESULT": "custom-future", "INVOCATION_ID": "inv-fut", "__REALTIME_TIMESTAMP": usecStr(base)}),
+		journalJSONLine(map[string]string{"UNIT": "limit.service", "UNIT_RESULT": "start-limit-hit", "INVOCATION_ID": "inv-lim", "__REALTIME_TIMESTAMP": usecStr(base)}),
+	}, "\n") + "\n"
+	p5 := newTestProvider(func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+		return []byte(evLines), false, "", nil
+	})
+	jobs5, _ := p5.EnrichJobs(context.Background(), []JobSpec{
+		{SchemaVersion: 1, ID: "system:cond.timer", Source: "systemd", Owner: "system", TargetUnit: "cond.service"},
+		{SchemaVersion: 1, ID: "system:cancel.timer", Source: "systemd", Owner: "system", TargetUnit: "cancel.service"},
+		{SchemaVersion: 1, ID: "system:future.timer", Source: "systemd", Owner: "system", TargetUnit: "future.service"},
+		{SchemaVersion: 1, ID: "system:limit.timer", Source: "systemd", Owner: "system", TargetUnit: "limit.service"},
+	})
+	if jobs5[0].LastRun != nil {
+		t.Fatalf("expected UNIT_RESULT=exec-condition to be ignored, got %+v", jobs5[0].LastRun)
+	}
+	if jobs5[1].LastRun == nil || jobs5[1].LastRun.Outcome != RunOutcomeUnknown {
+		t.Fatalf("expected JOB_RESULT=canceled -> unknown, got %+v", jobs5[1].LastRun)
+	}
+	if jobs5[2].LastRun == nil || jobs5[2].LastRun.Outcome != RunOutcomeUnknown {
+		t.Fatalf("expected unrecognized UNIT_RESULT -> unknown, got %+v", jobs5[2].LastRun)
+	}
+	if jobs5[3].LastRun == nil || jobs5[3].LastRun.Outcome != RunOutcomeFailure {
+		t.Fatalf("expected UNIT_RESULT=start-limit-hit -> failure, got %+v", jobs5[3].LastRun)
+	}
+}
