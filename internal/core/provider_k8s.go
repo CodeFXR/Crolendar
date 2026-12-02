@@ -681,7 +681,7 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 		}
 	}
 	if len(cronJobs) == 0 {
-		// Still inspect Jobs? Only count stray Jobs if Jobs list is readable without failing empty namespaces.
+		// Still inspect Jobs to count stray Jobs and surface partial RBAC/skew errors.
 		jobsInNS, jTrunc, jSkipped, jWarns, jErr := listK8sJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxJobsNS)
 		res.skippedCount += jSkipped
 		res.warnings = append(res.warnings, jWarns...)
@@ -689,12 +689,20 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 			res.truncated = true
 			res.truncatedCount += len(jobsInNS)
 		}
+		if jSkipped > 0 {
+			res.partialErr = true
+		}
 		if jErr == nil {
 			res.historyCovered = true
 			res.strayCount = len(jobsInNS)
 		} else if apierrors.IsForbidden(jErr) {
 			res.forbidden = true
 			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs)", SanitizeText(ns)))
+		} else if errors.Is(jErr, context.DeadlineExceeded) || errors.Is(jErr, context.Canceled) || ctx.Err() != nil {
+			res.timedOut = true
+		} else {
+			res.partialErr = true
+			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: jobs list failed: %s", SanitizeText(ns), sanitizeK8sErr(jErr)))
 		}
 		return res
 	}

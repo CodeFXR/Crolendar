@@ -345,7 +345,8 @@ func (j JobSpec) IsDeadlineConstrained() bool {
 
 // IsOccurrenceDeadlineAffected reports whether a scheduled occurrence falls outside
 // the job's startingDeadlineSeconds window relative to refTime (K-4: scheduled, not certain).
-// Uses overflow-safe elapsed comparison for arbitrarily large int64 deadline values.
+// Uses unsigned two's-complement seconds/nanoseconds subtraction so extreme time.Time
+// values and arbitrarily large int64 deadlines can never overflow or wrap.
 func (j JobSpec) IsOccurrenceDeadlineAffected(occ, refTime time.Time) bool {
 	if j.StartingDeadlineSeconds == nil || *j.StartingDeadlineSeconds < 0 {
 		return false
@@ -353,18 +354,19 @@ func (j JobSpec) IsOccurrenceDeadlineAffected(occ, refTime time.Time) bool {
 	if occ.IsZero() || refTime.IsZero() || !occ.Before(refTime) {
 		return false
 	}
-	deadlineSec := *j.StartingDeadlineSeconds
-	elapsed := refTime.Sub(occ)
-	// time.Time.Sub saturates at math.MaxInt64 (~292 years); handle beyond-duration ranges safely.
-	const maxSubDuration = time.Duration(1<<63 - 1)
-	if elapsed == maxSubDuration {
-		// Compare in whole seconds via Unix() difference to avoid duration saturation.
-		diffSec := refTime.Unix() - occ.Unix()
-		return diffSec > deadlineSec || (diffSec == deadlineSec && refTime.Nanosecond() > occ.Nanosecond())
+	occSec, occNano := occ.Unix(), occ.Nanosecond()
+	refSec, refNano := refTime.Unix(), refTime.Nanosecond()
+	// Because occ.Before(refTime), refSec >= occSec; unsigned subtraction is exact across full int64 range.
+	diffSec := uint64(refSec) - uint64(occSec)
+	var diffNano int
+	if refNano < occNano {
+		diffSec--
+		diffNano = int(time.Second) + refNano - occNano
+	} else {
+		diffNano = refNano - occNano
 	}
-	sec := int64(elapsed / time.Second)
-	rem := elapsed % time.Second
-	return sec > deadlineSec || (sec == deadlineSec && rem > 0)
+	deadlineSec := uint64(*j.StartingDeadlineSeconds)
+	return diffSec > deadlineSec || (diffSec == deadlineSec && diffNano > 0)
 }
 
 // HasDeadlineAffectedOccurrenceOnDay reports whether j has any scheduled occurrence

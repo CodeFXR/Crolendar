@@ -794,4 +794,33 @@ func TestK8sHardeningSEC39_DumpInvalidTZOverflowDeadlineIncompleteJobHistory(t *
 	if res.History == nil || res.History.Availability != HistoryPartial {
 		t.Fatalf("K-6/K-10 expected HistoryPartial when a Job was skipped, got %+v", res.History)
 	}
+
+	// 4. SEC-40: extreme time.Unix() span (>MaxInt64 seconds) must NEVER overflow/wrap;
+	//    and a namespace with 0 CronJobs + a strictly-skipped Job must report HistoryPartial.
+	if !jobSmall.IsOccurrenceDeadlineAffected(time.Unix(-1<<62, 0).UTC(), time.Unix(1<<62, 0).UTC()) {
+		t.Fatal("SEC-40 extreme time span (>MaxInt64 seconds) wrapped and failed to report missed 60s deadline")
+	}
+	if !jobHuge.IsOccurrenceDeadlineAffected(time.Unix(-1<<62, 0).UTC(), time.Unix(1<<62, 500).UTC()) {
+		t.Fatal("SEC-40 extreme time span exceeding MaxInt64 seconds failed to report missed MaxInt64 deadline")
+	}
+	muxEmptyCJ := http.NewServeMux()
+	muxEmptyCJ.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[{"metadata":{"name":"empty-cj"}}]}`)
+	})
+	muxEmptyCJ.HandleFunc("/apis/batch/v1/namespaces/empty-cj/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[]}`)
+	})
+	muxEmptyCJ.HandleFunc("/apis/batch/v1/namespaces/empty-cj/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[{"metadata":{"name":"bad-job","namespace":"empty-cj"},"spec":{"futureUnknownField":1}}]}`)
+	})
+	srvEmptyCJ := httptest.NewServer(muxEmptyCJ)
+	defer srvEmptyCJ.Close()
+	pEmptyCJ, _ := NewK8sProviderFromRESTConfig("empty-cj-cluster", "default", &rest.Config{Host: srvEmptyCJ.URL})
+	resEmptyCJ, err := pEmptyCJ.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("empty-cj ListJobs: %v", err)
+	}
+	if resEmptyCJ.History == nil || resEmptyCJ.History.Availability != HistoryPartial {
+		t.Fatalf("SEC-40 expected HistoryPartial when Job was skipped in zero-CronJob namespace, got %+v", resEmptyCJ.History)
+	}
 }
