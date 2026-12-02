@@ -43,6 +43,7 @@ type DumpEnvelope struct {
 	GeneratedAt   time.Time            `json:"generated_at"`
 	Jobs          []JobSpec            `json:"jobs"`
 	Statuses      []DumpProviderStatus `json:"statuses,omitempty"`
+	History       *HistorySummary      `json:"history,omitempty"`
 	Warnings      []string             `json:"warnings,omitempty"`
 }
 
@@ -153,12 +154,19 @@ func BuildDumpEnvelope(res ProviderLoadResult, hostTZ string, now time.Time) (Du
 		now = now.UTC()
 	}
 
+	var histPtr *HistorySummary
+	if res.History.Availability != "" {
+		hCopy := res.History
+		histPtr = &hCopy
+	}
+
 	return DumpEnvelope{
 		SchemaVersion: CurrentDumpSchemaVersion,
 		HostTimeZone:  validHostTZ,
 		GeneratedAt:   now,
 		Jobs:          jobs,
 		Statuses:      statuses,
+		History:       histPtr,
 	}, nil
 }
 
@@ -185,6 +193,9 @@ func EncodeDumpEnvelope(env DumpEnvelope) ([]byte, error) {
 	}
 	if len(env.Jobs) > maxDumpJobs {
 		return nil, fmt.Errorf("dump job count %d exceeds cap (%d)", len(env.Jobs), maxDumpJobs)
+	}
+	if err := validateHistorySummary(env.History); err != nil {
+		return nil, fmt.Errorf("invalid dump history summary: %w", err)
 	}
 	data, err := json.Marshal(env)
 	if err != nil {
@@ -245,6 +256,9 @@ func DecodeDumpEnvelope(data []byte) (DumpEnvelope, error) {
 	if len(env.Warnings) > maxDumpWarnings {
 		env.Warnings = sanitizeAndCapWarnings(env.Warnings)
 	}
+	if err := validateHistorySummary(env.History); err != nil {
+		return DumpEnvelope{}, fmt.Errorf("invalid remote history summary: %w", err)
+	}
 
 	// Defense-in-depth for TR-7: reject "Local" (which would silently use the
 	// viewer's clock) and stamp concrete HostTimeZone onto any remote job whose
@@ -273,7 +287,7 @@ func RunDump(ctx context.Context, providers []JobProvider, demo bool, w io.Write
 			},
 		}
 	} else {
-		loader := NewProviderLoader(providers)
+		loader := NewProviderLoaderWithHistory(providers, NewJournalHistoryProvider())
 		res = loader.Load(ctx)
 	}
 	env, err := BuildDumpEnvelope(res, DetectLocalTimeZone(), time.Now())

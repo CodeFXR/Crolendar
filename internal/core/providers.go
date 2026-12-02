@@ -23,12 +23,15 @@ type ProviderStatus struct {
 	SkippedCount int
 	Warnings     []string
 	Err          error
+	History      *HistorySummary
 }
 
-// ProviderLoadResult holds aggregated JobSpecs and per-provider status from LoadProviders.
+// ProviderLoadResult holds aggregated JobSpecs, per-provider status, and local
+// journal run-history coverage from LoadProviders.
 type ProviderLoadResult struct {
 	Jobs     []JobSpec
 	Statuses []ProviderStatus
+	History  HistorySummary
 }
 
 type singleProviderOutcome struct {
@@ -37,6 +40,7 @@ type singleProviderOutcome struct {
 	warnings     []string
 	skippedCount int
 	err          error
+	history      *HistorySummary
 }
 
 type providerSlot struct {
@@ -56,18 +60,25 @@ func (s *providerSlot) fallbackName(idx int) string {
 // providers, ensuring a non-cooperative provider that outlives its timeout
 // cannot accumulate additional leaked goroutines on subsequent reloads.
 type ProviderLoader struct {
-	slots []*providerSlot
+	slots    []*providerSlot
+	enricher HistoryEnricher
 }
 
 // NewProviderLoader creates a ProviderLoader for the non-nil providers in order.
 func NewProviderLoader(providers []JobProvider) *ProviderLoader {
+	return NewProviderLoaderWithHistory(providers, nil)
+}
+
+// NewProviderLoaderWithHistory creates a ProviderLoader that attaches local run
+// history via enricher after schedule providers finish.
+func NewProviderLoaderWithHistory(providers []JobProvider, enricher HistoryEnricher) *ProviderLoader {
 	slots := make([]*providerSlot, 0, len(providers))
 	for _, p := range providers {
 		if p != nil {
 			slots = append(slots, &providerSlot{provider: p})
 		}
 	}
-	return &ProviderLoader{slots: slots}
+	return &ProviderLoader{slots: slots, enricher: enricher}
 }
 
 // Load executes all configured providers concurrently under ctx with a hard
@@ -213,9 +224,30 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 			Count:        added,
 			SkippedCount: out.skippedCount,
 			Warnings:     warnings,
+			History:      out.history,
 		})
 	}
+	if l.enricher != nil {
+		res.Jobs, res.History = enrichJobsSafe(ctx, l.enricher, res.Jobs)
+	}
 	return res
+}
+
+func enrichJobsSafe(ctx context.Context, enricher HistoryEnricher, jobs []JobSpec) (enriched []JobSpec, summary HistorySummary) {
+	enriched = jobs
+	summary = HistorySummary{Availability: HistoryUnavailable}
+	defer func() {
+		if r := recover(); r != nil {
+			enriched = jobs
+			summary = HistorySummary{
+				Availability: HistoryPartial,
+				Warnings:     []string{fmt.Sprintf("history enricher panic: %v", r)},
+			}
+		}
+	}()
+	hCtx, cancel := context.WithTimeout(ctx, defaultProviderTimeout)
+	defer cancel()
+	return enricher.EnrichJobs(hCtx, jobs)
 }
 
 // LoadProviders loads jobs from all providers concurrently under ctx using a
@@ -293,6 +325,7 @@ func loadSingleProviderSafe(ctx context.Context, s *providerSlot, idx int, nameC
 	out.items = res.Jobs
 	out.warnings = res.Warnings
 	out.skippedCount = res.SkippedCount
+	out.history = res.History
 	out.err = err
 	return out
 }

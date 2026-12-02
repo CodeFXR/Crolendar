@@ -239,6 +239,7 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		Jobs:         jobs,
 		Warnings:     warnings,
 		SkippedCount: skippedTotal,
+		History:      env.History,
 	}, nil
 }
 

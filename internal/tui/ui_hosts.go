@@ -125,6 +125,12 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 		topBlocks = append(topBlocks,
 			mutedTextStyle.PaddingLeft(2).Render(truncateWidth(localSummary, maxLineWidth)),
 		)
+		if !compact {
+			histLine := "History: " + formatHistorySummaryLine(m.app.LocalHistory)
+			topBlocks = append(topBlocks,
+				mutedTextStyle.PaddingLeft(2).Render(truncateWidth(histLine, maxLineWidth)),
+			)
+		}
 	}
 
 	if m.app.ConfigErr != "" {

@@ -34,12 +34,13 @@ type JobOverride struct {
 	Color    string
 }
 
-// ProviderResult holds the declarative JobSpecs and non-fatal diagnostics returned
-// by a JobProvider.ListJobs call.
+// ProviderResult holds the declarative JobSpecs, non-fatal diagnostics, and optional
+// host history summary returned by a JobProvider.ListJobs call.
 type ProviderResult struct {
 	Jobs         []JobSpec
 	Warnings     []string
 	SkippedCount int
+	History      *HistorySummary
 }
 
 // JobProvider defines the single read-only adapter contract for all job sources
@@ -63,12 +64,15 @@ type JobSpec struct {
 	Title         string        `json:"title"`
 	Alias         string        `json:"alias,omitempty"`
 	Owner         string        `json:"owner,omitempty"`
+	TargetUnit    string        `json:"target_unit,omitempty"`
 	RawSchedule   string        `json:"raw_schedule,omitempty"`
 	RawSourceRef  string        `json:"raw_source_ref,omitempty"`
 	ScheduleLabel string        `json:"schedule_label,omitempty"`
 	TimeZone      string        `json:"timezone,omitempty"`
 	Duration      time.Duration `json:"duration,omitempty"`
 	NextRun       *time.Time    `json:"next_run,omitempty"`
+	LastRun       *RunRecord    `json:"last_run,omitempty"`
+	RecentRuns    []RunRecord   `json:"recent_runs,omitempty"`
 	Color         string        `json:"color,omitempty"`
 	Schedule      Schedule      `json:"schedule"`
 }
@@ -80,12 +84,15 @@ type jobSpecJSON struct {
 	Title         string        `json:"title"`
 	Alias         string        `json:"alias,omitempty"`
 	Owner         string        `json:"owner,omitempty"`
+	TargetUnit    string        `json:"target_unit,omitempty"`
 	RawSchedule   string        `json:"raw_schedule,omitempty"`
 	RawSourceRef  string        `json:"raw_source_ref,omitempty"`
 	ScheduleLabel string        `json:"schedule_label,omitempty"`
 	TimeZone      string        `json:"timezone,omitempty"`
 	Duration      time.Duration `json:"duration,omitempty"`
 	NextRun       *time.Time    `json:"next_run,omitempty"`
+	LastRun       *RunRecord    `json:"last_run,omitempty"`
+	RecentRuns    []RunRecord   `json:"recent_runs,omitempty"`
 	Color         string        `json:"color,omitempty"`
 	Schedule      *Schedule     `json:"schedule"`
 }
@@ -136,6 +143,22 @@ func (j JobSpec) MarshalJSON() ([]byte, error) {
 	if err := validateJobSpecFields(j.ID, j.Source, j.Title, j.Alias, j.Owner, j.RawSchedule, j.RawSourceRef, j.ScheduleLabel, j.TimeZone, j.Color, j.Duration); err != nil {
 		return nil, err
 	}
+	if len(j.TargetUnit) > maxJobKeyBytes {
+		return nil, fmt.Errorf("job_spec target_unit exceeds %d-byte limit", maxJobKeyBytes)
+	}
+	if j.LastRun != nil {
+		if err := validateRunRecord(*j.LastRun); err != nil {
+			return nil, fmt.Errorf("invalid job_spec last_run: %w", err)
+		}
+	}
+	if len(j.RecentRuns) > MaxRunRecordsPerJob {
+		return nil, fmt.Errorf("job_spec recent_runs exceeds %d cap", MaxRunRecordsPerJob)
+	}
+	for i, rr := range j.RecentRuns {
+		if err := validateRunRecord(rr); err != nil {
+			return nil, fmt.Errorf("invalid job_spec recent_runs[%d]: %w", i, err)
+		}
+	}
 	validSched, err := j.Schedule.Validate()
 	if err != nil {
 		return nil, err
@@ -147,12 +170,15 @@ func (j JobSpec) MarshalJSON() ([]byte, error) {
 		Title:         j.Title,
 		Alias:         j.Alias,
 		Owner:         j.Owner,
+		TargetUnit:    j.TargetUnit,
 		RawSchedule:   j.RawSchedule,
 		RawSourceRef:  j.RawSourceRef,
 		ScheduleLabel: j.ScheduleLabel,
 		TimeZone:      j.TimeZone,
 		Duration:      j.Duration,
 		NextRun:       j.NextRun,
+		LastRun:       j.LastRun,
+		RecentRuns:    j.RecentRuns,
 		Color:         j.Color,
 		Schedule:      &validSched,
 	})
@@ -189,6 +215,22 @@ func (j *JobSpec) UnmarshalJSON(data []byte) error {
 	if err := validateJobSpecFields(raw.ID, raw.Source, raw.Title, raw.Alias, raw.Owner, raw.RawSchedule, raw.RawSourceRef, raw.ScheduleLabel, raw.TimeZone, raw.Color, raw.Duration); err != nil {
 		return err
 	}
+	if len(raw.TargetUnit) > maxJobKeyBytes {
+		return fmt.Errorf("job_spec target_unit exceeds %d-byte limit", maxJobKeyBytes)
+	}
+	if raw.LastRun != nil {
+		if err := validateRunRecord(*raw.LastRun); err != nil {
+			return fmt.Errorf("invalid job_spec last_run: %w", err)
+		}
+	}
+	if len(raw.RecentRuns) > MaxRunRecordsPerJob {
+		return fmt.Errorf("job_spec recent_runs exceeds %d cap", MaxRunRecordsPerJob)
+	}
+	for i, rr := range raw.RecentRuns {
+		if err := validateRunRecord(rr); err != nil {
+			return fmt.Errorf("invalid job_spec recent_runs[%d]: %w", i, err)
+		}
+	}
 	*j = JobSpec{
 		SchemaVersion: raw.SchemaVersion,
 		ID:            raw.ID,
@@ -196,12 +238,15 @@ func (j *JobSpec) UnmarshalJSON(data []byte) error {
 		Title:         raw.Title,
 		Alias:         raw.Alias,
 		Owner:         raw.Owner,
+		TargetUnit:    raw.TargetUnit,
 		RawSchedule:   raw.RawSchedule,
 		RawSourceRef:  raw.RawSourceRef,
 		ScheduleLabel: raw.ScheduleLabel,
 		TimeZone:      raw.TimeZone,
 		Duration:      raw.Duration,
 		NextRun:       raw.NextRun,
+		LastRun:       raw.LastRun,
+		RecentRuns:    raw.RecentRuns,
 		Color:         raw.Color,
 		Schedule:      *raw.Schedule,
 	}

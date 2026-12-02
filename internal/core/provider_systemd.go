@@ -794,12 +794,21 @@ func buildSystemdJobSpec(scope string, entry systemdListTimerEntry, pr systemdUn
 		}
 	}
 
+	targetUnit := strings.TrimSpace(pr.Unit)
+	if targetUnit == "" && strings.HasSuffix(entry.Unit, ".timer") {
+		targetUnit = strings.TrimSuffix(entry.Unit, ".timer") + ".service"
+	}
+	if !isValidSystemdUnitName(targetUnit) {
+		targetUnit = ""
+	}
+
 	item := JobSpec{
 		SchemaVersion: CurrentJobSpecSchemaVersion,
 		ID:            systemdJobID(scope, entry.Unit),
 		Title:         truncateUTF8Bytes(title, maxJobSpecTitleBytes),
 		Source:        "systemd",
 		Owner:         scope,
+		TargetUnit:    truncateUTF8Bytes(targetUnit, maxJobKeyBytes),
 		RawSchedule:   truncateUTF8Bytes(rawSched, maxJobSpecRawScheduleBytes),
 		RawSourceRef:  truncateUTF8Bytes(fmt.Sprintf("%s:%s", scope, entry.Unit), maxJobSpecRawSourceRefBytes),
 		TimeZone:      tzName,

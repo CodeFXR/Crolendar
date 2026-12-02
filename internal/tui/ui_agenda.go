@@ -20,6 +20,7 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 	startDate := first.AddDate(0, 0, -int(first.Weekday()))
 	visible := m.visibleJobs()
 	dayGrid := core.IndexDayJobs(visible, startDate, 42)
+	dayFailures := core.IndexDayFailures(visible, startDate, 42)
 
 	cellWidth := availWidth / 7
 	if cellWidth < 3 {
@@ -81,20 +82,31 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 		}
 
 		dayJobs := dayGrid[i]
+		hasFail := dayFailures[i] > 0
 		if core.SameDay(curr, m.view.cursor) {
 			selectedJobs = dayJobs
 			foundSelected = true
 		}
 		dayStr := fmt.Sprintf("%2d", curr.Day())
-		if !showDotsRow && len(dayJobs) > 0 {
-			dayStr = fmt.Sprintf("%2d*", curr.Day())
+		if !showDotsRow {
+			if hasFail {
+				dayStr = fmt.Sprintf("%2d!", curr.Day())
+				if !core.SameDay(curr, m.view.cursor) {
+					style = style.Foreground(errorRed).Bold(true)
+				}
+			} else if len(dayJobs) > 0 {
+				dayStr = fmt.Sprintf("%2d*", curr.Day())
+			}
 		}
 		cell := style.Render(dayStr)
 
 		if showDotsRow {
 			dotLine := " "
 			dotColor := mutedGray
-			if len(dayJobs) > 0 {
+			if hasFail {
+				dotLine = "!"
+				dotColor = errorRed
+			} else if len(dayJobs) > 0 {
 				firstJob := m.app.EffectiveJob(dayJobs[0])
 				dotColor = jobLipglossColor(firstJob)
 				dots := len(dayJobs)
@@ -184,6 +196,9 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 			meta := j.DisplaySchedule()
 			if src := j.DisplaySource(); src != "" {
 				meta = fmt.Sprintf("[%s] %s", src, meta)
+			}
+			if runBadge := formatCompactRunBadge(j, m.view.cursor); runBadge != "" {
+				meta = meta + "  " + runBadge
 			}
 			availText := maxLineWidth - 2
 			if inlineSuffix != "" {

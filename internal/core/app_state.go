@@ -14,6 +14,7 @@ type AppState struct {
 	Providers         []JobProvider
 	ProviderLoader    *ProviderLoader
 	ProviderStatuses  []ProviderStatus
+	LocalHistory      HistorySummary
 	ConfigStore       *ConfigStore
 	ConfigLoadFailed  bool
 	ConfigErr         string
@@ -23,6 +24,7 @@ type AppState struct {
 	EphemeralSSHHosts []string
 	LocalCrontabPath  string
 	LocalSystemdScope string
+	historyEnricher   HistoryEnricher
 }
 
 // NewAppState initializes a client-agnostic AppState for the given initial jobs and providers.
@@ -152,15 +154,37 @@ func (s AppState) HostLabel(source string) string {
 }
 
 // RebuildProviders reconstructs AppState.Providers and AppState.ProviderLoader from
-// LocalCrontabPath, LocalSystemdScope, and MergedSSHHosts().
+// LocalCrontabPath, LocalSystemdScope, and MergedSSHHosts(), attaching the local
+// journald history enricher (which quietly reports unavailable when absent: J-1).
 func (s *AppState) RebuildProviders() error {
 	providers, err := BuildProvidersWithSSH(s.LocalCrontabPath, s.LocalSystemdScope, s.MergedSSHHosts())
 	if err != nil {
 		return err
 	}
+	if s.historyEnricher == nil {
+		s.historyEnricher = NewJournalHistoryProvider()
+	}
 	s.Providers = providers
-	s.ProviderLoader = NewProviderLoader(providers)
+	s.ProviderLoader = NewProviderLoaderWithHistory(providers, s.historyEnricher)
 	return nil
+}
+
+// HistorySummaryForSource returns the journal history availability summary for a
+// given job's Source (either remote host's ProviderStatus.History for ssh:<host>
+// or AppState.LocalHistory for local cron/systemd sources).
+func (s AppState) HistorySummaryForSource(source string) HistorySummary {
+	if strings.HasPrefix(source, sshSourcePrefix) {
+		for _, st := range s.ProviderStatuses {
+			if st.Name == source && st.History != nil {
+				return *st.History
+			}
+		}
+		return HistorySummary{Availability: HistoryUnavailable}
+	}
+	if s.LocalHistory.Availability == "" {
+		return HistorySummary{Availability: HistoryUnavailable}
+	}
+	return s.LocalHistory
 }
 
 // UpsertConfigHost adds a validated SSH host or updates its label if already configured (HM-6),
@@ -232,6 +256,7 @@ func (s *AppState) RemoveConfigHost(target string) (removed bool, err error) {
 // jobs for any provider source that failed during the reload.
 func (s *AppState) ApplyReload(res ProviderLoadResult) {
 	s.ProviderStatuses = res.Statuses
+	s.LocalHistory = res.History
 	s.Jobs = MergeReloadJobs(s.Jobs, res)
 }
 

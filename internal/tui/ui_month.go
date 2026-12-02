@@ -23,7 +23,9 @@ func renderMonthView(m Model, availWidth, bodyHeight int) string {
 	if numWeeks < 5 {
 		numWeeks = 5
 	}
-	dayGrid := core.IndexDayJobs(m.visibleJobs(), first, lastDay)
+	visible := m.visibleJobs()
+	dayGrid := core.IndexDayJobs(visible, first, lastDay)
+	dayFailures := core.IndexDayFailures(visible, first, lastDay)
 
 	titlePadTop := 1
 	titlePadBottom := 1
@@ -43,7 +45,7 @@ func renderMonthView(m Model, availWidth, bodyHeight int) string {
 	// (plus title and weekday header). Fall back to a compact borderless grid whenever
 	// width or height is too tight so every day 1..lastDay remains visible.
 	if colWidth < 6 || bodyHeight-titleLines-1 < numWeeks*3 {
-		return renderCompactMonthView(m, now, first, loc, startWeekday, lastDay, numWeeks, dayGrid, title, titleLines, availWidth, bodyHeight)
+		return renderCompactMonthView(m, now, first, loc, startWeekday, lastDay, numWeeks, dayGrid, dayFailures, title, titleLines, availWidth, bodyHeight)
 	}
 
 	cellWidth := colWidth - 2 // subtract left & right border columns
@@ -115,20 +117,32 @@ func renderMonthView(m Model, availWidth, bodyHeight int) string {
 		}
 
 		dayJobs := dayGrid[day-1]
+		hasFail := dayFailures[day-1] > 0
 		dayLabel := truncateWidth(fmt.Sprintf("%d", day), innerTextWidth)
+		dayHeaderRendered := dayNumStyle.Render(dayLabel)
+		if hasFail && innerTextWidth >= lipgloss.Width(dayLabel)+2 {
+			dayHeaderRendered = errorTextStyle.Bold(true).Render("!") + " " + dayHeaderRendered
+		}
 
 		var cell string
 		if cellHeight == 1 {
 			badgeText := fmt.Sprintf("[%d]", len(dayJobs))
-			if len(dayJobs) > 0 && len(badgeText)+1+lipgloss.Width(dayLabel) <= innerTextWidth {
-				badgeJob := m.app.EffectiveJob(dayJobs[0])
-				badge := lipgloss.NewStyle().Foreground(jobLipglossColor(badgeJob)).Render(badgeText)
+			if hasFail {
+				badgeText = fmt.Sprintf("[!%d]", dayFailures[day-1])
+			}
+			if (len(dayJobs) > 0 || hasFail) && len(badgeText)+1+lipgloss.Width(dayLabel) <= innerTextWidth {
+				badgeColor := errorRed
+				if !hasFail {
+					badgeJob := m.app.EffectiveJob(dayJobs[0])
+					badgeColor = jobLipglossColor(badgeJob)
+				}
+				badge := lipgloss.NewStyle().Foreground(badgeColor).Render(badgeText)
 				cell = style.Render(badge + " " + dayNumStyle.Render(dayLabel))
 			} else {
-				cell = style.Render(dayNumStyle.Render(dayLabel))
+				cell = style.Render(dayHeaderRendered)
 			}
 		} else {
-			lines := []string{dayNumStyle.Render(dayLabel)}
+			lines := []string{dayHeaderRendered}
 			maxJobLines := cellHeight - 1
 			if len(dayJobs) > 0 && maxJobLines > 0 {
 				showCount := len(dayJobs)
@@ -145,14 +159,27 @@ func renderMonthView(m Model, availWidth, bodyHeight int) string {
 				}
 				for idx := 0; idx < showCount; idx++ {
 					j := m.app.EffectiveJob(dayJobs[idx])
+					jobFailed := false
+					for _, rr := range core.JobRunsOnDay(j, currDate) {
+						if rr.Outcome == core.RunOutcomeFailure {
+							jobFailed = true
+							break
+						}
+					}
+					display := j.DisplayName()
+					fg := jobLipglossColor(j)
+					if jobFailed {
+						display = "× " + display
+						fg = errorRed
+					}
 					var txt string
 					if inlineMore != "" && innerTextWidth > len(inlineMore)+2 {
-						namePart := truncateWidth(j.DisplayName(), innerTextWidth-len(inlineMore)-1)
+						namePart := truncateWidth(display, innerTextWidth-len(inlineMore)-1)
 						txt = namePart + " " + inlineMore
 					} else {
-						txt = truncateWidth(j.DisplayName(), innerTextWidth)
+						txt = truncateWidth(display, innerTextWidth)
 					}
-					jobLine := lipgloss.NewStyle().Foreground(jobLipglossColor(j)).Render(txt)
+					jobLine := lipgloss.NewStyle().Foreground(fg).Render(txt)
 					lines = append(lines, jobLine)
 				}
 				if overflow > 0 && len(lines) < cellHeight {
@@ -196,6 +223,7 @@ func renderCompactMonthView(
 	loc *time.Location,
 	startWeekday, lastDay, numWeeks int,
 	dayGrid [][]core.JobSpec,
+	dayFailures []int,
 	title string,
 	titleLines, availWidth, bodyHeight int,
 ) string {
@@ -241,16 +269,27 @@ func renderCompactMonthView(
 		}
 
 		dayJobs := dayGrid[day-1]
+		hasFail := dayFailures[day-1] > 0
 		dayStr := fmt.Sprintf("%2d", day)
-		if !showDots && len(dayJobs) > 0 && colWidth >= 3 {
-			dayStr = fmt.Sprintf("%2d*", day)
+		if !showDots && colWidth >= 3 {
+			if hasFail {
+				dayStr = fmt.Sprintf("%2d!", day)
+				if !core.SameDay(currDate, m.view.cursor) {
+					style = style.Foreground(errorRed).Bold(true)
+				}
+			} else if len(dayJobs) > 0 {
+				dayStr = fmt.Sprintf("%2d*", day)
+			}
 		}
 		cell := style.Render(truncateWidth(dayStr, colWidth))
 
 		if showDots {
 			dotStr := " "
 			dotColor := mutedGray
-			if len(dayJobs) > 0 {
+			if hasFail {
+				dotStr = "!"
+				dotColor = errorRed
+			} else if len(dayJobs) > 0 {
 				dotJob := m.app.EffectiveJob(dayJobs[0])
 				dotColor = jobLipglossColor(dotJob)
 				dots := len(dayJobs)

@@ -234,6 +234,51 @@ func renderHelpOverlay(availWidth, bodyHeight int) string {
 		Render(card)
 }
 
+func formatCompactRunBadge(j core.JobSpec, day time.Time) string {
+	var rec *core.RunRecord
+	dayRuns := core.JobRunsOnDay(j, day)
+	if len(dayRuns) > 0 {
+		rec = &dayRuns[0]
+	} else if j.LastRun != nil {
+		rec = j.LastRun
+	}
+	if rec == nil {
+		return ""
+	}
+	tag := "?"
+	switch rec.Outcome {
+	case core.RunOutcomeSuccess:
+		tag = "ok"
+	case core.RunOutcomeFailure:
+		tag = "FAIL"
+	}
+	if rec.HasDuration {
+		return fmt.Sprintf("(%s %s)", tag, core.FormatRunDuration(*rec))
+	}
+	return fmt.Sprintf("(%s)", tag)
+}
+
+func formatHistorySummaryLine(h core.HistorySummary) string {
+	switch h.Availability {
+	case "", core.HistoryUnavailable:
+		return "No run history available (journald unavailable)"
+	default:
+		parts := []string{}
+		if len(h.CoveredSources) > 0 {
+			parts = append(parts, "journald: "+strings.Join(h.CoveredSources, ", "))
+		} else {
+			parts = append(parts, "journald")
+		}
+		if h.UnattributedRuns > 0 {
+			parts = append(parts, fmt.Sprintf("%d unattributed", h.UnattributedRuns))
+		}
+		if h.Truncated {
+			parts = append(parts, fmt.Sprintf("truncated at %d", h.TruncatedCount))
+		}
+		return strings.Join(parts, " · ")
+	}
+}
+
 func renderInspectorOverlay(m Model, availWidth, bodyHeight int) string {
 	cardW := availWidth - 4
 	if cardW > 70 {
@@ -296,6 +341,34 @@ func renderInspectorOverlay(m Model, availWidth, bodyHeight int) string {
 			schedKind = string(core.ScheduleNone)
 		}
 
+		hist := m.app.HistorySummaryForSource(job.Source)
+		var lastRunDisplay string
+		if job.LastRun != nil {
+			lr := *job.LastRun
+			// J-4: display observed run times in viewer local timezone.
+			ts := lr.Start.In(time.Local).Format("Mon 2006-01-02 15:04 MST")
+			durStr := core.FormatRunDuration(lr)
+			lastRunDisplay = fmt.Sprintf("%s  [%s · %s]", ts, lr.Outcome, durStr)
+			if len(job.RecentRuns) > 1 {
+				fails := 0
+				for _, rr := range job.RecentRuns {
+					if rr.Outcome == core.RunOutcomeFailure {
+						fails++
+					}
+				}
+				if fails > 0 {
+					lastRunDisplay += fmt.Sprintf("  (%d/%d failed)", fails, len(job.RecentRuns))
+				} else {
+					lastRunDisplay += fmt.Sprintf("  (%d runs)", len(job.RecentRuns))
+				}
+			}
+		} else if hist.Availability == core.HistoryUnavailable || hist.Availability == "" {
+			// J-1: distinct unavailable state vs no runs recorded.
+			lastRunDisplay = "No run history available (journald unavailable)"
+		} else {
+			lastRunDisplay = fmt.Sprintf("No runs recorded (last %dd)", max(hist.WindowDays, core.DefaultHistoryWindowDays))
+		}
+
 		lines = append(lines,
 			lipgloss.NewStyle().Width(innerW).Align(lipgloss.Center).Foreground(blue).Bold(true).Render(truncateWidth(titleStr, innerW)),
 			lipgloss.NewStyle().Foreground(borderGray).Render(strings.Repeat("─", innerW)),
@@ -312,6 +385,8 @@ func renderInspectorOverlay(m Model, availWidth, bodyHeight int) string {
 			field("Kind", schedKind),
 			field("Timezone", tzDisplay),
 			field("Next Run", nextDisplay),
+			field("Last Run", lastRunDisplay),
+			field("History", formatHistorySummaryLine(hist)),
 			field("Ref", job.RawSourceRef),
 			field("Color", colorHex),
 			lipgloss.NewStyle().Foreground(borderGray).Render(strings.Repeat("─", innerW)),

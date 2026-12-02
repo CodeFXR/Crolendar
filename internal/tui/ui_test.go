@@ -1001,3 +1001,103 @@ func TestSidebarSourcesFilteringOverlaysAndOverlapPolish(t *testing.T) {
 		t.Fatalf("expected stale sourceFilter to reset on reload, got %q", m.view.sourceFilter)
 	}
 }
+
+func TestJournalHistoryMonthFailuresAndInspectorStates(t *testing.T) {
+	day := time.Date(2026, 6, 15, 0, 0, 0, 0, time.Local)
+	failStart := time.Date(2026, 6, 15, 3, 0, 0, 0, time.Local)
+	failEnd := failStart.Add(2500 * time.Millisecond)
+
+	failedJob := core.JobSpec{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		ID:            "system:backup.timer",
+		Source:        "systemd",
+		Owner:         "system",
+		Title:         "backup.timer",
+		RawSchedule:   "daily",
+		ScheduleLabel: "system · daily",
+		Color:         "#0052D4",
+		LastRun: &core.RunRecord{
+			Start:       failStart,
+			End:         &failEnd,
+			Duration:    2500 * time.Millisecond,
+			HasDuration: true,
+			Outcome:     core.RunOutcomeFailure,
+		},
+		RecentRuns: []core.RunRecord{{
+			Start:       failStart,
+			End:         &failEnd,
+			Duration:    2500 * time.Millisecond,
+			HasDuration: true,
+			Outcome:     core.RunOutcomeFailure,
+		}},
+		Schedule: mustCronSched(t, "0 3 * * *", ""),
+	}
+	noRunJob := core.JobSpec{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		ID:            "cron-1",
+		Source:        "cron",
+		Title:         "/usr/local/bin/unmatched",
+		RawSchedule:   "0 4 * * *",
+		ScheduleLabel: "0 4 * * *",
+		Color:         "#10B981",
+		Schedule:      mustCronSched(t, "0 4 * * *", ""),
+	}
+
+	// 1. Available journald: Month view highlights failures, Inspector shows failure + "No runs recorded" + unattributed count.
+	app := core.NewAppState([]core.JobSpec{failedJob, noRunJob}, nil)
+	app.LocalHistory = core.HistorySummary{
+		Availability:     core.HistoryAvailable,
+		CoveredSources:   []string{"systemd", "cron"},
+		UnattributedRuns: 3,
+		WindowDays:       31,
+	}
+	m := NewModel(context.Background(), app)
+	m.view.cursor = day
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = next.(Model)
+
+	m = m.switchView(viewMonth, false)
+	monthOut := ansi.Strip(m.View())
+	if !strings.Contains(monthOut, "! 15") && !strings.Contains(monthOut, "× backup.timer") {
+		t.Fatalf("expected failure marker on day 15 in Month view, got:\n%s", monthOut)
+	}
+
+	// Compact 44x14 Month view also stays within bounds with failure marker.
+	next, _ = m.Update(tea.WindowSizeMsg{Width: minTermWidth, Height: minTermHeight})
+	m = next.(Model)
+	compactMonth := m.View()
+	if lipgloss.Width(compactMonth) > minTermWidth || lipgloss.Height(compactMonth) > minTermHeight {
+		t.Fatalf("compact Month with failures overflowed 44x14: %dx%d", lipgloss.Width(compactMonth), lipgloss.Height(compactMonth))
+	}
+
+	// Restore 120x36 and inspect both jobs.
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	m = next.(Model)
+	insp1 := ansi.Strip(m.View())
+	if !strings.Contains(insp1, "failure") || !strings.Contains(insp1, "2.5s") || !strings.Contains(insp1, "3 unattributed") {
+		t.Fatalf("expected Inspector to show failure, 2.5s duration, and 3 unattributed, got:\n%s", insp1)
+	}
+	// Step to job 2 (available journald, 0 runs recorded -> distinct from unavailable!).
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	m = next.(Model)
+	insp2 := ansi.Strip(m.View())
+	if !strings.Contains(insp2, "No runs recorded") {
+		t.Fatalf("J-1 expected 'No runs recorded' when journald is available, got:\n%s", insp2)
+	}
+
+	// 2. Unavailable journald (J-1): Inspector renders distinct "No run history available" state.
+	appUnavail := core.NewAppState([]core.JobSpec{noRunJob}, nil)
+	appUnavail.LocalHistory = core.HistorySummary{Availability: core.HistoryUnavailable}
+	mu := NewModel(context.Background(), appUnavail)
+	mu.view.cursor = day
+	next, _ = mu.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	mu = next.(Model)
+	next, _ = mu.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	mu = next.(Model)
+	inspUnavail := ansi.Strip(mu.View())
+	if !strings.Contains(inspUnavail, "No run history available") {
+		t.Fatalf("J-1 expected 'No run history available' when journald is unavailable, got:\n%s", inspUnavail)
+	}
+}
