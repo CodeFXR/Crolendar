@@ -345,15 +345,47 @@ func (j JobSpec) IsDeadlineConstrained() bool {
 
 // IsOccurrenceDeadlineAffected reports whether a scheduled occurrence falls outside
 // the job's startingDeadlineSeconds window relative to refTime (K-4: scheduled, not certain).
+// Uses overflow-safe elapsed comparison for arbitrarily large int64 deadline values.
 func (j JobSpec) IsOccurrenceDeadlineAffected(occ, refTime time.Time) bool {
 	if j.StartingDeadlineSeconds == nil || *j.StartingDeadlineSeconds < 0 {
 		return false
 	}
-	if occ.IsZero() || refTime.IsZero() {
+	if occ.IsZero() || refTime.IsZero() || !occ.Before(refTime) {
 		return false
 	}
-	cutoff := refTime.Add(-time.Duration(*j.StartingDeadlineSeconds) * time.Second)
-	return occ.Before(cutoff)
+	deadlineSec := *j.StartingDeadlineSeconds
+	elapsed := refTime.Sub(occ)
+	// time.Time.Sub saturates at math.MaxInt64 (~292 years); handle beyond-duration ranges safely.
+	const maxSubDuration = time.Duration(1<<63 - 1)
+	if elapsed == maxSubDuration {
+		// Compare in whole seconds via Unix() difference to avoid duration saturation.
+		diffSec := refTime.Unix() - occ.Unix()
+		return diffSec > deadlineSec || (diffSec == deadlineSec && refTime.Nanosecond() > occ.Nanosecond())
+	}
+	sec := int64(elapsed / time.Second)
+	rem := elapsed % time.Second
+	return sec > deadlineSec || (sec == deadlineSec && rem > 0)
+}
+
+// HasDeadlineAffectedOccurrenceOnDay reports whether j has any scheduled occurrence
+// on calendar day (in day's viewer timezone) that falls outside its startingDeadlineSeconds
+// relative to refTime (K-4).
+func (j JobSpec) HasDeadlineAffectedOccurrenceOnDay(day, refTime time.Time) bool {
+	if !j.IsDeadlineConstrained() || j.Suspended {
+		return false
+	}
+	loc := day.Location()
+	if loc == nil {
+		loc = time.Local
+	}
+	start := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 1)
+	for _, occ := range j.OccurrencesInRange(start, end) {
+		if j.IsOccurrenceDeadlineAffected(occ, refTime) {
+			return true
+		}
+	}
+	return false
 }
 
 // PolicySummary formats Kubernetes concurrencyPolicy and startingDeadlineSeconds cleanly (K-4).

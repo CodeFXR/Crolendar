@@ -120,13 +120,17 @@ func BuildDumpEnvelope(res ProviderLoadResult, hostTZ string, now time.Time) (Du
 		if j.SchemaVersion == 0 {
 			j.SchemaVersion = CurrentJobSpecSchemaVersion
 		}
-		if j.TimeZone == "" || j.TimeZone == "Local" {
-			j.TimeZone = validHostTZ
-		}
-		if j.Schedule.TimeZone == "Local" {
-			j.Schedule.TimeZone = validHostTZ
-			if compiled, err := j.Schedule.Validate(); err == nil {
-				j.Schedule = compiled
+		// TR-7 vs K-2: stamp hostTZ onto timezone-less local schedules, but NEVER overwrite
+		// empty TimeZone on Kubernetes cluster jobs or ScheduleNone jobs (e.g. unknown spec.timeZone).
+		if j.SourceKind() != SourceKindCluster && j.Schedule.Kind != ScheduleNone {
+			if j.TimeZone == "" || j.TimeZone == "Local" {
+				j.TimeZone = validHostTZ
+			}
+			if j.Schedule.TimeZone == "Local" {
+				j.Schedule.TimeZone = validHostTZ
+				if compiled, err := j.Schedule.Validate(); err == nil {
+					j.Schedule = compiled
+				}
 			}
 		}
 		jobs = append(jobs, j)
@@ -286,7 +290,7 @@ func DecodeDumpEnvelope(data []byte) (DumpEnvelope, error) {
 		if env.Jobs[i].TimeZone == "Local" || env.Jobs[i].Schedule.TimeZone == "Local" {
 			return DumpEnvelope{}, errors.New("remote job timezone must be a concrete IANA timezone, not \"Local\"")
 		}
-		if env.Jobs[i].TimeZone == "" && env.HostTimeZone != "" {
+		if env.Jobs[i].TimeZone == "" && env.HostTimeZone != "" && env.Jobs[i].SourceKind() != SourceKindCluster && env.Jobs[i].Schedule.Kind != ScheduleNone {
 			env.Jobs[i].TimeZone = env.HostTimeZone
 		}
 	}

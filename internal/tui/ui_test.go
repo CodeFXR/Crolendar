@@ -1246,8 +1246,15 @@ func TestK8sClusterSidebarTaxonomyNamespaceFilterSuspendedPolicyAndPrunedHistory
 	if !strings.Contains(agendaOut, "SOURCES / CLUSTERS") || !strings.Contains(agendaOut, "k8s:prod") {
 		t.Fatalf("expected SOURCES / CLUSTERS and k8s:prod in sidebar, got:\n%s", agendaOut)
 	}
-	if !strings.Contains(agendaOut, "[sched]") {
-		t.Fatalf("K-4 expected [sched] deadline indicator in Agenda, got:\n%s", agendaOut)
+	if !strings.Contains(agendaOut, "[sched:deadline]") {
+		t.Fatalf("K-4 expected [sched:deadline] indicator on past deadline-affected date in Agenda, got:\n%s", agendaOut)
+	}
+	// On a future date, billing-sync should show [sched] (not [sched:deadline]).
+	mFuture := m
+	mFuture.view.cursor = time.Now().AddDate(0, 0, 2)
+	agendaFuture := ansi.Strip(mFuture.View())
+	if !strings.Contains(agendaFuture, "[sched]") || strings.Contains(agendaFuture, "[sched:deadline]") {
+		t.Fatalf("K-4 expected [sched] (without :deadline) on future date in Agenda, got:\n%s", agendaFuture)
 	}
 	if !strings.Contains(agendaOut, "Suspended (1): nightly-cleanup") {
 		t.Fatalf("K-3 expected Suspended summary line in Agenda, got:\n%s", agendaOut)
@@ -1317,5 +1324,68 @@ func TestK8sClusterSidebarTaxonomyNamespaceFilterSuspendedPolicyAndPrunedHistory
 	minOut := m.View()
 	if lipgloss.Width(minOut) > minTermWidth || lipgloss.Height(minOut) > minTermHeight {
 		t.Fatalf("K8s Agenda overflowed 44x14: %dx%d", lipgloss.Width(minOut), lipgloss.Height(minOut))
+	}
+
+	// SEC-39: (1) non-cluster jobs with Namespace do NOT leak into clusterNamespaces();
+	// (2) K8s job with unknown/empty TimeZone renders "Invalid / unknown" (not "Local") in Inspector;
+	// (3) deadline-affected past occurrence renders [sched:deadline] in Agenda.
+	pastDay := time.Now().AddDate(0, 0, -2)
+	sec39Jobs := []core.JobSpec{
+		{
+			SchemaVersion:           core.CurrentJobSpecSchemaVersion,
+			ID:                      "payments/past-deadline",
+			Source:                  "k8s:prod",
+			Namespace:               "payments",
+			Title:                   "past-deadline",
+			RawSchedule:             "0 1 * * *",
+			ScheduleLabel:           "payments · 0 1 * * *",
+			TimeZone:                "UTC",
+			ConcurrencyPolicy:       "Forbid",
+			StartingDeadlineSeconds: &deadline,
+			Schedule:                mustCronSched(t, "0 1 * * *", "UTC"),
+		},
+		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
+			ID:            "ops/bad-tz",
+			Source:        "k8s:prod",
+			Namespace:     "ops",
+			Title:         "bad-tz",
+			RawSchedule:   "0 5 * * *",
+			ScheduleLabel: "ops · 0 5 * * * (invalid TZ)",
+			TimeZone:      "",
+			Schedule:      core.Schedule{Kind: core.ScheduleNone},
+		},
+		{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
+			ID:            "remote-ns-job",
+			Source:        "ssh:bastion",
+			Namespace:     "remote-only-ns",
+			Title:         "remote-ns-job",
+			Schedule:      mustCronSched(t, "0 3 * * *", "UTC"),
+		},
+	}
+	m39 := NewModel(context.Background(), core.NewAppState(sec39Jobs, nil))
+	m39.view.cursor = pastDay
+	next, _ = m39.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m39 = next.(Model)
+	// Non-cluster ssh:bastion namespace must NOT appear in clusterNamespaces().
+	for _, ns := range m39.clusterNamespaces() {
+		if ns == "remote-only-ns" {
+			t.Fatalf("U-2 non-cluster namespace leaked into clusterNamespaces(): %v", m39.clusterNamespaces())
+		}
+	}
+	// Past day with deadline-affected occurrence shows [sched:deadline].
+	agendaPast := ansi.Strip(m39.View())
+	if !strings.Contains(agendaPast, "[sched:deadline]") {
+		t.Fatalf("K-4 expected [sched:deadline] on past deadline-affected day, got:\n%s", agendaPast)
+	}
+	// Inspector for invalid-TZ K8s job in Settings shows "Invalid / unknown", never "Local (".
+	m39 = m39.switchView(viewSettings, true)
+	m39.view.settingsCursor = 1
+	next, _ = m39.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	m39 = next.(Model)
+	inspBadTZ := ansi.Strip(m39.View())
+	if strings.Contains(inspBadTZ, "Local (") || !strings.Contains(inspBadTZ, "Invalid / unknown") {
+		t.Fatalf("K-2 expected 'Invalid / unknown' for empty K8s timezone in Inspector, got:\n%s", inspBadTZ)
 	}
 }

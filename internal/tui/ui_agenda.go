@@ -220,7 +220,9 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 			if src := j.DisplaySource(); src != "" {
 				meta = fmt.Sprintf("[%s] %s", src, meta)
 			}
-			if j.IsDeadlineConstrained() {
+			if j.HasDeadlineAffectedOccurrenceOnDay(m.view.cursor, time.Now()) {
+				meta = meta + " [sched:deadline]"
+			} else if j.IsDeadlineConstrained() {
 				meta = meta + " [sched]"
 			}
 			if runBadge := formatCompactRunBadge(j, m.view.cursor); runBadge != "" {

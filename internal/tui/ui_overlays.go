@@ -131,10 +131,17 @@ func (m Model) sourceEntries() []sourceEntry {
 }
 
 // clusterNamespaces returns the sorted unique namespaces available under the
-// current source filter (or across all cluster jobs when viewing All sources).
+// current cluster source filter (or across cluster sources when viewing All).
+// Non-cluster sources (Local / SSH Host) never populate cluster namespace cycling (U-2).
 func (m Model) clusterNamespaces() []string {
+	if m.view.sourceFilter != "" && core.ClassifySourceKind(m.view.sourceFilter) != core.SourceKindCluster {
+		return nil
+	}
 	seen := make(map[string]struct{})
 	for _, j := range m.app.Jobs {
+		if j.SourceKind() != core.SourceKindCluster {
+			continue
+		}
 		if m.view.sourceFilter != "" && core.SanitizeText(j.Source) != m.view.sourceFilter {
 			continue
 		}
@@ -493,7 +500,12 @@ func renderInspectorOverlay(m Model, availWidth, bodyHeight int) string {
 
 		tzDisplay := core.SanitizeText(job.TimeZone)
 		if tzDisplay == "" {
-			tzDisplay = "Local (" + time.Local.String() + ")"
+			if job.SourceKind() == core.SourceKindCluster || (job.Namespace != "" && job.Schedule.Kind == core.ScheduleNone) {
+				// K-2: unknown/invalid K8s spec.timeZone must never imply a Local/UTC timezone guess.
+				tzDisplay = "Invalid / unknown (schedule omitted)"
+			} else {
+				tzDisplay = "Local (" + time.Local.String() + ")"
+			}
 		}
 		nextDisplay := "—"
 		if job.Suspended {

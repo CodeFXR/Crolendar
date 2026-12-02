@@ -696,3 +696,102 @@ func TestJobSpecSuspendedCannotCarryNextRunInJSON(t *testing.T) {
 		t.Fatal("K-3 expected MarshalJSON to reject suspended JobSpec with non-nil NextRun")
 	}
 }
+
+func TestK8sHardeningSEC39_DumpInvalidTZOverflowDeadlineIncompleteJobHistory(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	// 1. K-2 over --dump: invalid-TZ Kubernetes CronJob keeps TimeZone=="" & ScheduleNone
+	//    across BuildDumpEnvelope -> EncodeDumpEnvelope -> DecodeDumpEnvelope (never stamped with hostTZ).
+	invalidTZJob := JobSpec{
+		SchemaVersion: 1,
+		ID:            "ops/bad-tz",
+		Source:        "k8s:prod",
+		Namespace:     "ops",
+		Title:         "bad-tz",
+		RawSchedule:   "0 5 * * *",
+		TimeZone:      "",
+		Schedule:      Schedule{Kind: ScheduleNone},
+	}
+	env, err := BuildDumpEnvelope(ProviderLoadResult{Jobs: []JobSpec{invalidTZJob}}, "America/New_York", now)
+	if err != nil {
+		t.Fatalf("BuildDumpEnvelope: %v", err)
+	}
+	if env.Jobs[0].TimeZone != "" {
+		t.Fatalf("K-2 BuildDumpEnvelope overwrote unknown K8s timezone with %q", env.Jobs[0].TimeZone)
+	}
+	blob, err := EncodeDumpEnvelope(env)
+	if err != nil {
+		t.Fatalf("EncodeDumpEnvelope: %v", err)
+	}
+	dec, err := DecodeDumpEnvelope(blob)
+	if err != nil {
+		t.Fatalf("DecodeDumpEnvelope: %v", err)
+	}
+	if dec.Jobs[0].TimeZone != "" {
+		t.Fatalf("K-2 DecodeDumpEnvelope overwrote unknown K8s timezone with %q", dec.Jobs[0].TimeZone)
+	}
+
+	// 2. K-4 overflow guard: huge int64 startingDeadlineSeconds (math.MaxInt64) must NOT overflow
+	//    and falsely classify a recent occurrence as deadline-affected.
+	hugeDeadline := int64(1<<63 - 1)
+	jobHuge := JobSpec{
+		SchemaVersion:           1,
+		ID:                      "ops/huge-deadline",
+		Source:                  "k8s:prod",
+		Namespace:               "ops",
+		Title:                   "huge-deadline",
+		StartingDeadlineSeconds: &hugeDeadline,
+		TimeZone:                "UTC",
+		Schedule:                mustCron(t, "0 9 * * *", "UTC"),
+	}
+	if jobHuge.IsOccurrenceDeadlineAffected(now.Add(-1*time.Hour), now) {
+		t.Fatal("K-4 math.MaxInt64 startingDeadlineSeconds overflowed and falsely marked 1h-old occurrence as deadline-affected")
+	}
+	smallDeadline := int64(60)
+	jobSmall := jobHuge
+	jobSmall.StartingDeadlineSeconds = &smallDeadline
+	if !jobSmall.HasDeadlineAffectedOccurrenceOnDay(now, now) {
+		t.Fatal("K-4 expected 09:00 UTC occurrence to be deadline-affected at 12:00 UTC with 60s deadline")
+	}
+	if jobSmall.HasDeadlineAffectedOccurrenceOnDay(now.AddDate(0, 0, 1), now) {
+		t.Fatal("K-4 future day occurrence must not be marked deadline-affected")
+	}
+
+	// 3. K-6/K-10: skipped/unparseable Job in namespace marks HistoryNotCovered=true,
+	//    HistoryPruned=false, and HistorySummary.Availability=HistoryPartial.
+	prunedSched := now.Add(-1 * time.Hour)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[{"metadata":{"name":"skew-jobs"}}]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/skew-jobs/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, fmt.Sprintf(`{
+			"apiVersion":"batch/v1","kind":"CronJobList",
+			"items":[{"metadata":{"name":"cj1","namespace":"skew-jobs","uid":"u1"},"spec":{"schedule":"0 1 * * *"},"status":{"lastScheduleTime":"%s"}}]
+		}`, prunedSched.Format(time.RFC3339)))
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/skew-jobs/jobs", func(w http.ResponseWriter, r *http.Request) {
+		// Unparseable / unknown-field Job triggers jSkipped > 0.
+		writeK8sJSON(w, http.StatusOK, `{
+			"apiVersion":"batch/v1","kind":"JobList",
+			"items":[{"metadata":{"name":"cj1-bad","namespace":"skew-jobs"},"spec":{"futureUnknownJobField":123}}]
+		}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	p, _ := NewK8sProviderFromRESTConfig("skew-jobs-cluster", "default", &rest.Config{Host: srv.URL})
+	res, err := p.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("ListJobs: %v", err)
+	}
+	if len(res.Jobs) != 1 {
+		t.Fatalf("expected 1 CronJob, got %d", len(res.Jobs))
+	}
+	if !res.Jobs[0].HistoryNotCovered || res.Jobs[0].HistoryPruned {
+		t.Fatalf("K-6/K-10 skipped Job must mark HistoryNotCovered=true and HistoryPruned=false, got notCovered=%v pruned=%v", res.Jobs[0].HistoryNotCovered, res.Jobs[0].HistoryPruned)
+	}
+	if res.History == nil || res.History.Availability != HistoryPartial {
+		t.Fatalf("K-6/K-10 expected HistoryPartial when a Job was skipped, got %+v", res.History)
+	}
+}

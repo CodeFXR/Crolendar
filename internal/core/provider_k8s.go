@@ -707,6 +707,9 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 		res.truncated = true
 		res.truncatedCount += len(jobsInNS)
 	}
+	if jSkipped > 0 {
+		res.partialErr = true
+	}
 	jobsHistoryUncovered := false
 	if jErr != nil {
 		jobsHistoryUncovered = true
@@ -722,6 +725,9 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 	} else {
 		res.historyCovered = true
 	}
+	// K-6/K-10: if Jobs list was truncated or any Job object failed strict decoding,
+	// history coverage for this namespace is incomplete and must not claim pruned/empty.
+	jobsHistoryIncomplete := jobsHistoryUncovered || jTrunc || jSkipped > 0
 
 	// 3. Match Jobs strictly by ownerReference UID (K-5); never by name prefix!
 	cjIndexByUID := make(map[string]int, len(cronJobs))
@@ -771,7 +777,7 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 
 	res.jobs = make([]JobSpec, 0, len(cronJobs))
 	for _, cj := range cronJobs {
-		spec, warns, dropped := p.buildCronJobSpec(cj, runsByUID[cj.UID], jobsHistoryUncovered, now)
+		spec, warns, dropped := p.buildCronJobSpec(cj, runsByUID[cj.UID], jobsHistoryIncomplete, now)
 		res.warnings = append(res.warnings, warns...)
 		res.perJobDropped += dropped
 		res.jobs = append(res.jobs, spec)
