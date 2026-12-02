@@ -637,7 +637,16 @@ users:
 	}
 
 	// 3. Config v2 kube_context persistence, validation, and corrupt-config non-clobber guard.
-	cfgPath := filepath.Join(tmpDir, "config.json")
+	// Use a dedicated 0700 subdirectory so group-writable TempDir (e.g. 0770 under umask 0002)
+	// does not trigger the intentional S-1 group-writable directory warning (V-1).
+	cfgDir := filepath.Join(tmpDir, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(cfgDir, "config.json")
 	if err := SaveConfigFull(cfgPath, ConfigData{
 		Overrides:   map[JobKey]JobOverride{{Source: "k8s:remote-k8s", ID: "prod/db-vacuum"}: {Alias: "Vacuum", HasAlias: true, Color: "#10B981"}},
 		KubeContext: "arn:aws:eks:us-east-1:123456789012:cluster/prod",
