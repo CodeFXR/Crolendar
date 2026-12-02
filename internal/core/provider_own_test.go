@@ -234,4 +234,16 @@ func TestOwnJobsHandAuthoredDumpImportCorruptIsolationM6M7M9(t *testing.T) {
 	if err := json.Unmarshal(rawSaved, &envCheck); err != nil || envCheck.SchemaVersion != 1 || len(envCheck.Jobs) != 2 {
 		t.Fatalf("saved jobs.json is not valid DumpEnvelope v1: err=%v env=%+v", err, envCheck)
 	}
+
+	// 6. SEC-42: SaveOwnJobs rejects whitespace-only IDs and titles (round-trip parity with LoadOwnJobs).
+	if err := SaveOwnJobs(filepath.Join(dir, "ws-id.json"), []JobSpec{
+		{SchemaVersion: 1, ID: "   ", Source: OwnJobsSource, Title: "Valid", Schedule: mustCron(t, "0 1 * * *", "UTC")},
+	}); err == nil {
+		t.Fatal("SEC-42 expected SaveOwnJobs to reject whitespace-only ID")
+	}
+	if err := SaveOwnJobs(filepath.Join(dir, "ws-title.json"), []JobSpec{
+		{SchemaVersion: 1, ID: "ok-id", Source: OwnJobsSource, Title: "   ", Schedule: mustCron(t, "0 1 * * *", "UTC")},
+	}); err == nil {
+		t.Fatal("SEC-42 expected SaveOwnJobs to reject whitespace-only Title")
+	}
 }

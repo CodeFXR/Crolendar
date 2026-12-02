@@ -528,6 +528,16 @@ func (j JobSpec) OccurrencesInRange(start, end time.Time) []time.Time {
 	return j.Schedule.OccurrencesInRange(start, end, j.Location())
 }
 
+// NextNOccurrences returns at most limit chronological occurrences inside half-open
+// [start, end) via the single core occurrence engine, stopping early once limit+1
+// occurrences are found. Suspended jobs never produce occurrences (K-3, M-3/M-5).
+func (j JobSpec) NextNOccurrences(start, end time.Time, limit int) ([]time.Time, bool) {
+	if j.Suspended {
+		return nil, false
+	}
+	return j.Schedule.NextNOccurrences(start, end, limit, j.Location())
+}
+
 // BoundedOccurrences returns occurrences over [start-clampedDuration, end) capped at MaxOccurrencesPerQuery.
 func (j JobSpec) BoundedOccurrences(start, end time.Time) []time.Time {
 	queryStart := start.Add(-j.clampedDuration())

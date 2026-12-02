@@ -373,6 +373,15 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Registered four strictly read-only annotated tools (`list_sources`, `list_jobs`, `next_runs`, `get_run_history`) returning versioned (`schema_version == 1`) structured JSON with defense-in-depth `SanitizeText` + byte caps and zero free-text instructional prose (`M-2`), bounded defaults & hard caps (`M-3`), bounded `6s` call timeout + TR-4 partial retention (`M-4`), core `JobSpec.OccurrencesInRange` only (`M-5`), and zero reachable save/write functions (`M-1`).
 - **Regression Tests:** Added `internal/core/provider_own_test.go`, `internal/mcp/server_test.go` (static AST no-write proof, live SHA-256 hash proof across full stdio session, `M-1`..`M-9`, dump equivalence, prompt-injection sanitization probe), and `TestOwnJobsRenderInTUIAgendaSidebarAndInspector` (`internal/tui/ui_test.go`).
 
+### SEC-42: Step 5 Local Audit Fixes — Concurrent MCP Singleflight Coalescing, All-Control-Char Title Marshal Guard, Bounded Streaming `NextNOccurrences` & `SaveOwnJobs` Parity (2026-12-02)
+- **Risk / Gap:** Independent read-only local audits (`codex`, `copilot`, `opencode`) of `c3705ba` identified four issues: (1) concurrent MCP tool calls (e.g. parallel `list_sources` + `list_jobs`) collided on `ProviderLoader`'s per-slot `busy` flag, returning spurious `"previous load still running"` partial errors and empty cold-start results; (2) a hostile job whose `Title` contained only ANSI/control/BiDi characters sanitized to `""`, causing `core.JobSpec.MarshalJSON` to fail the entire `list_jobs` RPC call (`M-2` DoS); (3) `handleNextRuns` computed up to `100,000` occurrences per job before slicing to `count` (`<=200`) and did not check the per-call deadline inside the occurrence loop (`M-3`/`M-4`); (4) `SaveOwnJobs` did not reject whitespace-only IDs/titles that `LoadOwnJobs` trims and skips.
+- **Fix:**
+  - Added singleflight load coalescing (`snapshotCall`) to `Server.loadSnapshot` (`internal/mcp/server.go`) so concurrent MCP tool calls share one bounded in-flight `ProviderLoader.Load` while honoring individual caller cancellations.
+  - Updated `sanitizeJobSpecForMCP` (`internal/mcp/server.go`) to replace empty-after-sanitization `Title` with `"(sanitized)"` and safely skip entries with empty sanitized `Source`/`ID` rather than failing RPC marshaling.
+  - Added streaming `Schedule.NextNOccurrences` (`internal/core/schedule.go`) and `JobSpec.NextNOccurrences` (`internal/core/types.go`), wired `handleNextRuns` (`internal/mcp/server.go`) to stop after `count+1` occurrences per job, tighten `effectiveUntil` dynamically, and honor `callCtx.Err()` inside the loop.
+  - Enforced `validateJobKeyComponent(strings.TrimSpace(j.ID))` and non-empty trimmed `Title` in `SaveOwnJobs` (`internal/core/provider_own.go`).
+- **Regression Tests:** Added `TestMCPHardeningSEC42_ConcurrentCoalescingSanitizedEmptyTitleAndBoundedNextRuns` (`internal/mcp/server_test.go`) and whitespace-ID/title rejection assertions in `internal/core/provider_own_test.go`.
+
 ---
 
 ## 3. Verification Gate

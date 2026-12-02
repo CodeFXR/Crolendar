@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -477,5 +478,88 @@ func TestMCPLiveStdioDumpEquivalenceM1NoWriteAndM8StdoutClean(t *testing.T) {
 	}
 	if sha256.Sum256(jobsAfter) != jobsHashBefore {
 		t.Fatal("M-1 jobs.json hash changed during read-only MCP session!")
+	}
+}
+
+// SEC-42 regression tests:
+// (1) Concurrent cold-start MCP tool calls coalesce cleanly without ProviderLoader busy-timeout errors.
+// (2) Hostile all-control-char JobSpec.Title sanitizes to "(sanitized)" without breaking JSON marshaling.
+// (3) Dense multi-job next_runs streams bounded NextNOccurrences in milliseconds.
+func TestMCPHardeningSEC42_ConcurrentCoalescingSanitizedEmptyTitleAndBoundedNextRuns(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	// 1. 4 concurrent cold-start calls against a 150ms provider -> all 4 return 1 job, Partial=false, 0 warnings.
+	slowHealthy := &testProvider{
+		name:  "cron",
+		delay: 150 * time.Millisecond,
+		jobs: []core.JobSpec{
+			{
+				SchemaVersion: 1,
+				ID:            "j1",
+				Source:        "cron",
+				Title:         "\x1b[31m\x07\u202e", // sanitizes to empty -> must become "(sanitized)"
+				TimeZone:      "UTC",
+				Schedule:      mustCron(t, "0 9 * * *", "UTC"),
+			},
+		},
+	}
+	srv := NewServer(Options{
+		Loader:      core.NewProviderLoader([]core.JobProvider{slowHealthy}),
+		CallTimeout: 5 * time.Second,
+		NowFn:       func() time.Time { return now },
+	})
+	session, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	var wg sync.WaitGroup
+	results := make([]ListJobsOutput, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = callToolJSON[ListJobsOutput](t, session, "list_jobs", map[string]any{})
+		}(i)
+	}
+	wg.Wait()
+	for i, out := range results {
+		if out.Partial || len(out.Warnings) > 0 || len(out.Jobs) != 1 {
+			t.Fatalf("SEC-42 concurrent call %d degraded: partial=%v warns=%v jobs=%d", i, out.Partial, out.Warnings, len(out.Jobs))
+		}
+		if out.Jobs[0].Title != "(sanitized)" {
+			t.Fatalf("SEC-42 expected '(sanitized)' fallback for all-control-char title, got %q", out.Jobs[0].Title)
+		}
+	}
+
+	// 2. Bounded streaming NextNOccurrences on 500 per-minute jobs over 90d horizon completes rapidly.
+	denseJobs := make([]core.JobSpec, 0, 500)
+	for i := 0; i < 500; i++ {
+		denseJobs = append(denseJobs, core.JobSpec{
+			SchemaVersion: 1,
+			ID:            fmt.Sprintf("dense-%03d", i),
+			Source:        core.OwnJobsSource,
+			Title:         fmt.Sprintf("Dense %d", i),
+			TimeZone:      "UTC",
+			Schedule:      mustCron(t, "* * * * *", "UTC"),
+		})
+	}
+	srvDense := NewServer(Options{
+		Loader:      core.NewProviderLoader([]core.JobProvider{&testProvider{name: core.OwnJobsSource, jobs: denseJobs}}),
+		CallTimeout: 5 * time.Second,
+		NowFn:       func() time.Time { return now },
+	})
+	sessDense, cleanupDense := connectInMemory(t, srvDense)
+	defer cleanupDense()
+
+	start := time.Now()
+	nrOut := callToolJSON[NextRunsOutput](t, sessDense, "next_runs", map[string]any{
+		"count":        200,
+		"horizon_days": 90,
+		"from":         now.Format(time.RFC3339),
+	})
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("SEC-42 bounded next_runs over 500 per-minute jobs took too long: %v", elapsed)
+	}
+	if len(nrOut.Runs) != 200 || !nrOut.Truncated {
+		t.Fatalf("SEC-42 expected 200 truncated runs, got len=%d trunc=%v", len(nrOut.Runs), nrOut.Truncated)
 	}
 }

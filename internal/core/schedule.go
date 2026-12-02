@@ -426,9 +426,55 @@ func (s Schedule) OccurrencesInRange(start, end time.Time, fallbackLoc *time.Loc
 		return nil
 	}
 	if len(rules) == 1 && len(s.Instants) == 0 {
-		return rules[0].occurrences(start, end, schedLoc)
+		return rules[0].occurrencesLimit(start, end, schedLoc, MaxOccurrencesPerQuery)
 	}
-	return mergeRuleOccurrences(rules, s.Instants, start, end, schedLoc)
+	return mergeRuleOccurrencesLimit(rules, s.Instants, start, end, schedLoc, MaxOccurrencesPerQuery)
+}
+
+// NextNOccurrences returns at most limit chronological, deduplicated occurrences
+// inside half-open [start, end) using the single core occurrence engine, stopping
+// immediately once limit+1 occurrences are found (M-3/M-5). Returns (runs, truncated).
+func (s Schedule) NextNOccurrences(start, end time.Time, limit int, fallbackLoc *time.Location) ([]time.Time, bool) {
+	if limit <= 0 || !start.Before(end) {
+		return nil, false
+	}
+	if limit > MaxOccurrencesPerQuery {
+		limit = MaxOccurrencesPerQuery
+	}
+	if s.Kind == "" || s.Kind == ScheduleNone {
+		return nil, false
+	}
+	probeLimit := limit + 1
+	if probeLimit > MaxOccurrencesPerQuery {
+		probeLimit = MaxOccurrencesPerQuery
+	}
+	var raw []time.Time
+	if s.Kind == ScheduleOnce {
+		instants := normalizeInstants(s.Instants)
+		for _, ts := range instants {
+			if !ts.Before(start) && ts.Before(end) {
+				raw = append(raw, ts)
+				if len(raw) >= probeLimit {
+					break
+				}
+			}
+		}
+	} else {
+		schedLoc := s.effectiveScheduleLoc(fallbackLoc)
+		rules := s.resolvedRules()
+		if len(rules) == 0 {
+			return nil, false
+		}
+		if len(rules) == 1 && len(s.Instants) == 0 {
+			raw = rules[0].occurrencesLimit(start, end, schedLoc, probeLimit)
+		} else {
+			raw = mergeRuleOccurrencesLimit(rules, s.Instants, start, end, schedLoc, probeLimit)
+		}
+	}
+	if len(raw) > limit {
+		return raw[:limit], true
+	}
+	return raw, false
 }
 
 // NextOccurrence returns the earliest occurrence of s at or after after within
@@ -980,12 +1026,19 @@ func (c *calendarCursor) next() (time.Time, bool) {
 }
 
 func (r *calendarRule) occurrences(start, end time.Time, fallbackLoc *time.Location) []time.Time {
-	if !start.Before(end) {
+	return r.occurrencesLimit(start, end, fallbackLoc, MaxOccurrencesPerQuery)
+}
+
+func (r *calendarRule) occurrencesLimit(start, end time.Time, fallbackLoc *time.Location, limit int) []time.Time {
+	if !start.Before(end) || limit <= 0 {
 		return nil
 	}
+	if limit > MaxOccurrencesPerQuery {
+		limit = MaxOccurrencesPerQuery
+	}
 	c := newCalendarCursor(r, start, end, fallbackLoc)
-	var out []time.Time
-	for len(out) < MaxOccurrencesPerQuery {
+	out := make([]time.Time, 0, min(limit, 64))
+	for len(out) < limit {
 		ts, ok := c.next()
 		if !ok {
 			break
@@ -998,8 +1051,15 @@ func (r *calendarRule) occurrences(start, end time.Time, fallbackLoc *time.Locat
 // mergeRuleOccurrences performs a memory-bounded lockstep k-way streaming merge
 // across multiple calendarRules and any extra one-shot instants.
 func mergeRuleOccurrences(rules []calendarRule, extra []time.Time, start, end time.Time, fallbackLoc *time.Location) []time.Time {
-	if !start.Before(end) {
+	return mergeRuleOccurrencesLimit(rules, extra, start, end, fallbackLoc, MaxOccurrencesPerQuery)
+}
+
+func mergeRuleOccurrencesLimit(rules []calendarRule, extra []time.Time, start, end time.Time, fallbackLoc *time.Location, limit int) []time.Time {
+	if !start.Before(end) || limit <= 0 {
 		return nil
+	}
+	if limit > MaxOccurrencesPerQuery {
+		limit = MaxOccurrencesPerQuery
 	}
 	cursors := make([]*calendarCursor, 0, len(rules))
 	heads := make([]time.Time, 0, len(rules))
@@ -1028,8 +1088,8 @@ func mergeRuleOccurrences(rules []calendarRule, extra []time.Time, start, end ti
 	}
 	extraIdx := 0
 
-	var out []time.Time
-	for len(out) < MaxOccurrencesPerQuery {
+	out := make([]time.Time, 0, min(limit, 64))
+	for len(out) < limit {
 		bestIdx := -1
 		var best time.Time
 		bestIsExtra := false

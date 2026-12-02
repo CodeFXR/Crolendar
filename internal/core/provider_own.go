@@ -153,6 +153,14 @@ func SaveOwnJobs(path string, jobs []JobSpec) error {
 		j.SchemaVersion = CurrentJobSpecSchemaVersion
 		j.Source = OwnJobsSource
 		j.Owner = OwnJobsSource
+		j.ID = strings.TrimSpace(j.ID)
+		j.Title = strings.TrimSpace(j.Title)
+		if !validateJobKeyComponent(j.ID) {
+			return fmt.Errorf("cannot persist own job %d: invalid or whitespace-only id", i+1)
+		}
+		if j.Title == "" {
+			return fmt.Errorf("cannot persist own job %d (%s): empty or whitespace-only title", i+1, SanitizeText(j.ID))
+		}
 		// Own jobs do not persist fabricated run history.
 		j.LastRun = nil
 		j.RecentRuns = nil

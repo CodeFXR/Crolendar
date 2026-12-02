@@ -98,8 +98,14 @@ func NewFromConfig(version, configPath, jobsPath string) (Options, error) {
 	}, nil
 }
 
+type snapshotCall struct {
+	done chan struct{}
+	snap loadedSnapshot
+}
+
 // Server wraps the official modelcontextprotocol/go-sdk read-only MCP server
-// over core.ProviderLoader with TR-4 last-known retention across partial failures (M-4).
+// over core.ProviderLoader with TR-4 last-known retention and singleflight
+// load coalescing across concurrent tool calls (M-4).
 type Server struct {
 	mcpServer      *mcp.Server
 	loader         *core.ProviderLoader
@@ -112,6 +118,7 @@ type Server struct {
 
 	mu       sync.Mutex
 	prevJobs []core.JobSpec
+	inFlight *snapshotCall
 }
 
 // NewServer constructs a read-only Crolendar MCP server registering all four
@@ -215,9 +222,65 @@ func (s *Server) loadSnapshot(ctx context.Context) loadedSnapshot {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	loadCtx, cancel := context.WithTimeout(ctx, s.callTimeout)
-	defer cancel()
 
+	s.mu.Lock()
+	if s.inFlight != nil {
+		call := s.inFlight
+		s.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.snap
+		case <-ctx.Done():
+			return s.cachedFallbackSnapshot(ctx.Err())
+		}
+	}
+	call := &snapshotCall{done: make(chan struct{})}
+	s.inFlight = call
+	s.mu.Unlock()
+
+	go func() {
+		// Detach from any single caller's cancellation so concurrent waiters share
+		// one clean bounded load without colliding on ProviderLoader's busy flag.
+		loadCtx, cancel := context.WithTimeout(context.Background(), s.callTimeout)
+		defer cancel()
+		snap := s.executeLoad(loadCtx)
+		call.snap = snap
+
+		s.mu.Lock()
+		s.inFlight = nil
+		s.mu.Unlock()
+		close(call.done)
+	}()
+
+	select {
+	case <-call.done:
+		return call.snap
+	case <-ctx.Done():
+		return s.cachedFallbackSnapshot(ctx.Err())
+	}
+}
+
+func (s *Server) cachedFallbackSnapshot(ctxErr error) loadedSnapshot {
+	s.mu.Lock()
+	cached := make([]core.JobSpec, len(s.prevJobs))
+	copy(cached, s.prevJobs)
+	s.mu.Unlock()
+
+	effective := make([]core.JobSpec, 0, len(cached))
+	for _, j := range cached {
+		if clean, ok := s.prepareJobForMCP(j); ok {
+			effective = append(effective, clean)
+		}
+	}
+	warns := []string{fmt.Sprintf("mcp load cancelled/timed out: %s", core.SanitizeText(ctxErr.Error()))}
+	return loadedSnapshot{
+		jobs:     effective,
+		partial:  true,
+		warnings: capWarnings(warns),
+	}
+}
+
+func (s *Server) executeLoad(loadCtx context.Context) loadedSnapshot {
 	var res core.ProviderLoadResult
 	if s.loader != nil {
 		res = s.loader.Load(loadCtx)
@@ -253,17 +316,12 @@ func (s *Server) loadSnapshot(ctx context.Context) loadedSnapshot {
 	// Apply configured display overrides (read-only) and sanitize every JobSpec for M-2.
 	effective := make([]core.JobSpec, 0, len(merged))
 	for _, j := range merged {
-		if j.HasStableKey() {
-			if ov, ok := s.overrides[j.Key()]; ok {
-				if ov.HasAlias {
-					j.Alias = ov.Alias
-				}
-				if ov.Color != "" {
-					j.Color = ov.Color
-				}
-			}
+		clean, ok := s.prepareJobForMCP(j)
+		if !ok {
+			warnings = append(warnings, "skipped job with empty sanitized source or id")
+			continue
 		}
-		effective = append(effective, sanitizeJobSpecForMCP(j))
+		effective = append(effective, clean)
 	}
 
 	return loadedSnapshot{
@@ -273,6 +331,20 @@ func (s *Server) loadSnapshot(ctx context.Context) loadedSnapshot {
 		partial:  partial,
 		warnings: capWarnings(warnings),
 	}
+}
+
+func (s *Server) prepareJobForMCP(j core.JobSpec) (core.JobSpec, bool) {
+	if j.HasStableKey() {
+		if ov, ok := s.overrides[j.Key()]; ok {
+			if ov.HasAlias {
+				j.Alias = ov.Alias
+			}
+			if ov.Color != "" {
+				j.Color = ov.Color
+			}
+		}
+	}
+	return sanitizeJobSpecForMCP(j)
 }
 
 func (s *Server) hostLabelForTarget(target string) string {
@@ -506,7 +578,13 @@ type NextRunsOutput struct {
 }
 
 func (s *Server) handleNextRuns(ctx context.Context, _ *mcp.CallToolRequest, in NextRunsInput) (*mcp.CallToolResult, NextRunsOutput, error) {
-	snap := s.loadSnapshot(ctx)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callCtx, cancel := context.WithTimeout(ctx, s.callTimeout)
+	defer cancel()
+
+	snap := s.loadSnapshot(callCtx)
 
 	count := in.Count
 	if count <= 0 {
@@ -537,10 +615,44 @@ func (s *Server) handleNextRuns(ctx context.Context, _ *mcp.CallToolRequest, in 
 	srcFilter := clampFilter(in.Source)
 	idFilter := clampFilter(in.ID)
 
-	// M-5: compute occurrences strictly via core.JobSpec.OccurrencesInRange.
+	// M-3/M-4/M-5: stream at most count occurrences per job via core.JobSpec.NextNOccurrences,
+	// periodically pruning to top-count and tightening effectiveUntil while honoring callCtx.
 	runs := make([]NextRunItem, 0, count)
 	truncated := false
+	partial := snap.partial
+	warnings := append([]string{}, snap.warnings...)
+	effectiveUntil := untilTime
+
+	sortAndTrim := func() {
+		sort.Slice(runs, func(i, j int) bool {
+			if !runs[i].RunAt.Equal(runs[j].RunAt) {
+				return runs[i].RunAt.Before(runs[j].RunAt)
+			}
+			if runs[i].Source != runs[j].Source {
+				return runs[i].Source < runs[j].Source
+			}
+			return runs[i].ID < runs[j].ID
+		})
+		if len(runs) > count {
+			truncated = true
+			runs = runs[:count]
+		}
+		if len(runs) == count {
+			// Include ties at the boundary instant so deterministic Source/ID tie-breaking stays exact.
+			cand := runs[count-1].RunAt.Add(time.Nanosecond)
+			if cand.Before(effectiveUntil) {
+				effectiveUntil = cand
+			}
+		}
+	}
+
 	for _, j := range snap.jobs {
+		if callCtx.Err() != nil {
+			partial = true
+			truncated = true
+			warnings = append(warnings, "next_runs: deadline reached; returning partial earliest occurrences")
+			break
+		}
 		if srcFilter != "" && j.Source != srcFilter {
 			continue
 		}
@@ -550,10 +662,9 @@ func (s *Server) handleNextRuns(ctx context.Context, _ *mcp.CallToolRequest, in 
 		if j.Suspended || j.Schedule.Kind == core.ScheduleNone || j.Schedule.Kind == "" {
 			continue
 		}
-		occs := j.OccurrencesInRange(fromTime, untilTime)
-		if len(occs) > count {
+		occs, jobTrunc := j.NextNOccurrences(fromTime, effectiveUntil, count)
+		if jobTrunc {
 			truncated = true
-			occs = occs[:count]
 		}
 		for _, ts := range occs {
 			runs = append(runs, NextRunItem{
@@ -566,21 +677,12 @@ func (s *Server) handleNextRuns(ctx context.Context, _ *mcp.CallToolRequest, in 
 				DeadlineConstrained: j.IsDeadlineConstrained(),
 			})
 		}
+		if len(runs) >= count*2 {
+			sortAndTrim()
+		}
 	}
 
-	sort.Slice(runs, func(i, j int) bool {
-		if !runs[i].RunAt.Equal(runs[j].RunAt) {
-			return runs[i].RunAt.Before(runs[j].RunAt)
-		}
-		if runs[i].Source != runs[j].Source {
-			return runs[i].Source < runs[j].Source
-		}
-		return runs[i].ID < runs[j].ID
-	})
-	if len(runs) > count {
-		truncated = true
-		runs = runs[:count]
-	}
+	sortAndTrim()
 
 	return nil, NextRunsOutput{
 		SchemaVersion: core.CurrentJobSpecSchemaVersion,
@@ -589,8 +691,8 @@ func (s *Server) handleNextRuns(ctx context.Context, _ *mcp.CallToolRequest, in 
 		HorizonDays:   horizonDays,
 		Runs:          runs,
 		Truncated:     truncated,
-		Partial:       snap.partial,
-		Warnings:      snap.warnings,
+		Partial:       partial,
+		Warnings:      capWarnings(warnings),
 	}, nil
 }
 
@@ -767,13 +869,20 @@ func mcpSourceCovered(j core.JobSpec, h core.HistorySummary) bool {
 // Defense-in-Depth Sanitization & Bounds (M-2)
 // -----------------------------------------------------------------------------
 
-func sanitizeJobSpecForMCP(j core.JobSpec) core.JobSpec {
+func sanitizeJobSpecForMCP(j core.JobSpec) (core.JobSpec, bool) {
 	if j.SchemaVersion == 0 {
 		j.SchemaVersion = core.CurrentJobSpecSchemaVersion
 	}
 	j.ID = truncateBytes(core.SanitizeText(j.ID), 256)
 	j.Source = truncateBytes(core.SanitizeText(j.Source), 256)
+	if j.ID == "" || j.Source == "" {
+		return core.JobSpec{}, false
+	}
 	j.Title = truncateBytes(core.SanitizeText(j.Title), 1024)
+	if j.Title == "" {
+		// M-2: an all-control-character hostile title must never break JobSpec.MarshalJSON.
+		j.Title = "(sanitized)"
+	}
 	j.Alias = truncateBytes(core.SanitizeText(j.Alias), 1024)
 	j.Owner = truncateBytes(core.SanitizeText(j.Owner), 256)
 	j.Namespace = truncateBytes(core.SanitizeText(j.Namespace), 256)
@@ -783,7 +892,7 @@ func sanitizeJobSpecForMCP(j core.JobSpec) core.JobSpec {
 	j.ScheduleLabel = truncateBytes(core.SanitizeText(j.ScheduleLabel), 1024)
 	j.TimeZone = truncateBytes(core.SanitizeText(j.TimeZone), 128)
 	j.Color = truncateBytes(core.SanitizeText(j.Color), 32)
-	return j
+	return j, true
 }
 
 func sanitizeHistoryForMCP(h core.HistorySummary) core.HistorySummary {
