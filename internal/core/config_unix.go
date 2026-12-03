@@ -53,7 +53,27 @@ func openPrivateConfigDir(dir string) (int, bool, error) {
 	return dirFD, groupWritable, nil
 }
 
+func checkPrivateFileOwnershipAndMode(mode, uid, gid, euid, egid uint32, verb string) (groupWritable bool, err error) {
+	if uid != euid {
+		return false, fmt.Errorf("refusing %s config file not owned by current user", verb)
+	}
+	if mode&0o002 != 0 {
+		return false, fmt.Errorf("refusing %s world-writable config file", verb)
+	}
+	if mode&0o020 != 0 {
+		if gid != egid {
+			return false, fmt.Errorf("refusing %s group-writable config file owned by another group", verb)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func openConfigFileReadOnly(path string) (*os.File, []string, error) {
+	return openConfigFileReadOnlyWithLimit(path, maxConfigBytes)
+}
+
+func openConfigFileReadOnlyWithLimit(path string, maxBytes int64) (*os.File, []string, error) {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 
@@ -89,18 +109,17 @@ func openConfigFileReadOnly(path string) (*os.File, []string, error) {
 		_ = unix.Close(fd)
 		return nil, nil, errors.New("config path must be a regular file")
 	}
-	euid := uint32(os.Geteuid())
-	if st.Uid != euid {
+	fileGroupWritable, modeErr := checkPrivateFileOwnershipAndMode(mode, st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), "to read")
+	if modeErr != nil {
 		_ = unix.Close(fd)
-		return nil, nil, errors.New("refusing config file not owned by current user")
+		return nil, nil, modeErr
 	}
-	if mode&0o022 != 0 {
-		_ = unix.Close(fd)
-		return nil, nil, errors.New("refusing group- or world-writable config file")
+	if fileGroupWritable {
+		warns = append(warns, "config file is group-writable; recommend chmod 0600")
 	}
-	if st.Size > maxConfigBytes {
+	if maxBytes > 0 && st.Size > maxBytes {
 		_ = unix.Close(fd)
-		return nil, nil, fmt.Errorf("config file exceeds %d byte limit", maxConfigBytes)
+		return nil, nil, fmt.Errorf("config file exceeds %d byte limit", maxBytes)
 	}
 
 	f := os.NewFile(uintptr(fd), path)
@@ -124,11 +143,8 @@ func checkTargetRegularOrAbsentAt(dirFD int, base string, euid uint32) error {
 	if mode&unix.S_IFMT != unix.S_IFREG {
 		return errors.New("refusing to overwrite symlink or non-regular config file")
 	}
-	if st.Uid != euid {
-		return errors.New("refusing to overwrite config file not owned by current user")
-	}
-	if mode&0o022 != 0 {
-		return errors.New("refusing to overwrite group- or world-writable config file")
+	if _, modeErr := checkPrivateFileOwnershipAndMode(mode, st.Uid, st.Gid, euid, uint32(os.Getegid()), "to overwrite"); modeErr != nil {
+		return modeErr
 	}
 	return nil
 }

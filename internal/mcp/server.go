@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"crolendar/internal/core"
+	"github.com/CodeFXR/Crolendar/internal/core"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -154,11 +154,12 @@ func NewServer(opts Options) *Server {
 	}, nil)
 
 	boolFalse := false
+	boolTrue := true
 	readOnlyAnn := &mcp.ToolAnnotations{
 		ReadOnlyHint:    true,
 		DestructiveHint: &boolFalse,
 		IdempotentHint:  true,
-		OpenWorldHint:   &boolFalse,
+		OpenWorldHint:   &boolTrue,
 	}
 
 	mcp.AddTool(srv, &mcp.Tool{

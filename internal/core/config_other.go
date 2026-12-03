@@ -10,6 +10,10 @@ import (
 )
 
 func openConfigFileReadOnly(path string) (*os.File, []string, error) {
+	return openConfigFileReadOnlyWithLimit(path, maxConfigBytes)
+}
+
+func openConfigFileReadOnlyWithLimit(path string, maxBytes int64) (*os.File, []string, error) {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 
@@ -57,9 +61,9 @@ func openConfigFileReadOnly(path string) (*os.File, []string, error) {
 		_ = f.Close()
 		return nil, nil, errors.New("config path must be a regular file")
 	}
-	if info.Size() > maxConfigBytes {
+	if maxBytes > 0 && info.Size() > maxBytes {
 		_ = f.Close()
-		return nil, nil, fmt.Errorf("config file exceeds %d byte limit", maxConfigBytes)
+		return nil, nil, fmt.Errorf("config file exceeds %d byte limit", maxBytes)
 	}
 	return f, nil, nil
 }

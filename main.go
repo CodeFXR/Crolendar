@@ -5,12 +5,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/signal"
 	"strings"
 
-	"crolendar/internal/core"
-	mcpserver "crolendar/internal/mcp"
-	"crolendar/internal/tui"
+	"github.com/CodeFXR/Crolendar/internal/core"
+	mcpserver "github.com/CodeFXR/Crolendar/internal/mcp"
+	"github.com/CodeFXR/Crolendar/internal/tui"
 )
 
 // version is overridden at release build time via -ldflags "-X main.version=...".
@@ -49,7 +48,7 @@ func runMCP(args []string) int {
 		return 1
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := core.NotifyShutdownContext(context.Background())
 	defer stop()
 
 	srv := mcpserver.NewServer(opts)
@@ -83,7 +82,8 @@ func run() (exitCode int) {
 		return 0
 	}
 
-	if _, err := core.ParseSystemdScope(*systemdScope); err != nil {
+	trimmedKubeCtx, err := core.ValidateCommonDumpFlags(*systemdScope, *kubeContext, *demo)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
 		return 1
 	}
@@ -101,19 +101,8 @@ func run() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "crolendar error: cannot combine --demo with --ssh\n")
 		return 1
 	}
-	trimmedKubeCtx := strings.TrimSpace(*kubeContext)
-	if trimmedKubeCtx != "" && !strings.EqualFold(trimmedKubeCtx, "off") && !strings.EqualFold(trimmedKubeCtx, "auto") {
-		if err := core.ValidateKubeContext(trimmedKubeCtx); err != nil {
-			fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
-			return 1
-		}
-	}
-	if *demo && (trimmedKubeCtx != "" && !strings.EqualFold(trimmedKubeCtx, "off")) {
-		fmt.Fprintf(os.Stderr, "crolendar error: cannot combine --demo with --kube-context\n")
-		return 1
-	}
 
-	appCtx, cancel := context.WithCancel(context.Background())
+	appCtx, cancel := core.NotifyShutdownContext(context.Background())
 	defer cancel()
 
 	if *dumpMode {

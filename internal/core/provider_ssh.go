@@ -286,6 +286,7 @@ func sshJobID(remoteSource, remoteID string) string {
 
 func defaultSSHRunner(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
 	cmd := exec.CommandContext(ctx, "ssh", args...)
+	cmd.Env = subprocessEnvWithCLocale()
 	cmd.Stdin = nil
 	cmd.WaitDelay = 2 * time.Second
 

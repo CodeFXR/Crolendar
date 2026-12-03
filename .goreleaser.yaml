@@ -116,6 +116,17 @@ checksum:
   name_template: checksums.txt
   algorithm: sha256
 
+signs:
+  - id: checksum-cosign
+    cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args:
+      - "sign-blob"
+      - "--bundle=${signature}"
+      - "${artifact}"
+      - "--yes"
+    artifacts: checksum
+
 snapshot:
   version_template: "{{ incpatch .Version }}-next"
 

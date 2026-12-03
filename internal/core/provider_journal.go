@@ -63,6 +63,7 @@ func NewJournalHistoryProvider() *JournalHistoryProvider {
 
 func defaultJournalRunner(ctx context.Context, args ...string) ([]byte, bool, string, error) {
 	cmd := exec.CommandContext(ctx, "journalctl", args...)
+	cmd.Env = subprocessEnvWithCLocale()
 	cmd.Stdin = nil
 	cmd.WaitDelay = 2 * time.Second
 

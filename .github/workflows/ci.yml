@@ -77,6 +77,9 @@ jobs:
               sys.exit(1)
           '
 
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
       - name: Validate GoReleaser config
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
@@ -89,9 +92,31 @@ jobs:
         with:
           distribution: goreleaser
           version: v2.20.3
-          args: release --snapshot --clean
+          args: release --snapshot --skip=sign --clean
 
       - name: Verify snapshot checksums
         run: |
           cd dist
           sha256sum -c checksums.txt
+
+  fuzz:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Fuzz hand-written parsers
+        run: |
+          go test -fuzz=^FuzzParseCronExpression$ -fuzztime=20s ./internal/core
+          go test -fuzz=^FuzzParseCrontab$ -fuzztime=20s ./internal/core
+          go test -fuzz=^FuzzParseSystemdOnCalendar$ -fuzztime=20s ./internal/core
+          go test -fuzz=^FuzzDecodeDumpEnvelope$ -fuzztime=20s ./internal/core

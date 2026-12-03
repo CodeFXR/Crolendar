@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"crolendar/internal/core"
+	"github.com/CodeFXR/Crolendar/internal/core"
 
 	"github.com/charmbracelet/lipgloss"
 )

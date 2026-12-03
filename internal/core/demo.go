@@ -1,12 +1,12 @@
 package core
 
 // DemoJobs returns generic in-memory sample jobs for preview (--demo),
-// using declarative Schedule values with zero function closures.
+// using declarative Schedule values with zero function closures and no panics.
 func DemoJobs() []JobSpec {
-	mustCron := func(expr string) Schedule {
+	cronOrNone := func(expr string) Schedule {
 		s, err := NewCronSchedule(expr, "")
 		if err != nil {
-			panic(err)
+			return NewNoneSchedule()
 		}
 		return s
 	}
@@ -20,7 +20,7 @@ func DemoJobs() []JobSpec {
 			RawSchedule:   "0 2 * * *",
 			ScheduleLabel: "Daily 02:00",
 			Color:         "#0052D4",
-			Schedule:      mustCron("0 2 * * *"),
+			Schedule:      cronOrNone("0 2 * * *"),
 		},
 		{
 			SchemaVersion: CurrentJobSpecSchemaVersion,
@@ -30,7 +30,7 @@ func DemoJobs() []JobSpec {
 			RawSchedule:   "0 9 * * 1,4",
 			ScheduleLabel: "Mon, Thu 09:00",
 			Color:         "#10B981",
-			Schedule:      mustCron("0 9 * * 1,4"),
+			Schedule:      cronOrNone("0 9 * * 1,4"),
 		},
 		{
 			SchemaVersion: CurrentJobSpecSchemaVersion,
@@ -41,7 +41,7 @@ func DemoJobs() []JobSpec {
 			RawSchedule:   "0 10 * * 5",
 			ScheduleLabel: "Fri 10:00",
 			Color:         "#F59E0B",
-			Schedule:      mustCron("0 10 * * 5"),
+			Schedule:      cronOrNone("0 10 * * 5"),
 		},
 		{
 			SchemaVersion: CurrentJobSpecSchemaVersion,
@@ -51,7 +51,7 @@ func DemoJobs() []JobSpec {
 			RawSchedule:   "0 14 * * 1-5",
 			ScheduleLabel: "Weekdays 14:00",
 			Color:         "#EC4899",
-			Schedule:      mustCron("0 14 * * 1-5"),
+			Schedule:      cronOrNone("0 14 * * 1-5"),
 		},
 		{
 			SchemaVersion: CurrentJobSpecSchemaVersion,
@@ -61,7 +61,7 @@ func DemoJobs() []JobSpec {
 			RawSchedule:   "0 10 * * 5",
 			ScheduleLabel: "Fri 10:00",
 			Color:         "#7D56F4",
-			Schedule:      mustCron("0 10 * * 5"),
+			Schedule:      cronOrNone("0 10 * * 5"),
 		},
 	}
 }

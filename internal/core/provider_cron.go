@@ -99,6 +99,7 @@ func readSystemCrontab(ctx context.Context) (string, error) {
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, "crontab", "-l")
+	cmd.Env = subprocessEnvWithCLocale()
 	cmd.WaitDelay = 2 * time.Second
 	var stdout, stderr limitedBuffer
 	stdout.limit = maxCrontabBytes + 1

@@ -6,7 +6,7 @@
   <p><strong>One calendar. Every scheduled job.</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/Go-1.25%2B-00ADD8?style=flat-square" alt="Go 1.25+" />
+    <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square" alt="Go 1.26+" />
     <img src="https://img.shields.io/badge/License-MIT-00ADD8?style=flat-square" alt="MIT License" />
     <img src="https://img.shields.io/badge/Status-Read--Only%20v0.1-00ADD8?style=flat-square" alt="Read-Only v0.1" />
   </p>
@@ -56,6 +56,15 @@ ARCH=amd64    # amd64 or arm64
 
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar_${VERSION}_${OS}_${ARCH}.tar.gz"
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/checksums.txt"
+curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/checksums.txt.sigstore.json"
+
+# Optional cryptographic authenticity check (requires cosign):
+cosign verify-blob \
+  --bundle checksums.txt.sigstore.json \
+  --certificate-identity "https://github.com/CodeFXR/Crolendar/.github/workflows/release.yml@refs/tags/v${VERSION}" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  checksums.txt
+
 grep -F "crolendar_${VERSION}_${OS}_${ARCH}.tar.gz" checksums.txt | sha256sum -c -
 # macOS: grep -F "crolendar_${VERSION}_${OS}_${ARCH}.tar.gz" checksums.txt | shasum -a 256 -c -
 
@@ -64,7 +73,7 @@ install -m 0755 crolendar ~/.local/bin/crolendar
 crolendar --version
 ```
 
-Linux packages are also published for `crolendar` (`.deb`, `.rpm`, `.apk`, and Arch `.pkg.tar.zst` via `sudo pacman -U "crolendar_${VERSION}_linux_${ARCH}.pkg.tar.zst"`).
+Linux packages are also published for `crolendar` (`.deb`, `.rpm`, `.apk`, and Arch `.pkg.tar.zst` via `sudo pacman -U "crolendar_${VERSION}_linux_${ARCH}.pkg.tar.zst"`), or build from Go with `go install github.com/CodeFXR/Crolendar@v${VERSION}`.
 
 ### Remote SSH host (`crolendar-core`)
 
@@ -186,12 +195,19 @@ rules:
 }
 ```
 
-Tools exposed (all annotated `readOnlyHint: true`):
+Tools exposed (all annotated `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: true`):
 
 - `list_sources` — active sources, health, warnings, and history coverage
 - `list_jobs` — bounded job list with source, namespace, and suspended filters
 - `next_runs` — upcoming chronological occurrences from the core engine
 - `get_run_history` — recent run outcomes and durations where supported
+
+### MCP security model
+
+- **Untrusted data:** job titles, commands, labels, and warnings come from local files, remote SSH hosts, and Kubernetes objects; treat all returned text as untrusted data, with provenance identified by each record's `source` field.
+- **Credentials in commands:** crontabs and scripts may contain inline tokens or passwords; Crolendar strips terminal control characters and bounds payload sizes, but does not redact command text.
+- **Read-only, stdio-only:** `crolendar mcp` binds no network ports and exposes zero write or execution tools.
+- **Downstream retention:** anything sent to an AI agent host is subject to that host's context, logging, and retention policies.
 
 ---
 

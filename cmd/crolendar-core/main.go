@@ -6,10 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"strings"
 
-	"crolendar/internal/core"
+	"github.com/CodeFXR/Crolendar/internal/core"
 )
 
 // version is overridden at release build time via -ldflags "-X main.version=...".
@@ -48,23 +47,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	if _, err := core.ParseSystemdScope(*systemdScope); err != nil {
+	trimmedKubeCtx, err := core.ValidateCommonDumpFlags(*systemdScope, *kubeContext, *demo)
+	if err != nil {
 		fmt.Fprintf(stderr, "crolendar-core error: %v\n", err)
 		return 1
 	}
-	trimmedKubeCtx := strings.TrimSpace(*kubeContext)
-	if trimmedKubeCtx != "" && !strings.EqualFold(trimmedKubeCtx, "off") && !strings.EqualFold(trimmedKubeCtx, "auto") {
-		if err := core.ValidateKubeContext(trimmedKubeCtx); err != nil {
-			fmt.Fprintf(stderr, "crolendar-core error: %v\n", err)
-			return 1
-		}
-	}
-	if *demo && (trimmedKubeCtx != "" && !strings.EqualFold(trimmedKubeCtx, "off")) {
-		fmt.Fprintf(stderr, "crolendar-core error: cannot combine --demo with --kube-context\n")
-		return 1
-	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := core.NotifyShutdownContext(context.Background())
 	defer stop()
 
 	var providers []core.JobProvider

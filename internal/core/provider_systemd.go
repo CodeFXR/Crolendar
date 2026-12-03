@@ -241,6 +241,7 @@ func runSystemctlCommand(ctx context.Context, args ...string) (string, string, e
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, "systemctl", args...)
+	cmd.Env = subprocessEnvWithCLocale()
 	cmd.WaitDelay = 2 * time.Second
 	var stdout, stderr limitedBuffer
 	stdout.limit = maxSystemdBytes + 1

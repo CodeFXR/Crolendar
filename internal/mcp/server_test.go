@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"crolendar/internal/core"
+	"github.com/CodeFXR/Crolendar/internal/core"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -266,8 +266,10 @@ func TestMCPToolsReadOnlyAnnotationsM2InjectionM3BoundsM4PartialM5EquivalenceAnd
 		t.Fatalf("expected exactly 4 read-only MCP tools, got %d", len(toolsRes.Tools))
 	}
 	for _, tool := range toolsRes.Tools {
-		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
-			t.Fatalf("M-1 tool %q missing strict read-only annotations: %+v", tool.Name, tool.Annotations)
+		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint ||
+			tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint ||
+			tool.Annotations.OpenWorldHint == nil || !*tool.Annotations.OpenWorldHint {
+			t.Fatalf("M-1 tool %q missing expected annotations (ReadOnlyHint=true, DestructiveHint=false, OpenWorldHint=true): %+v", tool.Name, tool.Annotations)
 		}
 	}
 

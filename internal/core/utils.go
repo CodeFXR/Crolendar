@@ -1,11 +1,32 @@
 package core
 
 import (
+	"os"
 	"regexp"
 	"strings"
 	"time"
 	"unicode"
 )
+
+// subprocessEnvWithCLocale returns a copy of the current process environment with
+// locale message variables stripped and LC_ALL=C / LANG=C appended so subprocess
+// stderr diagnostics remain deterministic across localized hosts without mutating
+// the parent process environment.
+func subprocessEnvWithCLocale() []string {
+	base := os.Environ()
+	env := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		key, _, hasEq := strings.Cut(kv, "=")
+		if hasEq {
+			switch key {
+			case "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG":
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+	return append(env, "LC_ALL=C", "LANG=C")
+}
 
 // ansiEscapeRe matches 7-bit ESC and 8-bit C1 (CSI, OSC, DCS, SOS, PM, APC) sequences
 // so untrusted job labels cannot inject terminal control sequences.

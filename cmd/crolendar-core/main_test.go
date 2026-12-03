@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"crolendar/internal/core"
+	"github.com/CodeFXR/Crolendar/internal/core"
 )
 
 func TestCrolendarCoreCLIContract(t *testing.T) {
@@ -78,7 +78,7 @@ func TestCrolendarCoreBuildInfoNoTUIOrMCP(t *testing.T) {
 	}
 	for _, pkg := range strings.Split(string(listOut), "\n") {
 		lower := strings.ToLower(strings.TrimSpace(pkg))
-		for _, bad := range append(forbidden, "crolendar/internal/tui", "crolendar/internal/mcp") {
+		for _, bad := range append(forbidden, "github.com/codefxr/crolendar/internal/tui", "github.com/codefxr/crolendar/internal/mcp") {
 			if strings.Contains(lower, bad) {
 				t.Fatalf("crolendar-core package deps contain forbidden package %q", pkg)
 			}

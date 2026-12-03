@@ -43,23 +43,40 @@ func TestConfigUnixPermissionsSymlinkFIFOAndWorldWritableGuards(t *testing.T) {
 		t.Fatalf("expected only config.json with no leftover temp files, got %v", entries)
 	}
 
-	// 2. Reject group-writable (0620) and world-writable (0666) config files on both load and save.
-	if err := os.Chmod(cfgPath, 0o620); err != nil {
-		t.Fatalf("chmod 0620 failed: %v", err)
+	// 2. Own-group-writable (0664, e.g. Debian/Ubuntu/Fedora UPG umask 0002) loads with a
+	// non-fatal warning and atomic save replaces it with strict 0600; world-writable (0666)
+	// and other-group-writable files remain strictly refused on both load and save.
+	if err := os.Chmod(cfgPath, 0o664); err != nil {
+		t.Fatalf("chmod 0664 failed: %v", err)
 	}
-	if _, _, err := LoadConfig(cfgPath); err == nil || !strings.Contains(err.Error(), "writable") {
-		t.Fatalf("expected group-writable config file to be rejected on load, got %v", err)
+	if _, warns, err := LoadConfig(cfgPath); err != nil || len(warns) == 0 || !strings.Contains(warns[0], "group-writable") {
+		t.Fatalf("expected 0664 same-group config file to load with group-writable warning, got warns=%v err=%v", warns, err)
 	}
-	if err := SaveConfig(cfgPath, map[JobKey]JobOverride{}); err == nil || !strings.Contains(err.Error(), "writable") {
-		t.Fatalf("expected group-writable config file to be rejected on save, got %v", err)
+	if err := SaveConfig(cfgPath, map[JobKey]JobOverride{
+		{Source: "cron", ID: "j1"}: {Alias: "Safe", HasAlias: true, Color: "#0052D4"},
+	}); err != nil {
+		t.Fatalf("expected 0664 same-group config file to allow atomic save tightening to 0600, got %v", err)
+	}
+	if fi, err := os.Stat(cfgPath); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected saved file to be tightened to 0600, got err=%v perm=%v", err, fi.Mode().Perm())
+	}
+	// Verify other-group 0664 and world-writable 0666 policy directly.
+	if gw, err := checkPrivateFileOwnershipAndMode(0o100664, 1000, 1000, 1000, 1000, "to read"); err != nil || !gw {
+		t.Fatalf("expected own-group 0664 allowed with groupWritable=true, got gw=%v err=%v", gw, err)
+	}
+	if _, err := checkPrivateFileOwnershipAndMode(0o100664, 1000, 2000, 1000, 1000, "to read"); err == nil || !strings.Contains(err.Error(), "another group") {
+		t.Fatalf("expected other-group 0664 refused, got %v", err)
+	}
+	if _, err := checkPrivateFileOwnershipAndMode(0o100666, 1000, 1000, 1000, 1000, "to read"); err == nil || !strings.Contains(err.Error(), "world-writable") {
+		t.Fatalf("expected world-writable 0666 refused, got %v", err)
 	}
 	if err := os.Chmod(cfgPath, 0o666); err != nil {
 		t.Fatalf("chmod 0666 failed: %v", err)
 	}
-	if _, _, err := LoadConfig(cfgPath); err == nil || !strings.Contains(err.Error(), "writable") {
+	if _, _, err := LoadConfig(cfgPath); err == nil || !strings.Contains(err.Error(), "world-writable") {
 		t.Fatalf("expected world-writable config file to be rejected on load, got %v", err)
 	}
-	if err := SaveConfig(cfgPath, map[JobKey]JobOverride{}); err == nil || !strings.Contains(err.Error(), "writable") {
+	if err := SaveConfig(cfgPath, map[JobKey]JobOverride{}); err == nil || !strings.Contains(err.Error(), "world-writable") {
 		t.Fatalf("expected world-writable config file to be rejected on save, got %v", err)
 	}
 	if err := os.Chmod(cfgPath, 0o600); err != nil {

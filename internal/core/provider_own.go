@@ -115,7 +115,7 @@ func LoadOwnJobs(path string, now time.Time) (jobs []JobSpec, skipped int, warni
 	if err != nil {
 		return nil, 0, []string{fmt.Sprintf("own jobs: %s", SanitizeText(err.Error()))}
 	}
-	f, dirWarns, err := openConfigFileReadOnly(cleanPath)
+	f, dirWarns, err := openConfigFileReadOnlyWithLimit(cleanPath, maxOwnJobsFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, 0, dirWarns

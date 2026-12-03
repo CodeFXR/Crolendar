@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -414,6 +415,25 @@ func BuildProvidersWithSSH(crontabPath, systemdRaw string, sshHosts []string) ([
 		KubeContext:    "off",
 		DisableOwnJobs: true,
 	})
+}
+
+// ValidateCommonDumpFlags validates CLI flags shared between `crolendar` and
+// `crolendar-core` (--systemd, --kube-context, and --demo compatibility) so the
+// two entrypoints share a single validation contract.
+func ValidateCommonDumpFlags(systemdScope, kubeContext string, demo bool) (string, error) {
+	if _, err := ParseSystemdScope(systemdScope); err != nil {
+		return "", err
+	}
+	trimmedKubeCtx := strings.TrimSpace(kubeContext)
+	if trimmedKubeCtx != "" && !strings.EqualFold(trimmedKubeCtx, "off") && !strings.EqualFold(trimmedKubeCtx, "auto") {
+		if err := ValidateKubeContext(trimmedKubeCtx); err != nil {
+			return "", err
+		}
+	}
+	if demo && trimmedKubeCtx != "" && !strings.EqualFold(trimmedKubeCtx, "off") {
+		return "", errors.New("cannot combine --demo with --kube-context")
+	}
+	return trimmedKubeCtx, nil
 }
 
 // BuildProvidersWithOptions constructs the configured read-only local (cron/systemd/crolendar),

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -177,6 +178,7 @@ type K8sProvider struct {
 	kubeconfigPath string
 	restCfg        *rest.Config
 	initErr        error
+	pluginWarning  string
 	nowFn          func() time.Time
 
 	// Overridable limits for deterministic testing (zero uses production defaults).
@@ -258,11 +260,37 @@ func NewK8sProviderFromRESTConfig(contextName, defaultNS string, restCfg *rest.C
 		ns = "default"
 	}
 	return &K8sProvider{
-		contextName: ctxName,
-		defaultNS:   ns,
-		restCfg:     cfgCopy,
-		nowFn:       time.Now,
+		contextName:   ctxName,
+		defaultNS:     ns,
+		restCfg:       cfgCopy,
+		pluginWarning: kubeCredentialPluginWarning(ctxName, cfgCopy),
+		nowFn:         time.Now,
 	}, nil
+}
+
+func kubeCredentialPluginWarning(ctxName string, restCfg *rest.Config) string {
+	if restCfg == nil {
+		return ""
+	}
+	if restCfg.ExecProvider != nil {
+		cmd := strings.TrimSpace(restCfg.ExecProvider.Command)
+		cmdLabel := "unknown"
+		if cmd != "" {
+			cmdLabel = SanitizeText(filepath.Base(cmd))
+			if cmdLabel == "" {
+				cmdLabel = "unknown"
+			}
+		}
+		return fmt.Sprintf("k8s context %s: kubeconfig uses exec credential plugin (%s); credential plugins execute as your OS user", SanitizeText(ctxName), cmdLabel)
+	}
+	if restCfg.AuthProvider != nil {
+		name := SanitizeText(strings.TrimSpace(restCfg.AuthProvider.Name))
+		if name == "" {
+			name = "unknown"
+		}
+		return fmt.Sprintf("k8s context %s: kubeconfig uses auth-provider credential plugin (%s); credential plugins execute as your OS user", SanitizeText(ctxName), name)
+	}
+	return ""
 }
 
 // Name returns the cluster source identifier "k8s:<context>" (one cluster = one source, U-2/K-9).
@@ -388,6 +416,9 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	}
 	coreClient, batchClient, err := p.ensureClients()
 	if err != nil {
+		if p.pluginWarning != "" {
+			return ProviderResult{Warnings: []string{p.pluginWarning}}, err
+		}
 		return ProviderResult{}, err
 	}
 
@@ -410,6 +441,9 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	}
 
 	var topWarnings []string
+	if p.pluginWarning != "" {
+		topWarnings = append(topWarnings, p.pluginWarning)
+	}
 	topTruncated := false
 	topTruncatedCount := 0
 	topPartialErr := false
@@ -432,7 +466,7 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 			topWarnings = append(topWarnings, fmt.Sprintf("k8s: cluster-wide namespace list forbidden; falling back to namespace %s", SanitizeText(p.defaultNS)))
 			namespaces = []string{p.defaultNS}
 		} else {
-			return ProviderResult{}, fmt.Errorf("k8s context %s: %s", SanitizeText(p.contextName), sanitizeK8sErr(nsErr))
+			return ProviderResult{Warnings: sanitizeAndCapWarnings(topWarnings)}, fmt.Errorf("k8s context %s: %s", SanitizeText(p.contextName), sanitizeK8sErr(nsErr))
 		}
 	}
 	if len(namespaces) == 0 {
@@ -541,7 +575,7 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	// If every single namespace timed out or failed with zero loaded jobs and zero accessible
 	// namespaces, surface an error only when the cluster was unreachable (not pure 403 RBAC).
 	if len(allJobs) == 0 && timedOutNS == len(namespaces) && forbiddenNS == 0 {
-		return ProviderResult{}, fmt.Errorf("k8s context %s: timed out listing cluster CronJobs", SanitizeText(p.contextName))
+		return ProviderResult{Warnings: sanitizeAndCapWarnings(warnings)}, fmt.Errorf("k8s context %s: timed out listing cluster CronJobs", SanitizeText(p.contextName))
 	}
 
 	histAvail := HistoryAvailable
