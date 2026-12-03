@@ -56,12 +56,15 @@ ARCH=amd64    # amd64 or arm64
 
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar_${VERSION}_${OS}_${ARCH}.tar.gz"
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/checksums.txt"
-sha256sum --ignore-missing -c checksums.txt
+grep -F "crolendar_${VERSION}_${OS}_${ARCH}.tar.gz" checksums.txt | sha256sum -c -
+# macOS: grep -F "crolendar_${VERSION}_${OS}_${ARCH}.tar.gz" checksums.txt | shasum -a 256 -c -
 
 tar -xzf "crolendar_${VERSION}_${OS}_${ARCH}.tar.gz" crolendar
 install -m 0755 crolendar ~/.local/bin/crolendar
 crolendar --version
 ```
+
+Linux packages are also published for `crolendar` (`.deb`, `.rpm`, `.apk`, and Arch `.pkg.tar.zst` via `sudo pacman -U "crolendar_${VERSION}_linux_${ARCH}.pkg.tar.zst"`).
 
 ### Remote SSH host (`crolendar-core`)
 
@@ -73,14 +76,14 @@ ARCH=amd64    # amd64 or arm64
 
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar-core_${VERSION}_linux_${ARCH}.tar.gz"
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/checksums.txt"
-sha256sum --ignore-missing -c checksums.txt
+grep -F "crolendar-core_${VERSION}_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c -
 
 tar -xzf "crolendar-core_${VERSION}_linux_${ARCH}.tar.gz" crolendar-core
 sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core
 crolendar-core --version
 ```
 
-Or install the Linux package directly (`.deb`, `.rpm`, or `.apk` from Releases, after verifying `checksums.txt`):
+Or install the Linux package directly (`.deb`, `.rpm`, or `.apk` from Releases, after verifying `checksums.txt` with `grep -F "<package>" checksums.txt | sha256sum -c -`):
 
 ```bash
 # Debian / Ubuntu
