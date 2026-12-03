@@ -22,7 +22,7 @@
 
 ---
 
-Crolendar is a read-only terminal calendar that puts scheduled jobs from multiple systems onto one timeline.
+Crolendar is a read-only calendar that puts scheduled jobs from multiple systems onto one timeline.
 
 ### What it reads
 
