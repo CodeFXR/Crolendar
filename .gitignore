@@ -1,5 +1,6 @@
 # Compiled binary, release dist, and test coverage artifacts
 /crolendar
+/crolendar-core
 /dist/
 *.out
 *.test
