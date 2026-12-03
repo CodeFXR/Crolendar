@@ -235,7 +235,8 @@ func TestOwnJobsHandAuthoredDumpImportCorruptIsolationM6M7M9(t *testing.T) {
 		t.Fatalf("saved jobs.json is not valid DumpEnvelope v1: err=%v env=%+v", err, envCheck)
 	}
 
-	// 6. SEC-42: SaveOwnJobs rejects whitespace-only IDs and titles (round-trip parity with LoadOwnJobs).
+	// 6. SEC-42 / SEC-43: SaveOwnJobs rejects whitespace-only, control-only, and colliding
+	// internal-whitespace IDs/titles (full round-trip parity with LoadOwnJobs & MCP).
 	if err := SaveOwnJobs(filepath.Join(dir, "ws-id.json"), []JobSpec{
 		{SchemaVersion: 1, ID: "   ", Source: OwnJobsSource, Title: "Valid", Schedule: mustCron(t, "0 1 * * *", "UTC")},
 	}); err == nil {
@@ -245,5 +246,42 @@ func TestOwnJobsHandAuthoredDumpImportCorruptIsolationM6M7M9(t *testing.T) {
 		{SchemaVersion: 1, ID: "ok-id", Source: OwnJobsSource, Title: "   ", Schedule: mustCron(t, "0 1 * * *", "UTC")},
 	}); err == nil {
 		t.Fatal("SEC-42 expected SaveOwnJobs to reject whitespace-only Title")
+	}
+	if err := SaveOwnJobs(filepath.Join(dir, "ctrl-title.json"), []JobSpec{
+		{SchemaVersion: 1, ID: "ok-id", Source: OwnJobsSource, Title: "\x1b[31m\x07\u202e", Schedule: mustCron(t, "0 1 * * *", "UTC")},
+	}); err == nil {
+		t.Fatal("SEC-43 expected SaveOwnJobs to reject control-only Title")
+	}
+	if err := SaveOwnJobs(filepath.Join(dir, "dup-ws-id.json"), []JobSpec{
+		{SchemaVersion: 1, ID: "night shift", Source: OwnJobsSource, Title: "One", Schedule: mustCron(t, "0 1 * * *", "UTC")},
+		{SchemaVersion: 1, ID: "night  shift", Source: OwnJobsSource, Title: "Two", Schedule: mustCron(t, "0 2 * * *", "UTC")},
+	}); err == nil {
+		t.Fatal("SEC-43 expected SaveOwnJobs to reject internal-whitespace-colliding IDs")
+	}
+
+	// 7. SEC-43: LoadOwnJobs collapses internal whitespace in IDs symmetrically and skips duplicates.
+	dupPath := filepath.Join(dir, "dup-ws-load.json")
+	dupPayload := `{
+		"schema_version": 1,
+		"jobs": [
+			{"schema_version":1,"id":"night shift","source":"crolendar","title":"First","schedule":{"kind":"cron","cron_expr":"0 1 * * *","timezone":"UTC"}},
+			{"schema_version":1,"id":"night  shift","source":"crolendar","title":"Second","schedule":{"kind":"cron","cron_expr":"0 2 * * *","timezone":"UTC"}}
+		]
+	}`
+	if err := os.WriteFile(dupPath, []byte(dupPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dupJobs, dupSkip, dupWarns := LoadOwnJobs(dupPath, now)
+	if len(dupJobs) != 1 || dupSkip != 1 || dupJobs[0].ID != "night shift" || len(dupWarns) == 0 {
+		t.Fatalf("SEC-43 expected internal-whitespace ID dedup on load, got jobs=%d skip=%d warns=%v", len(dupJobs), dupSkip, dupWarns)
+	}
+
+	// 8. SEC-43: NextNOccurrences reports truncated=true even at the MaxOccurrencesPerQuery boundary.
+	perMin := mustCron(t, "* * * * *", "UTC")
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 90) // 129,600 minutes > MaxOccurrencesPerQuery (100,000)
+	maxRuns, maxTrunc := perMin.NextNOccurrences(start, end, MaxOccurrencesPerQuery, time.UTC)
+	if len(maxRuns) != MaxOccurrencesPerQuery || !maxTrunc {
+		t.Fatalf("SEC-43 expected NextNOccurrences at MaxOccurrencesPerQuery to return len=%d truncated=true, got len=%d truncated=%v", MaxOccurrencesPerQuery, len(maxRuns), maxTrunc)
 	}
 }

@@ -444,10 +444,9 @@ func (s Schedule) NextNOccurrences(start, end time.Time, limit int, fallbackLoc 
 	if s.Kind == "" || s.Kind == ScheduleNone {
 		return nil, false
 	}
+	// Probe one past limit (up to MaxOccurrencesPerQuery+1) so truncation is
+	// accurately reported even when limit == MaxOccurrencesPerQuery.
 	probeLimit := limit + 1
-	if probeLimit > MaxOccurrencesPerQuery {
-		probeLimit = MaxOccurrencesPerQuery
-	}
 	var raw []time.Time
 	if s.Kind == ScheduleOnce {
 		instants := normalizeInstants(s.Instants)
@@ -1033,8 +1032,8 @@ func (r *calendarRule) occurrencesLimit(start, end time.Time, fallbackLoc *time.
 	if !start.Before(end) || limit <= 0 {
 		return nil
 	}
-	if limit > MaxOccurrencesPerQuery {
-		limit = MaxOccurrencesPerQuery
+	if limit > MaxOccurrencesPerQuery+1 {
+		limit = MaxOccurrencesPerQuery + 1
 	}
 	c := newCalendarCursor(r, start, end, fallbackLoc)
 	out := make([]time.Time, 0, min(limit, 64))
@@ -1058,8 +1057,8 @@ func mergeRuleOccurrencesLimit(rules []calendarRule, extra []time.Time, start, e
 	if !start.Before(end) || limit <= 0 {
 		return nil
 	}
-	if limit > MaxOccurrencesPerQuery {
-		limit = MaxOccurrencesPerQuery
+	if limit > MaxOccurrencesPerQuery+1 {
+		limit = MaxOccurrencesPerQuery + 1
 	}
 	cursors := make([]*calendarCursor, 0, len(rules))
 	heads := make([]time.Time, 0, len(rules))

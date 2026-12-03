@@ -382,6 +382,14 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Enforced `validateJobKeyComponent(strings.TrimSpace(j.ID))` and non-empty trimmed `Title` in `SaveOwnJobs` (`internal/core/provider_own.go`).
 - **Regression Tests:** Added `TestMCPHardeningSEC42_ConcurrentCoalescingSanitizedEmptyTitleAndBoundedNextRuns` (`internal/mcp/server_test.go`) and whitespace-ID/title rejection assertions in `internal/core/provider_own_test.go`.
 
+### SEC-43: Step 5 Confirmation Audit Fixes — Symmetric Own-Job Sanitization, MCP Key-Collision & Partial Honesty, and `NextNOccurrences` Max-Cap Truncation (2026-12-02)
+- **Risk / Gap:** Second-pass local read-only audits (`codex`, `copilot`) of `a7ec275` found four subtle edge cases: (1) `SaveOwnJobs` did not sanitize `Title` before checking emptiness, letting control-only titles save and fail on `LoadOwnJobs`; (2) `LoadOwnJobs`/`SaveOwnJobs` preserved repeated internal spaces in `ID` while `sanitizeJobSpecForMCP` collapsed whitespace via `SanitizeText`, allowing distinct IDs (`"night shift"` vs `"night  shift"`) to collide into indistinguishable MCP `(Source, ID)` rows; (3) `Server.executeLoad` skipped jobs with empty sanitized `Source`/`ID` without setting `snapshot.partial = true`; (4) `Schedule.NextNOccurrences` clamped `probeLimit` to `MaxOccurrencesPerQuery`, causing `truncated=false` when `limit == MaxOccurrencesPerQuery` and more occurrences existed.
+- **Fix:**
+  - Normalized `ID` via `SanitizeText` after `validateJobKeyComponent` and sanitized `Title`/metadata fields symmetrically in both `SaveOwnJobs` and `decodeSingleOwnJob` (`internal/core/provider_own.go`).
+  - Updated `Server.executeLoad` and `Server.cachedFallbackSnapshot` (`internal/mcp/server.go`) to deduplicate colliding sanitized `(Source, ID)` keys and mark `partial = true` whenever any job is omitted due to empty or colliding sanitized identity.
+  - Allowed internal `occurrencesLimit` / `mergeRuleOccurrencesLimit` (`internal/core/schedule.go`) to probe up to `MaxOccurrencesPerQuery + 1` so `NextNOccurrences` reports `truncated=true` accurately at the `MaxOccurrencesPerQuery` boundary while still returning at most `MaxOccurrencesPerQuery` instants.
+- **Regression Tests:** Expanded `internal/core/provider_own_test.go` (control-only title save rejection, internal-whitespace ID dedup on save/load, `MaxOccurrencesPerQuery` truncation probe) and `internal/mcp/server_test.go` (`Partial=true` on empty sanitized ID and colliding sanitized key).
+
 ---
 
 ## 3. Verification Gate

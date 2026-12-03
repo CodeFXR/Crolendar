@@ -153,14 +153,23 @@ func SaveOwnJobs(path string, jobs []JobSpec) error {
 		j.SchemaVersion = CurrentJobSpecSchemaVersion
 		j.Source = OwnJobsSource
 		j.Owner = OwnJobsSource
-		j.ID = strings.TrimSpace(j.ID)
-		j.Title = strings.TrimSpace(j.Title)
-		if !validateJobKeyComponent(j.ID) {
+		rawID := strings.TrimSpace(j.ID)
+		if !validateJobKeyComponent(rawID) {
 			return fmt.Errorf("cannot persist own job %d: invalid or whitespace-only id", i+1)
 		}
-		if j.Title == "" {
-			return fmt.Errorf("cannot persist own job %d (%s): empty or whitespace-only title", i+1, SanitizeText(j.ID))
+		j.ID = truncateUTF8Bytes(SanitizeText(rawID), maxJobKeyBytes)
+		if !validateJobKeyComponent(j.ID) {
+			return fmt.Errorf("cannot persist own job %d: invalid sanitized id", i+1)
 		}
+		j.Title = truncateUTF8Bytes(SanitizeText(j.Title), maxJobSpecTitleBytes)
+		if j.Title == "" {
+			return fmt.Errorf("cannot persist own job %d (%s): empty or control-only title", i+1, SanitizeText(j.ID))
+		}
+		j.Alias = truncateUTF8Bytes(SanitizeText(j.Alias), maxJobSpecAliasBytes)
+		j.Namespace = truncateUTF8Bytes(SanitizeText(j.Namespace), maxJobSpecOwnerBytes)
+		j.RawSchedule = truncateUTF8Bytes(SanitizeText(j.RawSchedule), maxJobSpecRawScheduleBytes)
+		j.RawSourceRef = truncateUTF8Bytes(SanitizeText(j.RawSourceRef), maxJobSpecRawSourceRefBytes)
+		j.ScheduleLabel = truncateUTF8Bytes(SanitizeText(j.ScheduleLabel), maxJobSpecScheduleLabelBytes)
 		// Own jobs do not persist fabricated run history.
 		j.LastRun = nil
 		j.RecentRuns = nil
@@ -328,11 +337,15 @@ func decodeSingleOwnJob(raw json.RawMessage, entryNum int, envHostTZ, filePath s
 		warnNote = fmt.Sprintf("own jobs entry %d (%s): schema_version %d newer than supported %d", entryNum, SanitizeText(w.ID), w.SchemaVersion, CurrentJobSpecSchemaVersion)
 	}
 
-	id := strings.TrimSpace(w.ID)
-	title := strings.TrimSpace(w.Title)
-	if !validateJobKeyComponent(id) {
+	rawID := strings.TrimSpace(w.ID)
+	if !validateJobKeyComponent(rawID) {
 		return JobSpec{}, fmt.Sprintf("own jobs entry %d: invalid or missing id; skipped", entryNum), false
 	}
+	id := truncateUTF8Bytes(SanitizeText(rawID), maxJobKeyBytes)
+	if !validateJobKeyComponent(id) {
+		return JobSpec{}, fmt.Sprintf("own jobs entry %d: invalid sanitized id; skipped", entryNum), false
+	}
+	title := truncateUTF8Bytes(SanitizeText(w.Title), maxJobSpecTitleBytes)
 	if title == "" {
 		return JobSpec{}, fmt.Sprintf("own jobs entry %d (%s): missing title; skipped", entryNum, SanitizeText(id)), false
 	}

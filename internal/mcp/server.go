@@ -267,12 +267,22 @@ func (s *Server) cachedFallbackSnapshot(ctxErr error) loadedSnapshot {
 	s.mu.Unlock()
 
 	effective := make([]core.JobSpec, 0, len(cached))
-	for _, j := range cached {
-		if clean, ok := s.prepareJobForMCP(j); ok {
-			effective = append(effective, clean)
-		}
-	}
+	seenKeys := make(map[core.JobKey]struct{}, len(cached))
 	warns := []string{fmt.Sprintf("mcp load cancelled/timed out: %s", core.SanitizeText(ctxErr.Error()))}
+	for _, j := range cached {
+		clean, ok := s.prepareJobForMCP(j)
+		if !ok {
+			warns = append(warns, "skipped job with empty sanitized source or id")
+			continue
+		}
+		key := clean.Key()
+		if _, dup := seenKeys[key]; dup {
+			warns = append(warns, fmt.Sprintf("skipped job with colliding sanitized key (%s/%s)", clean.Source, clean.ID))
+			continue
+		}
+		seenKeys[key] = struct{}{}
+		effective = append(effective, clean)
+	}
 	return loadedSnapshot{
 		jobs:     effective,
 		partial:  true,
@@ -315,12 +325,21 @@ func (s *Server) executeLoad(loadCtx context.Context) loadedSnapshot {
 
 	// Apply configured display overrides (read-only) and sanitize every JobSpec for M-2.
 	effective := make([]core.JobSpec, 0, len(merged))
+	seenKeys := make(map[core.JobKey]struct{}, len(merged))
 	for _, j := range merged {
 		clean, ok := s.prepareJobForMCP(j)
 		if !ok {
+			partial = true
 			warnings = append(warnings, "skipped job with empty sanitized source or id")
 			continue
 		}
+		key := clean.Key()
+		if _, dup := seenKeys[key]; dup {
+			partial = true
+			warnings = append(warnings, fmt.Sprintf("skipped job with colliding sanitized key (%s/%s)", clean.Source, clean.ID))
+			continue
+		}
+		seenKeys[key] = struct{}{}
 		effective = append(effective, clean)
 	}
 

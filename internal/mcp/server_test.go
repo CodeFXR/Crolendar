@@ -562,4 +562,39 @@ func TestMCPHardeningSEC42_ConcurrentCoalescingSanitizedEmptyTitleAndBoundedNext
 	if len(nrOut.Runs) != 200 || !nrOut.Truncated {
 		t.Fatalf("SEC-42 expected 200 truncated runs, got len=%d trunc=%v", len(nrOut.Runs), nrOut.Truncated)
 	}
+
+	// 3. SEC-43: Skipped empty sanitized ID/source AND colliding sanitized (Source, ID) keys
+	// both mark Partial=true with warnings and never return indistinguishable duplicate rows.
+	collideProv := &testProvider{
+		name: "cron",
+		jobs: []core.JobSpec{
+			{SchemaVersion: 1, ID: "\x1b[31m\x07", Source: "cron", Title: "Dropped Empty ID", Schedule: mustCron(t, "0 1 * * *", "UTC")},
+			{SchemaVersion: 1, ID: "night shift", Source: "cron", Title: "First", Schedule: mustCron(t, "0 2 * * *", "UTC")},
+			{SchemaVersion: 1, ID: "night  shift", Source: "cron", Title: "Colliding", Schedule: mustCron(t, "0 3 * * *", "UTC")},
+		},
+	}
+	srvCol := NewServer(Options{
+		Loader:      core.NewProviderLoader([]core.JobProvider{collideProv}),
+		CallTimeout: 3 * time.Second,
+		NowFn:       func() time.Time { return now },
+	})
+	sessCol, cleanupCol := connectInMemory(t, srvCol)
+	defer cleanupCol()
+
+	colOut := callToolJSON[ListJobsOutput](t, sessCol, "list_jobs", map[string]any{})
+	if !colOut.Partial || len(colOut.Jobs) != 1 || colOut.Jobs[0].ID != "night shift" {
+		t.Fatalf("SEC-43 expected Partial=true and 1 deduplicated job, got partial=%v jobs=%+v warns=%v", colOut.Partial, colOut.Jobs, colOut.Warnings)
+	}
+	hasEmptyWarn, hasCollideWarn := false, false
+	for _, w := range colOut.Warnings {
+		if strings.Contains(w, "empty sanitized source or id") {
+			hasEmptyWarn = true
+		}
+		if strings.Contains(w, "colliding sanitized key") {
+			hasCollideWarn = true
+		}
+	}
+	if !hasEmptyWarn || !hasCollideWarn {
+		t.Fatalf("SEC-43 expected both empty-id and colliding-key warnings, got %v", colOut.Warnings)
+	}
 }
