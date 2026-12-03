@@ -406,6 +406,11 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Updated `.goreleaser.yaml` with scoped `ids:` for separate `crolendar` and `crolendar-core` 6-target archives and Linux server packages (`deb`/`rpm`/`apk`, distinct license paths) covered by `checksums.txt`, and added a `go version -m` zero-TUI/MCP check in `.github/workflows/ci.yml`.
 - **Regression Tests:** Added `cmd/crolendar-core/main_test.go` (compiled `debug/buildinfo` zero-TUI/MCP verification, byte-identical dump equivalence with journal enrichment, live 13/13 occurrence-exact SSH drills for core-only / full-only / neither) and `TestSSHTransportCoreFirstFallbackAndNoCrolendar` (`internal/core/provider_ssh_test.go`).
 
+### SEC-46: Narrow Remote Command-Not-Found SSH Error Classifier (2026-12-02)
+- **Risk / Gap:** Local read-only audit (`copilot`) of `7666daa` caught that `classifySSHError` matched any stderr containing both `"crolendar"` and `"not found"` / `"no such file"` even on exit code `1` (where fallback did not run), which could misclassify a runtime error from an installed `crolendar-core` binary (e.g., `"crolendar-core error: kubeconfig context ... not found"`) as `SSHTestNoCrolendar` and falsely claim both binaries were tried.
+- **Fix:** Added `isRemoteBinaryNotFound` (`internal/core/provider_ssh.go`) restricting non-127 matching strictly to explicit shell command-not-found diagnostics (`crolendar-core: command not found`, `crolendar: not found`, etc.) and passing `triedFallback` to `classifySSHError` so `(tried crolendar-core and crolendar)` is emitted only when fallback actually executed.
+- **Regression Tests:** Added `no_fallback_core_not_found_runtime_err_1` case in `TestSSHTransportCoreFirstFallbackAndNoCrolendar` (`internal/core/provider_ssh_test.go`).
+
 ---
 
 ## 3. Verification Gate

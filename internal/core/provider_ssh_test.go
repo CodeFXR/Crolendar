@@ -675,6 +675,7 @@ func TestSSHTransportCoreFirstFallbackAndNoCrolendar(t *testing.T) {
 		{"auth_failed_255", false, "Permission denied (publickey).\n", 255, errors.New("exit status 255"), SSHTestAuthFailed},
 		{"unreachable_255", false, "Connection refused\n", 255, errors.New("exit status 255"), SSHTestUnreachable},
 		{"core_runtime_err_1", false, "crolendar-core dump error: boom\n", 1, errors.New("exit status 1"), SSHTestFailed},
+		{"core_not_found_runtime_err_1", false, "crolendar-core error: kubeconfig context prod not found\n", 1, errors.New("exit status 1"), SSHTestFailed},
 		{"oversized_truncated", true, "", 127, errors.New("exit status 127"), SSHTestBadOutput},
 	}
 	for _, tc := range noFallbackCases {

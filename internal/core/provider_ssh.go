@@ -179,8 +179,10 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		runner = defaultSSHRunner
 	}
 
+	triedFallback := false
 	stdout, truncated, stderr, exitCode, runErr := runner(ctx, coreArgs...)
 	if !truncated && runErr != nil && !errors.Is(runErr, exec.ErrNotFound) && ctx.Err() == nil && exitCode == 127 {
+		triedFallback = true
 		fallbackArgs, fbErr := BuildSSHFallbackArgs(p.host)
 		if fbErr != nil {
 			return ProviderResult{}, fbErr
@@ -191,7 +193,7 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		return ProviderResult{}, fmt.Errorf("remote host %s: dump output exceeds %d-byte limit", p.host, maxDumpJSONBytes)
 	}
 	if runErr != nil {
-		return ProviderResult{}, classifySSHError(p.host, stderr, exitCode, runErr, ctx.Err())
+		return ProviderResult{}, classifySSHError(p.host, stderr, exitCode, runErr, ctx.Err(), triedFallback)
 	}
 
 	env, err := DecodeDumpEnvelope(stdout)
@@ -405,7 +407,31 @@ func testSSHHostWithRunner(ctx context.Context, target string, runner sshRunnerF
 	}
 }
 
-func classifySSHError(host, stderr string, exitCode int, runErr, ctxErr error) error {
+func isRemoteBinaryNotFound(lowerStderr string, exitCode int) bool {
+	if exitCode == 127 {
+		return true
+	}
+	// Restrict non-127 matching to explicit shell command-not-found diagnostics so
+	// runtime errors from an installed binary (e.g. "crolendar-core error: ... not found")
+	// are never misclassified as SSHTestNoCrolendar.
+	for _, pat := range []string{
+		"crolendar-core: command not found",
+		"crolendar-core: not found",
+		"crolendar-core: no such file",
+		"'crolendar-core' is not recognized",
+		"crolendar: command not found",
+		"crolendar: not found",
+		"crolendar: no such file",
+		"'crolendar' is not recognized",
+	} {
+		if strings.Contains(lowerStderr, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifySSHError(host, stderr string, exitCode int, runErr, ctxErr error, triedFallback bool) error {
 	if errors.Is(runErr, exec.ErrNotFound) {
 		return fmt.Errorf("remote host %s: ssh binary not found in PATH", host)
 	}
@@ -428,9 +454,11 @@ func classifySSHError(host, stderr string, exitCode int, runErr, ctxErr error) e
 		strings.Contains(lower, "authentication failed") ||
 		strings.Contains(lower, "publickey"):
 		return fmt.Errorf("remote host %s: non-interactive SSH authentication failed (check ssh-agent or ~/.ssh/config)", host)
-	case exitCode == 127 ||
-		(strings.Contains(lower, "crolendar") && (strings.Contains(lower, "not found") || strings.Contains(lower, "no such file"))):
-		return fmt.Errorf("remote host %s: crolendar binary not found on remote host (tried crolendar-core and crolendar)", host)
+	case isRemoteBinaryNotFound(lower, exitCode):
+		if triedFallback {
+			return fmt.Errorf("remote host %s: crolendar binary not found on remote host (tried crolendar-core and crolendar)", host)
+		}
+		return fmt.Errorf("remote host %s: crolendar binary not found on remote host", host)
 	case strings.Contains(lower, "connection timed out") || strings.Contains(lower, "operation timed out"):
 		return fmt.Errorf("remote host %s: ssh connection timed out", host)
 	case strings.Contains(lower, "could not resolve hostname") ||
