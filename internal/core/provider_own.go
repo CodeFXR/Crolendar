@@ -170,7 +170,31 @@ func SaveOwnJobs(path string, jobs []JobSpec) error {
 		j.RawSchedule = truncateUTF8Bytes(SanitizeText(j.RawSchedule), maxJobSpecRawScheduleBytes)
 		j.RawSourceRef = truncateUTF8Bytes(SanitizeText(j.RawSourceRef), maxJobSpecRawSourceRefBytes)
 		j.ScheduleLabel = truncateUTF8Bytes(SanitizeText(j.ScheduleLabel), maxJobSpecScheduleLabelBytes)
-		// Own jobs do not persist fabricated run history.
+		// Normalize TimeZone, Color, ConcurrencyPolicy, and TargetUnit symmetrically with LoadOwnJobs.
+		tz := strings.TrimSpace(j.TimeZone)
+		if tz == "Local" {
+			tz = ""
+		}
+		if tz != "" {
+			normTZ, _, tzErr := validateTimeZone(tz)
+			if tzErr != nil {
+				return fmt.Errorf("cannot persist own job %d (%s): invalid timezone %q", i+1, SanitizeText(j.ID), SanitizeText(tz))
+			}
+			tz = normTZ
+		}
+		j.TimeZone = truncateUTF8Bytes(tz, maxJobSpecTimeZoneBytes)
+		j.ConcurrencyPolicy = strings.TrimSpace(j.ConcurrencyPolicy)
+		if strings.TrimSpace(j.Color) != "" {
+			normColor, ok := normalizeHexColor(j.Color)
+			if !ok {
+				return fmt.Errorf("cannot persist own job %d (%s): invalid color %q", i+1, SanitizeText(j.ID), SanitizeText(j.Color))
+			}
+			j.Color = normColor
+		} else {
+			j.Color = ""
+		}
+		// Own jobs have no systemd TargetUnit and do not persist fabricated run history.
+		j.TargetUnit = ""
 		j.LastRun = nil
 		j.RecentRuns = nil
 		j.HistoryNotCovered = false

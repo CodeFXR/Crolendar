@@ -175,9 +175,11 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 		}
 
 		added := 0
+		droppedInvalidKeys := 0
 		capWarned := false
-		for _, item := range out.items {
+		for idx, item := range out.items {
 			if len(res.Jobs) >= maxTotalLoadedJobs {
+				out.skippedCount += len(out.items) - idx
 				if !capWarned {
 					warnings = sanitizeAndCapWarnings(append(warnings, fmt.Sprintf("total job cap (%d) reached; remaining jobs ignored", maxTotalLoadedJobs)))
 					capWarned = true
@@ -206,6 +208,7 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 				item.Duration = 0
 			}
 			if !item.HasStableKey() {
+				droppedInvalidKeys++
 				continue
 			}
 			if _, dup := seenKeys[item.Key()]; dup {
@@ -220,6 +223,10 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 			seenKeys[item.Key()] = struct{}{}
 			res.Jobs = append(res.Jobs, item)
 			added++
+		}
+		if droppedInvalidKeys > 0 {
+			out.skippedCount += droppedInvalidKeys
+			warnings = sanitizeAndCapWarnings(append(warnings, fmt.Sprintf("%s: skipped %d job(s) with invalid or empty key", sourceName, droppedInvalidKeys)))
 		}
 
 		res.Statuses = append(res.Statuses, ProviderStatus{

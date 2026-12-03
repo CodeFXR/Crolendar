@@ -315,6 +315,9 @@ func (s *Server) executeLoad(loadCtx context.Context) loadedSnapshot {
 			partial = true
 			warnings = append(warnings, fmt.Sprintf("%s: %s", core.SanitizeText(st.Name), core.SanitizeText(st.Err.Error())))
 		}
+		if st.SkippedCount > 0 {
+			partial = true
+		}
 		for _, w := range st.Warnings {
 			warnings = append(warnings, core.SanitizeText(w))
 		}

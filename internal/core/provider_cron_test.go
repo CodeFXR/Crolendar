@@ -351,7 +351,7 @@ func TestLoadProvidersDedupeAndIsolation(t *testing.T) {
 		}
 		seen[j.Key()] = true
 	}
-	if len(res.Statuses) != 4 || len(res.Statuses[0].Warnings) != 1 || res.Statuses[1].Err == nil || res.Statuses[2].Err == nil || res.Statuses[3].Err == nil {
+	if len(res.Statuses) != 4 || res.Statuses[0].SkippedCount != 1 || len(res.Statuses[0].Warnings) != 2 || res.Statuses[1].Err == nil || res.Statuses[2].Err == nil || res.Statuses[3].Err == nil {
 		t.Fatalf("expected isolated warning/error/panic statuses, got %+v", res.Statuses)
 	}
 }

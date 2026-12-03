@@ -597,4 +597,35 @@ func TestMCPHardeningSEC42_ConcurrentCoalescingSanitizedEmptyTitleAndBoundedNext
 	if !hasEmptyWarn || !hasCollideWarn {
 		t.Fatalf("SEC-43 expected both empty-id and colliding-key warnings, got %v", colOut.Warnings)
 	}
+
+	// 4. SEC-44: Provider-level SkippedCount (including empty-key drops inside ProviderLoader)
+	// surfaces as Partial=true with warnings on MCP list_jobs.
+	skipProv := &testProvider{
+		name: "cron",
+		jobs: []core.JobSpec{
+			{SchemaVersion: 1, ID: "", Source: "cron", Title: "Dropped By Loader", Schedule: mustCron(t, "0 1 * * *", "UTC")},
+			{SchemaVersion: 1, ID: "kept", Source: "cron", Title: "Kept", Schedule: mustCron(t, "0 2 * * *", "UTC")},
+		},
+	}
+	srvSkip := NewServer(Options{
+		Loader:      core.NewProviderLoader([]core.JobProvider{skipProv}),
+		CallTimeout: 3 * time.Second,
+		NowFn:       func() time.Time { return now },
+	})
+	sessSkip, cleanupSkip := connectInMemory(t, srvSkip)
+	defer cleanupSkip()
+
+	skipOut := callToolJSON[ListJobsOutput](t, sessSkip, "list_jobs", map[string]any{})
+	if !skipOut.Partial || len(skipOut.Jobs) != 1 || skipOut.Jobs[0].ID != "kept" {
+		t.Fatalf("SEC-44 expected Partial=true and 1 kept job when ProviderLoader skips empty key, got partial=%v jobs=%+v warns=%v", skipOut.Partial, skipOut.Jobs, skipOut.Warnings)
+	}
+	hasLoaderSkipWarn := false
+	for _, w := range skipOut.Warnings {
+		if strings.Contains(w, "invalid or empty key") {
+			hasLoaderSkipWarn = true
+		}
+	}
+	if !hasLoaderSkipWarn {
+		t.Fatalf("SEC-44 expected ProviderLoader empty-key skip warning, got %v", skipOut.Warnings)
+	}
 }

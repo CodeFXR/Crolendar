@@ -258,6 +258,17 @@ func TestOwnJobsHandAuthoredDumpImportCorruptIsolationM6M7M9(t *testing.T) {
 	}); err == nil {
 		t.Fatal("SEC-43 expected SaveOwnJobs to reject internal-whitespace-colliding IDs")
 	}
+	// SEC-44: SaveOwnJobs rejects invalid TimeZone and invalid Color symmetrically with LoadOwnJobs.
+	if err := SaveOwnJobs(filepath.Join(dir, "bad-tz.json"), []JobSpec{
+		{SchemaVersion: 1, ID: "ok-id", Source: OwnJobsSource, Title: "BadTZ", TimeZone: "Mars/Olympus", Schedule: mustCron(t, "0 1 * * *", "UTC")},
+	}); err == nil {
+		t.Fatal("SEC-44 expected SaveOwnJobs to reject invalid TimeZone")
+	}
+	if err := SaveOwnJobs(filepath.Join(dir, "bad-color.json"), []JobSpec{
+		{SchemaVersion: 1, ID: "ok-id", Source: OwnJobsSource, Title: "BadColor", Color: "not-a-hex", Schedule: mustCron(t, "0 1 * * *", "UTC")},
+	}); err == nil {
+		t.Fatal("SEC-44 expected SaveOwnJobs to reject invalid Color")
+	}
 
 	// 7. SEC-43: LoadOwnJobs collapses internal whitespace in IDs symmetrically and skips duplicates.
 	dupPath := filepath.Join(dir, "dup-ws-load.json")

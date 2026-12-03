@@ -390,6 +390,14 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Allowed internal `occurrencesLimit` / `mergeRuleOccurrencesLimit` (`internal/core/schedule.go`) to probe up to `MaxOccurrencesPerQuery + 1` so `NextNOccurrences` reports `truncated=true` accurately at the `MaxOccurrencesPerQuery` boundary while still returning at most `MaxOccurrencesPerQuery` instants.
 - **Regression Tests:** Expanded `internal/core/provider_own_test.go` (control-only title save rejection, internal-whitespace ID dedup on save/load, `MaxOccurrencesPerQuery` truncation probe) and `internal/mcp/server_test.go` (`Partial=true` on empty sanitized ID and colliding sanitized key).
 
+### SEC-44: Step 5 Final Audit Polish — Provider Skipped-Count Partial Propagation, Loader Invalid-Key Accounting & Full `SaveOwnJobs` Field Parity (2026-12-02)
+- **Risk / Gap:** Final local read-only audits (`codex`, `copilot`) of `b113bf8` identified three remaining polish gaps: (1) `Server.executeLoad` did not set `partial = true` when a provider reported `SkippedCount > 0`; (2) `ProviderLoader.Load` silently dropped jobs with `!item.HasStableKey()` (and total-cap overflow items) without incrementing `SkippedCount` or emitting a warning; (3) `SaveOwnJobs` did not normalize/validate `TimeZone`, `Color`, `ConcurrencyPolicy`, and cleared `TargetUnit` symmetrically with `LoadOwnJobs`.
+- **Fix:**
+  - Updated `ProviderLoader.Load` (`internal/core/providers.go`) to count dropped invalid-key jobs and total-cap overflow into `SkippedCount` and emit a bounded summary warning.
+  - Updated `Server.executeLoad` (`internal/mcp/server.go`) to set `partial = true` whenever `st.SkippedCount > 0`.
+  - Normalized and validated `TimeZone`, `Color`, `ConcurrencyPolicy`, and cleared `TargetUnit` in `SaveOwnJobs` (`internal/core/provider_own.go`) symmetrically with `LoadOwnJobs`.
+- **Regression Tests:** Expanded `internal/core/provider_own_test.go` (invalid `TimeZone` / `Color` save rejection) and `internal/mcp/server_test.go` (`ProviderLoader` empty-key skip surfacing as `Partial=true` + warning).
+
 ---
 
 ## 3. Verification Gate
