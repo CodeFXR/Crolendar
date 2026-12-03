@@ -10,7 +10,11 @@ For security defects found and patched in this codebase, see `security.md`.
 
 ```text
 crolendar/
-├── main.go                           # Thin CLI entrypoint (flags, core.AppState + ConfigStore wiring, tui.Run)
+├── main.go                           # Thin full CLI entrypoint (TUI, MCP, --dump, flags)
+├── cmd/
+│   └── crolendar-core/               # Core-only remote probe binary (--dump, --version; ZERO TUI/MCP/charmbracelet)
+│       ├── main.go                   # Minimal headless entrypoint calling internal/core BuildProvidersWithOptions + RunDump
+│       └── main_test.go              # Build-info zero-TUI/MCP proof, byte-identical dump + journal, and 13/13 SSH transport drills
 ├── internal/
 │   ├── core/                         # Client-agnostic engine (ZERO Charmbracelet/TUI imports)
 │   │   ├── types.go                  # Declarative JSON-serializable JobSpec (v1), JobProvider.ListJobs, Decision B grid indexers
@@ -27,7 +31,7 @@ crolendar/
 │   │   ├── provider_cron_unix_test.go# Unix FIFO and concurrent FIFO-swap TOCTOU regression tests
 │   │   ├── provider_systemd.go       # Read-only systemd timers adapter (JSON + pre-v245 fallback + batched show -> JobSpecs)
 │   │   ├── provider_systemd_test.go  # Systemd OnCalendar, tilde ~DOM, DST equivalence matrix, scope & security tests
-│   │   ├── provider_ssh.go           # Read-only SSH transport provider (--ssh host -> fixed-argv ssh crolendar --dump)
+│   │   ├── provider_ssh.go           # Read-only SSH transport provider (--ssh host -> fixed-argv crolendar-core --dump, fallback crolendar --dump on exit 127)
 │   │   ├── provider_ssh_test.go      # Golden test suite covering TR-1..TR-9 and headless --dump round-trip
 │   │   ├── history.go                # Secret-free RunRecord, HistorySummary, HistoryEnricher, and Decision B day failure indexers
 │   │   ├── provider_journal.go       # Read-only systemd-journald enricher via bounded journalctl (systemd units + cronie/anacron)
@@ -122,18 +126,27 @@ crolendar/
 | Hosts | `Up`/`k`, `Down`/`j` | Select configured or flag SSH host |
 | Hosts | `a` | Add SSH host (target -> label -> bounded live test -> save) |
 | Hosts | `e` / `Enter` | Relabel selected configured SSH host |
-| Hosts | `t` | Run bounded live connection test (`crolendar --dump`) |
+| Hosts | `t` | Run bounded live connection test (`crolendar-core --dump`, fallback `crolendar --dump` on exit 127) |
 | Hosts | `d` / `x` | Remove configured SSH host (preserves saved job overrides) |
 
 ---
 
-## 4. Build, Check & Test Commands
+## 4. Build, Install by Role & Verification
+
+### Install by Role
+- **Machine you look *at* (workstation / operator laptop):** install the full **`crolendar`** binary (core + Bubble Tea TUI + read-only `crolendar mcp` server).
+- **Machines you look *into* (remote servers queried over `--ssh`):** install **`crolendar-core`** (providers + loader + `--dump` only; zero Bubble Tea, Lipgloss, Charmbracelet, or MCP SDK dependencies in its build info; distributed as static archives plus Linux `.deb` / `.rpm` / `.apk` packages). Existing full `crolendar` installs on remote hosts remain supported automatically via exit-127 fallback.
+- **Kubernetes clusters:** install nothing on cluster nodes; the Kubernetes provider reads `batch/v1` CronJobs and Jobs directly via kubeconfig API access.
+
+### Build, Check & Test Commands
 
 ```bash
 gofmt -w .
 go vet ./...
 go test -race -v ./...
-go build -o crolendar .
+CGO_ENABLED=0 go build -o crolendar .
+CGO_ENABLED=0 go build -o crolendar-core ./cmd/crolendar-core
+go version -m ./crolendar-core
 ./crolendar --demo
 ```
 
@@ -152,7 +165,7 @@ go build -o crolendar .
   1. **Local Cron (Complete):** Pure-Go POSIX/Vixie user-crontab parser (`provider_cron.go`) supporting `crontab -l` and `--crontab <path>` (user 5-field format only, not `/etc/crontab` 6-field system format; regular files only with `1 MiB` / `2000` job caps; `CRON_TZ` schedule timezone while `TZ` remains child-env only; Vixie DOM/DOW OR/AND semantics; `%` stdin splitting and `\%` unescaping; malformed line warnings).
      - **Documented cron semantics:** Nonexistent spring-forward DST wall minutes are skipped (cronie may catch up late after the jump); fall-back repeated minutes emit once on the first fold; `@reboot` entries appear in Settings only (no calendar date); IDs are content-addressed (`cron-<sha256>` + `#N`), so editing a command/schedule generates a new ID.
   2. **systemd Timers (Complete):** Pure-Go `systemd.time(7)` `OnCalendar` parser + batched `systemctl show` + `systemctl list-timers --all --output=json` with pre-v245 `list-units --type=timer` fallback (`provider_systemd.go`) supporting `user` and `system` scopes (`user:<unit>` / `system:<unit>` length-capped stable IDs, shorthands + TZ, `~` reverse month-end separator syntax, fractional seconds/steps, combined calendar + monotonic triggers, inactive timer suppression, explicit earlier-fold DST, zero-alloc `HasOccurrenceInRange`, and silent auto-skip on non-systemd distros like Alpine/Void/containers/macOS/Windows).
-  3. **SSH Transport & Headless `--dump` (Complete):** Read-only per-host `SSHProvider` (`--ssh <host>`) invoking the system `ssh` binary with fixed non-interpolated argv (`StrictHostKeyChecking=yes`, `BatchMode=yes`, `ClearAllForwardings=yes`, `-T -n -- <host> "crolendar --dump"`), 4 MiB hard stdout cap, strict `DumpEnvelope` v1 validation (`rejectDuplicateJSONKeys`, `DisallowUnknownFields`, schema version check), remote `HostTimeZone` preservation under Decision B (`TR-7`), host-namespaced `JobKey`s (`Source="ssh:<host>"`, `ID="<remoteSource>:<remoteID>"`), and golden tests `TR-1`..`TR-9`.
+  3. **SSH Transport, Headless `--dump` & Core-Only Remote Artifact (`crolendar-core`) (Complete):** Read-only per-host `SSHProvider` (`--ssh <host>`) invoking the system `ssh` binary with fixed non-interpolated argv (`StrictHostKeyChecking=yes`, `BatchMode=yes`, `ClearAllForwardings=yes`, `-T -n -- <host> "crolendar-core --dump"` first, falling back strictly on exit `127` to `"crolendar --dump"`), 4 MiB hard stdout cap, strict `DumpEnvelope` v1 validation (`rejectDuplicateJSONKeys`, `DisallowUnknownFields`, schema version check), remote `HostTimeZone` preservation under Decision B (`TR-7`), host-namespaced `JobKey`s (`Source="ssh:<host>"`, `ID="<remoteSource>:<remoteID>"`), separate `cmd/crolendar-core` artifact (zero TUI/MCP/Charmbracelet build-info deps, GoReleaser 6-target archives + `deb`/`rpm`/`apk` server packages), and golden tests `TR-1`..`TR-9`.
   4. **Journal / Run History (Complete):** Read-only `systemd-journald` enricher (`provider_journal.go`) via bounded `journalctl` (`--since=-31d`, `-n 2000`, `4 MiB` cap) attaching secret-free `RunRecord`s (last run, outcome, completed duration) to systemd units (exact `TargetUnit` + `INVOCATION_ID` match) and cron jobs (`cronie`/Vixie + `anacron`, exact non-ambiguous match with `UnattributedRuns` reporting), surfacing failures in Month/Agenda views and distinct unavailable vs. no-runs-recorded states in Job Inspector (`i`), and riding automatically over `--dump` / SSH transport.
   5. **Kubernetes CronJobs (Complete):** Read-only `client-go` provider (`provider_k8s.go`) listing `batch/v1` `CronJobs` and owned `batch/v1` `Jobs` across all readable namespaces for one kubeconfig context (`--kube-context` / `config.json` `kube_context`, quiet unavailable state when no kubeconfig exists). Formalizes `U-2` (`SourceKindLocal` / `SourceKindHost` / `SourceKindCluster`, one cluster = one sidebar entry with in-cluster `n`/`N` namespace filter, DECIDED 2026-12-02), maps `spec.schedule` via the audited 5-field cron engine (`K-1`), honors `spec.timeZone` vs. controller UTC default under Decision B (`K-2`), surfaces `spec.suspend` without upcoming runs (`K-3`), exposes `concurrencyPolicy` + `startingDeadlineSeconds` (`K-4`), matches Jobs strictly by `ownerReference.UID` with per-namespace stray counts (`K-5`), distinguishes cluster-pruned history via `status.lastScheduleTime`/`lastSuccessfulTime` (`K-6`), isolates `403 Forbidden` namespaces (`K-7`), bounds pagination/timeouts with partial degradation (`K-8`), namespaces identities as `k8s:<context>` / `<namespace>/<name>` (`K-9`), strictly decodes `batch/v1` objects to warn+skip skew (`K-10`), and discards `jobTemplate` pod specs/env/secrets completely (`K-11`).
   6. **Own Jobs & Read-Only MCP Server (Complete — Step 5):** Dedicated XDG own-jobs JSON envelope store (`$XDG_CONFIG_HOME/crolendar/jobs.json`, `provider_own.go`) using the proven `JobSpec` schema (compatible with hand-authored files and `--dump` imports, `Source = "crolendar"`, per-entry validation, symlink/FIFO refusal, corrupt-never-clobbers `M-6`, forward-compatible unknown-field tolerance `M-9`, honest empty history until Step 9 executor). Read-only `crolendar mcp` stdio server (`internal/mcp`, official `modelcontextprotocol/go-sdk`) exposing four read-only annotated tools (`list_sources`, `list_jobs`, `next_runs`, `get_run_history`) over the single core occurrence engine (`M-5`), bounded defaults/caps (`M-3`), per-call deadlines with partial results (`M-4`), strict `JobSpec` sanitization (`M-2`), zero write paths (`M-1`), and stdout protocol isolation (`M-8`).

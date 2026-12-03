@@ -398,6 +398,14 @@ This document records all security vulnerabilities and functional/layout bugs id
   - Normalized and validated `TimeZone`, `Color`, `ConcurrencyPolicy`, and cleared `TargetUnit` in `SaveOwnJobs` (`internal/core/provider_own.go`) symmetrically with `LoadOwnJobs`.
 - **Regression Tests:** Expanded `internal/core/provider_own_test.go` (invalid `TimeZone` / `Color` save rejection) and `internal/mcp/server_test.go` (`ProviderLoader` empty-key skip surfacing as `Partial=true` + warning).
 
+### SEC-45: Core-Only Remote Artifact (`crolendar-core`) & Fixed-Argv Exit-127 SSH Fallback (2026-12-02)
+- **Risk / Gap:** Installing the full `crolendar` binary onto remote production hosts solely for read-only SSH `--dump` exposed every Charmbracelet/TUI and MCP SDK dependency in those hosts' installed attack surface. Additionally, introducing a core-only remote command must preserve `TR-2` (no shell interpolation or compound command injection) and never fall back on host-key, auth, unreachable, runtime-error, or oversized-output failures.
+- **Fix:**
+  - Added standalone core-only binary entrypoint `cmd/crolendar-core/main.go` (`--dump` and `--version` only; no TUI, no MCP, zero `charmbracelet` / `modelcontextprotocol` modules in compiled `debug/buildinfo`), calling the exact same `core.BuildProvidersWithOptions` + `core.RunDump` path as `crolendar --dump`.
+  - Updated `internal/core/provider_ssh.go` with two fixed non-interpolated argv builders (`BuildSSHArgs` -> `"crolendar-core --dump"`, `BuildSSHFallbackArgs` -> `"crolendar --dump"`); `SSHProvider.ListJobs` tries `crolendar-core --dump` first and falls back to `crolendar --dump` **only** when `!truncated && runErr != nil && !errors.Is(runErr, exec.ErrNotFound) && ctx.Err() == nil && exitCode == 127`. Dual-127 classifies as `SSHTestNoCrolendar` (`"no-crolendar"`).
+  - Updated `.goreleaser.yaml` with scoped `ids:` for separate `crolendar` and `crolendar-core` 6-target archives and Linux server packages (`deb`/`rpm`/`apk`, distinct license paths) covered by `checksums.txt`, and added a `go version -m` zero-TUI/MCP check in `.github/workflows/ci.yml`.
+- **Regression Tests:** Added `cmd/crolendar-core/main_test.go` (compiled `debug/buildinfo` zero-TUI/MCP verification, byte-identical dump equivalence with journal enrichment, live 13/13 occurrence-exact SSH drills for core-only / full-only / neither) and `TestSSHTransportCoreFirstFallbackAndNoCrolendar` (`internal/core/provider_ssh_test.go`).
+
 ---
 
 ## 3. Verification Gate

@@ -82,8 +82,16 @@ func TestSSHTransportTR2NoCommandOrAliasInjection(t *testing.T) {
 			t.Fatalf("BuildSSHArgs rejected valid host %q: %v", h, err)
 		}
 		n := len(args)
-		if n < 3 || args[n-3] != "--" || args[n-2] != h || args[n-1] != sshRemoteCommand {
-			t.Fatalf("TR-2 violated: expected trailing [--, %q, %q], got %v", h, sshRemoteCommand, args)
+		if n < 3 || args[n-3] != "--" || args[n-2] != h || args[n-1] != sshRemoteCoreCommand {
+			t.Fatalf("TR-2 violated: expected trailing [--, %q, %q], got %v", h, sshRemoteCoreCommand, args)
+		}
+		fbArgs, err := BuildSSHFallbackArgs(h)
+		if err != nil {
+			t.Fatalf("BuildSSHFallbackArgs rejected valid host %q: %v", h, err)
+		}
+		fn := len(fbArgs)
+		if fn < 3 || fbArgs[fn-3] != "--" || fbArgs[fn-2] != h || fbArgs[fn-1] != sshRemoteFallbackCommand {
+			t.Fatalf("TR-2 violated: expected fallback trailing [--, %q, %q], got %v", h, sshRemoteFallbackCommand, fbArgs)
 		}
 	}
 }
@@ -576,4 +584,136 @@ func TestProviderLoaderAggregateTotalJobCap(t *testing.T) {
 	if !foundWarn {
 		t.Fatalf("expected total job cap warning in statuses, got %+v", res.Statuses)
 	}
+}
+
+func TestSSHTransportCoreFirstFallbackAndNoCrolendar(t *testing.T) {
+	validPayload, err := EncodeDumpEnvelope(DumpEnvelope{
+		SchemaVersion: CurrentDumpSchemaVersion,
+		HostTimeZone:  "UTC",
+		Jobs: []JobSpec{{
+			SchemaVersion: CurrentJobSpecSchemaVersion,
+			ID:            "nightly",
+			Source:        "cron",
+			Title:         "nightly backup",
+			Schedule:      mustCron(t, "0 2 * * *", "UTC"),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Core-only remote: succeeds on first call ("crolendar-core --dump"), zero fallback calls.
+	t.Run("core_only_single_call", func(t *testing.T) {
+		p, err := NewSSHProvider("core-host")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seenCmds []string
+		p.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+			seenCmds = append(seenCmds, args[len(args)-1])
+			return validPayload, false, "", 0, nil
+		}
+		res, err := p.ListJobs(context.Background())
+		if err != nil || len(res.Jobs) != 1 {
+			t.Fatalf("expected 1 job from core-only host, got len=%d err=%v", len(res.Jobs), err)
+		}
+		if len(seenCmds) != 1 || seenCmds[0] != "crolendar-core --dump" {
+			t.Fatalf("expected single core probe call, got %v", seenCmds)
+		}
+	})
+
+	// 2. Full-only remote: exit 127 on crolendar-core falls back to crolendar --dump.
+	t.Run("full_only_fallback_on_127", func(t *testing.T) {
+		p, err := NewSSHProvider("full-host")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seenCmds []string
+		p.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+			cmd := args[len(args)-1]
+			seenCmds = append(seenCmds, cmd)
+			if cmd == "crolendar-core --dump" {
+				return nil, false, "sh: 1: crolendar-core: not found\n", 127, errors.New("exit status 127")
+			}
+			return validPayload, false, "", 0, nil
+		}
+		res, err := p.ListJobs(context.Background())
+		if err != nil || len(res.Jobs) != 1 {
+			t.Fatalf("expected fallback to succeed with 1 job, got len=%d err=%v", len(res.Jobs), err)
+		}
+		if len(seenCmds) != 2 || seenCmds[0] != "crolendar-core --dump" || seenCmds[1] != "crolendar --dump" {
+			t.Fatalf("expected [core, full] command sequence, got %v", seenCmds)
+		}
+	})
+
+	// 3. Neither installed: both return 127 -> classified SSHTestNoCrolendar ("no-crolendar").
+	t.Run("neither_installed_classified_no_crolendar", func(t *testing.T) {
+		var seenCmds []string
+		res := testSSHHostWithRunner(context.Background(), "bare-host", func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+			cmd := args[len(args)-1]
+			seenCmds = append(seenCmds, cmd)
+			return nil, false, fmt.Sprintf("sh: 1: %s: not found\n", strings.Fields(cmd)[0]), 127, errors.New("exit status 127")
+		})
+		if res.Kind != SSHTestNoCrolendar {
+			t.Fatalf("expected SSHTestNoCrolendar, got kind=%q summary=%q err=%v", res.Kind, res.Summary, res.Err)
+		}
+		if len(seenCmds) != 2 || seenCmds[0] != "crolendar-core --dump" || seenCmds[1] != "crolendar --dump" {
+			t.Fatalf("expected both binaries tried, got %v", seenCmds)
+		}
+	})
+
+	// 4. Non-127 failures NEVER trigger fallback (fail closed in 1 call).
+	noFallbackCases := []struct {
+		name      string
+		truncated bool
+		stderr    string
+		exitCode  int
+		runErr    error
+		wantKind  SSHTestKind
+	}{
+		{"host_key_255", false, "Host key verification failed.\n", 255, errors.New("exit status 255"), SSHTestHostKey},
+		{"auth_failed_255", false, "Permission denied (publickey).\n", 255, errors.New("exit status 255"), SSHTestAuthFailed},
+		{"unreachable_255", false, "Connection refused\n", 255, errors.New("exit status 255"), SSHTestUnreachable},
+		{"core_runtime_err_1", false, "crolendar-core dump error: boom\n", 1, errors.New("exit status 1"), SSHTestFailed},
+		{"oversized_truncated", true, "", 127, errors.New("exit status 127"), SSHTestBadOutput},
+	}
+	for _, tc := range noFallbackCases {
+		t.Run("no_fallback_"+tc.name, func(t *testing.T) {
+			calls := 0
+			res := testSSHHostWithRunner(context.Background(), "edge-host", func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+				calls++
+				return nil, tc.truncated, tc.stderr, tc.exitCode, tc.runErr
+			})
+			if calls != 1 {
+				t.Fatalf("%s: expected 1 call without fallback, got %d", tc.name, calls)
+			}
+			if res.Kind != tc.wantKind {
+				t.Fatalf("%s: expected kind=%q, got %q (err=%v)", tc.name, tc.wantKind, res.Kind, res.Err)
+			}
+		})
+	}
+
+	// 5. Fallback honors remaining ctx deadline without hanging.
+	t.Run("fallback_honors_timeout_no_hang", func(t *testing.T) {
+		p, _ := NewSSHProvider("slow-fallback")
+		calls := 0
+		p.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+			calls++
+			if calls == 1 {
+				return nil, false, "sh: crolendar-core: not found", 127, errors.New("exit status 127")
+			}
+			<-ctx.Done()
+			return nil, false, "", -1, ctx.Err()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := p.ListJobs(ctx)
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("fallback hung past ctx deadline: %v", elapsed)
+		}
+		if ClassifySSHErrorKind(err) != SSHTestTimeout {
+			t.Fatalf("expected SSHTestTimeout, got kind=%q err=%v", ClassifySSHErrorKind(err), err)
+		}
+	})
 }

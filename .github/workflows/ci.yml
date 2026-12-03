@@ -42,12 +42,21 @@ jobs:
       - name: Run race-enabled test suite
         run: go test -count=1 -race -v ./...
 
-      - name: Cross-compile binaries
+      - name: Cross-compile binaries and verify core-only boundary
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /dev/null .
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null .
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o /dev/null .
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /dev/null .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/crolendar-core ./cmd/crolendar-core
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-core
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-core
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/crolendar-core
+          if go version -m /tmp/crolendar-core | grep -iE 'charmbracelet|bubbletea|lipgloss|bubbles|modelcontextprotocol'; then
+            echo "crolendar-core binary must not depend on TUI or MCP modules"
+            exit 1
+          fi
+          rm -f /tmp/crolendar-core
 
       - name: Check zero-emoji policy
         run: |

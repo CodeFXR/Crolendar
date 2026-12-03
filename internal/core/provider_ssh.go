@@ -12,14 +12,16 @@ import (
 )
 
 const (
-	sshSourcePrefix     = "ssh:"
-	sshRemoteCommand    = "crolendar --dump"
-	maxSSHHosts         = 32
-	maxSSHHostLen       = 200 // leaves ample room for "ssh:" prefix inside maxJobKeyBytes (256)
-	maxSSHStderrBytes   = 64 * 1024
-	sshConnectTimeoutS  = "4"
-	sshServerAliveIntS  = "3"
-	sshServerAliveCount = "1"
+	sshSourcePrefix          = "ssh:"
+	sshRemoteCoreCommand     = "crolendar-core --dump"
+	sshRemoteFallbackCommand = "crolendar --dump"
+	sshRemoteCommand         = sshRemoteCoreCommand
+	maxSSHHosts              = 32
+	maxSSHHostLen            = 200 // leaves ample room for "ssh:" prefix inside maxJobKeyBytes (256)
+	maxSSHStderrBytes        = 64 * 1024
+	sshConnectTimeoutS       = "4"
+	sshServerAliveIntS       = "3"
+	sshServerAliveCount      = "1"
 )
 
 type sshRunnerFunc func(ctx context.Context, args ...string) (stdout []byte, stdoutTruncated bool, stderr string, exitCode int, err error)
@@ -92,10 +94,22 @@ func NormalizeSSHHosts(raw []string) ([]string, error) {
 }
 
 // BuildSSHArgs returns the fixed, non-interpolated argv passed directly to the system
-// `ssh` binary. Enforces StrictHostKeyChecking=yes (TR-1), BatchMode=yes / no-TTY /
-// no-stdin (TR-8), forwarding disabled, `--` option terminator, single host argv element,
-// and the single fixed remote command `crolendar --dump` (TR-2).
+// `ssh` binary for the primary remote probe (`crolendar-core --dump`). Enforces
+// StrictHostKeyChecking=yes (TR-1), BatchMode=yes / no-TTY / no-stdin (TR-8),
+// forwarding disabled, `--` option terminator, single host argv element, and the
+// fixed remote command (TR-2).
 func BuildSSHArgs(host string) ([]string, error) {
+	return buildSSHArgsForCommand(host, sshRemoteCoreCommand)
+}
+
+// BuildSSHFallbackArgs returns the fixed, non-interpolated argv for the fallback
+// remote command (`crolendar --dump`) used only when `crolendar-core --dump` exits
+// with code 127 (command not found) (TR-2).
+func BuildSSHFallbackArgs(host string) ([]string, error) {
+	return buildSSHArgsForCommand(host, sshRemoteFallbackCommand)
+}
+
+func buildSSHArgsForCommand(host, remoteCmd string) ([]string, error) {
 	if err := ValidateSSHHost(host); err != nil {
 		return nil, err
 	}
@@ -113,12 +127,13 @@ func BuildSSHArgs(host string) ([]string, error) {
 		"-n",
 		"--",
 		host,
-		sshRemoteCommand,
+		remoteCmd,
 	}, nil
 }
 
 // SSHProvider is a read-only JobProvider that queries one remote host by executing
-// `ssh <fixed-args> -- <host> "crolendar --dump"` and decoding the remote DumpEnvelope.
+// `ssh <fixed-args> -- <host> "crolendar-core --dump"` (falling back to
+// `"crolendar --dump"` only on exit 127) and decoding the remote DumpEnvelope.
 // One SSHProvider instance is registered per host so ProviderLoader executes all hosts
 // concurrently with independent timeouts and per-host failure retention (TR-4, TR-9).
 type SSHProvider struct {
@@ -148,13 +163,14 @@ func (p *SSHProvider) Name() string {
 	return sshSourcePrefix + p.host
 }
 
-// ListJobs runs `crolendar --dump` on the remote host over SSH and returns host-namespaced
-// JobSpecs, capped sanitized warnings, and skipped-entry counts.
+// ListJobs runs `crolendar-core --dump` on the remote host over SSH (falling back
+// strictly on exit 127 to `crolendar --dump`) and returns host-namespaced JobSpecs,
+// capped sanitized warnings, and skipped-entry counts.
 func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	args, err := BuildSSHArgs(p.host)
+	coreArgs, err := BuildSSHArgs(p.host)
 	if err != nil {
 		return ProviderResult{}, err
 	}
@@ -163,7 +179,14 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		runner = defaultSSHRunner
 	}
 
-	stdout, truncated, stderr, exitCode, runErr := runner(ctx, args...)
+	stdout, truncated, stderr, exitCode, runErr := runner(ctx, coreArgs...)
+	if !truncated && runErr != nil && !errors.Is(runErr, exec.ErrNotFound) && ctx.Err() == nil && exitCode == 127 {
+		fallbackArgs, fbErr := BuildSSHFallbackArgs(p.host)
+		if fbErr != nil {
+			return ProviderResult{}, fbErr
+		}
+		stdout, truncated, stderr, exitCode, runErr = runner(ctx, fallbackArgs...)
+	}
 	if truncated {
 		return ProviderResult{}, fmt.Errorf("remote host %s: dump output exceeds %d-byte limit", p.host, maxDumpJSONBytes)
 	}
@@ -407,7 +430,7 @@ func classifySSHError(host, stderr string, exitCode int, runErr, ctxErr error) e
 		return fmt.Errorf("remote host %s: non-interactive SSH authentication failed (check ssh-agent or ~/.ssh/config)", host)
 	case exitCode == 127 ||
 		(strings.Contains(lower, "crolendar") && (strings.Contains(lower, "not found") || strings.Contains(lower, "no such file"))):
-		return fmt.Errorf("remote host %s: crolendar binary not found on remote host", host)
+		return fmt.Errorf("remote host %s: crolendar binary not found on remote host (tried crolendar-core and crolendar)", host)
 	case strings.Contains(lower, "connection timed out") || strings.Contains(lower, "operation timed out"):
 		return fmt.Errorf("remote host %s: ssh connection timed out", host)
 	case strings.Contains(lower, "could not resolve hostname") ||

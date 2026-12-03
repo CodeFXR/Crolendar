@@ -25,21 +25,57 @@ builds:
       - amd64
       - arm64
 
+  - id: crolendar-core
+    main: ./cmd/crolendar-core
+    binary: crolendar-core
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
 archives:
-  - id: default
+  - id: crolendar
+    ids:
+      - crolendar
     formats:
       - tar.gz
     format_overrides:
       - goos: windows
         formats:
           - zip
-    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    name_template: "crolendar_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+  - id: crolendar-core
+    ids:
+      - crolendar-core
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "crolendar-core_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - LICENSE
       - README.md
 
 nfpms:
-  - id: packages
+  - id: crolendar-packages
+    ids:
+      - crolendar
     package_name: crolendar
     vendor: CodeFXR
     homepage: https://github.com/CodeFXR/Crolendar
@@ -56,6 +92,25 @@ nfpms:
     contents:
       - src: LICENSE
         dst: /usr/share/licenses/crolendar/LICENSE
+
+  - id: crolendar-core-packages
+    ids:
+      - crolendar-core
+    package_name: crolendar-core
+    vendor: CodeFXR
+    homepage: https://github.com/CodeFXR/Crolendar
+    maintainer: CodeFXR <CodeFXR@proton.me>
+    description: Read-only remote schedule probe for Crolendar SSH transport (no TUI, no MCP)
+    license: MIT
+    formats:
+      - deb
+      - rpm
+      - apk
+    bindir: /usr/bin
+    file_name_template: "{{ .PackageName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    contents:
+      - src: LICENSE
+        dst: /usr/share/licenses/crolendar-core/LICENSE
 
 checksum:
   name_template: checksums.txt

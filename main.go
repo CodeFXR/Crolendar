@@ -69,7 +69,7 @@ func run() (exitCode int) {
 	crontabPath := flag.String("crontab", "", "Read user-format crontab file path (5 fields, read-only; focuses on cron unless --systemd is also set)")
 	systemdScope := flag.String("systemd", "", "systemd timers scope: auto, all, user, system, or off (default: auto when --crontab is unset)")
 	var sshHosts stringSliceFlag
-	flag.Var(&sshHosts, "ssh", "Remote SSH host alias or user@host to query via read-only `crolendar --dump` (repeatable or comma-separated)")
+	flag.Var(&sshHosts, "ssh", "Remote SSH host alias or user@host to query via read-only `crolendar-core --dump` (fallback: `crolendar --dump`; repeatable or comma-separated)")
 	kubeContext := flag.String("kube-context", "", "Kubernetes kubeconfig context name, 'auto', or 'off' (read-only CronJobs & Jobs)")
 	kubeConfigPath := flag.String("kubeconfig", "", "Path to kubeconfig file (default: $KUBECONFIG or ~/.kube/config)")
 	dumpMode := flag.Bool("dump", false, "Headless mode: write local JobSpec JSON envelope to stdout and exit")

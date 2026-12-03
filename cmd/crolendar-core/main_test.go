@@ -1,0 +1,410 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"debug/buildinfo"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"crolendar/internal/core"
+)
+
+func TestCrolendarCoreCLIContract(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"--version"}, &out, &errBuf); code != 0 {
+		t.Fatalf("--version exit=%d stderr=%q", code, errBuf.String())
+	}
+	if !strings.HasPrefix(out.String(), "crolendar-core ") {
+		t.Fatalf("unexpected --version output: %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run(nil, &out, &errBuf); code != 2 || out.Len() != 0 {
+		t.Fatalf("missing --dump expected exit=2 with empty stdout, got code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"mcp"}, &out, &errBuf); code != 2 || out.Len() != 0 {
+		t.Fatalf("mcp subcommand must be rejected by crolendar-core: code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--dump", "--demo", "--kube-context", "prod"}, &out, &errBuf); code != 1 || out.Len() != 0 {
+		t.Fatalf("--demo + --kube-context expected exit=1, got code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+}
+
+func TestCrolendarCoreBuildInfoNoTUIOrMCP(t *testing.T) {
+	binDir := t.TempDir()
+	coreBin := filepath.Join(binDir, "crolendar-core")
+	if runtime.GOOS == "windows" {
+		coreBin += ".exe"
+	}
+	cmd := exec.Command("go", "build", "-trimpath", "-o", coreBin, ".")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build crolendar-core: %v\n%s", err, string(out))
+	}
+
+	info, err := buildinfo.ReadFile(coreBin)
+	if err != nil {
+		t.Fatalf("buildinfo.ReadFile(%s) failed: %v", coreBin, err)
+	}
+	forbidden := []string{"charmbracelet", "bubbletea", "lipgloss", "bubbles", "modelcontextprotocol"}
+	for _, dep := range info.Deps {
+		lower := strings.ToLower(dep.Path)
+		for _, bad := range forbidden {
+			if strings.Contains(lower, bad) {
+				t.Fatalf("crolendar-core build info contains forbidden module %q", dep.Path)
+			}
+		}
+	}
+
+	listCmd := exec.Command("go", "list", "-f", `{{join .Deps "\n"}}`, ".")
+	listOut, err := listCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list deps failed: %v\n%s", err, string(listOut))
+	}
+	for _, pkg := range strings.Split(string(listOut), "\n") {
+		lower := strings.ToLower(strings.TrimSpace(pkg))
+		for _, bad := range append(forbidden, "crolendar/internal/tui", "crolendar/internal/mcp") {
+			if strings.Contains(lower, bad) {
+				t.Fatalf("crolendar-core package deps contain forbidden package %q", pkg)
+			}
+		}
+	}
+}
+
+var generatedAtRe = regexp.MustCompile(`"generated_at":"[^"]+"`)
+
+func normalizeDumpTimestamp(b []byte) []byte {
+	return generatedAtRe.ReplaceAll(b, []byte(`"generated_at":"<FIXED>"`))
+}
+
+func TestCrolendarCoreDumpByteIdenticalWithJournalAndTransportDrills(t *testing.T) {
+	binDir := t.TempDir()
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	coreBin := filepath.Join(binDir, "crolendar-core"+ext)
+	fullBin := filepath.Join(binDir, "crolendar"+ext)
+
+	for _, target := range []struct {
+		out string
+		pkg string
+	}{
+		{coreBin, "."},
+		{fullBin, "../.."},
+	} {
+		cmd := exec.Command("go", "build", "-trimpath", "-o", target.out, target.pkg)
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("failed to build %s: %v\n%s", target.out, err, string(out))
+		}
+	}
+
+	// 1. Cross-platform --demo --dump byte-identical check.
+	coreDemo, err := exec.Command(coreBin, "--dump", "--demo").Output()
+	if err != nil {
+		t.Fatalf("crolendar-core --dump --demo failed: %v", err)
+	}
+	fullDemo, err := exec.Command(fullBin, "--dump", "--demo").Output()
+	if err != nil {
+		t.Fatalf("crolendar --dump --demo failed: %v", err)
+	}
+	if !bytes.Equal(normalizeDumpTimestamp(coreDemo), normalizeDumpTimestamp(fullDemo)) {
+		t.Fatalf("--demo --dump mismatch between crolendar-core and crolendar:\ncore=%s\nfull=%s", coreDemo, fullDemo)
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fixture harness skipped on Windows")
+	}
+
+	// 2. Full fixture host (13 jobs: 6 cron + 4 systemd with live journal runs + 3 own jobs).
+	fixDir := t.TempDir()
+	xdgDir := filepath.Join(fixDir, "xdg")
+	cfgDir := filepath.Join(xdgDir, "crolendar")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	crontabPath := filepath.Join(fixDir, "fixture.crontab")
+	crontabData := strings.Join([]string{
+		"CRON_TZ=UTC",
+		"15 2 * * * /usr/local/bin/db-backup",
+		"30 6 * * 1-5 /usr/local/bin/weekday-sync",
+		"0 */6 * * * /usr/local/bin/cache-warm",
+		"CRON_TZ=America/New_York",
+		"45 8 * * * /usr/local/bin/ny-open",
+		"0 12 1,15 * * /usr/local/bin/bi-monthly",
+		"5 23 * * 0 /usr/local/bin/sunday-audit",
+		"",
+	}, "\n")
+	if err := os.WriteFile(crontabPath, []byte(crontabData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	jobsPath := filepath.Join(cfgDir, "jobs.json")
+	ownJobsJSON := `{
+  "schema_version": 1,
+  "host_timezone": "UTC",
+  "jobs": [
+    {"schema_version":1,"id":"own-utc","source":"crolendar","title":"Own UTC Sweep","timezone":"UTC","schedule":{"kind":"cron","cron_expr":"20 4 * * *","timezone":"UTC"}},
+    {"schema_version":1,"id":"own-berlin","source":"crolendar","title":"Own Berlin Report","timezone":"Europe/Berlin","schedule":{"kind":"cron","cron_expr":"0 9 * * *","timezone":"Europe/Berlin"}},
+    {"schema_version":1,"id":"own-paused","source":"crolendar","title":"Own Suspended Job","timezone":"UTC","suspended":true,"schedule":{"kind":"cron","cron_expr":"0 1 * * *","timezone":"UTC"}}
+  ]
+}
+`
+	if err := os.WriteFile(jobsPath, []byte(ownJobsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deterministic stub systemctl + journalctl + crontab for remote host emulation.
+	stubBin := filepath.Join(fixDir, "stub-bin")
+	if err := os.MkdirAll(stubBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	startUS := time.Now().UTC().Add(-10 * time.Minute).UnixMicro()
+	endUS := startUS + 350_000 // 350ms
+
+	systemctlScript := `#!/bin/sh
+if [ "$1" = "--user" ]; then
+  shift
+fi
+case "$1" in
+  list-timers)
+    printf '[{"unit":"alpha.timer","activates":"alpha.service","next":1767225600000000},{"unit":"beta.timer","activates":"beta.service","next":1767229200000000},{"unit":"gamma.timer","activates":"gamma.service","next":1767232800000000},{"unit":"delta.timer","activates":"delta.service","next":1767236400000000}]\n'
+    exit 0
+    ;;
+  show)
+    cat <<'EOF'
+Id=alpha.timer
+Unit=alpha.service
+ActiveState=active
+TimersCalendar={ OnCalendar=*-*-* 03:10:00 UTC ; next_elapse=n/a }
+TimersMonotonic=
+NextElapseUSecRealtime=0
+Description=Alpha Timer
+
+Id=beta.timer
+Unit=beta.service
+ActiveState=active
+TimersCalendar={ OnCalendar=Mon..Fri *-*-* 07:30:00 America/New_York ; next_elapse=n/a }
+TimersMonotonic=
+NextElapseUSecRealtime=0
+Description=Beta Timer
+
+Id=gamma.timer
+Unit=gamma.service
+ActiveState=active
+TimersCalendar={ OnCalendar=*-*-01 00:05:00 UTC ; next_elapse=n/a }
+TimersMonotonic=
+NextElapseUSecRealtime=0
+Description=Gamma Timer
+
+Id=delta.timer
+Unit=delta.service
+ActiveState=active
+TimersCalendar={ OnCalendar=hourly ; next_elapse=n/a }
+TimersMonotonic=
+NextElapseUSecRealtime=0
+Description=Delta Timer
+EOF
+    exit 0
+    ;;
+esac
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(stubBin, "systemctl"), []byte(systemctlScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	journalScript := fmt.Sprintf(`#!/bin/sh
+printf '{"MESSAGE_ID":"7d4958e842da4a758f6c1cdc7b36dcc5","UNIT":"alpha.service","INVOCATION_ID":"inv-alpha-1","__REALTIME_TIMESTAMP":"%d","__MONOTONIC_TIMESTAMP":"1000000","_BOOT_ID":"boot1"}\n'
+printf '{"MESSAGE_ID":"39f53479d3a045ac8e11786248231fbf","UNIT":"alpha.service","INVOCATION_ID":"inv-alpha-1","JOB_RESULT":"done","__REALTIME_TIMESTAMP":"%d","__MONOTONIC_TIMESTAMP":"1350000","_BOOT_ID":"boot1"}\n'
+exit 0
+`, startUS, endUS)
+	if err := os.WriteFile(filepath.Join(stubBin, "journalctl"), []byte(journalScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	crontabScript := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then\n  cat %q\n  exit 0\nfi\nexit 1\n", crontabPath)
+	if err := os.WriteFile(filepath.Join(stubBin, "crontab"), []byte(crontabScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	baseEnv := []string{
+		"PATH=" + stubBin + ":/usr/bin:/bin",
+		"HOME=" + fixDir,
+		"XDG_CONFIG_HOME=" + xdgDir,
+		"TZ=UTC",
+	}
+
+	dumpArgs := []string{"--dump", "--crontab", crontabPath, "--systemd", "user", "--jobs", jobsPath, "--kube-context", "off"}
+	runBin := func(bin string) []byte {
+		c := exec.Command(bin, dumpArgs...)
+		c.Env = baseEnv
+		var stdout, stderr bytes.Buffer
+		c.Stdout = &stdout
+		c.Stderr = &stderr
+		if err := c.Run(); err != nil {
+			t.Fatalf("%s --dump failed: %v\nstderr=%s", bin, err, stderr.String())
+		}
+		return stdout.Bytes()
+	}
+
+	coreOut := runBin(coreBin)
+	fullOut := runBin(fullBin)
+	if !bytes.Equal(normalizeDumpTimestamp(coreOut), normalizeDumpTimestamp(fullOut)) {
+		t.Fatalf("byte-identical dump equivalence failed:\ncore=%s\nfull=%s", coreOut, fullOut)
+	}
+
+	localEnv, err := core.DecodeDumpEnvelope(coreOut)
+	if err != nil {
+		t.Fatalf("DecodeDumpEnvelope(coreOut) failed: %v", err)
+	}
+	if len(localEnv.Jobs) != 13 {
+		t.Fatalf("expected 13 fixture jobs (6 cron + 4 systemd + 3 own), got %d", len(localEnv.Jobs))
+	}
+	if localEnv.History == nil || localEnv.History.Availability != core.HistoryAvailable {
+		t.Fatalf("expected journal enrichment HistoryAvailable in dump, got %+v", localEnv.History)
+	}
+	foundJournalRun := false
+	for _, j := range localEnv.Jobs {
+		if j.TargetUnit == "alpha.service" && j.LastRun != nil && j.LastRun.Outcome == core.RunOutcomeSuccess && j.LastRun.Duration == 350*time.Millisecond {
+			foundJournalRun = true
+		}
+	}
+	if !foundJournalRun {
+		t.Fatalf("expected journal-enriched 350ms success run on alpha.service in dump output")
+	}
+
+	// 3. Live SSH transport drills against compiled binaries via PATH-shimmed `ssh`:
+	//    (a) core-only remote -> 13/13 occurrence-exact equivalence
+	//    (b) full-only remote -> exit-127 fallback -> 13/13 occurrence-exact equivalence
+	//    (c) neither installed -> SSHTestNoCrolendar ("no-crolendar"), no hang.
+	coreOnlyDir := filepath.Join(fixDir, "remote-core-only")
+	fullOnlyDir := filepath.Join(fixDir, "remote-full-only")
+	neitherDir := filepath.Join(fixDir, "remote-neither")
+	for _, d := range []string{coreOnlyDir, fullOnlyDir, neitherDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(coreBin, filepath.Join(coreOnlyDir, "crolendar-core")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(fullBin, filepath.Join(fullOnlyDir, "crolendar")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake `ssh` reads REMOTE_BIN_DIR from env, verifies `-- <host> <cmd>`, and executes
+	// the remote command with PATH=$REMOTE_BIN_DIR:<stubBin>:/usr/bin:/bin (using default
+	// remote `--dump` with crontab -l, systemctl, journalctl, and XDG jobs.json).
+	sshShimDir := filepath.Join(fixDir, "ssh-shim")
+	if err := os.MkdirAll(sshShimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sshShimScript := fmt.Sprintf(`#!/bin/sh
+cmd=""
+for a in "$@"; do
+  cmd="$a"
+done
+case "$cmd" in
+  "crolendar-core --dump")
+    bin="crolendar-core"
+    ;;
+  "crolendar --dump")
+    bin="crolendar"
+    ;;
+  *)
+    echo "unexpected remote cmd: $cmd" >&2
+    exit 2
+    ;;
+esac
+if [ ! -x "$REMOTE_BIN_DIR/$bin" ]; then
+  echo "sh: 1: $bin: not found" >&2
+  exit 127
+fi
+exec env PATH="$REMOTE_BIN_DIR:%s:/usr/bin:/bin" HOME=%q XDG_CONFIG_HOME=%q TZ=UTC "$REMOTE_BIN_DIR/$bin" --dump --systemd user --kube-context off
+`, stubBin, fixDir, xdgDir)
+	if err := os.WriteFile(filepath.Join(sshShimDir, "ssh"), []byte(sshShimScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", sshShimDir+":"+origPath)
+
+	winStart := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	winEnd := winStart.AddDate(0, 0, 7)
+
+	// Build reference occurrence map from local core engine (keyed by "<source>:<id>").
+	wantOccs := make(map[string][]time.Time, len(localEnv.Jobs))
+	for _, j := range localEnv.Jobs {
+		wantOccs[j.Source+":"+j.ID] = j.OccurrencesInRange(winStart, winEnd)
+	}
+
+	verifyRemote13 := func(label, remoteDir string) {
+		t.Helper()
+		t.Setenv("REMOTE_BIN_DIR", remoteDir)
+		p, err := core.NewSSHProvider("prod-" + label)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := p.ListJobs(context.Background())
+		if err != nil {
+			t.Fatalf("%s SSH ListJobs failed: %v", label, err)
+		}
+		if len(res.Jobs) != 13 {
+			t.Fatalf("%s expected 13 remote jobs, got %d", label, len(res.Jobs))
+		}
+		matched := 0
+		for _, rj := range res.Jobs {
+			want, ok := wantOccs[rj.ID]
+			if !ok {
+				t.Fatalf("%s unexpected remote job id %q", label, rj.ID)
+			}
+			got := rj.OccurrencesInRange(winStart, winEnd)
+			if len(got) != len(want) {
+				t.Fatalf("%s job %q occurrence count mismatch: got %d want %d", label, rj.ID, len(got), len(want))
+			}
+			for i := range want {
+				if !got[i].Equal(want[i]) {
+					t.Fatalf("%s job %q occ[%d] mismatch: got %s want %s", label, rj.ID, i, got[i], want[i])
+				}
+			}
+			matched++
+		}
+		if matched != 13 {
+			t.Fatalf("%s expected 13/13 occurrence-exact matches, got %d/13", label, matched)
+		}
+	}
+
+	verifyRemote13("core-only", coreOnlyDir)
+	verifyRemote13("full-only", fullOnlyDir)
+
+	t.Setenv("REMOTE_BIN_DIR", neitherDir)
+	start := time.Now()
+	testRes := core.TestSSHHost(context.Background(), "prod-neither")
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("neither-installed probe took too long: %v", elapsed)
+	}
+	if testRes.Kind != core.SSHTestNoCrolendar {
+		t.Fatalf("expected SSHTestNoCrolendar for bare remote, got kind=%q summary=%q err=%v", testRes.Kind, testRes.Summary, testRes.Err)
+	}
+}
