@@ -85,6 +85,15 @@ ARCH=amd64    # amd64 or arm64
 
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar-core_${VERSION}_linux_${ARCH}.tar.gz"
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/checksums.txt"
+curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/checksums.txt.sigstore.json"
+
+# Optional cryptographic authenticity check (requires cosign):
+cosign verify-blob \
+  --bundle checksums.txt.sigstore.json \
+  --certificate-identity "https://github.com/CodeFXR/Crolendar/.github/workflows/release.yml@refs/tags/v${VERSION}" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  checksums.txt
+
 grep -F "crolendar-core_${VERSION}_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c -
 
 tar -xzf "crolendar-core_${VERSION}_linux_${ARCH}.tar.gz" crolendar-core
