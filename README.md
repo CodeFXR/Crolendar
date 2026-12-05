@@ -7,7 +7,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square" alt="Go 1.26+" />
-    <img src="https://img.shields.io/badge/License-MIT-00ADD8?style=flat-square" alt="MIT License" />
+    <img src="https://img.shields.io/badge/License-AGPL--3.0-00ADD8?style=flat-square" alt="AGPL-3.0 License" />
     <img src="https://img.shields.io/badge/Status-Read--Only%20v0.1-00ADD8?style=flat-square" alt="Read-Only v0.1" />
   </p>
 
@@ -38,7 +38,7 @@ Crolendar is a read-only calendar that puts scheduled jobs from multiple systems
 <a id="install"></a>
 ## Install
 
-Two static binaries are published on the [Releases](https://github.com/CodeFXR/Crolendar/releases) page:
+Two static Linux (`amd64` and `arm64`) binaries are published on the [Releases](https://github.com/CodeFXR/Crolendar/releases) page:
 
 | Binary | Where to install | Contains |
 |---|---|---|
@@ -51,10 +51,9 @@ Kubernetes clusters need nothing installed on cluster nodes.
 
 ```bash
 VERSION=0.1.0
-OS=linux      # linux or darwin
 ARCH=amd64    # amd64 or arm64
 
-curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar_${VERSION}_${OS}_${ARCH}.tar.gz"
+curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar_${VERSION}_linux_${ARCH}.tar.gz"
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/checksums.txt"
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/checksums.txt.sigstore.json"
 
@@ -65,10 +64,9 @@ cosign verify-blob \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   checksums.txt
 
-grep -F "crolendar_${VERSION}_${OS}_${ARCH}.tar.gz" checksums.txt | sha256sum -c -
-# macOS: grep -F "crolendar_${VERSION}_${OS}_${ARCH}.tar.gz" checksums.txt | shasum -a 256 -c -
+grep -F "crolendar_${VERSION}_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c -
 
-tar -xzf "crolendar_${VERSION}_${OS}_${ARCH}.tar.gz" crolendar
+tar -xzf "crolendar_${VERSION}_linux_${ARCH}.tar.gz" crolendar
 install -m 0755 crolendar ~/.local/bin/crolendar
 crolendar --version
 ```
@@ -223,4 +221,4 @@ Tools exposed (all annotated `readOnlyHint: true`, `destructiveHint: false`, `op
 <a id="license"></a>
 ## License
 
-[MIT](LICENSE) &copy; 2026 CodeFXR
+[AGPL-3.0](LICENSE) &copy; 2026 CodeFXR
