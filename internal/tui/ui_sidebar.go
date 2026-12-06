@@ -105,12 +105,12 @@ func renderSidebar(m Model, bodyHeight int) string {
 	var sections []string
 	var usedLines int
 	if compact {
-		sections = []string{logo, sectionHeader("CALENDAR"), calNav, sectionHeader("MANAGE"), manageNav}
+		sections = []string{logo, sectionHeader("VIEWS"), calNav, sectionHeader("MANAGE"), manageNav}
 		usedLines = 3 + 1 + len(calendarItems) + 1 + len(manageItems) // 12 lines (fits 44x14)
 	} else {
 		sections = []string{
 			logo,
-			sectionHeader("CALENDAR"), separator, calNav,
+			sectionHeader("VIEWS"), separator, calNav,
 			"",
 			sectionHeader("MANAGE"), separator, manageNav,
 		}

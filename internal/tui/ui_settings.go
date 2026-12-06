@@ -164,7 +164,15 @@ func renderSettingsView(m Model, availWidth, bodyHeight int) string {
 		return itemLines
 	}
 
-	availLines := bodyHeight - headerLines
+	sysDefaultsLabel := "System defaults: shown"
+	sysDefaultsStyle := mutedTextStyle
+	if m.view.hideSystemDefaults {
+		sysDefaultsLabel = "System defaults: hidden"
+		sysDefaultsStyle = warnTextStyle
+	}
+	sysDefaultsLine := sysDefaultsStyle.PaddingLeft(2).Render(truncateWidth(sysDefaultsLabel, maxLineWidth))
+
+	availLines := bodyHeight - headerLines - 1 // reserve 1 row for sysDefaultsLine
 	if statusBanner != "" && availLines > 1 {
 		availLines--
 	}
@@ -204,6 +212,7 @@ func renderSettingsView(m Model, availWidth, bodyHeight int) string {
 	}
 
 	var visible []string
+	visible = append(visible, sysDefaultsLine)
 	if statusBanner != "" {
 		visible = append(visible, statusBanner)
 	}

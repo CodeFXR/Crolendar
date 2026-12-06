@@ -762,15 +762,16 @@ func TestTUIQoLSystemDefaultsToggleSidebarSectionsAndCleanRows(t *testing.T) {
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	m = next.(Model)
 
-	// 1. Sidebar separates CALENDAR and MANAGE cleanly.
+	// 1. Sidebar separates VIEWS and MANAGE cleanly.
 	plain := ansi.Strip(m.View())
-	calIdx := strings.Index(plain, "CALENDAR")
+	viewsIdx := strings.Index(plain, "VIEWS")
 	manIdx := strings.Index(plain, "MANAGE")
-	if calIdx < 0 || manIdx < 0 || manIdx < calIdx {
-		t.Fatalf("expected CALENDAR followed by MANAGE in sidebar:\n%s", plain)
+	if viewsIdx < 0 || manIdx < 0 || manIdx < viewsIdx {
+		t.Fatalf("expected VIEWS followed by MANAGE in sidebar:\n%s", plain)
 	}
 
 	// 2. Toggle system defaults via 's': hides OS system timers + distro user defaults, keeps user cron & exported timer.
+	// Top month/day header stays clean (no "system hidden" clutter); Settings shows the state instead.
 	if got := len(m.visibleJobs()); got != 5 {
 		t.Fatalf("expected 5 visible jobs initially, got %d", got)
 	}
@@ -780,8 +781,14 @@ func TestTUIQoLSystemDefaultsToggleSidebarSectionsAndCleanRows(t *testing.T) {
 	if len(vis) != 2 {
 		t.Fatalf("expected 2 visible user jobs after pressing 's', got %d: %+v", len(vis), vis)
 	}
-	if !strings.Contains(m.formatFilterSuffix(), "system hidden") {
-		t.Fatalf("expected 'system hidden' in filter suffix, got %q", m.formatFilterSuffix())
+	if m.formatFilterSuffix() != "" {
+		t.Fatalf("expected month/day header filter suffix to omit system-hidden text, got %q", m.formatFilterSuffix())
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}})
+	m = next.(Model)
+	settingsHiddenPlain := ansi.Strip(m.View())
+	if !strings.Contains(settingsHiddenPlain, "System defaults: hidden") {
+		t.Fatalf("expected Settings view to display System defaults: hidden:\n%s", settingsHiddenPlain)
 	}
 	// Pressing '0' resets filters including hideSystemDefaults.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})

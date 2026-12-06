@@ -207,21 +207,16 @@ func (m Model) visibleJobs() []core.JobSpec {
 }
 
 func (m Model) formatFilterSuffix() string {
-	var parts []string
-	if m.view.sourceFilter != "" && m.view.namespaceFilter != "" {
-		parts = append(parts, m.formatSourceDisplay(m.view.sourceFilter)+"/"+m.view.namespaceFilter)
-	} else if m.view.namespaceFilter != "" {
-		parts = append(parts, "ns:"+m.view.namespaceFilter)
-	} else if m.view.sourceFilter != "" {
-		parts = append(parts, m.formatSourceDisplay(m.view.sourceFilter))
-	}
-	if m.view.hideSystemDefaults {
-		parts = append(parts, "system hidden")
-	}
-	if len(parts) == 0 {
+	if m.view.sourceFilter == "" && m.view.namespaceFilter == "" {
 		return ""
 	}
-	return "  ·  " + strings.Join(parts, "  ·  ")
+	if m.view.sourceFilter != "" && m.view.namespaceFilter != "" {
+		return "  ·  " + m.formatSourceDisplay(m.view.sourceFilter) + "/" + m.view.namespaceFilter
+	}
+	if m.view.namespaceFilter != "" {
+		return "  ·  ns:" + m.view.namespaceFilter
+	}
+	return "  ·  " + m.formatSourceDisplay(m.view.sourceFilter)
 }
 
 func (m *Model) cycleSourceFilter(delta int) {
