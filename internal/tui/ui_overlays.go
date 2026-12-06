@@ -134,11 +134,201 @@ func (m Model) sourceEntries() []sourceEntry {
 	return out
 }
 
+// jobSchedulerSource returns the normalized scheduler/source type for j
+// ("cron", "systemd", "crolendar", "k8s") regardless of whether j is local
+// or collected from a remote SSH host.
+func jobSchedulerSource(j core.JobSpec) string {
+	src := core.SanitizeText(j.Source)
+	switch core.ClassifySourceKind(src) {
+	case core.SourceKindCluster:
+		return "k8s"
+	case core.SourceKindHost:
+		if idx := strings.IndexByte(j.ID, ':'); idx > 0 {
+			switch j.ID[:idx] {
+			case "cron", "systemd", core.OwnJobsSource:
+				return j.ID[:idx]
+			}
+		}
+		if owner := core.SanitizeText(j.Owner); owner != "" {
+			if idx := strings.IndexByte(owner, '/'); idx > 0 {
+				owner = owner[:idx]
+			}
+			switch owner {
+			case "cron", "systemd", core.OwnJobsSource:
+				return owner
+			}
+		}
+		if j.Schedule.Kind == core.ScheduleCalendar {
+			return "systemd"
+		}
+		return "cron"
+	default:
+		if src == "" {
+			return "other"
+		}
+		return src
+	}
+}
+
+// schedulerEntries returns the ordered scheduler source entries ("cron", "systemd",
+// "crolendar", "k8s") with counts filtered by the active hostFilter and system-defaults toggle.
+func (m Model) schedulerEntries() []sourceEntry {
+	var out []sourceEntry
+	idxByName := make(map[string]int)
+	addOrGet := func(name string) *sourceEntry {
+		if name == "" {
+			return nil
+		}
+		if idx, ok := idxByName[name]; ok {
+			return &out[idx]
+		}
+		out = append(out, sourceEntry{
+			Name:    name,
+			Display: name,
+			Kind:    core.SourceKindLocal,
+		})
+		idx := len(out) - 1
+		idxByName[name] = idx
+		return &out[idx]
+	}
+
+	for _, st := range m.app.ProviderStatuses {
+		kind := core.ClassifySourceKind(st.Name)
+		if kind == core.SourceKindHost {
+			continue
+		}
+		if kind == core.SourceKindCluster {
+			e := addOrGet("k8s")
+			if e != nil {
+				if st.Err != nil {
+					e.HasErr = true
+				}
+				if len(st.Warnings) > 0 {
+					e.HasWarn = true
+				}
+			}
+			continue
+		}
+		if st.Name == core.OwnJobsSource && st.Count == 0 && st.Err == nil && len(st.Warnings) == 0 {
+			continue
+		}
+		e := addOrGet(core.SanitizeText(st.Name))
+		if e != nil {
+			if st.Err != nil {
+				e.HasErr = true
+			}
+			if len(st.Warnings) > 0 {
+				e.HasWarn = true
+			}
+		}
+	}
+	for _, j := range m.app.Jobs {
+		schedSrc := jobSchedulerSource(j)
+		e := addOrGet(schedSrc)
+		if e == nil {
+			continue
+		}
+		if m.view.hideSystemDefaults && isSystemDefaultJob(j) {
+			continue
+		}
+		if m.view.hostFilter != "" && core.SanitizeText(j.Source) != m.view.hostFilter {
+			continue
+		}
+		e.Count++
+	}
+	return out
+}
+
+// hostEntries returns only remote SSH hosts and Kubernetes clusters (never a Local row),
+// with counts filtered by the active sourceFilter and system-defaults toggle.
+func (m Model) hostEntries() []sourceEntry {
+	var sshEntries []sourceEntry
+	var clusterEntries []sourceEntry
+	idxByName := make(map[string]struct {
+		kind core.SourceKind
+		idx  int
+	})
+	addOrGet := func(rawName string) *sourceEntry {
+		name := core.SanitizeText(rawName)
+		kind := core.ClassifySourceKind(name)
+		if kind != core.SourceKindHost && kind != core.SourceKindCluster {
+			return nil
+		}
+		if loc, ok := idxByName[name]; ok {
+			if loc.kind == core.SourceKindCluster {
+				return &clusterEntries[loc.idx]
+			}
+			return &sshEntries[loc.idx]
+		}
+		entry := sourceEntry{
+			Name:     name,
+			Display:  m.formatSourceDisplay(name),
+			Kind:     kind,
+			IsRemote: true,
+		}
+		if kind == core.SourceKindCluster {
+			clusterEntries = append(clusterEntries, entry)
+			idx := len(clusterEntries) - 1
+			idxByName[name] = struct {
+				kind core.SourceKind
+				idx  int
+			}{kind: kind, idx: idx}
+			return &clusterEntries[idx]
+		}
+		sshEntries = append(sshEntries, entry)
+		idx := len(sshEntries) - 1
+		idxByName[name] = struct {
+			kind core.SourceKind
+			idx  int
+		}{kind: kind, idx: idx}
+		return &sshEntries[idx]
+	}
+
+	for _, st := range m.app.ProviderStatuses {
+		e := addOrGet(st.Name)
+		if e == nil {
+			continue
+		}
+		if st.Err != nil {
+			e.HasErr = true
+		}
+		if len(st.Warnings) > 0 {
+			e.HasWarn = true
+		}
+	}
+	for _, hc := range m.app.ConfigHosts {
+		addOrGet("ssh:" + hc.Target)
+	}
+	for _, eh := range m.app.EphemeralSSHHosts {
+		addOrGet("ssh:" + eh)
+	}
+	for _, j := range m.app.Jobs {
+		e := addOrGet(j.Source)
+		if e == nil {
+			continue
+		}
+		if m.view.hideSystemDefaults && isSystemDefaultJob(j) {
+			continue
+		}
+		if m.view.sourceFilter != "" && jobSchedulerSource(j) != m.view.sourceFilter {
+			continue
+		}
+		e.Count++
+	}
+	out := make([]sourceEntry, 0, len(sshEntries)+len(clusterEntries))
+	out = append(out, sshEntries...)
+	out = append(out, clusterEntries...)
+	return out
+}
+
 // clusterNamespaces returns the sorted unique namespaces available under the
-// current cluster source filter (or across cluster sources when viewing All).
+// current host/cluster filter (or across cluster sources when viewing All).
 // Non-cluster sources (Local / SSH Host) never populate cluster namespace cycling (U-2).
 func (m Model) clusterNamespaces() []string {
-	if m.view.sourceFilter != "" && core.ClassifySourceKind(m.view.sourceFilter) != core.SourceKindCluster {
+	if m.view.hostFilter != "" && core.ClassifySourceKind(m.view.hostFilter) != core.SourceKindCluster {
+		return nil
+	}
+	if m.view.sourceFilter != "" && m.view.sourceFilter != "k8s" {
 		return nil
 	}
 	seen := make(map[string]struct{})
@@ -146,7 +336,7 @@ func (m Model) clusterNamespaces() []string {
 		if j.SourceKind() != core.SourceKindCluster {
 			continue
 		}
-		if m.view.sourceFilter != "" && core.SanitizeText(j.Source) != m.view.sourceFilter {
+		if m.view.hostFilter != "" && core.SanitizeText(j.Source) != m.view.hostFilter {
 			continue
 		}
 		if ns := core.SanitizeText(j.Namespace); ns != "" {
@@ -184,10 +374,11 @@ func isSystemDefaultJob(j core.JobSpec) bool {
 	return false
 }
 
-// visibleJobs returns the jobs active under the current sidebar source/host/cluster,
-// optional cluster namespace filter, and system-default toggle.
+// visibleJobs returns the jobs active under the current composable scheduler source
+// filter, remote host/cluster filter, optional cluster namespace filter, and
+// system-default toggle.
 func (m Model) visibleJobs() []core.JobSpec {
-	if m.view.sourceFilter == "" && m.view.namespaceFilter == "" && !m.view.hideSystemDefaults {
+	if m.view.sourceFilter == "" && m.view.hostFilter == "" && m.view.namespaceFilter == "" && !m.view.hideSystemDefaults {
 		return m.app.Jobs
 	}
 	filtered := make([]core.JobSpec, 0, len(m.app.Jobs))
@@ -195,7 +386,10 @@ func (m Model) visibleJobs() []core.JobSpec {
 		if m.view.hideSystemDefaults && isSystemDefaultJob(j) {
 			continue
 		}
-		if m.view.sourceFilter != "" && core.SanitizeText(j.Source) != m.view.sourceFilter {
+		if m.view.sourceFilter != "" && jobSchedulerSource(j) != m.view.sourceFilter {
+			continue
+		}
+		if m.view.hostFilter != "" && core.SanitizeText(j.Source) != m.view.hostFilter {
 			continue
 		}
 		if m.view.namespaceFilter != "" && core.SanitizeText(j.Namespace) != m.view.namespaceFilter {
@@ -207,23 +401,27 @@ func (m Model) visibleJobs() []core.JobSpec {
 }
 
 func (m Model) formatFilterSuffix() string {
-	if m.view.sourceFilter == "" && m.view.namespaceFilter == "" {
+	var parts []string
+	if m.view.hostFilter != "" && m.view.namespaceFilter != "" {
+		parts = append(parts, m.formatSourceDisplay(m.view.hostFilter)+"/"+m.view.namespaceFilter)
+	} else if m.view.hostFilter != "" {
+		parts = append(parts, m.formatSourceDisplay(m.view.hostFilter))
+	} else if m.view.namespaceFilter != "" {
+		parts = append(parts, "ns:"+m.view.namespaceFilter)
+	}
+	if m.view.sourceFilter != "" && !(m.view.sourceFilter == "k8s" && core.ClassifySourceKind(m.view.hostFilter) == core.SourceKindCluster) {
+		parts = append(parts, m.view.sourceFilter)
+	}
+	if len(parts) == 0 {
 		return ""
 	}
-	if m.view.sourceFilter != "" && m.view.namespaceFilter != "" {
-		return "  ·  " + m.formatSourceDisplay(m.view.sourceFilter) + "/" + m.view.namespaceFilter
-	}
-	if m.view.namespaceFilter != "" {
-		return "  ·  ns:" + m.view.namespaceFilter
-	}
-	return "  ·  " + m.formatSourceDisplay(m.view.sourceFilter)
+	return "  ·  " + strings.Join(parts, " · ")
 }
 
 func (m *Model) cycleSourceFilter(delta int) {
-	entries := m.sourceEntries()
+	entries := m.schedulerEntries()
 	if len(entries) == 0 {
 		m.view.sourceFilter = ""
-		m.view.namespaceFilter = ""
 		return
 	}
 	// Cycle order: "" (All), entries[0].Name, entries[1].Name, ...
@@ -242,6 +440,36 @@ func (m *Model) cycleSourceFilter(delta int) {
 		m.view.sourceFilter = ""
 	} else {
 		m.view.sourceFilter = entries[next-1].Name
+	}
+	if m.view.sourceFilter != "" && m.view.sourceFilter != "k8s" {
+		m.view.namespaceFilter = ""
+	}
+	m.view.inspectorIdx = 0
+}
+
+func (m *Model) cycleHostFilter(delta int) {
+	entries := m.hostEntries()
+	if len(entries) == 0 {
+		m.view.hostFilter = ""
+		m.view.namespaceFilter = ""
+		return
+	}
+	// Cycle order: "" (All), entries[0].Name, entries[1].Name, ...
+	total := len(entries) + 1
+	cur := 0
+	if m.view.hostFilter != "" {
+		for i, e := range entries {
+			if e.Name == m.view.hostFilter {
+				cur = i + 1
+				break
+			}
+		}
+	}
+	next := (cur + delta%total + total) % total
+	if next == 0 {
+		m.view.hostFilter = ""
+	} else {
+		m.view.hostFilter = entries[next-1].Name
 	}
 	m.view.namespaceFilter = ""
 	m.view.inspectorIdx = 0
@@ -275,7 +503,7 @@ func (m *Model) cycleNamespaceFilter(delta int) {
 func (m *Model) reconcileSourceFilter() {
 	if m.view.sourceFilter != "" {
 		found := false
-		for _, e := range m.sourceEntries() {
+		for _, e := range m.schedulerEntries() {
 			if e.Name == m.view.sourceFilter {
 				found = true
 				break
@@ -283,6 +511,18 @@ func (m *Model) reconcileSourceFilter() {
 		}
 		if !found {
 			m.view.sourceFilter = ""
+		}
+	}
+	if m.view.hostFilter != "" {
+		found := false
+		for _, e := range m.hostEntries() {
+			if e.Name == m.view.hostFilter {
+				found = true
+				break
+			}
+		}
+		if !found {
+			m.view.hostFilter = ""
 		}
 	}
 	if m.view.namespaceFilter != "" {
@@ -347,10 +587,11 @@ func renderHelpOverlay(availWidth, bodyHeight int) string {
 		row("[ / ] or H/L", "Previous / next week (Week/Day)"),
 		row("t", "Jump to Today (or test host in Hosts view)"),
 		sectionStyle.Render("Sources, Hosts & Inspection"),
-		row("f / F", "Cycle source / host / cluster filter"),
+		row("f / F", "Cycle source filter (cron, systemd, ...)"),
+		row("g / G", "Cycle remote host / cluster filter"),
 		row("s", "Hide / show OS system default timers"),
 		row("n / N", "Cycle cluster namespace filter"),
-		row("0", "Reset all filters"),
+		row("0", "Reset source, host & namespace filters"),
 		row("i", "Inspect selected day or Settings job"),
 		row("a / e / d", "Add / relabel / remove SSH host (Hosts view)"),
 		row("r", "Reload local and SSH providers"),

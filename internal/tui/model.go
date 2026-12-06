@@ -106,7 +106,8 @@ type ViewState struct {
 	hostLastResults      map[string]core.SSHTestResult
 	hostsError           string
 	hostsNotice          string
-	sourceFilter         string // "" means All sources; otherwise matches JobSpec.Source (e.g. "cron", "systemd", "ssh:host", "k8s:ctx")
+	sourceFilter         string // "" means All scheduler sources; otherwise "cron", "systemd", "crolendar", "k8s"
+	hostFilter           string // "" means All hosts (local + remotes/clusters); otherwise "ssh:<host>" or "k8s:<ctx>"
 	namespaceFilter      string // "" means All namespaces; filters inside cluster jobs (U-2)
 	hideSystemDefaults   bool   // toggles visibility of OS-shipped system default timers
 	showHelp             bool
@@ -630,6 +631,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cycleSourceFilter(-1)
 			m = updateViewContent(m)
 			return m, nil
+		case "g":
+			m.cycleHostFilter(1)
+			m = updateViewContent(m)
+			return m, nil
+		case "G":
+			m.cycleHostFilter(-1)
+			m = updateViewContent(m)
+			return m, nil
 		case "n":
 			if m.view.state == viewInbox {
 				m.view.focusGrid = true
@@ -647,8 +656,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case "0":
-			if m.view.sourceFilter != "" || m.view.namespaceFilter != "" {
+			if m.view.sourceFilter != "" || m.view.hostFilter != "" || m.view.namespaceFilter != "" {
 				m.view.sourceFilter = ""
+				m.view.hostFilter = ""
 				m.view.namespaceFilter = ""
 				m.view.inspectorIdx = 0
 				m = updateViewContent(m)
@@ -1298,15 +1308,31 @@ func (m Model) renderFooter() string {
 		Padding(0, 1).
 		Render(focusLabel)
 
-	hints := []footerHint{
-		{label: "move", key: "hjkl"},
-		{label: "today", key: "t"},
-		{label: "source", key: "f"},
-		{label: "system", key: "s"},
-		{label: "inspect", key: "i"},
-		{label: "help", key: "?"},
-		{label: "quit", key: "q"},
+	hasRemotes := len(m.hostEntries()) > 0
+	calendarHints := func(withReload bool) []footerHint {
+		h := []footerHint{
+			{label: "move", key: "hjkl"},
+			{label: "today", key: "t"},
+			{label: "source", key: "f"},
+		}
+		if hasRemotes {
+			h = append(h, footerHint{label: "host", key: "g"})
+		}
+		h = append(h,
+			footerHint{label: "system", key: "s"},
+			footerHint{label: "inspect", key: "i"},
+		)
+		if withReload {
+			h = append(h, footerHint{label: "reload", key: "r"})
+		}
+		h = append(h,
+			footerHint{label: "help", key: "?"},
+			footerHint{label: "quit", key: "q"},
+		)
+		return h
 	}
+
+	hints := calendarHints(false)
 	if m.view.showHelp {
 		hints = []footerHint{{label: "close", key: "?/Esc"}}
 	} else if m.view.showInspector {
@@ -1393,27 +1419,9 @@ func (m Model) renderFooter() string {
 			}
 		}
 	} else if m.view.state == viewWeek || m.view.state == viewDay {
-		hints = []footerHint{
-			{label: "move", key: "hjkl"},
-			{label: "today", key: "t"},
-			{label: "source", key: "f"},
-			{label: "system", key: "s"},
-			{label: "inspect", key: "i"},
-			{label: "reload", key: "r"},
-			{label: "help", key: "?"},
-			{label: "quit", key: "q"},
-		}
+		hints = calendarHints(true)
 	} else if len(m.app.Providers) > 0 {
-		hints = []footerHint{
-			{label: "move", key: "hjkl"},
-			{label: "today", key: "t"},
-			{label: "source", key: "f"},
-			{label: "system", key: "s"},
-			{label: "inspect", key: "i"},
-			{label: "reload", key: "r"},
-			{label: "help", key: "?"},
-			{label: "quit", key: "q"},
-		}
+		hints = calendarHints(true)
 	}
 
 	statusNote := ""

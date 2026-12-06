@@ -876,16 +876,21 @@ func TestSidebarSourcesFilteringOverlaysAndOverlapPolish(t *testing.T) {
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 	m = next.(Model)
 
-	// 1. Sidebar lists SOURCES / HOSTS including remote @prod-web-1 and @dead-node cleanly within bounds.
-	sb := renderSidebar(m, 32)
-	if !strings.Contains(sb, "SOURCES / HOSTS") || !strings.Contains(sb, "@prod-web-1") || !strings.Contains(sb, "@dead-node") {
-		t.Fatalf("expected sidebar SOURCES / HOSTS with remote hosts, got:\n%s", sb)
+	// 1. Sidebar separates SOURCES (cron, systemd) and HOSTS (@prod-web-1, @dead-node — no Local row) cleanly within bounds.
+	sb := renderSidebar(m, 34)
+	if !strings.Contains(sb, "SOURCES") || !strings.Contains(sb, "HOSTS") || !strings.Contains(sb, "@prod-web-1") || !strings.Contains(sb, "@dead-node") {
+		t.Fatalf("expected sidebar SOURCES and HOSTS with remote hosts, got:\n%s", sb)
+	}
+	for _, he := range m.hostEntries() {
+		if strings.EqualFold(he.Name, "local") || strings.EqualFold(he.Display, "local") {
+			t.Fatalf("HOSTS section must not include a Local entry, got %+v", m.hostEntries())
+		}
 	}
 	if w := lipgloss.Width(sb); w > sidebarFullWidth {
 		t.Fatalf("sidebar width=%d exceeded sidebarFullWidth=%d", w, sidebarFullWidth)
 	}
-	if h := lipgloss.Height(sb); h > 32 {
-		t.Fatalf("sidebar height=%d exceeded bodyHeight=32", h)
+	if h := lipgloss.Height(sb); h > 34 {
+		t.Fatalf("sidebar height=%d exceeded bodyHeight=34", h)
 	}
 
 	// Minimum terminal 44x14 must never overflow sidebar or full view.
@@ -900,32 +905,43 @@ func TestSidebarSourcesFilteringOverlaysAndOverlapPolish(t *testing.T) {
 	next, _ = m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 	m = next.(Model)
 
-	// 2. Press 'f' to cycle source filter: "" -> "cron" -> "systemd" -> "ssh:prod-web-1".
-	for _, want := range []string{"cron", "systemd", "ssh:prod-web-1"} {
-		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
-		m = next.(Model)
-		if m.view.sourceFilter != want {
-			t.Fatalf("expected sourceFilter=%q, got %q", want, m.view.sourceFilter)
-		}
-		if len(m.visibleJobs()) != 1 || m.visibleJobs()[0].Source != want {
-			t.Fatalf("expected 1 visible job for %q, got %+v", want, m.visibleJobs())
-		}
+	// 2. Press 'f' to cycle SOURCES (scheduler type): "" -> "cron" (2 jobs: local + remote cron!) -> "systemd" (1 job).
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	m = next.(Model)
+	if m.view.sourceFilter != "cron" || len(m.visibleJobs()) != 2 {
+		t.Fatalf("expected sourceFilter='cron' with 2 jobs (local + remote cron), got filter=%q jobs=%d", m.view.sourceFilter, len(m.visibleJobs()))
 	}
-	// Agenda view header should show the active filter tag @prod-web-1.
+	// Compose with 'g' (HOSTS): source='cron' + host='ssh:prod-web-1' -> ONLY the 1 remote cron job on prod-web-1!
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	m = next.(Model)
+	if m.view.hostFilter != "ssh:prod-web-1" || len(m.visibleJobs()) != 1 || m.visibleJobs()[0].Source != "ssh:prod-web-1" {
+		t.Fatalf("expected composable cron + ssh:prod-web-1 (1 job), got src=%q host=%q jobs=%+v", m.view.sourceFilter, m.view.hostFilter, m.visibleJobs())
+	}
+	// Agenda view header should show the active filter tag @prod-web-1 and cron.
 	if v := m.View(); !strings.Contains(v, "@prod-web-1") {
 		t.Fatalf("expected active filter tag @prod-web-1 in Agenda view")
 	}
-
-	// Press 'F' to step backward -> "systemd", then '0' to reset to All.
+	// Step host backward with 'G' -> back to All hosts; step source forward with 'f' -> "systemd" (1 job).
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	m = next.(Model)
+	if m.view.hostFilter != "" {
+		t.Fatalf("expected G to step hostFilter back to All, got %q", m.view.hostFilter)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	m = next.(Model)
+	if m.view.sourceFilter != "systemd" || len(m.visibleJobs()) != 1 {
+		t.Fatalf("expected f to step to systemd (1 job), got filter=%q jobs=%d", m.view.sourceFilter, len(m.visibleJobs()))
+	}
+	// Press 'F' to step backward -> "cron", then '0' to reset to All (3 jobs).
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}})
 	m = next.(Model)
-	if m.view.sourceFilter != "systemd" {
-		t.Fatalf("expected F to step back to systemd, got %q", m.view.sourceFilter)
+	if m.view.sourceFilter != "cron" {
+		t.Fatalf("expected F to step back to cron, got %q", m.view.sourceFilter)
 	}
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})
 	m = next.(Model)
-	if m.view.sourceFilter != "" || len(m.visibleJobs()) != 3 {
-		t.Fatalf("expected 0 to reset filter to All (3 jobs), got filter=%q jobs=%d", m.view.sourceFilter, len(m.visibleJobs()))
+	if m.view.sourceFilter != "" || m.view.hostFilter != "" || len(m.visibleJobs()) != 3 {
+		t.Fatalf("expected 0 to reset filters to All (3 jobs), got src=%q host=%q jobs=%d", m.view.sourceFilter, m.view.hostFilter, len(m.visibleJobs()))
 	}
 
 	// 3. Day view same-hour overlap badge when 3 jobs hit 09:00 UTC.
@@ -986,8 +1002,9 @@ func TestSidebarSourcesFilteringOverlaysAndOverlapPolish(t *testing.T) {
 		t.Fatal("expected '?' to close help overlay")
 	}
 
-	// 6. Reload reconciliation clears stale sourceFilter when a source disappears.
-	m.view.sourceFilter = "ssh:prod-web-1"
+	// 6. Reload reconciliation clears stale hostFilter and sourceFilter when sources disappear.
+	m.view.hostFilter = "ssh:prod-web-1"
+	m.view.sourceFilter = "systemd"
 	m.view.loadGen = 2
 	next, _ = m.Update(providersLoadedMsg{
 		gen: 2,
@@ -997,8 +1014,8 @@ func TestSidebarSourcesFilteringOverlaysAndOverlapPolish(t *testing.T) {
 		},
 	})
 	m = next.(Model)
-	if m.view.sourceFilter != "" {
-		t.Fatalf("expected stale sourceFilter to reset on reload, got %q", m.view.sourceFilter)
+	if m.view.hostFilter != "" || m.view.sourceFilter != "" {
+		t.Fatalf("expected stale hostFilter and sourceFilter to reset on reload, got host=%q src=%q", m.view.hostFilter, m.view.sourceFilter)
 	}
 }
 
@@ -1243,8 +1260,8 @@ func TestK8sClusterSidebarTaxonomyNamespaceFilterSuspendedPolicyAndPrunedHistory
 
 	// Agenda view shows active scheduled jobs with [sched] badge AND suspended summary without scheduling nightly-cleanup.
 	agendaOut := ansi.Strip(m.View())
-	if !strings.Contains(agendaOut, "SOURCES / CLUSTERS") || !strings.Contains(agendaOut, "k8s:prod") {
-		t.Fatalf("expected SOURCES / CLUSTERS and k8s:prod in sidebar, got:\n%s", agendaOut)
+	if !strings.Contains(agendaOut, "CLUSTERS") || !strings.Contains(agendaOut, "k8s:prod") {
+		t.Fatalf("expected CLUSTERS and k8s:prod in sidebar, got:\n%s", agendaOut)
 	}
 	if !strings.Contains(agendaOut, "[sched:deadline]") {
 		t.Fatalf("K-4 expected [sched:deadline] indicator on past deadline-affected date in Agenda, got:\n%s", agendaOut)
@@ -1260,13 +1277,13 @@ func TestK8sClusterSidebarTaxonomyNamespaceFilterSuspendedPolicyAndPrunedHistory
 		t.Fatalf("K-3 expected Suspended summary line in Agenda, got:\n%s", agendaOut)
 	}
 
-	// Namespace filter ('n') cycles inside cluster namespaces (ops -> payments -> All) and '0' resets.
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	// Host/cluster filter ('g') + Namespace filter ('n') cycles inside cluster namespaces (ops -> payments -> All) and '0' resets.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
 	m = next.(Model)
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
 	m = next.(Model)
-	if m.view.sourceFilter != "k8s:prod" || m.view.namespaceFilter != "ops" || len(m.visibleJobs()) != 1 {
-		t.Fatalf("expected namespace filter 'ops' (1 job), got src=%q ns=%q jobs=%d", m.view.sourceFilter, m.view.namespaceFilter, len(m.visibleJobs()))
+	if m.view.hostFilter != "k8s:prod" || m.view.namespaceFilter != "ops" || len(m.visibleJobs()) != 1 {
+		t.Fatalf("expected namespace filter 'ops' (1 job), got host=%q ns=%q jobs=%d", m.view.hostFilter, m.view.namespaceFilter, len(m.visibleJobs()))
 	}
 	if !strings.Contains(m.formatFilterSuffix(), "k8s:prod/ops") {
 		t.Fatalf("expected filter suffix k8s:prod/ops, got %q", m.formatFilterSuffix())
@@ -1316,8 +1333,8 @@ func TestK8sClusterSidebarTaxonomyNamespaceFilterSuspendedPolicyAndPrunedHistory
 	m = m.switchView(viewAgenda, false)
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})
 	m = next.(Model)
-	if m.view.sourceFilter != "" || m.view.namespaceFilter != "" {
-		t.Fatalf("expected '0' to reset both filters, got src=%q ns=%q", m.view.sourceFilter, m.view.namespaceFilter)
+	if m.view.sourceFilter != "" || m.view.hostFilter != "" || m.view.namespaceFilter != "" {
+		t.Fatalf("expected '0' to reset all filters, got src=%q host=%q ns=%q", m.view.sourceFilter, m.view.hostFilter, m.view.namespaceFilter)
 	}
 	next, _ = m.Update(tea.WindowSizeMsg{Width: minTermWidth, Height: minTermHeight})
 	m = next.(Model)

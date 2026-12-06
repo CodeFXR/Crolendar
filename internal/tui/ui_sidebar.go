@@ -117,74 +117,46 @@ func renderSidebar(m Model, bodyHeight int) string {
 		usedLines = 3 + 2 + len(calendarItems) + 1 + 2 + len(manageItems) // 15 lines
 	}
 
-	// Render SOURCES / HOSTS section below MANAGE whenever vertical room allows.
-	entries := m.sourceEntries()
-	availSourceRows := bodyHeight - usedLines - 4 // blank + header + separator + "All" row
-	if len(entries) > 0 && availSourceRows >= 1 {
-		hasHost := false
-		hasCluster := false
-		for _, e := range entries {
-			if e.Kind == core.SourceKindHost {
-				hasHost = true
-			} else if e.Kind == core.SourceKindCluster {
-				hasCluster = true
-			}
-		}
-		srcTitle := "SOURCES"
-		switch {
-		case hasHost && !hasCluster:
-			srcTitle = "SOURCES / HOSTS"
-		case hasCluster && !hasHost:
-			srcTitle = "SOURCES / CLUSTERS"
-		}
-		srcHeader := lipgloss.NewStyle().
-			Width(sbW).
-			Align(lipgloss.Center).
-			Foreground(mutedGray).
-			Bold(true).
-			Render(srcTitle)
+	// Render separated SOURCES (scheduler types) and HOSTS (remote hosts/clusters)
+	// sections below MANAGE whenever vertical room allows.
+	schedEntries := m.schedulerEntries()
+	remoteEntries := m.hostEntries()
 
-		innerW := sbW - 3 // 2 left pad + 1 right margin
-		renderSourceRow := func(active bool, indicator string, indStyle lipgloss.Style, label string, count int) string {
-			countStr := fmt.Sprintf("%d", count)
-			prefix := "  "
-			nameStyle := navItemStyle
-			if active {
-				prefix = "• "
-				nameStyle = selectedNavFocusStyle
-			}
-			// Layout: prefix(2) + indicator(1) + space(1) + name + space(1) + count
-			fixedW := 2 + 1 + 1 + 1 + len(countStr)
-			nameBudget := innerW - fixedW
-			if nameBudget < 3 {
-				nameBudget = 3
-			}
-			trimmedName := truncateWidth(label, nameBudget)
-			pad := nameBudget - lipgloss.Width(trimmedName)
-			if pad < 0 {
-				pad = 0
-			}
-			return nameStyle.Render(prefix) +
-				indStyle.Render(indicator) + " " +
-				nameStyle.Render(trimmedName+strings.Repeat(" ", pad)) + " " +
-				mutedTextStyle.Render(countStr)
+	innerW := sbW - 3 // 2 left pad + 1 right margin
+	renderFilterRow := func(active bool, indicator string, indStyle lipgloss.Style, label string, count int) string {
+		countStr := fmt.Sprintf("%d", count)
+		prefix := "  "
+		nameStyle := navItemStyle
+		if active {
+			prefix = "• "
+			nameStyle = selectedNavFocusStyle
 		}
+		// Layout: prefix(2) + indicator(1) + space(1) + name + space(1) + count
+		fixedW := 2 + 1 + 1 + 1 + len(countStr)
+		nameBudget := innerW - fixedW
+		if nameBudget < 3 {
+			nameBudget = 3
+		}
+		trimmedName := truncateWidth(label, nameBudget)
+		pad := nameBudget - lipgloss.Width(trimmedName)
+		if pad < 0 {
+			pad = 0
+		}
+		return nameStyle.Render(prefix) +
+			indStyle.Render(indicator) + " " +
+			nameStyle.Render(trimmedName+strings.Repeat(" ", pad)) + " " +
+			mutedTextStyle.Render(countStr)
+	}
 
-		allCount := 0
-		for _, j := range m.app.Jobs {
-			if !m.view.hideSystemDefaults || !isSystemDefaultJob(j) {
-				allCount++
-			}
+	renderEntryList := func(entries []sourceEntry, activeName string, allCount int, maxItemRows int, emptyHint string) []string {
+		lines := []string{
+			renderFilterRow(activeName == "", "◎", okTextStyle, "All", allCount),
 		}
-		srcLines := []string{
-			renderSourceRow(m.view.sourceFilter == "", "◎", okTextStyle, "All", allCount),
-		}
-
 		showCount := len(entries)
 		overflow := 0
-		if showCount > availSourceRows {
-			if availSourceRows > 1 {
-				showCount = availSourceRows - 1
+		if showCount > maxItemRows {
+			if maxItemRows > 1 {
+				showCount = maxItemRows - 1
 				overflow = len(entries) - showCount
 			} else {
 				showCount = 0
@@ -202,18 +174,91 @@ func renderSidebar(m Model, bodyHeight int) string {
 				ind = "!"
 				indStyle = warnTextStyle
 			}
-			srcLines = append(srcLines, renderSourceRow(m.view.sourceFilter == e.Name, ind, indStyle, e.Display, e.Count))
+			lines = append(lines, renderFilterRow(activeName == e.Name, ind, indStyle, e.Display, e.Count))
 		}
 		if overflow > 0 {
-			srcLines = append(srcLines, mutedTextStyle.Render(fmt.Sprintf("  +%d more", overflow)))
-		} else if !hasHost && !hasCluster && len(entries)+1 <= availSourceRows {
-			srcLines = append(srcLines, mutedTextStyle.Render("  5: + Add host"))
+			lines = append(lines, mutedTextStyle.Render(fmt.Sprintf("  +%d more", overflow)))
+		} else if emptyHint != "" && len(entries)+1 <= maxItemRows {
+			lines = append(lines, mutedTextStyle.Render(emptyHint))
 		}
+		return lines
+	}
+
+	// Reserve room for HOSTS section when remote hosts or clusters exist so both
+	// SOURCES and HOSTS stay visible cleanly on standard terminals.
+	hasRemotes := len(remoteEntries) > 0
+	hostReserve := 0
+	if hasRemotes {
+		// blank + header + sep + "All" + at least 1 host row
+		hostReserve = 5
+		if len(remoteEntries) >= 2 && bodyHeight-usedLines >= 14 {
+			hostReserve = 6
+		}
+	}
+
+	availSourceRows := bodyHeight - usedLines - 4 - hostReserve // blank + header + sep + "All"
+	if availSourceRows < 1 && hasRemotes {
+		// If space is tight, let SOURCES show at least 1 row before reserving HOSTS.
+		availSourceRows = bodyHeight - usedLines - 4
+	}
+	if len(schedEntries) > 0 && availSourceRows >= 1 {
+		allSchedCount := 0
+		for _, j := range m.app.Jobs {
+			if m.view.hideSystemDefaults && isSystemDefaultJob(j) {
+				continue
+			}
+			if m.view.hostFilter != "" && core.SanitizeText(j.Source) != m.view.hostFilter {
+				continue
+			}
+			allSchedCount++
+		}
+		addHostHint := ""
+		if !hasRemotes {
+			addHostHint = "  5: + Add host"
+		}
+		srcLines := renderEntryList(schedEntries, m.view.sourceFilter, allSchedCount, availSourceRows, addHostHint)
 		srcBlock := lipgloss.NewStyle().
 			Width(sbW).
 			PaddingLeft(2).
 			Render(lipgloss.JoinVertical(lipgloss.Left, srcLines...))
-		sections = append(sections, "", srcHeader, separator, srcBlock)
+		sections = append(sections, "", sectionHeader("SOURCES"), separator, srcBlock)
+		usedLines += 3 + len(srcLines)
+	}
+
+	availHostRows := bodyHeight - usedLines - 4 // blank + header + sep + "All"
+	if hasRemotes && availHostRows >= 1 {
+		hasHost := false
+		hasCluster := false
+		for _, e := range remoteEntries {
+			if e.Kind == core.SourceKindHost {
+				hasHost = true
+			} else if e.Kind == core.SourceKindCluster {
+				hasCluster = true
+			}
+		}
+		hostTitle := "HOSTS"
+		switch {
+		case hasCluster && !hasHost:
+			hostTitle = "CLUSTERS"
+		case hasHost && hasCluster:
+			hostTitle = "HOSTS / CLUSTERS"
+		}
+		allHostCount := 0
+		for _, j := range m.app.Jobs {
+			if m.view.hideSystemDefaults && isSystemDefaultJob(j) {
+				continue
+			}
+			if m.view.sourceFilter != "" && jobSchedulerSource(j) != m.view.sourceFilter {
+				continue
+			}
+			allHostCount++
+		}
+		hostLines := renderEntryList(remoteEntries, m.view.hostFilter, allHostCount, availHostRows, "")
+		hostBlock := lipgloss.NewStyle().
+			Width(sbW).
+			PaddingLeft(2).
+			Render(lipgloss.JoinVertical(lipgloss.Left, hostLines...))
+		sections = append(sections, "", sectionHeader(hostTitle), separator, hostBlock)
 	}
 
 	topSection := lipgloss.JoinVertical(lipgloss.Left, sections...)
