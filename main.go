@@ -42,7 +42,7 @@ func runMCP(args []string) int {
 		return 2
 	}
 
-	opts, err := mcpserver.NewFromConfig(version, *cfgPath, *jobsPath)
+	opts, err := mcpserver.NewFromConfig(core.ResolveVersion(version), *cfgPath, *jobsPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crolendar mcp error: %v\n", err)
 		return 1
@@ -78,7 +78,7 @@ func run() (exitCode int) {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("crolendar %s\n", version)
+		fmt.Printf("crolendar %s\n", core.ResolveVersion(version))
 		return 0
 	}
 

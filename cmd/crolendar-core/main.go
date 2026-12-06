@@ -39,7 +39,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if *showVersion {
-		fmt.Fprintf(stdout, "crolendar-core %s\n", version)
+		fmt.Fprintf(stdout, "crolendar-core %s\n", core.ResolveVersion(version))
 		return 0
 	}
 	if !*dumpMode {
