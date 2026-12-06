@@ -1,0 +1,353 @@
+package core
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	systemdUnitPrefix         = "crolendar-"
+	systemdManagedMarkerStart = "# Managed by Crolendar (proposal:"
+	maxSystemdUnitBytes       = 256 * 1024
+)
+
+// SystemdExportRunner abstracts `systemctl --user ...` for deterministic testing
+// while production uses real `systemctl` with C locale and bounded output.
+type SystemdExportRunner func(ctx context.Context, args ...string) (stderr string, err error)
+
+func defaultSystemdExportRunner(ctx context.Context, args ...string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, "systemctl", args...)
+	cmd.Env = subprocessEnvWithCLocale()
+	cmd.Stdin = nil
+	cmd.WaitDelay = 2 * time.Second
+	var stderr limitedBuffer
+	stderr.limit = 32 * 1024
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return strings.TrimSpace(SanitizeText(stderr.buf.String())), err
+}
+
+// ResolveSystemdUserUnitDir returns ~/.config/systemd/user (or $XDG_CONFIG_HOME/systemd/user),
+// strictly enforcing user scope — never system scope, never /etc/systemd/system (EB-13).
+func ResolveSystemdUserUnitDir(override string) (string, error) {
+	if strings.TrimSpace(override) != "" {
+		clean, err := validateConfigPath(override)
+		if err != nil {
+			return "", err
+		}
+		if strings.HasPrefix(clean, "/etc/systemd/") || strings.HasPrefix(clean, "/usr/lib/systemd/") || strings.HasPrefix(clean, "/lib/systemd/") {
+			return "", errors.New("system-scope systemd directories are forbidden (EB-13: user scope only)")
+		}
+		return clean, nil
+	}
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" && !hasUnsafePathRune(xdg) && filepath.IsAbs(xdg) {
+		return filepath.Join(filepath.Clean(xdg), "systemd", "user"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve user home directory for systemd user units: %w", err)
+	}
+	return filepath.Join(home, ".config", "systemd", "user"), nil
+}
+
+// systemdUnitNames returns the deterministic service and timer unit names for proposalID.
+func systemdUnitNames(proposalID string) (serviceName, timerName string) {
+	base := systemdUnitPrefix + proposalID
+	return base + ".service", base + ".timer"
+}
+
+// systemdManagedMarker returns the exact identity comment embedded in Crolendar-managed units (EB-6).
+func systemdManagedMarker(proposalID string) string {
+	return fmt.Sprintf("%s%s)", systemdManagedMarkerStart, proposalID)
+}
+
+// escapeSystemdExecArg encodes a command string for safe inclusion inside a
+// double-quoted ExecStart=/bin/sh -c "..." argument per systemd.service(5) and
+// systemd.syntax(7) (EB-3):
+//   - \ -> \\ (escape backslash for systemd unquoting)
+//   - " -> \" (escape double quote for systemd double-quoted word)
+//   - % -> %% (prevent systemd specifier expansion like %u, %h, %i)
+//   - $ -> $$ (prevent systemd environment-variable substitution before /bin/sh sees it)
+func escapeSystemdExecArg(cmd string) string {
+	var b strings.Builder
+	b.Grow(len(cmd) + 16)
+	for i := 0; i < len(cmd); i++ {
+		switch cmd[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '%':
+			b.WriteString(`%%`)
+		case '$':
+			b.WriteString(`$$`)
+		default:
+			b.WriteByte(cmd[i])
+		}
+	}
+	return b.String()
+}
+
+// escapeSystemdUnitValue escapes % specifiers in non-ExecStart unit header
+// fields (like Description=) so attacker-supplied titles cannot expand specifiers (EB-3).
+func escapeSystemdUnitValue(val string) string {
+	return strings.ReplaceAll(val, "%", "%%")
+}
+
+// RenderSystemdUnits generates the exact .service and .timer unit file contents
+// and their combined SHA-256 artifact hash without writing to disk.
+func RenderSystemdUnits(p Proposal, now time.Time) (serviceName, serviceContent, timerName, timerContent, artifactHash string, err error) {
+	if err := validateProposalID(p.ID); err != nil {
+		return "", "", "", "", "", err
+	}
+	if err := validateExportCommand(p.Command, ExportTargetSystemd); err != nil {
+		return "", "", "", "", "", err
+	}
+	if err := rejectControlOrNewline("job title", p.Job.Title); err != nil {
+		return "", "", "", "", "", err
+	}
+	onCalendars, err := TranslateScheduleToSystemd(p.Job, now)
+	if err != nil {
+		return "", "", "", "", "", err
+	}
+
+	serviceName, timerName = systemdUnitNames(p.ID)
+	marker := systemdManagedMarker(p.ID)
+	desc := strings.TrimSpace(p.Job.Title)
+	if desc == "" {
+		desc = "Crolendar job " + p.ID
+	}
+
+	var svc strings.Builder
+	svc.WriteString(marker + "\n")
+	svc.WriteString("# Cron semantics: job command executes via /bin/sh -c\n")
+	svc.WriteString("[Unit]\n")
+	svc.WriteString("Description=Crolendar: " + escapeSystemdUnitValue(desc) + "\n\n")
+	svc.WriteString("[Service]\n")
+	svc.WriteString("Type=oneshot\n")
+	svc.WriteString("ExecStart=/bin/sh -c \"" + escapeSystemdExecArg(p.Command) + "\"\n")
+
+	var tmr strings.Builder
+	tmr.WriteString(marker + "\n")
+	tmr.WriteString("# First run is the next scheduled occurrence (Persistent=false; never run on enable)\n")
+	tmr.WriteString("[Unit]\n")
+	tmr.WriteString("Description=Crolendar timer: " + escapeSystemdUnitValue(desc) + "\n\n")
+	tmr.WriteString("[Timer]\n")
+	for _, expr := range onCalendars {
+		tmr.WriteString("OnCalendar=" + expr + "\n")
+	}
+	tmr.WriteString("Persistent=false\n")
+	tmr.WriteString("Unit=" + serviceName + "\n\n")
+	tmr.WriteString("[Install]\n")
+	tmr.WriteString("WantedBy=timers.target\n")
+
+	serviceContent = svc.String()
+	timerContent = tmr.String()
+	artifactHash = hashSystemdArtifacts(serviceName, serviceContent, timerName, timerContent)
+	return serviceName, serviceContent, timerName, timerContent, artifactHash, nil
+}
+
+func hashSystemdArtifacts(serviceName, serviceContent, timerName, timerContent string) string {
+	h := sha256.New()
+	h.Write([]byte("service:" + serviceName + "\n"))
+	h.Write([]byte(serviceContent))
+	h.Write([]byte("\x00timer:" + timerName + "\n"))
+	h.Write([]byte(timerContent))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func readSystemdUnitChecked(path, expectedMarker string) (content string, exists bool, isManaged bool, err error) {
+	f, _, openErr := openConfigFileReadOnlyWithLimit(path, maxSystemdUnitBytes)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return "", false, false, nil
+		}
+		return "", false, false, openErr
+	}
+	defer f.Close()
+	buf := make([]byte, maxSystemdUnitBytes+1)
+	n, readErr := f.Read(buf)
+	if readErr != nil && readErr.Error() != "EOF" {
+		return "", true, false, readErr
+	}
+	if n > maxSystemdUnitBytes {
+		return "", true, false, fmt.Errorf("unit file %s exceeds size limit", filepath.Base(path))
+	}
+	text := string(buf[:n])
+	firstLine := text
+	if idx := strings.IndexByte(text, '\n'); idx >= 0 {
+		firstLine = text[:idx]
+	}
+	managed := strings.TrimSpace(firstLine) == expectedMarker
+	return text, true, managed, nil
+}
+
+func checkSystemdDrift(p Proposal, unitDir string) (DriftState, string) {
+	if p.Export == nil {
+		return DriftNone, ""
+	}
+	serviceName, timerName := systemdUnitNames(p.ID)
+	marker := systemdManagedMarker(p.ID)
+	svcPath := filepath.Join(unitDir, serviceName)
+	tmrPath := filepath.Join(unitDir, timerName)
+
+	svcText, svcExists, svcManaged, svcErr := readSystemdUnitChecked(svcPath, marker)
+	tmrText, tmrExists, tmrManaged, tmrErr := readSystemdUnitChecked(tmrPath, marker)
+	if svcErr != nil || tmrErr != nil {
+		return DriftDrifted, "cannot read on-disk systemd unit files cleanly"
+	}
+	if !svcExists && !tmrExists {
+		return DriftMissing, "exported systemd unit files are missing from disk"
+	}
+	if !svcExists || !tmrExists {
+		return DriftDrifted, "one of the exported systemd unit files is missing"
+	}
+	if !svcManaged || !tmrManaged {
+		return DriftDrifted, "systemd unit file no longer carries Crolendar managed marker"
+	}
+	gotHash := hashSystemdArtifacts(serviceName, svcText, timerName, tmrText)
+	if p.Export.ArtifactHash != "" && gotHash != p.Export.ArtifactHash {
+		return DriftDrifted, "systemd unit files were modified on disk after export"
+	}
+	return DriftClean, ""
+}
+
+func exportToSystemd(ctx context.Context, p Proposal, opts ExportOptions, now time.Time) (ExportRecord, string, error) {
+	unitDir, err := ResolveSystemdUserUnitDir(opts.SystemdUnitDir)
+	if err != nil {
+		return ExportRecord{}, "resolve_unit_dir", err
+	}
+	serviceName, serviceContent, timerName, timerContent, artifactHash, err := RenderSystemdUnits(p, now)
+	if err != nil {
+		return ExportRecord{}, "render_units", err
+	}
+
+	svcPath := filepath.Join(unitDir, serviceName)
+	tmrPath := filepath.Join(unitDir, timerName)
+	marker := systemdManagedMarker(p.ID)
+
+	// EB-6: Refuse overwriting any foreign unit file without Crolendar's marker.
+	for _, checkPath := range []string{svcPath, tmrPath} {
+		_, exists, managed, readErr := readSystemdUnitChecked(checkPath, marker)
+		if readErr != nil {
+			return ExportRecord{}, "check_existing_unit", fmt.Errorf("cannot inspect %s: %w", filepath.Base(checkPath), readErr)
+		}
+		if exists && !managed {
+			return ExportRecord{}, "foreign_collision", fmt.Errorf("refusing to overwrite foreign systemd unit %s (missing Crolendar marker; EB-6)", filepath.Base(checkPath))
+		}
+	}
+
+	// EB-9: Refuse overwriting drifted Crolendar unit unless explicitly confirmed.
+	if p.Export != nil && p.Export.ArtifactHash != "" {
+		drift, reason := checkSystemdDrift(p, unitDir)
+		if drift == DriftDrifted && !opts.ForceDrift {
+			return ExportRecord{}, "drift_detected", fmt.Errorf("exported systemd units drifted (%s); confirm drift overwrite explicitly (EB-9)", reason)
+		}
+	}
+
+	rec := ExportRecord{
+		Target:       ExportTargetSystemd,
+		ArtifactIDs:  []string{serviceName, timerName},
+		ArtifactHash: artifactHash,
+		ExportedAt:   now.UTC(),
+	}
+
+	// Step 1: Write .service atomically (EB-7 tracks every written path).
+	if err := writeConfigFileAtomic(svcPath, []byte(serviceContent)); err != nil {
+		return rec, "write_service", fmt.Errorf("write %s: %w", serviceName, err)
+	}
+	rec.WrittenPaths = append(rec.WrittenPaths, svcPath)
+
+	// Step 2: Write .timer atomically.
+	if err := writeConfigFileAtomic(tmrPath, []byte(timerContent)); err != nil {
+		return rec, "write_timer", fmt.Errorf("write %s: %w", timerName, err)
+	}
+	rec.WrittenPaths = append(rec.WrittenPaths, tmrPath)
+
+	runner := opts.SystemdRunner
+	if runner == nil {
+		runner = defaultSystemdExportRunner
+	}
+
+	// Step 3: systemctl --user daemon-reload
+	if stderr, err := runner(ctx, "--user", "daemon-reload"); err != nil {
+		return rec, "daemon_reload", fmt.Errorf("systemctl --user daemon-reload failed: %s", sanitizeExportErr(stderr, err))
+	}
+
+	// Step 4: systemctl --user enable --now <timer> ONLY (never start .service; EB-10).
+	if stderr, err := runner(ctx, "--user", "enable", "--now", timerName); err != nil {
+		return rec, "enable_timer", fmt.Errorf("systemctl --user enable --now %s failed: %s", timerName, sanitizeExportErr(stderr, err))
+	}
+
+	return rec, "", nil
+}
+
+func removeSystemdExport(ctx context.Context, p Proposal, opts ExportOptions) (string, error) {
+	unitDir, err := ResolveSystemdUserUnitDir(opts.SystemdUnitDir)
+	if err != nil {
+		return "", err
+	}
+	serviceName, timerName := systemdUnitNames(p.ID)
+	marker := systemdManagedMarker(p.ID)
+	svcPath := filepath.Join(unitDir, serviceName)
+	tmrPath := filepath.Join(unitDir, timerName)
+
+	// EB-6 & EB-9: Verify ownership and drift before removing.
+	for _, checkPath := range []string{svcPath, tmrPath} {
+		_, exists, managed, readErr := readSystemdUnitChecked(checkPath, marker)
+		if readErr != nil {
+			return "", fmt.Errorf("cannot inspect %s before removal: %w", filepath.Base(checkPath), readErr)
+		}
+		if exists && !managed {
+			return "", fmt.Errorf("refusing to remove foreign systemd unit %s (missing Crolendar marker; EB-6)", filepath.Base(checkPath))
+		}
+	}
+
+	drift, reason := checkSystemdDrift(p, unitDir)
+	if drift == DriftDrifted && !opts.ForceDrift {
+		return "", fmt.Errorf("exported systemd units drifted (%s); confirm drift removal explicitly (EB-9)", reason)
+	}
+
+	runner := opts.SystemdRunner
+	if runner == nil {
+		runner = defaultSystemdExportRunner
+	}
+
+	// Disable timer first (ignore not-found if user already removed unit file).
+	if _, err := runner(ctx, "--user", "disable", "--now", timerName); err != nil && drift != DriftMissing {
+		return "", fmt.Errorf("systemctl --user disable --now %s failed: %w", timerName, err)
+	}
+
+	for _, rmPath := range []string{tmrPath, svcPath} {
+		if rmErr := os.Remove(rmPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return "", fmt.Errorf("remove %s: %w", filepath.Base(rmPath), rmErr)
+		}
+	}
+
+	if stderr, err := runner(ctx, "--user", "daemon-reload"); err != nil {
+		return "", fmt.Errorf("systemctl --user daemon-reload after removal failed: %s", sanitizeExportErr(stderr, err))
+	}
+	return fmt.Sprintf("disabled %s and removed %s, %s", timerName, timerName, serviceName), nil
+}
+
+func sanitizeExportErr(stderr string, err error) string {
+	s := strings.TrimSpace(SanitizeText(stderr))
+	if s != "" {
+		return TruncateUTF8Bytes(s, 200)
+	}
+	if err != nil {
+		return TruncateUTF8Bytes(SanitizeText(err.Error()), 200)
+	}
+	return "unknown error"
+}

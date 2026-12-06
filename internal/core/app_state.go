@@ -30,6 +30,8 @@ type AppState struct {
 	LocalCrontabPath     string
 	LocalSystemdScope    string
 	LocalJobsPath        string
+	ProposalsPath        string
+	ProposalStore        *ProposalStore
 	historyEnricher      HistoryEnricher
 }
 
@@ -192,6 +194,7 @@ func (s *AppState) RebuildProviders() error {
 		KubeContext:    s.EffectiveKubeContext(),
 		K8sFactory:     s.K8sFactory,
 		JobsPath:       s.LocalJobsPath,
+		ProposalsPath:  s.ProposalsPath,
 	})
 	if err != nil {
 		return err
@@ -394,6 +397,7 @@ type ProviderBuildOptions struct {
 	KubeContext    string
 	K8sFactory     KubeProviderFactory
 	JobsPath       string
+	ProposalsPath  string
 	DisableOwnJobs bool
 }
 
@@ -465,7 +469,7 @@ func BuildProvidersWithOptions(opts ProviderBuildOptions) ([]JobProvider, error)
 		ownEnabled = false
 	}
 	if ownEnabled {
-		providers = append(providers, NewOwnJobsProvider(opts.JobsPath))
+		providers = append(providers, NewOwnJobsProviderWithProposals(opts.JobsPath, opts.ProposalsPath))
 	}
 
 	for _, host := range hosts {

@@ -52,6 +52,10 @@ func renderSidebar(m Model, bodyHeight int) string {
 		icon string
 		key  string
 	}
+	inboxName := "Inbox"
+	if pending := m.pendingProposalCount(); pending > 0 {
+		inboxName = fmt.Sprintf("Inbox(%d)", pending)
+	}
 	items := []navItem{
 		{name: "Agenda", icon: "≡", key: "1"},
 		{name: "Month", icon: "◈", key: "2"},
@@ -59,6 +63,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 		{name: "Day", icon: "○", key: "4"},
 		{name: "Hosts", icon: "◎", key: "5"},
 		{name: "Settings", icon: "◇", key: "6"},
+		{name: inboxName, icon: "□", key: "7"},
 	}
 
 	var lines []string

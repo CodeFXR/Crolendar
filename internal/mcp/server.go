@@ -31,11 +31,12 @@ const (
 	defaultCallTimeout         = 6 * time.Second
 )
 
-// Options configures the read-only Crolendar MCP server.
-// No write paths or config-save references exist anywhere in this package (M-1).
+// Options configures the Crolendar MCP server (read-only timeline tools plus
+// pending-only job proposals; zero approval/export/system-write paths exist; EB-1).
 type Options struct {
 	Version        string
 	Loader         *core.ProviderLoader
+	ProposalStore  *core.ProposalStore
 	Overrides      map[core.JobKey]core.JobOverride
 	ConfigHosts    []core.HostConfig
 	ConfigWarnings []string
@@ -44,10 +45,15 @@ type Options struct {
 	NowFn          func() time.Time
 }
 
-// NewFromConfig builds read-only MCP Options using the exact same config and
-// own-jobs store rules as the TUI — configured hosts and cluster only, with no
+// NewFromConfig builds MCP Options using the exact same config, own-jobs, and
+// proposals store rules as the TUI — configured hosts and cluster only, with no
 // flag-only extras or widened ssh/kubeconfig access.
 func NewFromConfig(version, configPath, jobsPath string) (Options, error) {
+	return NewFromConfigWithProposals(version, configPath, jobsPath, "")
+}
+
+// NewFromConfigWithProposals builds MCP Options with an optional explicit proposalsPath.
+func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath string) (Options, error) {
 	resolvedCfg, err := core.ResolveConfigPath(configPath)
 	if err != nil {
 		if strings.TrimSpace(configPath) != "" {
@@ -81,18 +87,25 @@ func NewFromConfig(version, configPath, jobsPath string) (Options, error) {
 		sshHosts = append(sshHosts, h.Target)
 	}
 	providers, err := core.BuildProvidersWithOptions(core.ProviderBuildOptions{
-		SSHHosts:    sshHosts,
-		KubeContext: cfgData.KubeContext,
-		K8sFactory:  k8sprovider.NewProvider,
-		JobsPath:    strings.TrimSpace(jobsPath),
+		SSHHosts:      sshHosts,
+		KubeContext:   cfgData.KubeContext,
+		K8sFactory:    k8sprovider.NewProvider,
+		JobsPath:      strings.TrimSpace(jobsPath),
+		ProposalsPath: strings.TrimSpace(proposalsPath),
 	})
 	if err != nil {
 		return Options{}, err
 	}
 
+	propStore, propErr := core.NewProposalStore(strings.TrimSpace(proposalsPath))
+	if propErr != nil && strings.TrimSpace(proposalsPath) != "" {
+		return Options{}, fmt.Errorf("proposals store error: %w", propErr)
+	}
+
 	return Options{
 		Version:        version,
 		Loader:         core.NewProviderLoaderWithHistory(providers, core.NewJournalHistoryProvider()),
+		ProposalStore:  propStore,
 		Overrides:      cfgData.Overrides,
 		ConfigHosts:    cfgData.Hosts,
 		ConfigWarnings: cfgWarnings,
@@ -111,6 +124,7 @@ type snapshotCall struct {
 type Server struct {
 	mcpServer      *mcp.Server
 	loader         *core.ProviderLoader
+	proposalStore  *core.ProposalStore
 	overrides      map[core.JobKey]core.JobOverride
 	configHosts    []core.HostConfig
 	configWarnings []string
@@ -141,6 +155,7 @@ func NewServer(opts Options) *Server {
 
 	s := &Server{
 		loader:         opts.Loader,
+		proposalStore:  opts.ProposalStore,
 		overrides:      opts.Overrides,
 		configHosts:    opts.ConfigHosts,
 		configWarnings: opts.ConfigWarnings,
@@ -191,6 +206,8 @@ func NewServer(opts Options) *Server {
 		Description: "Return recorded run history where supported (journald systemd/cron, Kubernetes Jobs) and honest empty status where unsupported (plain cron, own jobs).",
 		Annotations: readOnlyAnn,
 	}, s.handleGetRunHistory)
+
+	s.registerProposalTools(srv)
 
 	s.mcpServer = srv
 	return s

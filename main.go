@@ -32,6 +32,7 @@ func runMCP(args []string) int {
 	fs.SetOutput(os.Stderr)
 	cfgPath := fs.String("config", "", "Path to config JSON file (default: $XDG_CONFIG_HOME/crolendar/config.json)")
 	jobsPath := fs.String("jobs", "", "Path to own-jobs JSON file (default: $XDG_CONFIG_HOME/crolendar/jobs.json)")
+	proposalsPath := fs.String("proposals", "", "Path to proposals JSON file (default: $XDG_CONFIG_HOME/crolendar/proposals.json)")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -43,7 +44,7 @@ func runMCP(args []string) int {
 		return 2
 	}
 
-	opts, err := mcpserver.NewFromConfig(core.ResolveVersion(version), *cfgPath, *jobsPath)
+	opts, err := mcpserver.NewFromConfigWithProposals(core.ResolveVersion(version), *cfgPath, *jobsPath, *proposalsPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crolendar mcp error: %v\n", err)
 		return 1
@@ -61,8 +62,13 @@ func runMCP(args []string) int {
 }
 
 func run() (exitCode int) {
-	if len(os.Args) > 1 && os.Args[1] == "mcp" {
-		return runMCP(os.Args[2:])
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "mcp":
+			return runMCP(os.Args[2:])
+		case "proposals", "propose", "show-proposal", "approve", "reject", "withdraw", "remove-export":
+			return runProposalSubcommand(os.Args[1], os.Args[2:])
+		}
 	}
 
 	demo := flag.Bool("demo", false, "Populate UI with sample scheduled jobs")
@@ -75,6 +81,7 @@ func run() (exitCode int) {
 	dumpMode := flag.Bool("dump", false, "Headless mode: write local JobSpec JSON envelope to stdout and exit")
 	configPath := flag.String("config", "", "Path to config JSON file (default: $XDG_CONFIG_HOME/crolendar/config.json)")
 	jobsPath := flag.String("jobs", "", "Path to Crolendar own-jobs JSON file (default: $XDG_CONFIG_HOME/crolendar/jobs.json)")
+	proposalsPath := flag.String("proposals", "", "Path to Crolendar proposals JSON file (default: $XDG_CONFIG_HOME/crolendar/proposals.json)")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
@@ -147,6 +154,13 @@ func run() (exitCode int) {
 		app.KubeConfigPath = strings.TrimSpace(*kubeConfigPath)
 		app.K8sFactory = k8sprovider.NewProvider
 		app.LocalJobsPath = strings.TrimSpace(*jobsPath)
+		app.ProposalsPath = strings.TrimSpace(*proposalsPath)
+		if ps, psErr := core.NewProposalStore(app.ProposalsPath); psErr == nil {
+			app.ProposalStore = ps
+		} else if app.ProposalsPath != "" {
+			fmt.Fprintf(os.Stderr, "crolendar proposals error: %v\n", psErr)
+			return 1
+		}
 	}
 
 	explicitConfig := strings.TrimSpace(*configPath) != ""

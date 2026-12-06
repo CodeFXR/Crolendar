@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
+	batchv1 "k8s.io/api/batch/v1"
+	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
 )
 
@@ -1009,5 +1011,72 @@ users:
 		if _, statErr := os.Stat(markerHostLocal); !os.IsNotExist(statErr) {
 			t.Fatalf("host-local BuildProvidersWithOptions executed kubeconfig plugin: statErr=%v", statErr)
 		}
+	}
+}
+
+func TestStep7ExportedK8sCronJobYAMLStrictBatchV1Validity(t *testing.T) {
+	dir := t.TempDir()
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(dir, 0o700)
+	}
+	store, err := core.NewProposalStore(filepath.Join(dir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(dir, "backup-cronjob.yaml")
+	prop, err := store.Propose(core.ProposeInput{
+		Title:         "Cluster backup",
+		Command:       `echo "hello $USER" && /usr/local/bin/snap --tag='daily'`,
+		ScheduleKind:  core.ScheduleCron,
+		ScheduleExpr:  "15 3 * * 1-5",
+		TimeZone:      "America/New_York",
+		Target:        core.ExportTargetK8sYAML,
+		K8sNamespace:  "ops-prod",
+		K8sImage:      "alpine:3.21",
+		K8sOutputPath: outPath,
+		Proposer:      "mcp:k8s-planner/1.0",
+	})
+	if err != nil {
+		t.Fatalf("Propose(k8s_yaml) failed: %v", err)
+	}
+	approver, _ := core.NewHumanApprover("cli")
+	exported, err := store.ApproveAndExport(context.Background(), approver, prop.ID, prop.ContentHash, core.ExportOptions{
+		K8sOutputPath: outPath,
+	})
+	if err != nil || exported.State != core.ProposalExported {
+		t.Fatalf("ApproveAndExport(k8s_yaml) failed: err=%v state=%v", err, exported.State)
+	}
+
+	rawYAML, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read exported YAML failed: %v", err)
+	}
+	jsonBytes, err := k8syaml.ToJSON(rawYAML)
+	if err != nil {
+		t.Fatalf("k8s YAML->JSON failed: %v\n%s", err, string(rawYAML))
+	}
+	obj, _, err := k8sStrictCodec.Decode(jsonBytes, &k8sCronJobGVK, &batchv1.CronJob{})
+	if err != nil {
+		t.Fatalf("strict batch/v1 CronJob decode failed: %v\n%s", err, string(rawYAML))
+	}
+	cj, ok := obj.(*batchv1.CronJob)
+	if !ok {
+		t.Fatalf("expected *batchv1.CronJob, got %T", obj)
+	}
+	if cj.Namespace != "ops-prod" || cj.Name != "crolendar-"+prop.ID {
+		t.Fatalf("unexpected CronJob metadata: %s/%s", cj.Namespace, cj.Name)
+	}
+	if cj.Spec.Schedule != "15 3 * * 1-5" {
+		t.Fatalf("unexpected CronJob schedule: %q", cj.Spec.Schedule)
+	}
+	if cj.Spec.TimeZone == nil || *cj.Spec.TimeZone != "America/New_York" {
+		t.Fatalf("unexpected CronJob timeZone: %v", cj.Spec.TimeZone)
+	}
+	containers := cj.Spec.JobTemplate.Spec.Template.Spec.Containers
+	if len(containers) != 1 || containers[0].Image != "alpine:3.21" {
+		t.Fatalf("unexpected containers: %+v", containers)
+	}
+	if len(containers[0].Command) != 3 || containers[0].Command[0] != "/bin/sh" || containers[0].Command[1] != "-c" || containers[0].Command[2] != prop.Command {
+		t.Fatalf("unexpected container command: %#v", containers[0].Command)
 	}
 }

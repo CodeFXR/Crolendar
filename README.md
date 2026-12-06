@@ -8,7 +8,7 @@
   <p>
     <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square" alt="Go 1.26+" />
     <img src="https://img.shields.io/badge/License-AGPL--3.0-00ADD8?style=flat-square" alt="AGPL-3.0 License" />
-    <img src="https://img.shields.io/badge/Status-Read--Only%20v0.1-00ADD8?style=flat-square" alt="Read-Only v0.1" />
+    <img src="https://img.shields.io/badge/Status-v0.1--rc-00ADD8?style=flat-square" alt="v0.1-rc" />
   </p>
 
   <p>
@@ -22,16 +22,16 @@
 
 ---
 
-Crolendar is a read-only calendar that puts scheduled jobs from multiple systems onto one timeline.
+Crolendar puts scheduled jobs from multiple systems onto one timeline, with a human-approved Export Bridge (`propose -> approve -> create`) for native schedulers.
 
-### What it reads
+### What it does
 
 - **Cron:** local user crontab (`crontab -l` or `--crontab <file>`), Vixie semantics and `CRON_TZ`.
 - **systemd timers + journald:** `user` and `system` `OnCalendar` timers with recent run status and duration from `journalctl`.
-- **Remote hosts over SSH:** queries remote servers read-only via `crolendar-core --dump` (falls back to `crolendar --dump`), with strict `known_hosts` verification and non-interactive `BatchMode=yes`.
+- **Remote hosts over SSH:** queries remote servers read-only via host-local `crolendar-core --dump` (falls back to `crolendar --dump`), with strict `known_hosts` verification and non-interactive `BatchMode=yes`.
 - **Kubernetes CronJobs:** read-only `batch/v1` `CronJobs` and owned `Jobs` via your existing kubeconfig context (no pods/secrets read, nothing installed on cluster nodes).
-- **Own jobs:** local JSON schedules in `$XDG_CONFIG_HOME/crolendar/jobs.json` (same schema as `--dump`).
-- **Read-only MCP server:** `crolendar mcp` exposes the unified timeline over stdio to AI agents with zero write tools.
+- **Own jobs & Export Bridge:** local JSON schedules (`jobs.json`) plus human-approved proposals (`proposals.json`) that materialize into user systemd timers, managed user crontab blocks, or Kubernetes CronJob YAML files (Crolendar never runs a background daemon or writes to cluster APIs).
+- **MCP server:** `crolendar mcp` exposes read-only timeline tools plus pending-only job proposals (`propose_job`, `list_proposals`, `get_proposal`) over stdio — approval and export exist only in human TUI/CLI clients.
 
 ---
 
@@ -172,7 +172,7 @@ rules:
 
 | Key | Action |
 |---|---|
-| `1` – `6` | Switch view: Agenda, Month, Week, Day, Hosts, Settings |
+| `1` – `7` | Switch view: Agenda, Month, Week, Day, Hosts, Settings, Approval Inbox |
 | `Tab` | Toggle focus between sidebar and main view |
 | `h`/`j`/`k`/`l` or arrows | Navigate dates, hours, or list items |
 | `PgUp` / `PgDown` | Previous / next month (or scroll Week/Day) |
@@ -189,7 +189,7 @@ rules:
 <a id="mcp-server"></a>
 ## MCP Server
 
-`crolendar mcp` runs a **read-only stdio** Model Context Protocol server scoped strictly to your local user and configured sources (no network listener, no write tools). It inherits the invoking user's local access — treat it as a local agent bridge, not a multi-tenant service.
+`crolendar mcp` runs a **stdio-only** Model Context Protocol server scoped strictly to your local user and configured sources (no network listener). Agents can inspect schedules and submit **pending** job proposals, but cannot approve, reject, export, or execute anything.
 
 ```json
 {
@@ -202,18 +202,20 @@ rules:
 }
 ```
 
-Tools exposed (all annotated `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: true`):
+Tools exposed:
 
-- `list_sources` — active sources, health, warnings, and history coverage
-- `list_jobs` — bounded job list with source, namespace, and suspended filters
-- `next_runs` — upcoming chronological occurrences from the core engine
-- `get_run_history` — recent run outcomes and durations where supported
+- `list_sources` — active sources, health, warnings, and history coverage (`readOnlyHint: true`)
+- `list_jobs` — bounded job list with source, namespace, and suspended filters (`readOnlyHint: true`)
+- `next_runs` — upcoming chronological occurrences from the core engine (`readOnlyHint: true`)
+- `get_run_history` — recent run outcomes and durations where supported (`readOnlyHint: true`)
+- `propose_job` — create a `pending` proposal in `proposals.json` (zero system effect; requires explicit human review and hash-bound approval in TUI Inbox `7` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
+- `list_proposals` / `get_proposal` — read back proposal status (`waiting on you`, `done`, `rejected`, `failed`, `withdrawn`, `drifted`) and append-only audit history (`readOnlyHint: true`)
 
 ### MCP security model
 
 - **Untrusted data:** job titles, commands, labels, and warnings come from local files, remote SSH hosts, and Kubernetes objects; treat all returned text as untrusted data, with provenance identified by each record's `source` field.
-- **Credentials in commands:** crontabs and scripts may contain inline tokens or passwords; Crolendar strips terminal control characters and bounds payload sizes, but does not redact command text.
-- **Read-only, stdio-only:** `crolendar mcp` binds no network ports and exposes zero write or execution tools.
+- **No agent self-approval:** `crolendar mcp` binds no network ports and exposes zero approval, rejection, export, or execution tools. Every exported artifact requires explicit human review of the unmasked command, schedule, and exact generated file, bound to its SHA-256 content hash.
+- **Credentials in commands:** crontabs and scripts may contain inline tokens or passwords; Crolendar strips terminal control characters and bounds payload sizes, but does not redact command text. Audit history records hashes and metadata, never command text.
 - **Downstream retention:** anything sent to an AI agent host is subject to that host's context, logging, and retention policies.
 
 ---

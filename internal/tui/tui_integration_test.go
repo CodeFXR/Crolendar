@@ -456,3 +456,131 @@ func TestBubbleTeaHostsAddRelabelRemovePersistAndFailedTestSave(t *testing.T) {
 		t.Fatalf("Hosts add confirmation at 44x14 clipped status or Save hint:\n%s", plainStep3)
 	}
 }
+
+func TestBubbleTeaInboxReviewApproveExportAndDriftConfirmation(t *testing.T) {
+	dir := privateTempDir(t)
+	propPath := filepath.Join(dir, "proposals.json")
+	unitDir := filepath.Join(dir, "systemd-user")
+	if err := os.MkdirAll(unitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := core.NewProposalStore(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prop, err := store.Propose(core.ProposeInput{
+		Title:        "TUI Nightly Job",
+		Command:      "/usr/bin/true tui-export-check",
+		ScheduleKind: core.ScheduleCron,
+		ScheduleExpr: "0 2 * * *",
+		TimeZone:     "UTC",
+		Target:       core.ExportTargetSystemd,
+		Proposer:     "mcp:assistant/1.2",
+		Reason:       "scheduled maintenance",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := core.NewAppState(nil, nil)
+	app.ProposalStore = store
+	m := NewModel(context.Background(), app)
+	var runnerCalls []string
+	m.exportOpts = core.ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner: func(ctx context.Context, args ...string) (string, error) {
+			runnerCalls = append(runnerCalls, strings.Join(args, " "))
+			return "", nil
+		},
+	}
+
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
+	m = next.(Model)
+
+	// Switch to Inbox (key '7') and run the initial proposals load cmd.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatal("expected switching to Inbox to issue loadProposalsCmd")
+	}
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+	if len(m.view.proposals) != 1 || m.pendingProposalCount() != 1 {
+		t.Fatalf("expected 1 pending proposal in inbox, got %d", len(m.view.proposals))
+	}
+
+	// Press Enter to open real approval review view; verify unmasked command + artifact preview.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	reviewPlain := ansi.Strip(m.View())
+	for _, mustSee := range []string{"waiting on you", "/usr/bin/true tui-export-check", "Persistent=false", "ExecStart=/bin/sh -c", "never run on enable"} {
+		if !strings.Contains(reviewPlain, mustSee) {
+			t.Fatalf("approval review screen missing %q:\n%s", mustSee, reviewPlain)
+		}
+	}
+
+	// Press 'a' to approve + export bound strictly to content hash.
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = next.(Model)
+	if cmd == nil || !m.view.inboxWorking {
+		t.Fatal("expected pressing 'a' to enter working state and return approve/export cmd")
+	}
+	next, reloadCmd := m.Update(cmd())
+	m = next.(Model)
+	if m.view.inboxError != "" {
+		t.Fatalf("unexpected inbox error after approve+export: %q", m.view.inboxError)
+	}
+	if reloadCmd != nil {
+		if batch, ok := reloadCmd().(tea.BatchMsg); ok {
+			for _, sub := range batch {
+				if sub != nil {
+					next, _ = m.Update(sub())
+					m = next.(Model)
+				}
+			}
+		} else {
+			next, _ = m.Update(reloadCmd())
+			m = next.(Model)
+		}
+	}
+	if len(runnerCalls) != 2 || !strings.Contains(runnerCalls[1], "enable --now crolendar-"+prop.ID+".timer") {
+		t.Fatalf("expected daemon-reload + enable --now timer, got %v", runnerCalls)
+	}
+
+	// Hand-edit timer unit on disk -> reload -> status shows drifted -> 'd' prompts drift confirm (EB-9).
+	tmrPath := filepath.Join(unitDir, "crolendar-"+prop.ID+".timer")
+	orig, err := os.ReadFile(tmrPath)
+	if err != nil {
+		t.Fatalf("expected timer unit written on disk: %v", err)
+	}
+	if err := os.WriteFile(tmrPath, append(orig, []byte("# hand edit\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	next, _ = m.Update(loadProposalsCmd(context.Background(), store, m.exportOpts)())
+	m = next.(Model)
+	if m.view.inboxPreview == nil || m.view.inboxPreview.Drift != core.DriftDrifted {
+		t.Fatalf("EB-9 expected drifted state after hand edit, got preview=%+v", m.view.inboxPreview)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = next.(Model)
+	if m.view.inboxState != inboxModeConfirmDrift {
+		t.Fatalf("EB-9 expected explicit drift confirmation modal before removing drifted unit, got state=%d", m.view.inboxState)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "DRIFT DETECTED") {
+		t.Fatalf("expected DRIFT DETECTED confirmation message:\n%s", ansi.Strip(m.View()))
+	}
+	// Confirm removal with 'y'.
+	next, rmCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = next.(Model)
+	if rmCmd == nil {
+		t.Fatal("expected drift-confirmed removal cmd")
+	}
+	next, _ = m.Update(rmCmd())
+	m = next.(Model)
+	if m.view.inboxError != "" {
+		t.Fatalf("drift-confirmed removal failed: %q", m.view.inboxError)
+	}
+	if _, statErr := os.Stat(tmrPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected timer unit deleted after drift-confirmed removal, statErr=%v", statErr)
+	}
+}

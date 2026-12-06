@@ -31,6 +31,7 @@ const (
 	viewDay
 	viewHosts
 	viewSettings
+	viewInbox
 	viewCount
 )
 
@@ -48,6 +49,8 @@ func (s sessionState) String() string {
 		return "Settings"
 	case viewHosts:
 		return "Hosts"
+	case viewInbox:
+		return "Inbox"
 	default:
 		return "Unknown"
 	}
@@ -107,6 +110,21 @@ type ViewState struct {
 	showHelp             bool
 	showInspector        bool
 	inspectorIdx         int
+	proposals            []core.Proposal
+	proposalDrifts       map[string]core.DriftState
+	inboxState           int
+	inboxCursor          int
+	inboxScroll          int
+	inboxWorking         bool
+	inboxPreview         *core.ProposalPreview
+	inboxK8sPath         string
+	inboxDraftTitle      string
+	inboxDraftCmd        string
+	inboxDraftSched      string
+	inboxDriftAction     string
+	inboxError           string
+	inboxNotice          string
+	inboxStoreErr        string
 }
 
 // Model is the Bubble Tea TUI client wrapping client-agnostic core.AppState
@@ -117,6 +135,7 @@ type Model struct {
 	appCtx     context.Context
 	appCancel  context.CancelFunc
 	hostTester func(ctx context.Context, target string) core.SSHTestResult
+	exportOpts core.ExportOptions
 }
 
 // NewModel constructs a Bubble Tea TUI model for the given client-agnostic AppState.
@@ -252,11 +271,14 @@ func (m *Model) sanitizeLiveInput() {
 }
 
 func (m Model) Init() tea.Cmd {
-	tick := tea.Tick(time.Minute, func(t time.Time) tea.Msg { return t })
+	cmds := []tea.Cmd{tea.Tick(time.Minute, func(t time.Time) tea.Msg { return t })}
 	if len(m.app.Providers) > 0 {
-		return tea.Batch(tick, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen))
+		cmds = append(cmds, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen))
 	}
-	return tick
+	if m.app.ProposalStore != nil {
+		cmds = append(cmds, loadProposalsCmd(m.appCtx, m.app.ProposalStore, m.exportOpts))
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m Model) layoutDimensions() (bodyHeight, availWidth int) {
@@ -467,6 +489,42 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case proposalsLoadedMsg:
+		if msg.err != nil {
+			m.view.inboxStoreErr = core.SanitizeText(msg.err.Error())
+		} else {
+			m.view.inboxStoreErr = ""
+			m.view.proposals = msg.proposals
+			m.view.proposalDrifts = msg.drifts
+			if m.view.inboxCursor >= len(m.view.proposals) && len(m.view.proposals) > 0 {
+				m.view.inboxCursor = len(m.view.proposals) - 1
+			}
+			if m.view.inboxState == inboxModeReview && len(m.view.proposals) > 0 {
+				m.openProposalReview(m.view.inboxCursor)
+			}
+		}
+		return m, nil
+
+	case proposalActionMsg:
+		m.view.inboxWorking = false
+		if msg.err != nil {
+			m.view.inboxError = core.SanitizeText(msg.err.Error())
+			m.view.inboxNotice = ""
+		} else {
+			m.view.inboxError = ""
+			m.view.inboxNotice = core.SanitizeText(msg.summary)
+		}
+		var cmds []tea.Cmd
+		if m.app.ProposalStore != nil {
+			cmds = append(cmds, loadProposalsCmd(m.appCtx, m.app.ProposalStore, m.exportOpts))
+		}
+		if len(m.app.Providers) > 0 && !m.view.loading {
+			m.view.loadGen++
+			m.view.loading = true
+			cmds = append(cmds, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen))
+		}
+		return m, tea.Batch(cmds...)
+
 	case time.Time:
 		m = updateViewContent(m)
 		return m, tea.Tick(time.Minute, func(t time.Time) tea.Msg { return t })
@@ -506,6 +564,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.view.state == viewHosts && m.view.hostsState != 0 {
 			return m.handleHostsInput(msg)
+		}
+		if m.view.state == viewInbox && m.view.inboxState != inboxModeList {
+			return m.handleInboxInput(msg)
 		}
 
 		// Handle modal overlays (Help / Job Inspector) before normal navigation.
@@ -560,6 +621,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m = updateViewContent(m)
 			return m, nil
 		case "n":
+			if m.view.state == viewInbox && m.view.focusGrid {
+				return m.handleInboxListKey(msg)
+			}
 			if len(m.clusterNamespaces()) > 0 {
 				m.cycleNamespaceFilter(1)
 				m = updateViewContent(m)
@@ -593,11 +657,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "6":
 			return m.switchView(viewSettings, false), nil
+		case "7":
+			m = m.switchView(viewInbox, false)
+			m.view.focusGrid = true
+			if m.app.ProposalStore != nil {
+				return m, loadProposalsCmd(m.appCtx, m.app.ProposalStore, m.exportOpts)
+			}
+			return m, nil
 		case "r":
+			var cmds []tea.Cmd
 			if len(m.app.Providers) > 0 && !m.view.loading {
 				m.view.loadGen++
 				m.view.loading = true
-				return m, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen)
+				cmds = append(cmds, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen))
+			}
+			if m.app.ProposalStore != nil {
+				cmds = append(cmds, loadProposalsCmd(m.appCtx, m.app.ProposalStore, m.exportOpts))
+			}
+			if len(cmds) > 0 {
+				return m, tea.Batch(cmds...)
 			}
 			return m, nil
 		case "t":
@@ -628,7 +706,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	default:
 		if (m.view.state == viewSettings && m.view.settingsState != 0) ||
-			(m.view.state == viewHosts && (m.view.hostsState == 1 || m.view.hostsState == 2 || m.view.hostsState == 4)) {
+			(m.view.state == viewHosts && (m.view.hostsState == 1 || m.view.hostsState == 2 || m.view.hostsState == 4)) ||
+			(m.view.state == viewInbox && (m.view.inboxState >= inboxModeK8sPath && m.view.inboxState <= inboxModeNewTarget)) {
 			var cmd tea.Cmd
 			m.view.input, cmd = m.view.input.Update(msg)
 			m.sanitizeLiveInput()
@@ -1028,6 +1107,9 @@ func (m Model) handleGridKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.view.state == viewHosts {
 		return m.handleHostsListKey(msg)
 	}
+	if m.view.state == viewInbox {
+		return m.handleInboxListKey(msg)
+	}
 	if m.view.state == viewSettings {
 		switch msg.String() {
 		case "up", "k":
@@ -1153,6 +1235,16 @@ func (m Model) renderFooter() string {
 		} else {
 			hints = "a: add host  e: relabel  t: test  d: remove  r: reload  ?: help  q: quit"
 		}
+	} else if m.view.state == viewInbox {
+		if m.view.inboxState == inboxModeReview {
+			hints = "a: approve+export  x: reject  w: withdraw  d: remove  o: k8s path  j/k: scroll  Esc: back"
+		} else if m.view.inboxState == inboxModeConfirmDrift {
+			hints = "y: confirm over drift  n/Esc: cancel"
+		} else if m.view.inboxState != inboxModeList {
+			hints = "Enter: next/save  Esc: cancel"
+		} else {
+			hints = "j/k: select  Enter: review  n: new proposal  r: refresh  ?: help  q: quit"
+		}
 	} else if m.view.state == viewSettings {
 		if m.view.settingsState != 0 {
 			hints = "Enter: next/save  Esc: cancel"
@@ -1261,6 +1353,8 @@ func (m Model) View() string {
 			content = renderSettingsView(m, availWidth, bodyHeight)
 		case viewHosts:
 			content = renderHostsView(m, availWidth, bodyHeight)
+		case viewInbox:
+			content = renderInboxView(m, availWidth, bodyHeight)
 		}
 	}
 

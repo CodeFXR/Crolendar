@@ -123,25 +123,36 @@ func callToolJSON[Out any](t *testing.T, session *mcp.ClientSession, name string
 	return out
 }
 
-// M-1 (Static): Verify no production file in internal/mcp calls any config/jobs save
-// or filesystem write function.
+// M-1 & EB-1 (Static): Verify no production file in internal/mcp calls any config/jobs save,
+// filesystem write, approval, rejection, export, or exporter function.
 func TestMCPTrapM1_StaticNoWritePathsInPackage(t *testing.T) {
 	forbidden := map[string]bool{
-		"SaveConfig":       true,
-		"SaveConfigFull":   true,
-		"SaveOwnJobs":      true,
-		"SaveSerialized":   true,
-		"Enqueue":          true,
-		"EnqueueFull":      true,
-		"WriteFile":        true,
-		"Create":           true,
-		"CreateTemp":       true,
-		"OpenFile":         true,
-		"Remove":           true,
-		"RemoveAll":        true,
-		"Rename":           true,
-		"UpsertConfigHost": true,
-		"RemoveConfigHost": true,
+		"SaveConfig":           true,
+		"SaveConfigFull":       true,
+		"SaveOwnJobs":          true,
+		"SaveSerialized":       true,
+		"Enqueue":              true,
+		"EnqueueFull":          true,
+		"WriteFile":            true,
+		"Create":               true,
+		"CreateTemp":           true,
+		"OpenFile":             true,
+		"Remove":               true,
+		"RemoveAll":            true,
+		"Rename":               true,
+		"UpsertConfigHost":     true,
+		"RemoveConfigHost":     true,
+		"Approve":              true,
+		"ApproveAndExport":     true,
+		"Export":               true,
+		"Reject":               true,
+		"Withdraw":             true,
+		"RemoveExport":         true,
+		"NewHumanApprover":     true,
+		"HumanApprover":        true,
+		"RenderSystemdUnits":   true,
+		"RenderCrontabBlock":   true,
+		"RenderK8sCronJobYAML": true,
 	}
 	fset := token.NewFileSet()
 	entries, err := os.ReadDir(".")
@@ -157,9 +168,18 @@ func TestMCPTrapM1_StaticNoWritePathsInPackage(t *testing.T) {
 			t.Fatalf("parse %s: %v", entry.Name(), err)
 		}
 		ast.Inspect(file, func(n ast.Node) bool {
-			sel, ok := n.(*ast.SelectorExpr)
-			if ok && forbidden[sel.Sel.Name] {
-				t.Fatalf("M-1 forbidden write symbol %s referenced at %s", sel.Sel.Name, fset.Position(sel.Pos()))
+			// Check every call expression so reading struct field p.Export for
+			// status read-back is allowed while calling Export/Approve/Reject/etc. is forbidden.
+			if call, ok := n.(*ast.CallExpr); ok {
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && forbidden[sel.Sel.Name] {
+					t.Fatalf("M-1/EB-1 forbidden call %s at %s", sel.Sel.Name, fset.Position(sel.Pos()))
+				}
+			}
+			// Never allow referencing HumanApprover or NewHumanApprover anywhere (type or call).
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				if sel.Sel.Name == "HumanApprover" || sel.Sel.Name == "NewHumanApprover" {
+					t.Fatalf("EB-1 forbidden approver symbol %s referenced at %s", sel.Sel.Name, fset.Position(sel.Pos()))
+				}
 			}
 			return true
 		})
@@ -257,19 +277,54 @@ func TestMCPToolsReadOnlyAnnotationsM2InjectionM3BoundsM4PartialM5EquivalenceAnd
 	session, cleanup := connectInMemory(t, srv)
 	defer cleanup()
 
-	// 1. Verify all 4 tools exist and are explicitly annotated read-only (M-1).
+	// 1. Verify exact 7 tools exist (4 read-only timeline tools + propose_job + list_proposals + get_proposal)
+	// and provably ZERO approve/reject/export/withdraw/remove tools (M-1, EB-1).
 	toolsRes, err := session.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("ListTools failed: %v", err)
 	}
-	if len(toolsRes.Tools) != 4 {
-		t.Fatalf("expected exactly 4 read-only MCP tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) != 7 {
+		t.Fatalf("expected exactly 7 MCP tools (4 read-only + 3 proposal tools), got %d", len(toolsRes.Tools))
 	}
+	readOnlyTimeline := map[string]bool{
+		"list_sources": true, "list_jobs": true, "next_runs": true, "get_run_history": true,
+	}
+	readOnlyProposals := map[string]bool{
+		"list_proposals": true, "get_proposal": true,
+	}
+	seenTools := make(map[string]bool, len(toolsRes.Tools))
 	for _, tool := range toolsRes.Tools {
-		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint ||
-			tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint ||
-			tool.Annotations.OpenWorldHint == nil || !*tool.Annotations.OpenWorldHint {
-			t.Fatalf("M-1 tool %q missing expected annotations (ReadOnlyHint=true, DestructiveHint=false, OpenWorldHint=true): %+v", tool.Name, tool.Annotations)
+		seenTools[tool.Name] = true
+		low := strings.ToLower(tool.Name)
+		for _, banned := range []string{"approve", "reject", "export", "withdraw", "delete", "remove", "exec", "run_action"} {
+			if strings.Contains(low, banned) {
+				t.Fatalf("EB-1 forbidden MCP tool %q exposed", tool.Name)
+			}
+		}
+		switch {
+		case readOnlyTimeline[tool.Name]:
+			if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint ||
+				tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint ||
+				tool.Annotations.OpenWorldHint == nil || !*tool.Annotations.OpenWorldHint {
+				t.Fatalf("M-1 tool %q missing expected annotations (ReadOnlyHint=true, DestructiveHint=false, OpenWorldHint=true): %+v", tool.Name, tool.Annotations)
+			}
+		case readOnlyProposals[tool.Name]:
+			if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint ||
+				tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
+				t.Fatalf("EB-1 proposal read tool %q missing ReadOnlyHint=true / DestructiveHint=false: %+v", tool.Name, tool.Annotations)
+			}
+		case tool.Name == "propose_job":
+			if tool.Annotations == nil || tool.Annotations.ReadOnlyHint ||
+				tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
+				t.Fatalf("EB-1 propose_job missing expected annotations (ReadOnlyHint=false, DestructiveHint=false): %+v", tool.Annotations)
+			}
+		default:
+			t.Fatalf("unexpected MCP tool %q", tool.Name)
+		}
+	}
+	for _, want := range []string{"list_sources", "list_jobs", "next_runs", "get_run_history", "propose_job", "list_proposals", "get_proposal"} {
+		if !seenTools[want] {
+			t.Fatalf("missing expected MCP tool %q", want)
 		}
 	}
 
@@ -629,5 +684,79 @@ func TestMCPHardeningSEC42_ConcurrentCoalescingSanitizedEmptyTitleAndBoundedNext
 	}
 	if !hasLoaderSkipWarn {
 		t.Fatalf("SEC-44 expected ProviderLoader empty-key skip warning, got %v", skipOut.Warnings)
+	}
+}
+
+func TestMCPStep7ProposeAndStatusReadbackEB1(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	propPath := filepath.Join(dir, "proposals.json")
+	store, err := core.NewProposalStore(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	srv := NewServer(Options{
+		Version:       "0.1.0-test",
+		Loader:        core.NewProviderLoader(nil),
+		ProposalStore: store,
+		NowFn:         func() time.Time { return now },
+	})
+
+	session, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	// Submit a pending proposal over MCP; proposer identity must come from clientInfo.
+	proposed := callToolJSON[ProposeJobOutput](t, session, "propose_job", map[string]any{
+		"title":    "Nightly DB backup",
+		"command":  "/usr/local/bin/backup.sh --quiet",
+		"schedule": "0 2 * * *",
+		"timezone": "UTC",
+		"target":   "systemd",
+		"reason":   "automate nightly backups",
+	})
+	if proposed.State != "pending" || proposed.UIStatus != "waiting on you" {
+		t.Fatalf("expected pending/waiting on you, got %+v", proposed)
+	}
+	if proposed.Proposer != "mcp:test-client/1.0.0" {
+		t.Fatalf("expected proposer mcp:test-client/1.0.0 from clientInfo, got %q", proposed.Proposer)
+	}
+	if len(proposed.NextRuns) != 3 || proposed.ContentHash == "" {
+		t.Fatalf("expected 3 next runs and non-empty content hash, got %+v", proposed)
+	}
+
+	// Read back via list_proposals and get_proposal.
+	listed := callToolJSON[ListProposalsOutput](t, session, "list_proposals", map[string]any{"state": "pending"})
+	if listed.TotalMatched != 1 || len(listed.Proposals) != 1 || listed.Proposals[0].ProposalID != proposed.ProposalID {
+		t.Fatalf("list_proposals unexpected: %+v", listed)
+	}
+
+	got := callToolJSON[GetProposalOutput](t, session, "get_proposal", map[string]any{"proposal_id": proposed.ProposalID})
+	if got.Proposal.State != "pending" || len(got.History) != 1 || got.History[0].Action != "proposed" {
+		t.Fatalf("get_proposal unexpected: %+v", got)
+	}
+
+	// Simulate human approval & export outside MCP, then observe status transition via get_proposal.
+	approver, err := core.NewHumanApprover("tui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unitDir := filepath.Join(dir, "systemd-user")
+	if err := os.MkdirAll(unitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.ApproveAndExport(context.Background(), approver, proposed.ProposalID, proposed.ContentHash, core.ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+	})
+	if err != nil {
+		t.Fatalf("human ApproveAndExport failed: %v", err)
+	}
+
+	gotAfter := callToolJSON[GetProposalOutput](t, session, "get_proposal", map[string]any{"proposal_id": proposed.ProposalID})
+	if gotAfter.Proposal.State != "exported" || gotAfter.Proposal.UIStatus != "done" || len(gotAfter.History) < 3 {
+		t.Fatalf("expected exported/done after human approval, got %+v", gotAfter)
 	}
 }

@@ -52,8 +52,9 @@ func ResolveJobsPath(override string) (string, error) {
 // unknown fields from newer schema versions (M-9), validates per entry (HM-2),
 // and degrades to an empty source with warnings on corruption without clobbering (M-6).
 type OwnJobsProvider struct {
-	path  string
-	nowFn func() time.Time
+	path          string
+	proposalsPath string
+	nowFn         func() time.Time
 }
 
 // NewOwnJobsProvider constructs a read-only provider for Crolendar's own jobs file.
@@ -62,6 +63,16 @@ func NewOwnJobsProvider(path string) *OwnJobsProvider {
 	return &OwnJobsProvider{
 		path:  strings.TrimSpace(path),
 		nowFn: time.Now,
+	}
+}
+
+// NewOwnJobsProviderWithProposals constructs an OwnJobsProvider that also surfaces
+// exported proposals from proposalsPath read-only (leaving jobs.json untouched).
+func NewOwnJobsProviderWithProposals(jobsPath, proposalsPath string) *OwnJobsProvider {
+	return &OwnJobsProvider{
+		path:          strings.TrimSpace(jobsPath),
+		proposalsPath: strings.TrimSpace(proposalsPath),
+		nowFn:         time.Now,
 	}
 }
 
@@ -97,6 +108,27 @@ func (p *OwnJobsProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 		now = p.nowFn()
 	}
 	jobs, skipped, warns := LoadOwnJobs(resolved, now)
+	// Surface exported Step 7 proposals in the "crolendar" own-jobs view when
+	// using default XDG paths or an explicit proposalsPath, without touching jobs.json.
+	if p.path == "" || p.proposalsPath != "" {
+		expJobs, expWarns := LoadExportedProposalJobs(p.proposalsPath)
+		if len(expWarns) > 0 {
+			warns = append(warns, expWarns...)
+		}
+		if len(expJobs) > 0 {
+			seen := make(map[string]struct{}, len(jobs))
+			for _, j := range jobs {
+				seen[j.ID] = struct{}{}
+			}
+			for _, ej := range expJobs {
+				if _, dup := seen[ej.ID]; dup {
+					continue
+				}
+				seen[ej.ID] = struct{}{}
+				jobs = append(jobs, ej)
+			}
+		}
+	}
 	return ProviderResult{
 		Jobs:         jobs,
 		SkippedCount: skipped,

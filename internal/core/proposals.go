@@ -1,0 +1,1224 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	currentProposalsSchemaVersion = 1
+	maxProposalsFileBytes         = 4 * 1024 * 1024 // 4 MiB hard cap (EB-18)
+	// MaxPendingProposalsTotal caps total pending proposals in the inbox (EB-14).
+	MaxPendingProposalsTotal = 200
+	// MaxPendingProposalsPerProposer caps pending proposals per proposer identity (EB-14).
+	MaxPendingProposalsPerProposer = 50
+	// MaxTotalProposals caps total stored proposals across all states (EB-14).
+	MaxTotalProposals       = 1000
+	maxProposalReasonBytes  = 512
+	maxProposalCommandBytes = 4096
+	maxProposalActorBytes   = 128
+	maxProposalIDLen        = 48
+	maxProposalHistoryItems = 64
+)
+
+// ProposalState represents the canonical lifecycle state of a job proposal (P-2).
+type ProposalState string
+
+const (
+	ProposalPending      ProposalState = "pending"       // UI: "waiting on you"
+	ProposalApproved     ProposalState = "approved"      // transient before export; UI: "working"
+	ProposalExported     ProposalState = "exported"      // UI: "done"
+	ProposalRejected     ProposalState = "rejected"      // UI: "rejected"
+	ProposalExportFailed ProposalState = "export_failed" // UI: "failed"
+	ProposalWithdrawn    ProposalState = "withdrawn"     // UI: "withdrawn"
+)
+
+// UIStatusLabel maps a ProposalState (and optional DriftState) to the canonical
+// user-facing vocabulary shared across TUI, CLI, and MCP read-back (P-2).
+func UIStatusLabel(state ProposalState, drift DriftState) string {
+	if state == ProposalExported && drift == DriftDrifted {
+		return "drifted"
+	}
+	switch state {
+	case ProposalPending:
+		return "waiting on you"
+	case ProposalApproved:
+		return "working"
+	case ProposalExported:
+		return "done"
+	case ProposalRejected:
+		return "rejected"
+	case ProposalExportFailed:
+		return "failed"
+	case ProposalWithdrawn:
+		return "withdrawn"
+	default:
+		return string(state)
+	}
+}
+
+// ExportTargetKind enumerates the strictly fenced export targets (EB-13).
+type ExportTargetKind string
+
+const (
+	ExportTargetSystemd ExportTargetKind = "systemd"  // user scope only (~/.config/systemd/user)
+	ExportTargetCrontab ExportTargetKind = "crontab"  // user's own crontab only
+	ExportTargetK8sYAML ExportTargetKind = "k8s_yaml" // file export only (never cluster API)
+)
+
+// ValidateExportTarget rejects any target outside the Step 7 scope fence (EB-13).
+func ValidateExportTarget(t ExportTargetKind) error {
+	switch t {
+	case ExportTargetSystemd, ExportTargetCrontab, ExportTargetK8sYAML:
+		return nil
+	default:
+		return fmt.Errorf("unsupported export target %q (allowed: systemd, crontab, k8s_yaml; EB-13)", SanitizeText(string(t)))
+	}
+}
+
+// DriftState describes on-disk verification of an exported artifact (EB-9).
+type DriftState string
+
+const (
+	DriftNone    DriftState = ""
+	DriftClean   DriftState = "clean"
+	DriftDrifted DriftState = "drifted"
+	DriftMissing DriftState = "missing"
+)
+
+// HumanApprover is a sealed capability proving that an approval, rejection,
+// export, or removal was initiated by a human client (TUI or CLI) and NEVER by
+// an MCP agent (EB-1). The unexported sealed field prevents struct-literal forgery
+// from outside internal/core, and NewHumanApprover only accepts "tui" or "cli".
+type HumanApprover struct {
+	actor  string
+	client string
+	sealed bool
+}
+
+// NewHumanApprover constructs a HumanApprover capability for human clients only.
+// Only clientKind == "tui" or "cli" is accepted; MCP or arbitrary names are rejected (EB-1).
+func NewHumanApprover(clientKind string) (HumanApprover, error) {
+	switch strings.ToLower(strings.TrimSpace(clientKind)) {
+	case "tui":
+		return HumanApprover{actor: "user:tui", client: "tui", sealed: true}, nil
+	case "cli":
+		return HumanApprover{actor: "user:cli", client: "cli", sealed: true}, nil
+	default:
+		return HumanApprover{}, fmt.Errorf("approval requires a human client (tui or cli), got %q (EB-1)", SanitizeText(clientKind))
+	}
+}
+
+// Actor returns the canonical audit actor label for this approver.
+func (h HumanApprover) Actor() string { return h.actor }
+
+func (h HumanApprover) valid() error {
+	if !h.sealed || (h.client != "tui" && h.client != "cli") {
+		return errors.New("operation requires a valid HumanApprover capability (EB-1)")
+	}
+	return nil
+}
+
+// ProposalAuditEvent is an append-only audit entry attached to a Proposal (EB-17).
+// It records hashes, actors, timestamps, and sanitized status details — NEVER command text.
+type ProposalAuditEvent struct {
+	Timestamp    time.Time `json:"timestamp"`
+	Action       string    `json:"action"`
+	Actor        string    `json:"actor"`
+	ContentHash  string    `json:"content_hash,omitempty"`
+	ArtifactHash string    `json:"artifact_hash,omitempty"`
+	Detail       string    `json:"detail,omitempty"`
+}
+
+// ExportRecord records the materialized native scheduler artifact for an exported
+// or partially-exported proposal (EB-7, EB-9).
+type ExportRecord struct {
+	Target       ExportTargetKind `json:"target"`
+	ArtifactIDs  []string         `json:"artifact_ids,omitempty"`
+	WrittenPaths []string         `json:"written_paths,omitempty"`
+	ArtifactHash string           `json:"artifact_hash,omitempty"`
+	ExportedAt   time.Time        `json:"exported_at,omitempty"`
+	FailedStep   string           `json:"failed_step,omitempty"`
+	FailureError string           `json:"failure_error,omitempty"`
+}
+
+// Proposal is the single-file record representing a scheduled job proposal and
+// its complete lifecycle + append-only audit trail in proposals.json.
+type Proposal struct {
+	ID            string               `json:"id"`
+	Job           JobSpec              `json:"job"`
+	Command       string               `json:"command"`
+	Target        ExportTargetKind     `json:"target"`
+	K8sNamespace  string               `json:"k8s_namespace,omitempty"`
+	K8sImage      string               `json:"k8s_image,omitempty"`
+	K8sOutputPath string               `json:"k8s_output_path,omitempty"`
+	Proposer      string               `json:"proposer"`
+	Reason        string               `json:"reason,omitempty"`
+	CreatedAt     time.Time            `json:"created_at"`
+	State         ProposalState        `json:"state"`
+	ContentHash   string               `json:"content_hash"`
+	ApprovedHash  string               `json:"approved_hash,omitempty"`
+	ApprovedBy    string               `json:"approved_by,omitempty"`
+	ApprovedAt    *time.Time           `json:"approved_at,omitempty"`
+	Export        *ExportRecord        `json:"export,omitempty"`
+	History       []ProposalAuditEvent `json:"history"`
+}
+
+// ProposeInput holds validated fields for creating a new pending proposal.
+type ProposeInput struct {
+	Title         string
+	Command       string
+	ScheduleKind  ScheduleKind // ScheduleCron (default) or ScheduleCalendar or ScheduleOnce
+	ScheduleExpr  string       // cron expression or systemd OnCalendar expression
+	Calendars     []string     // optional multiple OnCalendar expressions
+	Instants      []time.Time  // optional one-shot instants
+	TimeZone      string
+	Target        ExportTargetKind
+	K8sNamespace  string
+	K8sImage      string
+	K8sOutputPath string
+	Proposer      string // e.g. "user" or "mcp:<client>/<version>"
+	Reason        string
+}
+
+// ExportOptions configures optional paths, runners, and explicit drift overrides
+// when exporting or removing an exported proposal.
+type ExportOptions struct {
+	SystemdUnitDir string              // optional override for user unit dir (must stay user-scoped)
+	SystemdRunner  SystemdExportRunner // optional test seam for systemctl --user
+	CrontabIO      CrontabExportIO     // optional test seam for crontab -l / crontab <file>
+	K8sOutputPath  string              // user-confirmed file path for k8s_yaml export
+	ForceDrift     bool                // explicit user confirmation to overwrite/remove drifted artifact (EB-9)
+}
+
+// ProposalPreview holds the exact human review payload displayed before confirming approval.
+type ProposalPreview struct {
+	Proposal      Proposal
+	HumanSchedule string
+	NextRuns      []time.Time
+	FirstInPast   bool
+	ArtifactTitle string
+	ArtifactText  string
+	ArtifactHash  string
+	Drift         DriftState
+	DriftDetail   string
+}
+
+type proposalsFileEnvelope struct {
+	SchemaVersion int        `json:"schema_version"`
+	Proposals     []Proposal `json:"proposals"`
+}
+
+// ResolveProposalsPath resolves $XDG_CONFIG_HOME/crolendar/proposals.json (or override)
+// under the exact ConfigStore path validation discipline (EB-18).
+func ResolveProposalsPath(override string) (string, error) {
+	if strings.TrimSpace(override) != "" {
+		return validateConfigPath(override)
+	}
+	cfgPath, err := ResolveConfigPath("")
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(cfgPath), "proposals.json"), nil
+}
+
+// rejectControlOrNewline rejects NUL, CR, LF, ESC, and all ASCII C0/DEL control
+// characters in fields that land in systemd units, crontabs, or YAML (EB-3, EB-4).
+func rejectControlOrNewline(field, s string) error {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			return fmt.Errorf("%s contains forbidden control character or newline (EB-3/EB-4)", field)
+		}
+	}
+	return nil
+}
+
+func validateProposalID(id string) error {
+	if len(id) == 0 || len(id) > maxProposalIDLen {
+		return fmt.Errorf("proposal id must be 1..%d characters", maxProposalIDLen)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+		if !ok {
+			return fmt.Errorf("proposal id contains invalid character %q", c)
+		}
+		if (i == 0 || i == len(id)-1) && c == '-' {
+			return errors.New("proposal id must start and end with lowercase alphanumeric")
+		}
+	}
+	return nil
+}
+
+// validateExportCommand enforces EB-3, EB-4, and EB-14 on the command string
+// without echoing the command back in error messages (EB-17).
+func validateExportCommand(cmd string, target ExportTargetKind) error {
+	if strings.TrimSpace(cmd) == "" {
+		return errors.New("job command must not be empty")
+	}
+	if len(cmd) > maxProposalCommandBytes {
+		return fmt.Errorf("job command exceeds %d-byte limit (EB-14)", maxProposalCommandBytes)
+	}
+	if err := rejectControlOrNewline("job command", cmd); err != nil {
+		return err
+	}
+	// EB-4: Unforgeable crontab block markers — reject any marker substring regardless of spacing.
+	if target == ExportTargetCrontab {
+		low := strings.ToLower(cmd)
+		if strings.Contains(low, ">>> crolendar:") || strings.Contains(low, "<<< crolendar:") {
+			return errors.New("job command contains reserved Crolendar crontab block marker text (EB-4)")
+		}
+	}
+	return nil
+}
+
+func generateProposalID() (string, error) {
+	var raw [6]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate proposal id: %w", err)
+	}
+	return "p-" + hex.EncodeToString(raw[:]), nil
+}
+
+// ComputeProposalContentHash returns the canonical SHA-256 hex digest binding
+// the JobSpec, command, target kind, and K8s manifest metadata (EB-2).
+func ComputeProposalContentHash(p Proposal) (string, error) {
+	cleanJob := p.Job
+	cleanJob.LastRun = nil
+	cleanJob.RecentRuns = nil
+	cleanJob.NextRun = nil
+	cleanJob.HistoryNotCovered = false
+	cleanJob.HistoryPruned = false
+	cleanJob.LastScheduleTime = nil
+	cleanJob.LastSuccessfulTime = nil
+
+	payload := struct {
+		Job          JobSpec          `json:"job"`
+		Command      string           `json:"command"`
+		Target       ExportTargetKind `json:"target"`
+		K8sNamespace string           `json:"k8s_namespace,omitempty"`
+		K8sImage     string           `json:"k8s_image,omitempty"`
+	}{
+		Job:          cleanJob,
+		Command:      p.Command,
+		Target:       p.Target,
+		K8sNamespace: strings.TrimSpace(p.K8sNamespace),
+		K8sImage:     strings.TrimSpace(p.K8sImage),
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal canonical proposal content: %w", err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// ProposalStore manages the proposals.json system of record under ConfigStore
+// security rules (held-dirFD O_NOFOLLOW, 0600 atomic write, corruption pauses
+// writes, and serialized in-process + advisory file locking; EB-15, EB-18).
+type ProposalStore struct {
+	path  string
+	nowFn func() time.Time
+	mu    sync.Mutex
+}
+
+// NewProposalStore creates a ProposalStore bound to path (or default XDG path if empty).
+func NewProposalStore(path string) (*ProposalStore, error) {
+	resolved, err := ResolveProposalsPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return &ProposalStore{
+		path:  resolved,
+		nowFn: time.Now,
+	}, nil
+}
+
+// Path returns the resolved proposals.json file path.
+func (s *ProposalStore) Path() string {
+	if s == nil {
+		return ""
+	}
+	return s.path
+}
+
+func (s *ProposalStore) now() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// loadLocked reads and strictly validates proposals.json. Missing files return
+// an empty slice with nil error. Corrupt/unsafe files return an error so all
+// mutations refuse and never clobber the user's file (EB-18).
+func (s *ProposalStore) loadLocked() ([]Proposal, []string, error) {
+	f, dirWarns, err := openConfigFileReadOnlyWithLimit(s.path, maxProposalsFileBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, dirWarns, nil
+		}
+		return nil, dirWarns, fmt.Errorf("open proposals store: %w", err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxProposalsFileBytes+1))
+	if err != nil {
+		return nil, dirWarns, fmt.Errorf("read proposals store: %w", err)
+	}
+	if len(data) > maxProposalsFileBytes {
+		return nil, dirWarns, fmt.Errorf("proposals store exceeds %d-byte limit", maxProposalsFileBytes)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, dirWarns, errors.New("proposals store is empty/corrupt; refusing writes (EB-18)")
+	}
+	if err := rejectDuplicateJSONKeys(data, maxDumpJSONDepth); err != nil {
+		return nil, dirWarns, fmt.Errorf("proposals store duplicate JSON key: %w", err)
+	}
+
+	var env proposalsFileEnvelope
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&env); err != nil {
+		return nil, dirWarns, fmt.Errorf("parse proposals store: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, dirWarns, errors.New("proposals store contains trailing data")
+	}
+	if env.SchemaVersion != currentProposalsSchemaVersion {
+		return nil, dirWarns, fmt.Errorf("unsupported proposals store schema_version %d", env.SchemaVersion)
+	}
+	if len(env.Proposals) > MaxTotalProposals {
+		return nil, dirWarns, fmt.Errorf("proposals store exceeds %d proposal cap", MaxTotalProposals)
+	}
+	seenID := make(map[string]struct{}, len(env.Proposals))
+	for _, p := range env.Proposals {
+		if err := validateProposalID(p.ID); err != nil {
+			return nil, dirWarns, fmt.Errorf("corrupt proposal id in store: %w", err)
+		}
+		if _, dup := seenID[p.ID]; dup {
+			return nil, dirWarns, fmt.Errorf("duplicate proposal id %q in store", p.ID)
+		}
+		seenID[p.ID] = struct{}{}
+	}
+	return env.Proposals, dirWarns, nil
+}
+
+func (s *ProposalStore) saveLocked(proposals []Proposal) error {
+	env := proposalsFileEnvelope{
+		SchemaVersion: currentProposalsSchemaVersion,
+		Proposals:     proposals,
+	}
+	if env.Proposals == nil {
+		env.Proposals = []Proposal{}
+	}
+	data, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode proposals store: %w", err)
+	}
+	data = append(data, '\n')
+	if len(data) > maxProposalsFileBytes {
+		return fmt.Errorf("encoded proposals store exceeds %d-byte limit", maxProposalsFileBytes)
+	}
+	return writeConfigFileAtomic(s.path, data)
+}
+
+func (s *ProposalStore) withLock(fn func() error) error {
+	if s == nil {
+		return errors.New("proposal store is nil")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlockFile, err := acquireProposalsFileLock(s.path)
+	if err != nil {
+		return err
+	}
+	defer unlockFile()
+	return fn()
+}
+
+func appendAudit(p *Proposal, ev ProposalAuditEvent) {
+	ev.Actor = TruncateUTF8Bytes(SanitizeText(ev.Actor), maxProposalActorBytes)
+	ev.Detail = TruncateUTF8Bytes(SanitizeText(ev.Detail), 256)
+	p.History = append(p.History, ev)
+	if len(p.History) > maxProposalHistoryItems {
+		// Preserve the initial "proposed" entry plus the newest events.
+		p.History = append([]ProposalAuditEvent{p.History[0]}, p.History[len(p.History)-(maxProposalHistoryItems-1):]...)
+	}
+}
+
+// List returns all proposals (sorted newest-first) and any non-fatal store warnings.
+func (s *ProposalStore) List() ([]Proposal, []string, error) {
+	var out []Proposal
+	var warns []string
+	err := s.withLock(func() error {
+		ps, w, loadErr := s.loadLocked()
+		warns = w
+		if loadErr != nil {
+			return loadErr
+		}
+		out = make([]Proposal, len(ps))
+		copy(out, ps)
+		return nil
+	})
+	if err != nil {
+		return nil, warns, err
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out, warns, nil
+}
+
+// Get returns a single proposal by ID.
+func (s *ProposalStore) Get(id string) (Proposal, error) {
+	if err := validateProposalID(id); err != nil {
+		return Proposal{}, err
+	}
+	var found Proposal
+	err := s.withLock(func() error {
+		ps, _, loadErr := s.loadLocked()
+		if loadErr != nil {
+			return loadErr
+		}
+		for _, p := range ps {
+			if p.ID == id {
+				found = p
+				return nil
+			}
+		}
+		return fmt.Errorf("proposal %q not found", id)
+	})
+	return found, err
+}
+
+// Propose validates a new job proposal (including 91-day schedule fidelity for
+// its target, injection guards, and pending caps) and appends it as "pending".
+// Propose NEVER performs any system export or approval side effect (EB-1).
+func (s *ProposalStore) Propose(in ProposeInput) (Proposal, error) {
+	if err := ValidateExportTarget(in.Target); err != nil {
+		return Proposal{}, err
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		return Proposal{}, errors.New("proposal title must not be empty")
+	}
+	if len(title) > maxJobSpecTitleBytes {
+		return Proposal{}, fmt.Errorf("proposal title exceeds %d-byte limit", maxJobSpecTitleBytes)
+	}
+	if err := rejectControlOrNewline("proposal title", title); err != nil {
+		return Proposal{}, err
+	}
+	if err := validateExportCommand(in.Command, in.Target); err != nil {
+		return Proposal{}, err
+	}
+
+	proposer := strings.TrimSpace(SanitizeText(in.Proposer))
+	if proposer == "" {
+		return Proposal{}, errors.New("proposer identity must not be empty")
+	}
+	if len(proposer) > maxProposalActorBytes {
+		proposer = TruncateUTF8Bytes(proposer, maxProposalActorBytes)
+	}
+
+	reason := strings.TrimSpace(in.Reason)
+	if len(reason) > maxProposalReasonBytes {
+		return Proposal{}, fmt.Errorf("proposal reason exceeds %d-byte limit (EB-14)", maxProposalReasonBytes)
+	}
+	if reason != "" {
+		if err := rejectControlOrNewline("proposal reason", reason); err != nil {
+			return Proposal{}, err
+		}
+	}
+
+	tz := strings.TrimSpace(in.TimeZone)
+	if tz != "" {
+		if _, _, err := ValidateTimeZone(tz); err != nil {
+			return Proposal{}, fmt.Errorf("invalid timezone: %w", err)
+		}
+	}
+
+	kind := in.ScheduleKind
+	if kind == "" {
+		kind = ScheduleCron
+	}
+	var sched Schedule
+	var rawSched string
+	var err error
+	switch kind {
+	case ScheduleCron:
+		expr := strings.TrimSpace(in.ScheduleExpr)
+		if err := rejectControlOrNewline("schedule", expr); err != nil {
+			return Proposal{}, err
+		}
+		sched, err = NewCronSchedule(expr, tz)
+		if err != nil {
+			return Proposal{}, fmt.Errorf("invalid cron schedule: %w", err)
+		}
+		rawSched = expr
+	case ScheduleCalendar:
+		cals := in.Calendars
+		if len(cals) == 0 && strings.TrimSpace(in.ScheduleExpr) != "" {
+			cals = []string{strings.TrimSpace(in.ScheduleExpr)}
+		}
+		for _, c := range cals {
+			if err := rejectControlOrNewline("calendar schedule", c); err != nil {
+				return Proposal{}, err
+			}
+		}
+		var calWarns []string
+		sched, calWarns, err = NewCalendarSchedule(cals, nil)
+		if err != nil || len(calWarns) > 0 {
+			if err == nil {
+				err = fmt.Errorf("invalid OnCalendar expression: %s", SanitizeText(calWarns[0]))
+			}
+			return Proposal{}, fmt.Errorf("invalid calendar schedule: %w", err)
+		}
+		sched.TimeZone = tz
+		rawSched = strings.Join(cals, "; ")
+	case ScheduleOnce:
+		sched, err = NewOnceSchedule(in.Instants...)
+		if err != nil {
+			return Proposal{}, fmt.Errorf("invalid one-shot schedule: %w", err)
+		}
+		sched.TimeZone = tz
+		rawSched = "once"
+	default:
+		return Proposal{}, fmt.Errorf("unsupported schedule kind %q", kind)
+	}
+
+	k8sNS := strings.TrimSpace(in.K8sNamespace)
+	k8sImg := strings.TrimSpace(in.K8sImage)
+	k8sOut := strings.TrimSpace(in.K8sOutputPath)
+	if in.Target == ExportTargetK8sYAML {
+		if k8sNS != "" {
+			if err := validateK8sDNS1123Label("k8s_namespace", k8sNS); err != nil {
+				return Proposal{}, err
+			}
+		}
+		if k8sImg != "" {
+			if err := validateK8sImage(k8sImg); err != nil {
+				return Proposal{}, err
+			}
+		}
+		if k8sOut != "" {
+			if _, err := validateConfigPath(k8sOut); err != nil {
+				return Proposal{}, fmt.Errorf("invalid k8s_output_path: %w", err)
+			}
+		}
+	} else {
+		// Reject unexpected K8s-only fields on non-K8s targets.
+		k8sNS, k8sImg, k8sOut = "", "", ""
+	}
+
+	id, err := generateProposalID()
+	if err != nil {
+		return Proposal{}, err
+	}
+	now := s.now()
+	job := JobSpec{
+		SchemaVersion: CurrentJobSpecSchemaVersion,
+		ID:            id,
+		Source:        OwnJobsSource,
+		Title:         title,
+		Owner:         OwnJobsSource,
+		RawSchedule:   rawSched,
+		ScheduleLabel: rawSched,
+		TimeZone:      tz,
+		Color:         ownJobsDefaultColor,
+		Schedule:      sched,
+	}
+	// Validate JobSpec through canonical JSON marshaling/unmarshaling bounds.
+	if b, mErr := json.Marshal(job); mErr != nil {
+		return Proposal{}, fmt.Errorf("invalid JobSpec: %w", mErr)
+	} else {
+		var roundTrip JobSpec
+		if uErr := json.Unmarshal(b, &roundTrip); uErr != nil {
+			return Proposal{}, fmt.Errorf("JobSpec validation failed: %w", uErr)
+		}
+	}
+
+	prop := Proposal{
+		ID:            id,
+		Job:           job,
+		Command:       in.Command,
+		Target:        in.Target,
+		K8sNamespace:  k8sNS,
+		K8sImage:      k8sImg,
+		K8sOutputPath: k8sOut,
+		Proposer:      proposer,
+		Reason:        reason,
+		CreatedAt:     now,
+		State:         ProposalPending,
+	}
+
+	// Prove schedule fidelity and artifact renderability upfront so unrepresentable
+	// targets are refused immediately at proposal time with a named reason (EB-11, EB-12).
+	if _, err := RenderProposalPreview(prop, ExportOptions{}, now); err != nil {
+		return Proposal{}, err
+	}
+
+	hash, err := ComputeProposalContentHash(prop)
+	if err != nil {
+		return Proposal{}, err
+	}
+	prop.ContentHash = hash
+	appendAudit(&prop, ProposalAuditEvent{
+		Timestamp:   now,
+		Action:      "proposed",
+		Actor:       proposer,
+		ContentHash: hash,
+		Detail:      fmt.Sprintf("target=%s", in.Target),
+	})
+
+	err = s.withLock(func() error {
+		ps, _, loadErr := s.loadLocked()
+		if loadErr != nil {
+			return loadErr
+		}
+		if len(ps) >= MaxTotalProposals {
+			return fmt.Errorf("proposal store reached maximum capacity (%d proposals; EB-14)", MaxTotalProposals)
+		}
+		pendingTotal := 0
+		pendingByProposer := 0
+		for _, existing := range ps {
+			if existing.State == ProposalPending {
+				pendingTotal++
+				if existing.Proposer == proposer {
+					pendingByProposer++
+				}
+			}
+		}
+		if pendingTotal >= MaxPendingProposalsTotal {
+			return fmt.Errorf("pending proposal inbox cap reached (%d total; EB-14)", MaxPendingProposalsTotal)
+		}
+		if pendingByProposer >= MaxPendingProposalsPerProposer {
+			return fmt.Errorf("pending proposal cap reached for proposer %q (%d; EB-14)", proposer, MaxPendingProposalsPerProposer)
+		}
+		ps = append(ps, prop)
+		return s.saveLocked(ps)
+	})
+	if err != nil {
+		return Proposal{}, err
+	}
+	return prop, nil
+}
+
+// RenderProposalPreview generates the complete human approval preview (human
+// schedule, next 3 runs, past-first-run flag, exact artifact text, and drift status).
+func RenderProposalPreview(p Proposal, opts ExportOptions, now time.Time) (ProposalPreview, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	runs, firstInPast := NextProposalRuns(p.Job, now, 3)
+	prev := ProposalPreview{
+		Proposal:      p,
+		HumanSchedule: HumanScheduleSummary(p.Job),
+		NextRuns:      runs,
+		FirstInPast:   firstInPast,
+	}
+
+	switch p.Target {
+	case ExportTargetSystemd:
+		svcName, svcBody, tmrName, tmrBody, artHash, err := RenderSystemdUnits(p, now)
+		if err != nil {
+			return ProposalPreview{}, err
+		}
+		prev.ArtifactTitle = fmt.Sprintf("~/.config/systemd/user/{%s, %s}", svcName, tmrName)
+		prev.ArtifactText = fmt.Sprintf("--- %s ---\n%s\n--- %s ---\n%s", svcName, svcBody, tmrName, tmrBody)
+		prev.ArtifactHash = artHash
+		if p.Export != nil {
+			if unitDir, dErr := ResolveSystemdUserUnitDir(opts.SystemdUnitDir); dErr == nil {
+				prev.Drift, prev.DriftDetail = checkSystemdDrift(p, unitDir)
+			}
+		}
+	case ExportTargetCrontab:
+		block, artHash, err := RenderCrontabBlock(p, "", now)
+		if err != nil {
+			return ProposalPreview{}, err
+		}
+		prev.ArtifactTitle = fmt.Sprintf("user crontab managed block (crolendar:%s)", p.ID)
+		prev.ArtifactText = block
+		prev.ArtifactHash = artHash
+		if p.Export != nil {
+			ioImpl := opts.CrontabIO
+			if ioImpl.Read == nil || ioImpl.Install == nil {
+				ioImpl = defaultCrontabExportIO()
+			}
+			prev.Drift, prev.DriftDetail = checkCrontabDrift(context.Background(), p, ioImpl)
+		}
+	case ExportTargetK8sYAML:
+		yamlBody, artHash, err := RenderK8sCronJobYAML(p, now)
+		if err != nil {
+			return ProposalPreview{}, err
+		}
+		outPath := strings.TrimSpace(opts.K8sOutputPath)
+		if outPath == "" {
+			outPath = strings.TrimSpace(p.K8sOutputPath)
+		}
+		if outPath == "" {
+			outPath = "<confirm output file path at approval>"
+		}
+		prev.ArtifactTitle = "Kubernetes CronJob YAML -> " + outPath
+		prev.ArtifactText = yamlBody
+		prev.ArtifactHash = artHash
+		if p.Export != nil {
+			prev.Drift, prev.DriftDetail = checkK8sYAMLDrift(p)
+		}
+	default:
+		return ProposalPreview{}, ValidateExportTarget(p.Target)
+	}
+	return prev, nil
+}
+
+// NextProposalRuns wraps NextProposalRuns for a Proposal.
+func NextProposalRunsForProposal(p Proposal, now time.Time, count int) ([]time.Time, bool) {
+	return NextProposalRuns(p.Job, now, count)
+}
+
+// CheckDrift evaluates the on-disk drift status for an exported proposal (EB-9).
+func CheckDrift(ctx context.Context, p Proposal, opts ExportOptions) (DriftState, string) {
+	if p.State != ProposalExported || p.Export == nil {
+		return DriftNone, ""
+	}
+	switch p.Target {
+	case ExportTargetSystemd:
+		unitDir, err := ResolveSystemdUserUnitDir(opts.SystemdUnitDir)
+		if err != nil {
+			return DriftDrifted, "cannot resolve systemd user directory"
+		}
+		return checkSystemdDrift(p, unitDir)
+	case ExportTargetCrontab:
+		ioImpl := opts.CrontabIO
+		if ioImpl.Read == nil || ioImpl.Install == nil {
+			ioImpl = defaultCrontabExportIO()
+		}
+		return checkCrontabDrift(ctx, p, ioImpl)
+	case ExportTargetK8sYAML:
+		return checkK8sYAMLDrift(p)
+	default:
+		return DriftNone, ""
+	}
+}
+
+// Approve binds a human approval strictly to expectedHash (EB-1, EB-2, EB-15).
+// Only pending or export_failed proposals may be approved.
+func (s *ProposalStore) Approve(approver HumanApprover, id string, expectedHash string) (Proposal, error) {
+	if err := approver.valid(); err != nil {
+		return Proposal{}, err
+	}
+	if err := validateProposalID(id); err != nil {
+		return Proposal{}, err
+	}
+	expectedHash = strings.TrimSpace(expectedHash)
+	if expectedHash == "" {
+		return Proposal{}, errors.New("approval must explicitly bind to the reviewed content hash (EB-2)")
+	}
+
+	var updated Proposal
+	err := s.withLock(func() error {
+		ps, _, loadErr := s.loadLocked()
+		if loadErr != nil {
+			return loadErr
+		}
+		idx := -1
+		for i := range ps {
+			if ps[i].ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("proposal %q not found", id)
+		}
+		p := &ps[idx]
+		if p.State != ProposalPending && p.State != ProposalExportFailed {
+			return fmt.Errorf("cannot approve proposal %s in state %q (EB-15)", p.ID, p.State)
+		}
+		computed, err := ComputeProposalContentHash(*p)
+		if err != nil {
+			return err
+		}
+		if computed != expectedHash || (p.ContentHash != "" && computed != p.ContentHash) {
+			now := s.now()
+			p.State = ProposalPending
+			p.ApprovedHash = ""
+			p.ApprovedAt = nil
+			p.ContentHash = computed
+			appendAudit(p, ProposalAuditEvent{
+				Timestamp:   now,
+				Action:      "approval_voided",
+				Actor:       approver.Actor(),
+				ContentHash: computed,
+				Detail:      "content hash mismatch during approval (EB-2)",
+			})
+			_ = s.saveLocked(ps)
+			return fmt.Errorf("proposal %s content changed before approval (expected %s, actual %s); approval refused (EB-2)", p.ID, expectedHash[:min(12, len(expectedHash))], computed[:min(12, len(computed))])
+		}
+
+		now := s.now()
+		p.State = ProposalApproved
+		p.ContentHash = computed
+		p.ApprovedHash = computed
+		p.ApprovedBy = approver.Actor()
+		p.ApprovedAt = &now
+		appendAudit(p, ProposalAuditEvent{
+			Timestamp:   now,
+			Action:      "approved",
+			Actor:       approver.Actor(),
+			ContentHash: computed,
+			Detail:      fmt.Sprintf("target=%s", p.Target),
+		})
+		if err := s.saveLocked(ps); err != nil {
+			return err
+		}
+		updated = *p
+		return nil
+	})
+	return updated, err
+}
+
+// Export materializes an already-approved (or retryable export_failed) proposal
+// to its native scheduler target after re-verifying its content hash (EB-1, EB-2, EB-7, EB-8, EB-15).
+func (s *ProposalStore) Export(ctx context.Context, approver HumanApprover, id string, opts ExportOptions) (Proposal, error) {
+	if err := approver.valid(); err != nil {
+		return Proposal{}, err
+	}
+	if err := validateProposalID(id); err != nil {
+		return Proposal{}, err
+	}
+
+	var updated Proposal
+	err := s.withLock(func() error {
+		ps, _, loadErr := s.loadLocked()
+		if loadErr != nil {
+			return loadErr
+		}
+		idx := -1
+		for i := range ps {
+			if ps[i].ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("proposal %q not found", id)
+		}
+		p := &ps[idx]
+		if p.State == ProposalExported && !opts.ForceDrift {
+			// EB-15: Concurrent second export on already-exported proposal is a clean refusal.
+			return fmt.Errorf("proposal %s is already exported (EB-15)", p.ID)
+		}
+		if p.State != ProposalApproved && p.State != ProposalExportFailed && !(p.State == ProposalExported && opts.ForceDrift) {
+			return fmt.Errorf("proposal %s must be approved before export (current state: %s)", p.ID, p.State)
+		}
+
+		// EB-2: Re-compute content hash right before export; any mutation voids approval!
+		computed, err := ComputeProposalContentHash(*p)
+		if err != nil {
+			return err
+		}
+		if p.ApprovedHash == "" || computed != p.ApprovedHash || (p.ContentHash != "" && computed != p.ContentHash) {
+			now := s.now()
+			p.State = ProposalPending
+			p.ApprovedHash = ""
+			p.ApprovedAt = nil
+			p.ContentHash = computed
+			appendAudit(p, ProposalAuditEvent{
+				Timestamp:   now,
+				Action:      "approval_voided",
+				Actor:       approver.Actor(),
+				ContentHash: computed,
+				Detail:      "proposal content mutated after approval (EB-2)",
+			})
+			appendAudit(p, ProposalAuditEvent{
+				Timestamp:   now,
+				Action:      "export_refused",
+				Actor:       approver.Actor(),
+				ContentHash: computed,
+				Detail:      "hash mismatch between approved hash and current JobSpec/target",
+			})
+			if saveErr := s.saveLocked(ps); saveErr != nil {
+				return saveErr
+			}
+			updated = *p
+			return fmt.Errorf("proposal %s content mutated after approval; approval voided and export refused (EB-2)", p.ID)
+		}
+
+		now := s.now()
+		configDir := filepath.Dir(s.path)
+		var rec ExportRecord
+		var failedStep string
+		var exportErr error
+
+		switch p.Target {
+		case ExportTargetSystemd:
+			rec, failedStep, exportErr = exportToSystemd(ctx, *p, opts, now)
+		case ExportTargetCrontab:
+			rec, failedStep, exportErr = exportToCrontab(ctx, *p, opts, configDir, now)
+		case ExportTargetK8sYAML:
+			rec, failedStep, exportErr = exportToK8sYAML(*p, opts, now)
+		default:
+			failedStep = "validate_target"
+			exportErr = ValidateExportTarget(p.Target)
+		}
+
+		if exportErr != nil {
+			// EB-7: Partial export is a first-class state with failing step & written artifacts preserved.
+			rec.Target = p.Target
+			rec.FailedStep = failedStep
+			rec.FailureError = TruncateUTF8Bytes(SanitizeText(exportErr.Error()), 256)
+			p.State = ProposalExportFailed
+			p.Export = &rec
+			appendAudit(p, ProposalAuditEvent{
+				Timestamp:   now,
+				Action:      "export_failed",
+				Actor:       approver.Actor(),
+				ContentHash: computed,
+				Detail:      fmt.Sprintf("step=%s written=%d", failedStep, len(rec.WrittenPaths)),
+			})
+			if saveErr := s.saveLocked(ps); saveErr != nil {
+				return saveErr
+			}
+			updated = *p
+			return exportErr
+		}
+
+		if p.Target == ExportTargetK8sYAML && len(rec.WrittenPaths) > 0 {
+			p.K8sOutputPath = rec.WrittenPaths[0]
+		}
+		p.State = ProposalExported
+		p.Export = &rec
+		appendAudit(p, ProposalAuditEvent{
+			Timestamp:    now,
+			Action:       "exported",
+			Actor:        approver.Actor(),
+			ContentHash:  computed,
+			ArtifactHash: rec.ArtifactHash,
+			Detail:       fmt.Sprintf("target=%s artifacts=%s", p.Target, strings.Join(rec.ArtifactIDs, ",")),
+		})
+		if err := s.saveLocked(ps); err != nil {
+			return err
+		}
+		updated = *p
+		return nil
+	})
+	return updated, err
+}
+
+// ApproveAndExport executes Approve bound to expectedHash followed immediately by Export.
+func (s *ProposalStore) ApproveAndExport(ctx context.Context, approver HumanApprover, id string, expectedHash string, opts ExportOptions) (Proposal, error) {
+	if _, err := s.Approve(approver, id, expectedHash); err != nil {
+		return Proposal{}, err
+	}
+	return s.Export(ctx, approver, id, opts)
+}
+
+// Reject transitions a pending or export_failed proposal to rejected (human only; EB-1).
+func (s *ProposalStore) Reject(approver HumanApprover, id, reason string) (Proposal, error) {
+	if err := approver.valid(); err != nil {
+		return Proposal{}, err
+	}
+	if err := validateProposalID(id); err != nil {
+		return Proposal{}, err
+	}
+	cleanReason := TruncateUTF8Bytes(strings.TrimSpace(SanitizeText(reason)), maxProposalReasonBytes)
+	var updated Proposal
+	err := s.withLock(func() error {
+		ps, _, loadErr := s.loadLocked()
+		if loadErr != nil {
+			return loadErr
+		}
+		idx := -1
+		for i := range ps {
+			if ps[i].ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("proposal %q not found", id)
+		}
+		p := &ps[idx]
+		if p.State != ProposalPending && p.State != ProposalExportFailed && p.State != ProposalApproved {
+			return fmt.Errorf("cannot reject proposal %s in state %q", p.ID, p.State)
+		}
+		now := s.now()
+		p.State = ProposalRejected
+		p.ApprovedHash = ""
+		p.ApprovedAt = nil
+		appendAudit(p, ProposalAuditEvent{
+			Timestamp:   now,
+			Action:      "rejected",
+			Actor:       approver.Actor(),
+			ContentHash: p.ContentHash,
+			Detail:      cleanReason,
+		})
+		if err := s.saveLocked(ps); err != nil {
+			return err
+		}
+		updated = *p
+		return nil
+	})
+	return updated, err
+}
+
+// Withdraw marks a pending proposal as withdrawn (human only; EB-1).
+func (s *ProposalStore) Withdraw(approver HumanApprover, id string) (Proposal, error) {
+	if err := approver.valid(); err != nil {
+		return Proposal{}, err
+	}
+	if err := validateProposalID(id); err != nil {
+		return Proposal{}, err
+	}
+	var updated Proposal
+	err := s.withLock(func() error {
+		ps, _, loadErr := s.loadLocked()
+		if loadErr != nil {
+			return loadErr
+		}
+		idx := -1
+		for i := range ps {
+			if ps[i].ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("proposal %q not found", id)
+		}
+		p := &ps[idx]
+		if p.State != ProposalPending && p.State != ProposalExportFailed {
+			return fmt.Errorf("cannot withdraw proposal %s in state %q", p.ID, p.State)
+		}
+		now := s.now()
+		p.State = ProposalWithdrawn
+		p.ApprovedHash = ""
+		p.ApprovedAt = nil
+		appendAudit(p, ProposalAuditEvent{
+			Timestamp:   now,
+			Action:      "withdrawn",
+			Actor:       approver.Actor(),
+			ContentHash: p.ContentHash,
+		})
+		if err := s.saveLocked(ps); err != nil {
+			return err
+		}
+		updated = *p
+		return nil
+	})
+	return updated, err
+}
+
+// RemoveExport removes an exported (or partially-exported) proposal's native
+// scheduler artifacts after checking ownership and drift (EB-6, EB-9).
+func (s *ProposalStore) RemoveExport(ctx context.Context, approver HumanApprover, id string, opts ExportOptions) (Proposal, string, error) {
+	if err := approver.valid(); err != nil {
+		return Proposal{}, "", err
+	}
+	if err := validateProposalID(id); err != nil {
+		return Proposal{}, "", err
+	}
+	var updated Proposal
+	var summary string
+	err := s.withLock(func() error {
+		ps, _, loadErr := s.loadLocked()
+		if loadErr != nil {
+			return loadErr
+		}
+		idx := -1
+		for i := range ps {
+			if ps[i].ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("proposal %q not found", id)
+		}
+		p := &ps[idx]
+		if p.State != ProposalExported && p.State != ProposalExportFailed {
+			return fmt.Errorf("proposal %s has no exported artifact to remove (state: %s)", p.ID, p.State)
+		}
+
+		configDir := filepath.Dir(s.path)
+		var rmErr error
+		switch p.Target {
+		case ExportTargetSystemd:
+			summary, rmErr = removeSystemdExport(ctx, *p, opts)
+		case ExportTargetCrontab:
+			summary, rmErr = removeCrontabExport(ctx, *p, opts, configDir)
+		case ExportTargetK8sYAML:
+			summary, rmErr = removeK8sYAMLExport(*p, opts)
+		default:
+			rmErr = ValidateExportTarget(p.Target)
+		}
+		if rmErr != nil {
+			return rmErr
+		}
+
+		now := s.now()
+		p.State = ProposalWithdrawn
+		p.ApprovedHash = ""
+		p.ApprovedAt = nil
+		p.Export = nil
+		appendAudit(p, ProposalAuditEvent{
+			Timestamp:   now,
+			Action:      "export_removed",
+			Actor:       approver.Actor(),
+			ContentHash: p.ContentHash,
+			Detail:      summary,
+		})
+		if err := s.saveLocked(ps); err != nil {
+			return err
+		}
+		updated = *p
+		return nil
+	})
+	return updated, summary, err
+}
+
+// LoadExportedProposalJobs loads read-only JobSpecs for all exported proposals
+// in proposalsPath so they surface in the own-jobs ("crolendar") view with
+// their export target shown, while leaving jobs.json untouched (EB-18).
+func LoadExportedProposalJobs(proposalsPath string) ([]JobSpec, []string) {
+	store, err := NewProposalStore(proposalsPath)
+	if err != nil {
+		return nil, []string{fmt.Sprintf("proposals store path invalid: %s", SanitizeText(err.Error()))}
+	}
+	ps, warns, err := store.List()
+	if err != nil {
+		return nil, append(warns, fmt.Sprintf("proposals store unavailable: %s", SanitizeText(err.Error())))
+	}
+	var out []JobSpec
+	for _, p := range ps {
+		if p.State != ProposalExported || p.Export == nil {
+			continue
+		}
+		j := p.Job
+		j.Source = OwnJobsSource
+		j.Owner = OwnJobsSource
+		targetRef := fmt.Sprintf("exported:%s", p.Target)
+		if len(p.Export.ArtifactIDs) > 0 {
+			targetRef = fmt.Sprintf("exported:%s:%s", p.Target, p.Export.ArtifactIDs[0])
+		}
+		j.RawSourceRef = truncateUTF8Bytes(SanitizeText(targetRef), maxJobSpecRawSourceRefBytes)
+		out = append(out, j)
+	}
+	return out, warns
+}

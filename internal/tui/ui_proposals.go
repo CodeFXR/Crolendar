@@ -1,0 +1,678 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/CodeFXR/Crolendar/internal/core"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+)
+
+const (
+	inboxModeList         = 0
+	inboxModeReview       = 1
+	inboxModeK8sPath      = 2
+	inboxModeNewTitle     = 3
+	inboxModeNewCommand   = 4
+	inboxModeNewSchedule  = 5
+	inboxModeNewTarget    = 6
+	inboxModeConfirmDrift = 7 // explicit drift confirmation before overwrite/remove (EB-9)
+)
+
+type proposalsLoadedMsg struct {
+	proposals []core.Proposal
+	drifts    map[string]core.DriftState
+	warnings  []string
+	err       error
+}
+
+type proposalActionMsg struct {
+	action  string
+	prop    core.Proposal
+	summary string
+	err     error
+}
+
+func loadProposalsCmd(ctx context.Context, store *core.ProposalStore, opts core.ExportOptions) tea.Cmd {
+	if store == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		ps, warns, err := store.List()
+		if err != nil {
+			return proposalsLoadedMsg{warnings: warns, err: err}
+		}
+		drifts := make(map[string]core.DriftState, len(ps))
+		for _, p := range ps {
+			if p.State == core.ProposalExported {
+				d, _ := core.CheckDrift(ctx, p, opts)
+				if d != core.DriftNone {
+					drifts[p.ID] = d
+				}
+			}
+		}
+		return proposalsLoadedMsg{proposals: ps, drifts: drifts, warnings: warns}
+	}
+}
+
+func approveExportProposalCmd(ctx context.Context, store *core.ProposalStore, id, expectedHash string, opts core.ExportOptions) tea.Cmd {
+	return func() tea.Msg {
+		approver, err := core.NewHumanApprover("tui")
+		if err != nil {
+			return proposalActionMsg{action: "approve", err: err}
+		}
+		p, err := store.ApproveAndExport(ctx, approver, id, expectedHash, opts)
+		if err != nil {
+			return proposalActionMsg{action: "approve", prop: p, err: err}
+		}
+		return proposalActionMsg{
+			action:  "approve",
+			prop:    p,
+			summary: fmt.Sprintf("Exported %s (%s)", p.ID, p.Target),
+		}
+	}
+}
+
+func retryExportProposalCmd(ctx context.Context, store *core.ProposalStore, id, expectedHash string, opts core.ExportOptions) tea.Cmd {
+	return func() tea.Msg {
+		approver, err := core.NewHumanApprover("tui")
+		if err != nil {
+			return proposalActionMsg{action: "retry", err: err}
+		}
+		// Re-bind approval if needed, then re-run idempotent export.
+		p, err := store.ApproveAndExport(ctx, approver, id, expectedHash, opts)
+		if err != nil {
+			return proposalActionMsg{action: "retry", prop: p, err: err}
+		}
+		return proposalActionMsg{
+			action:  "retry",
+			prop:    p,
+			summary: fmt.Sprintf("Exported %s (%s)", p.ID, p.Target),
+		}
+	}
+}
+
+func rejectProposalCmd(store *core.ProposalStore, id, reason string) tea.Cmd {
+	return func() tea.Msg {
+		approver, err := core.NewHumanApprover("tui")
+		if err != nil {
+			return proposalActionMsg{action: "reject", err: err}
+		}
+		p, err := store.Reject(approver, id, reason)
+		return proposalActionMsg{action: "reject", prop: p, summary: fmt.Sprintf("Rejected %s", id), err: err}
+	}
+}
+
+func withdrawProposalCmd(store *core.ProposalStore, id string) tea.Cmd {
+	return func() tea.Msg {
+		approver, err := core.NewHumanApprover("tui")
+		if err != nil {
+			return proposalActionMsg{action: "withdraw", err: err}
+		}
+		p, err := store.Withdraw(approver, id)
+		return proposalActionMsg{action: "withdraw", prop: p, summary: fmt.Sprintf("Withdrew %s", id), err: err}
+	}
+}
+
+func removeExportProposalCmd(ctx context.Context, store *core.ProposalStore, id string, opts core.ExportOptions) tea.Cmd {
+	return func() tea.Msg {
+		approver, err := core.NewHumanApprover("tui")
+		if err != nil {
+			return proposalActionMsg{action: "remove", err: err}
+		}
+		p, summary, err := store.RemoveExport(ctx, approver, id, opts)
+		return proposalActionMsg{action: "remove", prop: p, summary: summary, err: err}
+	}
+}
+
+func createUserProposalCmd(store *core.ProposalStore, title, command, schedule string, target core.ExportTargetKind) tea.Cmd {
+	return func() tea.Msg {
+		p, err := store.Propose(core.ProposeInput{
+			Title:        title,
+			Command:      command,
+			ScheduleKind: core.ScheduleCron,
+			ScheduleExpr: schedule,
+			Target:       target,
+			Proposer:     "user",
+		})
+		return proposalActionMsg{
+			action:  "propose",
+			prop:    p,
+			summary: fmt.Sprintf("Created pending proposal %s — review and press [a] to approve", p.ID),
+			err:     err,
+		}
+	}
+}
+
+func (m Model) pendingProposalCount() int {
+	n := 0
+	for _, p := range m.view.proposals {
+		if p.State == core.ProposalPending {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *Model) openProposalReview(idx int) {
+	if len(m.view.proposals) == 0 {
+		return
+	}
+	idx = core.ClampInt(idx, 0, len(m.view.proposals)-1)
+	m.view.inboxCursor = idx
+	p := m.view.proposals[idx]
+	opts := m.exportOpts
+	if m.view.inboxK8sPath != "" {
+		opts.K8sOutputPath = m.view.inboxK8sPath
+	} else {
+		m.view.inboxK8sPath = p.K8sOutputPath
+	}
+	prev, err := core.RenderProposalPreview(p, opts, time.Now())
+	if err != nil {
+		m.view.inboxError = core.SanitizeText(err.Error())
+		m.view.inboxPreview = nil
+	} else {
+		m.view.inboxPreview = &prev
+		m.view.inboxError = ""
+	}
+	m.view.inboxScroll = 0
+	m.view.inboxState = inboxModeReview
+}
+
+func (m Model) handleInboxListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "up", "k":
+		if len(m.view.proposals) > 0 {
+			m.view.inboxCursor = (m.view.inboxCursor - 1 + len(m.view.proposals)) % len(m.view.proposals)
+			m.view.inboxError = ""
+			m.view.inboxNotice = ""
+		}
+	case "down", "j":
+		if len(m.view.proposals) > 0 {
+			m.view.inboxCursor = (m.view.inboxCursor + 1) % len(m.view.proposals)
+			m.view.inboxError = ""
+			m.view.inboxNotice = ""
+		}
+	case "enter":
+		if len(m.view.proposals) > 0 {
+			m.view.inboxK8sPath = ""
+			m.openProposalReview(m.view.inboxCursor)
+		}
+	case "n":
+		if m.app.ProposalStore == nil {
+			m.view.inboxError = "Proposal store unavailable"
+			return m, nil
+		}
+		m.view.inboxState = inboxModeNewTitle
+		m.view.inboxDraftTitle = ""
+		m.view.inboxDraftCmd = ""
+		m.view.inboxDraftSched = ""
+		m.view.inboxError = ""
+		m.view.inboxNotice = ""
+		m.syncInputWidth()
+		m.view.input.CharLimit = 256
+		m.view.input.SetValue("")
+		return m, m.view.input.Focus()
+	case "r":
+		if m.app.ProposalStore != nil {
+			m.view.inboxNotice = "Refreshing proposals..."
+			return m, loadProposalsCmd(m.appCtx, m.app.ProposalStore, m.exportOpts)
+		}
+	}
+	return m, nil
+}
+
+func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// Text-entry sub-states: K8s output path or New Proposal wizard.
+	if m.view.inboxState == inboxModeK8sPath ||
+		m.view.inboxState == inboxModeNewTitle ||
+		m.view.inboxState == inboxModeNewCommand ||
+		m.view.inboxState == inboxModeNewSchedule ||
+		m.view.inboxState == inboxModeNewTarget {
+		if msg.Type == tea.KeyEsc {
+			m.view.input.Blur()
+			m.view.input.CharLimit = 48
+			if m.view.inboxState == inboxModeK8sPath {
+				m.view.inboxState = inboxModeReview
+			} else {
+				m.view.inboxState = inboxModeList
+			}
+			m.view.inboxError = ""
+			return m, nil
+		}
+		if msg.Type == tea.KeyEnter {
+			val := strings.TrimSpace(m.view.input.Value())
+			switch m.view.inboxState {
+			case inboxModeK8sPath:
+				m.view.inboxK8sPath = val
+				m.view.input.Blur()
+				m.view.input.CharLimit = 48
+				m.openProposalReview(m.view.inboxCursor)
+				return m, nil
+			case inboxModeNewTitle:
+				if val == "" {
+					m.view.inboxError = "Title is required"
+					return m, nil
+				}
+				m.view.inboxDraftTitle = val
+				m.view.inboxError = ""
+				m.view.inboxState = inboxModeNewCommand
+				m.view.input.CharLimit = 512
+				m.view.input.SetValue("")
+				return m, nil
+			case inboxModeNewCommand:
+				if val == "" {
+					m.view.inboxError = "Command is required"
+					return m, nil
+				}
+				m.view.inboxDraftCmd = val
+				m.view.inboxError = ""
+				m.view.inboxState = inboxModeNewSchedule
+				m.view.input.CharLimit = 128
+				m.view.input.SetValue("0 2 * * *")
+				m.view.input.CursorEnd()
+				return m, nil
+			case inboxModeNewSchedule:
+				if val == "" {
+					m.view.inboxError = "5-field cron schedule is required"
+					return m, nil
+				}
+				m.view.inboxDraftSched = val
+				m.view.inboxError = ""
+				m.view.inboxState = inboxModeNewTarget
+				m.view.input.CharLimit = 32
+				m.view.input.SetValue("systemd")
+				m.view.input.CursorEnd()
+				return m, nil
+			case inboxModeNewTarget:
+				target := core.ExportTargetKind(strings.ToLower(val))
+				if err := core.ValidateExportTarget(target); err != nil {
+					m.view.inboxError = core.SanitizeText(err.Error())
+					return m, nil
+				}
+				m.view.input.Blur()
+				m.view.input.CharLimit = 48
+				m.view.inboxState = inboxModeList
+				m.view.inboxWorking = true
+				m.view.inboxNotice = "Creating proposal..."
+				return m, createUserProposalCmd(m.app.ProposalStore, m.view.inboxDraftTitle, m.view.inboxDraftCmd, m.view.inboxDraftSched, target)
+			}
+		}
+		if msg.Type == tea.KeyRunes {
+			filtered := make([]rune, 0, len(msg.Runes))
+			for _, r := range msg.Runes {
+				if !core.IsBlockedControlRune(r) {
+					filtered = append(filtered, r)
+				}
+			}
+			if len(filtered) == 0 {
+				return m, nil
+			}
+			msg.Runes = filtered
+		}
+		var cmd tea.Cmd
+		m.view.input, cmd = m.view.input.Update(msg)
+		m.sanitizeLiveInput()
+		m.view.inboxError = ""
+		return m, cmd
+	}
+
+	// Explicit drift confirmation modal (EB-9).
+	if m.view.inboxState == inboxModeConfirmDrift {
+		switch msg.String() {
+		case "esc", "n":
+			m.view.inboxState = inboxModeReview
+			m.view.inboxDriftAction = ""
+			m.view.inboxNotice = "Cancelled drifted artifact operation"
+			return m, nil
+		case "y", "enter":
+			if m.view.inboxPreview == nil || m.app.ProposalStore == nil {
+				m.view.inboxState = inboxModeList
+				return m, nil
+			}
+			p := m.view.inboxPreview.Proposal
+			opts := m.exportOpts
+			opts.ForceDrift = true
+			if m.view.inboxK8sPath != "" {
+				opts.K8sOutputPath = m.view.inboxK8sPath
+			}
+			action := m.view.inboxDriftAction
+			m.view.inboxDriftAction = ""
+			m.view.inboxState = inboxModeReview
+			m.view.inboxWorking = true
+			if action == "remove" {
+				m.view.inboxNotice = "working: removing drifted export..."
+				return m, removeExportProposalCmd(m.appCtx, m.app.ProposalStore, p.ID, opts)
+			}
+			m.view.inboxNotice = "working: re-exporting over drifted artifact..."
+			return m, retryExportProposalCmd(m.appCtx, m.app.ProposalStore, p.ID, p.ContentHash, opts)
+		}
+		return m, nil
+	}
+
+	// Review screen (inboxModeReview).
+	if m.view.inboxWorking {
+		return m, nil
+	}
+	if m.view.inboxPreview == nil {
+		if msg.Type == tea.KeyEsc || msg.String() == "q" {
+			m.view.inboxState = inboxModeList
+		}
+		return m, nil
+	}
+	p := m.view.inboxPreview.Proposal
+	drift := m.view.inboxPreview.Drift
+
+	switch msg.String() {
+	case "esc":
+		m.view.inboxState = inboxModeList
+		m.view.inboxError = ""
+		return m, nil
+	case "up", "k":
+		if m.view.inboxScroll > 0 {
+			m.view.inboxScroll--
+		}
+	case "down", "j":
+		m.view.inboxScroll++
+	case "pgup":
+		m.view.inboxScroll -= 8
+		if m.view.inboxScroll < 0 {
+			m.view.inboxScroll = 0
+		}
+	case "pgdown":
+		m.view.inboxScroll += 8
+	case "o":
+		if p.Target == core.ExportTargetK8sYAML && (p.State == core.ProposalPending || p.State == core.ProposalExportFailed) {
+			m.view.inboxState = inboxModeK8sPath
+			m.syncInputWidth()
+			m.view.input.CharLimit = 256
+			m.view.input.SetValue(m.view.inboxK8sPath)
+			m.view.input.CursorEnd()
+			return m, m.view.input.Focus()
+		}
+	case "a":
+		if m.app.ProposalStore == nil {
+			m.view.inboxError = "Proposal store unavailable"
+			return m, nil
+		}
+		if p.Target == core.ExportTargetK8sYAML && strings.TrimSpace(m.view.inboxK8sPath) == "" {
+			m.view.inboxError = "Press [o] to set and confirm the Kubernetes YAML output file path before approving"
+			return m, nil
+		}
+		if p.State == core.ProposalExported && drift == core.DriftDrifted {
+			m.view.inboxDriftAction = "export"
+			m.view.inboxState = inboxModeConfirmDrift
+			return m, nil
+		}
+		if p.State != core.ProposalPending && p.State != core.ProposalExportFailed {
+			m.view.inboxError = fmt.Sprintf("Cannot approve proposal in state %q", core.UIStatusLabel(p.State, drift))
+			return m, nil
+		}
+		opts := m.exportOpts
+		if p.Target == core.ExportTargetK8sYAML {
+			opts.K8sOutputPath = strings.TrimSpace(m.view.inboxK8sPath)
+		}
+		m.view.inboxWorking = true
+		m.view.inboxError = ""
+		m.view.inboxNotice = "working: approving and exporting..."
+		// EB-2: Approval strictly binds to the exact ContentHash rendered on screen.
+		return m, approveExportProposalCmd(m.appCtx, m.app.ProposalStore, p.ID, p.ContentHash, opts)
+	case "x":
+		if m.app.ProposalStore == nil {
+			return m, nil
+		}
+		if p.State != core.ProposalPending && p.State != core.ProposalExportFailed {
+			m.view.inboxError = fmt.Sprintf("Cannot reject proposal in state %q", core.UIStatusLabel(p.State, drift))
+			return m, nil
+		}
+		m.view.inboxWorking = true
+		m.view.inboxNotice = "Rejecting proposal..."
+		return m, rejectProposalCmd(m.app.ProposalStore, p.ID, "rejected in TUI")
+	case "w":
+		if m.app.ProposalStore == nil {
+			return m, nil
+		}
+		if p.State != core.ProposalPending && p.State != core.ProposalExportFailed {
+			m.view.inboxError = fmt.Sprintf("Cannot withdraw proposal in state %q", core.UIStatusLabel(p.State, drift))
+			return m, nil
+		}
+		m.view.inboxWorking = true
+		m.view.inboxNotice = "Withdrawing proposal..."
+		return m, withdrawProposalCmd(m.app.ProposalStore, p.ID)
+	case "d":
+		if m.app.ProposalStore == nil {
+			return m, nil
+		}
+		if p.State != core.ProposalExported && p.State != core.ProposalExportFailed {
+			m.view.inboxError = "No exported artifact to remove"
+			return m, nil
+		}
+		if drift == core.DriftDrifted {
+			m.view.inboxDriftAction = "remove"
+			m.view.inboxState = inboxModeConfirmDrift
+			return m, nil
+		}
+		m.view.inboxWorking = true
+		m.view.inboxNotice = "working: removing exported artifact..."
+		return m, removeExportProposalCmd(m.appCtx, m.app.ProposalStore, p.ID, m.exportOpts)
+	}
+	return m, nil
+}
+
+func formatProposalAge(createdAt, now time.Time) string {
+	if createdAt.IsZero() {
+		return "?"
+	}
+	d := now.Sub(createdAt)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds ago", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	}
+}
+
+func renderInboxView(m Model, width, height int) string {
+	innerW := width - 2
+	if innerW < 20 {
+		innerW = 20
+	}
+	header := lipgloss.NewStyle().Bold(true).Foreground(purple).Render("APPROVAL INBOX (Export Bridge)")
+
+	var lines []string
+	lines = append(lines, header)
+	if m.view.inboxWorking {
+		lines = append(lines, warnTextStyle.Render("working..."))
+	} else if m.view.inboxError != "" {
+		lines = append(lines, errorTextStyle.Render(truncateWidth(m.view.inboxError, innerW)))
+	} else if m.view.inboxNotice != "" {
+		lines = append(lines, okTextStyle.Render(truncateWidth(m.view.inboxNotice, innerW)))
+	} else if m.view.inboxStoreErr != "" {
+		lines = append(lines, errorTextStyle.Render(truncateWidth("proposals.json corrupt (writes paused): "+m.view.inboxStoreErr, innerW)))
+	}
+	lines = append(lines, lipgloss.NewStyle().Foreground(borderGray).Render(strings.Repeat("─", innerW)))
+
+	switch m.view.inboxState {
+	case inboxModeNewTitle, inboxModeNewCommand, inboxModeNewSchedule, inboxModeNewTarget:
+		stepLabel := "Step 1/4 — Job Title:"
+		hint := "Human-readable title (no newlines/control chars)"
+		switch m.view.inboxState {
+		case inboxModeNewCommand:
+			stepLabel = "Step 2/4 — Command (/bin/sh -c):"
+			hint = "Shell command line to run on schedule"
+		case inboxModeNewSchedule:
+			stepLabel = "Step 3/4 — 5-Field Cron Schedule:"
+			hint = "Example: 0 2 * * * (daily at 02:00)"
+		case inboxModeNewTarget:
+			stepLabel = "Step 4/4 — Export Target (systemd | crontab | k8s_yaml):"
+			hint = "User systemd timer, user crontab, or K8s YAML file"
+		}
+		lines = append(lines,
+			"",
+			lipgloss.NewStyle().Bold(true).Foreground(softWhite).Render("New Job Proposal (proposer: user)"),
+			mutedTextStyle.Render(stepLabel),
+			"  "+m.view.input.View(),
+			mutedTextStyle.Render(hint),
+			"",
+			mutedTextStyle.Render("Enter: next  Esc: cancel"),
+		)
+		return strings.Join(lines, "\n")
+
+	case inboxModeK8sPath:
+		lines = append(lines,
+			"",
+			lipgloss.NewStyle().Bold(true).Foreground(softWhite).Render("Confirm Kubernetes CronJob YAML Output File Path"),
+			mutedTextStyle.Render("File export only — Crolendar never writes to the cluster API."),
+			"  "+m.view.input.View(),
+			"",
+			mutedTextStyle.Render("Enter: confirm path  Esc: cancel"),
+		)
+		return strings.Join(lines, "\n")
+
+	case inboxModeConfirmDrift:
+		detail := "artifact hash mismatch on disk"
+		if m.view.inboxPreview != nil && m.view.inboxPreview.DriftDetail != "" {
+			detail = m.view.inboxPreview.DriftDetail
+		}
+		opLabel := "overwrite"
+		if m.view.inboxDriftAction == "remove" {
+			opLabel = "remove"
+		}
+		lines = append(lines,
+			"",
+			errorTextStyle.Render("DRIFT DETECTED — EXPLICIT CONFIRMATION REQUIRED (EB-9)"),
+			truncateWidth("Reason: "+detail, innerW),
+			truncateWidth(fmt.Sprintf("You edited the exported artifact on disk. Proceed to %s anyway?", opLabel), innerW),
+			"",
+			warnTextStyle.Render("[y] Yes, proceed over drifted artifact    [n/Esc] Cancel"),
+		)
+		return strings.Join(lines, "\n")
+
+	case inboxModeReview:
+		if m.view.inboxPreview == nil {
+			lines = append(lines, errorTextStyle.Render("Unable to render proposal preview. Press Esc to return."))
+			return strings.Join(lines, "\n")
+		}
+		prev := m.view.inboxPreview
+		p := prev.Proposal
+		statusStr := core.UIStatusLabel(p.State, prev.Drift)
+		hashShort := p.ContentHash
+		if len(hashShort) > 16 {
+			hashShort = hashShort[:16]
+		}
+
+		var detailLines []string
+		detailLines = append(detailLines,
+			fmt.Sprintf("ID:       %s   Status: %s   Target: %s", p.ID, statusStr, p.Target),
+			fmt.Sprintf("Proposer: %s   Age: %s   Hash: %s...", core.SanitizeText(p.Proposer), formatProposalAge(p.CreatedAt, time.Now()), hashShort),
+			fmt.Sprintf("Title:    %s", core.SanitizeText(p.Job.Title)),
+		)
+		if p.Reason != "" {
+			detailLines = append(detailLines, fmt.Sprintf("Reason:   %s", core.SanitizeText(p.Reason)))
+		}
+		// Full command shown unmasked for real approval review (EB-17).
+		detailLines = append(detailLines,
+			fmt.Sprintf("Command:  %s", core.SanitizeText(p.Command)),
+			fmt.Sprintf("Schedule: %s", prev.HumanSchedule),
+		)
+		if prev.FirstInPast {
+			detailLines = append(detailLines, warnTextStyle.Render("Warning:  first occurrence is already in the past (EB-14)"))
+		}
+		if len(prev.NextRuns) > 0 {
+			var rParts []string
+			for _, r := range prev.NextRuns {
+				rParts = append(rParts, r.Local().Format("2006-01-02 15:04 MST"))
+			}
+			detailLines = append(detailLines, "Next 3:   "+strings.Join(rParts, " | "))
+		} else {
+			detailLines = append(detailLines, "Next 3:   (none in next 366 days)")
+		}
+		detailLines = append(detailLines, okTextStyle.Render("Note:     First run is the next scheduled occurrence (never run on enable)."))
+		if prev.Drift == core.DriftDrifted {
+			detailLines = append(detailLines, errorTextStyle.Render("DRIFTED:  "+prev.DriftDetail))
+		}
+		if p.Export != nil && p.Export.FailedStep != "" {
+			detailLines = append(detailLines, errorTextStyle.Render(fmt.Sprintf("Failed step: %s (%s)", p.Export.FailedStep, p.Export.FailureError)))
+			if len(p.Export.WrittenPaths) > 0 {
+				detailLines = append(detailLines, warnTextStyle.Render("Written artifacts: "+strings.Join(p.Export.WrittenPaths, ", ")))
+			}
+		}
+		detailLines = append(detailLines,
+			"",
+			lipgloss.NewStyle().Bold(true).Foreground(purple).Render("Exact Artifact ("+prev.ArtifactTitle+"):"),
+		)
+		for _, al := range strings.Split(strings.TrimRight(prev.ArtifactText, "\n"), "\n") {
+			detailLines = append(detailLines, "  "+core.SanitizeText(al))
+		}
+
+		availRows := height - len(lines) - 2
+		if availRows < 3 {
+			availRows = 3
+		}
+		maxScroll := len(detailLines) - availRows
+		if maxScroll < 0 {
+			maxScroll = 0
+		}
+		scroll := core.ClampInt(m.view.inboxScroll, 0, maxScroll)
+		end := scroll + availRows
+		if end > len(detailLines) {
+			end = len(detailLines)
+		}
+		for _, dl := range detailLines[scroll:end] {
+			lines = append(lines, truncateWidth(dl, innerW))
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	// Default: Inbox list view (inboxModeList).
+	if len(m.view.proposals) == 0 {
+		lines = append(lines,
+			"",
+			mutedTextStyle.Render("No job proposals yet."),
+			mutedTextStyle.Render("Press [n] to create a proposal, or connect an AI agent via `crolendar mcp`."),
+		)
+		return strings.Join(lines, "\n")
+	}
+
+	availRows := height - len(lines) - 1
+	if availRows < 1 {
+		availRows = 1
+	}
+	cursor := core.ClampInt(m.view.inboxCursor, 0, len(m.view.proposals)-1)
+	start := 0
+	if cursor >= availRows {
+		start = cursor - availRows + 1
+	}
+	end := start + availRows
+	if end > len(m.view.proposals) {
+		end = len(m.view.proposals)
+	}
+	now := time.Now()
+	for i := start; i < end; i++ {
+		p := m.view.proposals[i]
+		drift := m.view.proposalDrifts[p.ID]
+		status := core.UIStatusLabel(p.State, drift)
+		age := formatProposalAge(p.CreatedAt, now)
+		prefix := "  "
+		rowStyle := lipgloss.NewStyle().Foreground(softWhite)
+		if i == cursor {
+			prefix = "> "
+			rowStyle = lipgloss.NewStyle().Foreground(white).Bold(true)
+		}
+		row := fmt.Sprintf("%s[%-14s] %-8s %-14s %-7s %s",
+			prefix, status, string(p.Target), truncateWidth(p.Proposer, 14), age, core.SanitizeText(p.Job.Title))
+		lines = append(lines, rowStyle.Render(truncateWidth(row, innerW)))
+	}
+	return strings.Join(lines, "\n")
+}

@@ -1,0 +1,401 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	crontabStartMarkerPrefix = "# >>> crolendar:"
+	crontabEndMarkerPrefix   = "# <<< crolendar:"
+)
+
+// CrontabExportIO abstracts reading and atomically installing the current user's
+// crontab so tests run deterministically without mutating the host crontab (EB-5, EB-13).
+type CrontabExportIO struct {
+	Read    func(ctx context.Context) (raw string, exists bool, err error)
+	Install func(ctx context.Context, tempFilePath string) error
+}
+
+func defaultCrontabExportIO() CrontabExportIO {
+	return CrontabExportIO{
+		Read: func(ctx context.Context) (string, bool, error) {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			cmd := exec.CommandContext(ctx, "crontab", "-l")
+			cmd.Env = subprocessEnvWithCLocale()
+			cmd.Stdin = nil
+			cmd.WaitDelay = 2 * time.Second
+			var stdout, stderr limitedBuffer
+			stdout.limit = maxCrontabBytes + 1
+			stderr.limit = 32 * 1024
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			if err != nil {
+				low := strings.ToLower(strings.TrimSpace(stderr.buf.String()))
+				if strings.Contains(low, "no crontab for") {
+					return "", false, nil
+				}
+				return "", false, fmt.Errorf("crontab -l failed: %s", sanitizeExportErr(stderr.buf.String(), err))
+			}
+			if stdout.buf.Len() > maxCrontabBytes {
+				return "", true, fmt.Errorf("existing crontab exceeds %d-byte limit", maxCrontabBytes)
+			}
+			return stdout.buf.String(), true, nil
+		},
+		Install: func(ctx context.Context, tempFilePath string) error {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			cmd := exec.CommandContext(ctx, "crontab", tempFilePath)
+			cmd.Env = subprocessEnvWithCLocale()
+			cmd.Stdin = nil
+			cmd.WaitDelay = 2 * time.Second
+			var stderr limitedBuffer
+			stderr.limit = 32 * 1024
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				return fmt.Errorf("crontab install failed: %s", sanitizeExportErr(stderr.buf.String(), err))
+			}
+			return nil
+		},
+	}
+}
+
+func crontabMarkers(proposalID string) (startMarker, endMarker string) {
+	return crontabStartMarkerPrefix + proposalID, crontabEndMarkerPrefix + proposalID
+}
+
+// RenderCrontabBlock generates the exact managed crontab block and its SHA-256
+// artifact hash. When restoreTZ is non-empty or explicitTZ is set, CRON_TZ= is
+// scoped strictly to the managed block and restored immediately before the end marker (EB-12).
+func RenderCrontabBlock(p Proposal, priorCRONTZ string, now time.Time) (block string, artifactHash string, err error) {
+	if err := validateProposalID(p.ID); err != nil {
+		return "", "", err
+	}
+	if err := validateExportCommand(p.Command, ExportTargetCrontab); err != nil {
+		return "", "", err
+	}
+	cronExpr, explicitTZ, err := TranslateScheduleToCron(p.Job, now)
+	if err != nil {
+		return "", "", err
+	}
+
+	startMarker, endMarker := crontabMarkers(p.ID)
+	var b strings.Builder
+	b.WriteString(startMarker + "\n")
+	b.WriteString(fmt.Sprintf("# Managed by Crolendar (proposal:%s)\n", p.ID))
+	needTZReset := false
+	if explicitTZ != "" {
+		b.WriteString("CRON_TZ=" + explicitTZ + "\n")
+		needTZReset = true
+	} else if priorCRONTZ != "" {
+		// Existing crontab had an active CRON_TZ above this block; reset to machine
+		// local time for this block and restore priorCRONTZ before closing.
+		b.WriteString("CRON_TZ=\n")
+		needTZReset = true
+	}
+	b.WriteString(cronExpr + " " + p.Command + "\n")
+	if needTZReset {
+		b.WriteString("CRON_TZ=" + priorCRONTZ + "\n")
+	}
+	b.WriteString(endMarker + "\n")
+
+	block = b.String()
+	sum := sha256.Sum256([]byte(block))
+	return block, hex.EncodeToString(sum[:]), nil
+}
+
+// spliceCrontabBlock locates an existing managed block for proposalID in raw
+// crontab text, validating balanced markers and preserving all bytes outside
+// the block verbatim (EB-5, EB-6, EB-8).
+type crontabBlockSpan struct {
+	found         bool
+	startByte     int
+	endByte       int
+	existingBlock string
+	priorCRONTZ   string
+}
+
+func findCrontabBlockSpan(raw, proposalID string) (crontabBlockSpan, error) {
+	startMarker, endMarker := crontabMarkers(proposalID)
+	var span crontabBlockSpan
+	pos := 0
+	currentTZ := ""
+	inStart := false
+	seenCompleted := false
+
+	for pos < len(raw) {
+		lineStart := pos
+		nl := strings.IndexByte(raw[pos:], '\n')
+		var lineNoNL string
+		if nl >= 0 {
+			lineNoNL = raw[pos : pos+nl]
+			pos += nl + 1
+		} else {
+			lineNoNL = raw[pos:]
+			pos = len(raw)
+		}
+		trimmed := strings.TrimRight(lineNoNL, "\r")
+
+		if trimmed == startMarker {
+			if inStart || seenCompleted {
+				return crontabBlockSpan{}, fmt.Errorf("duplicate or nested crontab marker %q; refusing to modify crontab (EB-5/EB-6)", startMarker)
+			}
+			inStart = true
+			span.found = true
+			span.startByte = lineStart
+			span.priorCRONTZ = currentTZ
+			continue
+		}
+		if trimmed == endMarker {
+			if !inStart {
+				return crontabBlockSpan{}, fmt.Errorf("orphan crontab end marker %q without start marker; refusing to modify crontab (EB-5/EB-6)", endMarker)
+			}
+			inStart = false
+			seenCompleted = true
+			span.endByte = pos
+			span.existingBlock = raw[span.startByte:span.endByte]
+			continue
+		}
+		if !inStart {
+			if k, v, ok := parseCronEnvLine(trimmed); ok && k == "CRON_TZ" {
+				tz := SanitizeText(v)
+				if tz == "" {
+					currentTZ = ""
+				} else if _, err := time.LoadLocation(tz); err == nil {
+					currentTZ = tz
+				}
+			}
+		}
+	}
+	if inStart {
+		return crontabBlockSpan{}, fmt.Errorf("unterminated crontab marker %q; refusing to modify crontab (EB-5/EB-6)", startMarker)
+	}
+	if !span.found {
+		span.priorCRONTZ = currentTZ
+	}
+	return span, nil
+}
+
+// validateExistingCrontabForEdit verifies that an existing crontab parses cleanly
+// without skipped/malformed lines before any modification (EB-5).
+func validateExistingCrontabForEdit(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	_, warnings, skipped := parseCrontabFull(raw, "existing-crontab")
+	if skipped > 0 || len(warnings) > 0 {
+		detail := "malformed entries detected"
+		if len(warnings) > 0 {
+			detail = warnings[0]
+		}
+		return fmt.Errorf("existing crontab did not parse cleanly (%s); refusing to modify crontab (EB-5)", SanitizeText(detail))
+	}
+	return nil
+}
+
+func checkCrontabDrift(ctx context.Context, p Proposal, ioImpl CrontabExportIO) (DriftState, string) {
+	if p.Export == nil {
+		return DriftNone, ""
+	}
+	raw, exists, err := ioImpl.Read(ctx)
+	if err != nil {
+		return DriftDrifted, "cannot read current crontab"
+	}
+	if !exists {
+		return DriftMissing, "user crontab no longer exists"
+	}
+	span, err := findCrontabBlockSpan(raw, p.ID)
+	if err != nil {
+		return DriftDrifted, err.Error()
+	}
+	if !span.found {
+		return DriftMissing, "managed crontab block is missing"
+	}
+	sum := sha256.Sum256([]byte(span.existingBlock))
+	gotHash := hex.EncodeToString(sum[:])
+	if p.Export.ArtifactHash != "" && gotHash != p.Export.ArtifactHash {
+		return DriftDrifted, "managed crontab block was modified by hand after export"
+	}
+	return DriftClean, ""
+}
+
+func exportToCrontab(ctx context.Context, p Proposal, opts ExportOptions, configDir string, now time.Time) (ExportRecord, string, error) {
+	ioImpl := opts.CrontabIO
+	if ioImpl.Read == nil || ioImpl.Install == nil {
+		ioImpl = defaultCrontabExportIO()
+	}
+
+	raw, exists, err := ioImpl.Read(ctx)
+	if err != nil {
+		return ExportRecord{}, "read_crontab", err
+	}
+	if exists {
+		if err := validateExistingCrontabForEdit(raw); err != nil {
+			return ExportRecord{}, "parse_existing_crontab", err
+		}
+	}
+
+	span, err := findCrontabBlockSpan(raw, p.ID)
+	if err != nil {
+		return ExportRecord{}, "validate_markers", err
+	}
+
+	// EB-6: If a block already exists for this ID without a prior ExportRecord,
+	// ensure it carries our managed header comment before replacing.
+	if span.found {
+		expectedHeader := fmt.Sprintf("# Managed by Crolendar (proposal:%s)", p.ID)
+		if !strings.Contains(span.existingBlock, expectedHeader) {
+			return ExportRecord{}, "foreign_collision", fmt.Errorf("existing crontab block for %s lacks Crolendar managed header (EB-6)", p.ID)
+		}
+		if p.Export != nil && p.Export.ArtifactHash != "" {
+			sum := sha256.Sum256([]byte(span.existingBlock))
+			if hex.EncodeToString(sum[:]) != p.Export.ArtifactHash && !opts.ForceDrift {
+				return ExportRecord{}, "drift_detected", errors.New("managed crontab block drifted on disk; confirm drift overwrite explicitly (EB-9)")
+			}
+		}
+	}
+
+	block, artifactHash, err := RenderCrontabBlock(p, span.priorCRONTZ, now)
+	if err != nil {
+		return ExportRecord{}, "render_crontab_block", err
+	}
+
+	// Build new crontab preserving EVERY byte outside the managed block verbatim (EB-5).
+	var nextBuf bytes.Buffer
+	if span.found {
+		nextBuf.WriteString(raw[:span.startByte])
+		nextBuf.WriteString(block)
+		nextBuf.WriteString(raw[span.endByte:])
+	} else {
+		nextBuf.WriteString(raw)
+		if len(raw) > 0 && !strings.HasSuffix(raw, "\n") {
+			nextBuf.WriteByte('\n')
+		}
+		nextBuf.WriteString(block)
+	}
+	nextRaw := nextBuf.String()
+
+	// EB-5: Keep a backup copy in the config directory before the first modification.
+	backupPath := filepath.Join(configDir, "crontab.backup")
+	rec := ExportRecord{
+		Target:       ExportTargetCrontab,
+		ArtifactIDs:  []string{"crontab:" + p.ID},
+		ArtifactHash: artifactHash,
+		ExportedAt:   now.UTC(),
+	}
+	if _, statErr := os.Stat(backupPath); errors.Is(statErr, os.ErrNotExist) {
+		if bErr := writeConfigFileAtomic(backupPath, []byte(raw)); bErr != nil {
+			return rec, "write_backup", fmt.Errorf("save pre-edit crontab backup: %w", bErr)
+		}
+		rec.WrittenPaths = append(rec.WrittenPaths, backupPath)
+	}
+
+	// EB-5: Install atomically via a private 0600 temp file; failed install leaves original live.
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return rec, "prepare_temp", fmt.Errorf("create config dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(configDir, ".crontab-install-*.tmp")
+	if err != nil {
+		return rec, "prepare_temp", fmt.Errorf("create temp crontab file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return rec, "prepare_temp", fmt.Errorf("chmod temp crontab: %w", err)
+	}
+	if _, err := tmp.WriteString(nextRaw); err != nil {
+		_ = tmp.Close()
+		return rec, "prepare_temp", fmt.Errorf("write temp crontab: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return rec, "prepare_temp", fmt.Errorf("sync temp crontab: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return rec, "prepare_temp", fmt.Errorf("close temp crontab: %w", err)
+	}
+
+	if err := ioImpl.Install(ctx, tmpPath); err != nil {
+		return rec, "crontab_install", err
+	}
+
+	return rec, "", nil
+}
+
+func removeCrontabExport(ctx context.Context, p Proposal, opts ExportOptions, configDir string) (string, error) {
+	ioImpl := opts.CrontabIO
+	if ioImpl.Read == nil || ioImpl.Install == nil {
+		ioImpl = defaultCrontabExportIO()
+	}
+	raw, exists, err := ioImpl.Read(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return "crontab already empty; nothing to remove", nil
+	}
+	if err := validateExistingCrontabForEdit(raw); err != nil {
+		return "", err
+	}
+	span, err := findCrontabBlockSpan(raw, p.ID)
+	if err != nil {
+		return "", err
+	}
+	if !span.found {
+		return "managed crontab block already absent", nil
+	}
+	expectedHeader := fmt.Sprintf("# Managed by Crolendar (proposal:%s)", p.ID)
+	if !strings.Contains(span.existingBlock, expectedHeader) {
+		return "", fmt.Errorf("refusing to remove foreign crontab block for %s (missing Crolendar header; EB-6)", p.ID)
+	}
+	if p.Export != nil && p.Export.ArtifactHash != "" {
+		sum := sha256.Sum256([]byte(span.existingBlock))
+		if hex.EncodeToString(sum[:]) != p.Export.ArtifactHash && !opts.ForceDrift {
+			return "", errors.New("managed crontab block drifted on disk; confirm drift removal explicitly (EB-9)")
+		}
+	}
+
+	nextRaw := raw[:span.startByte] + raw[span.endByte:]
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return "", fmt.Errorf("create config dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(configDir, ".crontab-remove-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp crontab: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if _, err := tmp.WriteString(nextRaw); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := ioImpl.Install(ctx, tmpPath); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("removed managed crontab block crolendar:%s", p.ID), nil
+}
