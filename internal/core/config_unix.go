@@ -11,6 +11,45 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func processSupplementaryGroups() []int {
+	groups, err := os.Getgroups()
+	if err != nil {
+		return nil
+	}
+	return groups
+}
+
+func isProcessOwnGroup(gid, egid uint32, suppGroups []int) bool {
+	if gid == egid {
+		return true
+	}
+	for _, g := range suppGroups {
+		if g >= 0 && uint32(g) == gid {
+			return true
+		}
+	}
+	return false
+}
+
+func checkPrivateDirOwnershipAndMode(mode, uid, gid, euid, egid uint32, suppGroups []int) (groupWritable bool, err error) {
+	if mode&unix.S_IFMT != unix.S_IFDIR {
+		return false, errors.New("config parent is not a directory")
+	}
+	if uid != euid {
+		return false, errors.New("refusing config directory not owned by current user (use a private 0700 directory owned by your user)")
+	}
+	if mode&0o002 != 0 {
+		return false, errors.New("refusing world-writable config directory (use a private 0700 directory owned by your user)")
+	}
+	if mode&0o020 != 0 {
+		if !isProcessOwnGroup(gid, egid, suppGroups) {
+			return false, errors.New("refusing group-writable config directory owned by another group (use a private 0700 directory)")
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func openPrivateConfigDir(dir string) (int, bool, error) {
 	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -28,32 +67,17 @@ func openPrivateConfigDir(dir string) (int, bool, error) {
 		_ = unix.Close(dirFD)
 		return -1, false, fmt.Errorf("cannot stat config directory: %w", err)
 	}
-	mode := uint32(st.Mode)
-	if mode&unix.S_IFMT != unix.S_IFDIR {
+	groupWritable, modeErr := checkPrivateDirOwnershipAndMode(
+		uint32(st.Mode), st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), processSupplementaryGroups(),
+	)
+	if modeErr != nil {
 		_ = unix.Close(dirFD)
-		return -1, false, errors.New("config parent is not a directory")
-	}
-	euid := uint32(os.Geteuid())
-	if st.Uid != euid {
-		_ = unix.Close(dirFD)
-		return -1, false, errors.New("refusing config directory not owned by current user (use a private 0700 directory owned by your user)")
-	}
-	if mode&0o002 != 0 {
-		_ = unix.Close(dirFD)
-		return -1, false, errors.New("refusing world-writable config directory (use a private 0700 directory owned by your user)")
-	}
-	groupWritable := false
-	if mode&0o020 != 0 {
-		if st.Gid != uint32(os.Getegid()) {
-			_ = unix.Close(dirFD)
-			return -1, false, errors.New("refusing group-writable config directory owned by another group (use a private 0700 directory)")
-		}
-		groupWritable = true
+		return -1, false, modeErr
 	}
 	return dirFD, groupWritable, nil
 }
 
-func checkPrivateFileOwnershipAndMode(mode, uid, gid, euid, egid uint32, verb string) (groupWritable bool, err error) {
+func checkPrivateFileOwnershipAndMode(mode, uid, gid, euid, egid uint32, suppGroups []int, verb string) (groupWritable bool, err error) {
 	if uid != euid {
 		return false, fmt.Errorf("refusing %s config file not owned by current user", verb)
 	}
@@ -61,7 +85,7 @@ func checkPrivateFileOwnershipAndMode(mode, uid, gid, euid, egid uint32, verb st
 		return false, fmt.Errorf("refusing %s world-writable config file", verb)
 	}
 	if mode&0o020 != 0 {
-		if gid != egid {
+		if !isProcessOwnGroup(gid, egid, suppGroups) {
 			return false, fmt.Errorf("refusing %s group-writable config file owned by another group", verb)
 		}
 		return true, nil
@@ -109,7 +133,7 @@ func openConfigFileReadOnlyWithLimit(path string, maxBytes int64) (*os.File, []s
 		_ = unix.Close(fd)
 		return nil, nil, errors.New("config path must be a regular file")
 	}
-	fileGroupWritable, modeErr := checkPrivateFileOwnershipAndMode(mode, st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), "to read")
+	fileGroupWritable, modeErr := checkPrivateFileOwnershipAndMode(mode, st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), processSupplementaryGroups(), "to read")
 	if modeErr != nil {
 		_ = unix.Close(fd)
 		return nil, nil, modeErr
@@ -143,7 +167,7 @@ func checkTargetRegularOrAbsentAt(dirFD int, base string, euid uint32) error {
 	if mode&unix.S_IFMT != unix.S_IFREG {
 		return errors.New("refusing to overwrite symlink or non-regular config file")
 	}
-	if _, modeErr := checkPrivateFileOwnershipAndMode(mode, st.Uid, st.Gid, euid, uint32(os.Getegid()), "to overwrite"); modeErr != nil {
+	if _, modeErr := checkPrivateFileOwnershipAndMode(mode, st.Uid, st.Gid, euid, uint32(os.Getegid()), processSupplementaryGroups(), "to overwrite"); modeErr != nil {
 		return modeErr
 	}
 	return nil

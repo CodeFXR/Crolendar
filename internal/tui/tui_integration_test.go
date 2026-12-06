@@ -287,7 +287,7 @@ func TestBubbleTeaAsyncProviderRefreshAndBoundedErrorViews(t *testing.T) {
 }
 
 func TestBubbleTeaHostsAddRelabelRemovePersistAndFailedTestSave(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	cfgPath := filepath.Join(dir, "config.json")
 	store, err := core.NewConfigStore(cfgPath)
 	if err != nil {
@@ -586,7 +586,7 @@ func TestBubbleTeaInboxReviewApproveExportAndDriftConfirmation(t *testing.T) {
 }
 
 func TestStep7SEC51_TUIReviewWrapsLongCommandAndDriftOverwriteWorks(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	propPath := filepath.Join(dir, "proposals.json")
 	unitDir := filepath.Join(dir, "systemd-user")
 

@@ -61,13 +61,13 @@ func TestConfigUnixPermissionsSymlinkFIFOAndWorldWritableGuards(t *testing.T) {
 		t.Fatalf("expected saved file to be tightened to 0600, got err=%v perm=%v", err, fi.Mode().Perm())
 	}
 	// Verify other-group 0664 and world-writable 0666 policy directly.
-	if gw, err := checkPrivateFileOwnershipAndMode(0o100664, 1000, 1000, 1000, 1000, "to read"); err != nil || !gw {
+	if gw, err := checkPrivateFileOwnershipAndMode(0o100664, 1000, 1000, 1000, 1000, nil, "to read"); err != nil || !gw {
 		t.Fatalf("expected own-group 0664 allowed with groupWritable=true, got gw=%v err=%v", gw, err)
 	}
-	if _, err := checkPrivateFileOwnershipAndMode(0o100664, 1000, 2000, 1000, 1000, "to read"); err == nil || !strings.Contains(err.Error(), "another group") {
+	if _, err := checkPrivateFileOwnershipAndMode(0o100664, 1000, 2000, 1000, 1000, nil, "to read"); err == nil || !strings.Contains(err.Error(), "another group") {
 		t.Fatalf("expected other-group 0664 refused, got %v", err)
 	}
-	if _, err := checkPrivateFileOwnershipAndMode(0o100666, 1000, 1000, 1000, 1000, "to read"); err == nil || !strings.Contains(err.Error(), "world-writable") {
+	if _, err := checkPrivateFileOwnershipAndMode(0o100666, 1000, 1000, 1000, 1000, nil, "to read"); err == nil || !strings.Contains(err.Error(), "world-writable") {
 		t.Fatalf("expected world-writable 0666 refused, got %v", err)
 	}
 	if err := os.Chmod(cfgPath, 0o666); err != nil {
@@ -178,5 +178,91 @@ func TestConfigUnixPermissionsSymlinkFIFOAndWorldWritableGuards(t *testing.T) {
 	}
 	if err := SaveConfig(dirAsFile, map[JobKey]JobOverride{}); err == nil {
 		t.Fatalf("expected SaveConfig to reject directory path")
+	}
+}
+
+func TestConfigUnixOwnGroupIncludesSupplementaryGroups(t *testing.T) {
+	supp := []int{1000, 2050, 3000}
+
+	// Directory ownership & mode checks (S-1 / V-1 / W-2):
+	// 1. Primary egid (UPG) 0770 -> allowed with groupWritable warning.
+	if gw, err := checkPrivateDirOwnershipAndMode(0o040770, 1000, 1000, 1000, 1000, nil); err != nil || !gw {
+		t.Fatalf("expected primary-egid 0770 dir allowed with warning, got gw=%v err=%v", gw, err)
+	}
+	// 2. Supplementary group gid (gid != egid, gid in os.Getgroups()) 0770 -> allowed with groupWritable warning.
+	if gw, err := checkPrivateDirOwnershipAndMode(0o040770, 1000, 2050, 1000, 1000, supp); err != nil || !gw {
+		t.Fatalf("expected supplementary-group 0770 dir allowed with warning, got gw=%v err=%v", gw, err)
+	}
+	// 3. Foreign group gid (not egid and not in supplementary groups) 0770 -> strictly refused.
+	if _, err := checkPrivateDirOwnershipAndMode(0o040770, 1000, 9999, 1000, 1000, supp); err == nil || !strings.Contains(err.Error(), "another group") {
+		t.Fatalf("expected foreign-group 0770 dir refused, got %v", err)
+	}
+	// 4. World-writable 0777 stays strictly refused even when gid is in supplementary groups.
+	if _, err := checkPrivateDirOwnershipAndMode(0o040777, 1000, 2050, 1000, 1000, supp); err == nil || !strings.Contains(err.Error(), "world-writable") {
+		t.Fatalf("expected world-writable 0777 dir refused, got %v", err)
+	}
+	// 5. Strict 0700 dir with any gid -> allowed without groupWritable warning.
+	if gw, err := checkPrivateDirOwnershipAndMode(0o040700, 1000, 9999, 1000, 1000, supp); err != nil || gw {
+		t.Fatalf("expected private 0700 dir allowed without warning, got gw=%v err=%v", gw, err)
+	}
+
+	// File ownership & mode checks (same rule across config.json, jobs.json, proposals.json):
+	if gw, err := checkPrivateFileOwnershipAndMode(0o100664, 1000, 2050, 1000, 1000, supp, "to read"); err != nil || !gw {
+		t.Fatalf("expected supplementary-group 0664 file allowed with warning, got gw=%v err=%v", gw, err)
+	}
+	if _, err := checkPrivateFileOwnershipAndMode(0o100664, 1000, 9999, 1000, 1000, supp, "to read"); err == nil || !strings.Contains(err.Error(), "another group") {
+		t.Fatalf("expected foreign-group 0664 file refused, got %v", err)
+	}
+	if _, err := checkPrivateFileOwnershipAndMode(0o100666, 1000, 2050, 1000, 1000, supp, "to overwrite"); err == nil || !strings.Contains(err.Error(), "world-writable") {
+		t.Fatalf("expected world-writable 0666 file refused, got %v", err)
+	}
+	// Negative supplementary group entries must never match.
+	if isProcessOwnGroup(uint32(4294967295), 1000, []int{-1}) {
+		t.Fatal("negative supplementary group entry must never match a gid")
+	}
+
+	// Live filesystem verification when the test process actually has a supplementary group != egid.
+	egid := os.Getegid()
+	groups, err := os.Getgroups()
+	if err != nil {
+		return
+	}
+	altGID := -1
+	for _, g := range groups {
+		if g >= 0 && g != egid {
+			altGID = g
+			break
+		}
+	}
+	if altGID < 0 {
+		return
+	}
+	liveDir := filepath.Join(privateTempDir(t), "supp-group-dir")
+	if err := os.Mkdir(liveDir, 0o700); err != nil {
+		t.Fatalf("mkdir liveDir: %v", err)
+	}
+	if err := os.Chown(liveDir, -1, altGID); err != nil {
+		// Unprivileged containers/filesystems may disallow chgrp; pure policy tests above still pinned the rule.
+		return
+	}
+	if err := os.Chmod(liveDir, 0o770); err != nil {
+		t.Fatalf("chmod liveDir 0770: %v", err)
+	}
+	cfgPath := filepath.Join(liveDir, "config.json")
+	if err := SaveConfig(cfgPath, map[JobKey]JobOverride{
+		{Source: "cron", ID: "j1"}: {Alias: "SuppGroupOK", HasAlias: true, Color: "#0052D4"},
+	}); err != nil {
+		t.Fatalf("expected SaveConfig in supplementary-group 0770 dir to succeed, got %v", err)
+	}
+	if _, warns, err := LoadConfig(cfgPath); err != nil || len(warns) == 0 || !strings.Contains(warns[0], "group-writable") {
+		t.Fatalf("expected LoadConfig in supplementary-group 0770 dir to load with group-writable warning, got warns=%v err=%v", warns, err)
+	}
+	// Proposals store shares the same check via openConfigFileReadOnlyWithLimit / writeConfigFileAtomic.
+	propStore, err := NewProposalStore(filepath.Join(liveDir, "proposals.json"))
+	if err != nil {
+		t.Fatalf("NewProposalStore: %v", err)
+	}
+	if _, warns, err := propStore.List(); err != nil || len(warns) == 0 || !strings.Contains(warns[0], "group-writable") {
+		t.Fatalf("expected ProposalStore.List in supplementary-group 0770 dir to load with group-writable warning, got warns=%v err=%v", warns, err)
 	}
 }
