@@ -497,8 +497,8 @@ func TestBubbleTeaInboxReviewApproveExportAndDriftConfirmation(t *testing.T) {
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 	m = next.(Model)
 
-	// Switch to Inbox (key '7') and run the initial proposals load cmd.
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}})
+	// Switch to Inbox (key '6') and run the initial proposals load cmd.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
 	m = next.(Model)
 	if cmd == nil {
 		t.Fatal("expected switching to Inbox to issue loadProposalsCmd")
@@ -618,8 +618,8 @@ func TestStep7SEC51_TUIReviewWrapsLongCommandAndDriftOverwriteWorks(t *testing.T
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 34})
 	m = next.(Model)
 
-	// Open Inbox -> load -> Enter review.
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}})
+	// Open Inbox (key '6') -> load -> Enter review.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
 	m = next.(Model)
 	next, _ = m.Update(cmd())
 	m = next.(Model)
@@ -676,5 +676,74 @@ func TestStep7SEC51_TUIReviewWrapsLongCommandAndDriftOverwriteWorks(t *testing.T
 	m = next.(Model)
 	if m.view.inboxPreview == nil || m.view.inboxPreview.Drift != core.DriftClean {
 		t.Fatalf("expected DriftClean after TUI drift-confirmed re-export, got preview=%+v", m.view.inboxPreview)
+	}
+}
+
+func TestTUIQoLSidebarOrderWidthFooterAndFocusPassThrough(t *testing.T) {
+	dir := privateTempDir(t)
+	store, err := core.NewProposalStore(filepath.Join(dir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := core.NewAppState(nil, []core.JobProvider{
+		stubTUIProvider{name: "cron", items: []core.JobSpec{}},
+	})
+	app.ProposalStore = store
+	m := NewModel(context.Background(), app)
+	m.view.loading = false
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = next.(Model)
+
+	// 1. Settings must be the last view in the sidebar (after Inbox).
+	viewPlain := ansi.Strip(m.View())
+	inboxIdx := strings.Index(viewPlain, "Inbox")
+	settingsIdx := strings.Index(viewPlain, "Settings")
+	if inboxIdx < 0 || settingsIdx < 0 || settingsIdx < inboxIdx {
+		t.Fatalf("expected Settings after Inbox in sidebar, inboxIdx=%d settingsIdx=%d:\n%s", inboxIdx, settingsIdx, viewPlain)
+	}
+
+	// 2. Footer has action: key format, centered controls, and date on the bottom right.
+	footerRaw := m.renderFooter()
+	footerPlain := ansi.Strip(footerRaw)
+	for _, want := range []string{"move: hjkl", "today: t", "source: f", "inspect: i", "reload: r", "help: ?", "quit: q"} {
+		if !strings.Contains(footerPlain, want) {
+			t.Fatalf("expected footer to contain %q, got:\n%s", want, footerPlain)
+		}
+	}
+	dateStr := m.view.cursor.Format("Mon 02 Jan 2006")
+	datePos := strings.LastIndex(footerPlain, dateStr)
+	quitPos := strings.LastIndex(footerPlain, "quit: q")
+	if datePos < 0 || quitPos < 0 || datePos < quitPos {
+		t.Fatalf("expected date %q on the bottom right after controls, got:\n%s", dateStr, footerPlain)
+	}
+
+	// 3. Sidebar-focus trap fixed: arrowing down to Hosts (focus still SIDEBAR) and pressing 'a' opens Add Host!
+	m.view.focusGrid = false
+	for i := 0; i < 4; i++ { // Agenda -> Month -> Week -> Day -> Hosts
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		m = next.(Model)
+	}
+	if m.view.state != viewHosts || m.view.focusGrid {
+		t.Fatalf("expected state=viewHosts with sidebar focus, got state=%v focusGrid=%v", m.view.state, m.view.focusGrid)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = next.(Model)
+	if !m.view.focusGrid || m.view.hostsState != 1 {
+		t.Fatalf("expected pressing 'a' from sidebar on Hosts to focus grid and open Add Host form, got focusGrid=%v hostsState=%d", m.view.focusGrid, m.view.hostsState)
+	}
+
+	// Cancel add host, return focus to sidebar, arrow down to Inbox -> pressing 'n' opens New Proposal!
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+	m.view.focusGrid = false
+	next, loadCmd := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = next.(Model)
+	if m.view.state != viewInbox || loadCmd == nil {
+		t.Fatalf("expected arrowing down from Hosts to select Inbox and trigger loadProposalsCmd, got state=%v cmd=%v", m.view.state, loadCmd != nil)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m = next.(Model)
+	if !m.view.focusGrid || m.view.inboxState != inboxModeNewTitle {
+		t.Fatalf("expected pressing 'n' from sidebar on Inbox to open New Proposal wizard, got focusGrid=%v inboxState=%d", m.view.focusGrid, m.view.inboxState)
 	}
 }

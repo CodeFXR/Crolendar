@@ -316,7 +316,7 @@ func renderHelpOverlay(availWidth, bodyHeight int) string {
 		lipgloss.NewStyle().Width(innerW).Align(lipgloss.Center).Foreground(blue).Bold(true).Render(truncateWidth("Keyboard Reference", innerW)),
 		lipgloss.NewStyle().Foreground(borderGray).Render(strings.Repeat("─", innerW)),
 		sectionStyle.Render("Views & Focus"),
-		row("1 - 6", "Agenda, Month, Week, Day, Hosts, Settings"),
+		row("1 - 7", "Agenda, Month, Week, Day, Hosts, Inbox, Settings"),
 		row("Tab", "Switch focus between Sidebar and Grid"),
 		sectionStyle.Render("Navigation"),
 		row("h/j/k/l", "Move cursor or scroll hourly grid"),

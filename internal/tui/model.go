@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	sidebarWidth     = 20
-	sidebarFullWidth = sidebarWidth + 1 // sidebar + 1-col right border
-	minTermWidth     = 44
-	minTermHeight    = 14
+	sidebarWidth        = 24
+	sidebarCompactWidth = 20
+	sidebarFullWidth    = sidebarWidth + 1 // sidebar + 1-col right border
+	minTermWidth        = 44
+	minTermHeight       = 14
 )
 
 type sessionState int
@@ -30,8 +31,8 @@ const (
 	viewWeek
 	viewDay
 	viewHosts
-	viewSettings
 	viewInbox
+	viewSettings
 	viewCount
 )
 
@@ -281,12 +282,19 @@ func (m Model) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+func (m Model) currentSidebarWidth() int {
+	if m.view.width > 0 && m.view.width < 60 {
+		return sidebarCompactWidth
+	}
+	return sidebarWidth
+}
+
 func (m Model) layoutDimensions() (bodyHeight, availWidth int) {
 	bodyHeight = m.view.height - 2 // reserve 2 lines for footer (border + status)
 	if bodyHeight < 1 {
 		bodyHeight = 1
 	}
-	availWidth = m.view.width - sidebarFullWidth
+	availWidth = m.view.width - (m.currentSidebarWidth() + 1)
 	if availWidth < 1 {
 		availWidth = 1
 	}
@@ -621,7 +629,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m = updateViewContent(m)
 			return m, nil
 		case "n":
-			if m.view.state == viewInbox && m.view.focusGrid {
+			if m.view.state == viewInbox {
+				m.view.focusGrid = true
 				return m.handleInboxListKey(msg)
 			}
 			if len(m.clusterNamespaces()) > 0 {
@@ -656,13 +665,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.view.focusGrid = true
 			return m, nil
 		case "6":
-			return m.switchView(viewSettings, false), nil
-		case "7":
 			m = m.switchView(viewInbox, false)
 			m.view.focusGrid = true
 			if m.app.ProposalStore != nil {
 				return m, loadProposalsCmd(m.appCtx, m.app.ProposalStore, m.exportOpts)
 			}
+			return m, nil
+		case "7":
+			m = m.switchView(viewSettings, false)
+			m.view.focusGrid = true
 			return m, nil
 		case "r":
 			var cmds []tea.Cmd
@@ -838,14 +849,32 @@ func (m Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "up", "k":
 		next := sessionState((int(m.view.state) - 1 + int(viewCount)) % int(viewCount))
-		return m.switchView(next, true), nil
+		m = m.switchView(next, true)
+		if next == viewInbox && m.app.ProposalStore != nil {
+			return m, loadProposalsCmd(m.appCtx, m.app.ProposalStore, m.exportOpts)
+		}
+		return m, nil
 	case "down", "j":
 		next := sessionState((int(m.view.state) + 1) % int(viewCount))
-		return m.switchView(next, true), nil
+		m = m.switchView(next, true)
+		if next == viewInbox && m.app.ProposalStore != nil {
+			return m, loadProposalsCmd(m.appCtx, m.app.ProposalStore, m.exportOpts)
+		}
+		return m, nil
 	case "enter", "right", "l":
 		m.view.focusGrid = true
 		m = updateViewContent(m)
 		return m, nil
+	case "a", "e", "d", "x":
+		if m.view.state == viewHosts {
+			m.view.focusGrid = true
+			return m.handleHostsListKey(msg)
+		}
+	case "n":
+		if m.view.state == viewInbox {
+			m.view.focusGrid = true
+			return m.handleInboxListKey(msg)
+		}
 	}
 	return m, nil
 }
@@ -1208,6 +1237,40 @@ func (m Model) handleGridKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+type footerHint struct {
+	label string
+	key   string
+}
+
+func renderFooterHints(items []footerHint, maxWidth int) string {
+	if maxWidth <= 0 || len(items) == 0 {
+		return ""
+	}
+	labelStyle := lipgloss.NewStyle().Foreground(blue).Bold(true)
+	sepStyle := mutedTextStyle
+	keyStyle := lipgloss.NewStyle().Foreground(softWhite)
+
+	var parts []string
+	used := 0
+	for i, it := range items {
+		plain := it.label + ": " + it.key
+		w := ansi.StringWidth(plain)
+		gap := 0
+		if i > 0 {
+			gap = 2
+		}
+		if used+gap+w > maxWidth {
+			if i == 0 {
+				return truncateWidth(plain, maxWidth)
+			}
+			break
+		}
+		parts = append(parts, labelStyle.Render(it.label)+sepStyle.Render(": ")+keyStyle.Render(it.key))
+		used += gap + w
+	}
+	return strings.Join(parts, "  ")
+}
+
 func (m Model) renderFooter() string {
 	focusLabel := "SIDEBAR"
 	focusColor := purple
@@ -1222,41 +1285,119 @@ func (m Model) renderFooter() string {
 		Padding(0, 1).
 		Render(focusLabel)
 
-	hints := "Tab: focus  1-6: view  t: today  f: source  i: inspect  ?: help  q: quit"
+	hints := []footerHint{
+		{label: "move", key: "hjkl"},
+		{label: "today", key: "t"},
+		{label: "source", key: "f"},
+		{label: "inspect", key: "i"},
+		{label: "help", key: "?"},
+		{label: "quit", key: "q"},
+	}
 	if m.view.showHelp {
-		hints = "?/Esc: close help"
+		hints = []footerHint{{label: "close", key: "?/Esc"}}
 	} else if m.view.showInspector {
-		hints = "j/k: prev/next job  i/Esc: close inspector"
+		hints = []footerHint{
+			{label: "move", key: "j/k"},
+			{label: "close", key: "i/Esc"},
+		}
 	} else if m.view.state == viewHosts {
 		if m.view.hostsState == 3 {
-			hints = "Enter: save host  t: retry test  Esc: cancel"
+			hints = []footerHint{
+				{label: "save", key: "Enter"},
+				{label: "test", key: "t"},
+				{label: "cancel", key: "Esc"},
+			}
 		} else if m.view.hostsState != 0 {
-			hints = "Enter: next/save  Esc: cancel"
+			hints = []footerHint{
+				{label: "next", key: "Enter"},
+				{label: "cancel", key: "Esc"},
+			}
 		} else {
-			hints = "a: add host  e: relabel  t: test  d: remove  r: reload  ?: help  q: quit"
+			hints = []footerHint{
+				{label: "add", key: "a"},
+				{label: "relabel", key: "e"},
+				{label: "test", key: "t"},
+				{label: "remove", key: "d"},
+				{label: "reload", key: "r"},
+				{label: "help", key: "?"},
+				{label: "quit", key: "q"},
+			}
 		}
 	} else if m.view.state == viewInbox {
 		if m.view.inboxState == inboxModeReview {
-			hints = "a: approve+export  x: reject  w: withdraw  d: remove  o: k8s path  j/k: scroll  Esc: back"
+			hints = []footerHint{
+				{label: "approve", key: "a"},
+				{label: "reject", key: "x"},
+				{label: "withdraw", key: "w"},
+				{label: "remove", key: "d"},
+				{label: "k8s path", key: "o"},
+				{label: "scroll", key: "j/k"},
+				{label: "back", key: "Esc"},
+			}
 		} else if m.view.inboxState == inboxModeConfirmDrift {
-			hints = "y: confirm over drift  n/Esc: cancel"
+			hints = []footerHint{
+				{label: "confirm", key: "y"},
+				{label: "cancel", key: "n/Esc"},
+			}
 		} else if m.view.inboxState != inboxModeList {
-			hints = "Enter: next/save  Esc: cancel"
+			hints = []footerHint{
+				{label: "next", key: "Enter"},
+				{label: "cancel", key: "Esc"},
+			}
 		} else {
-			hints = "j/k: select  Enter: review  n: new proposal  r: refresh  ?: help  q: quit"
+			hints = []footerHint{
+				{label: "move", key: "j/k"},
+				{label: "review", key: "Enter"},
+				{label: "new", key: "n"},
+				{label: "reload", key: "r"},
+				{label: "help", key: "?"},
+				{label: "quit", key: "q"},
+			}
 		}
 	} else if m.view.state == viewSettings {
 		if m.view.settingsState != 0 {
-			hints = "Enter: next/save  Esc: cancel"
+			hints = []footerHint{
+				{label: "save", key: "Enter"},
+				{label: "cancel", key: "Esc"},
+			}
 		} else if len(m.app.Providers) > 0 {
-			hints = "j/k: select  Enter: edit  i: inspect  r: reload  ?: help  q: quit"
+			hints = []footerHint{
+				{label: "move", key: "j/k"},
+				{label: "edit", key: "Enter"},
+				{label: "inspect", key: "i"},
+				{label: "reload", key: "r"},
+				{label: "help", key: "?"},
+				{label: "quit", key: "q"},
+			}
 		} else {
-			hints = "j/k: select  Enter: edit  i: inspect  ?: help  q: quit"
+			hints = []footerHint{
+				{label: "move", key: "j/k"},
+				{label: "edit", key: "Enter"},
+				{label: "inspect", key: "i"},
+				{label: "help", key: "?"},
+				{label: "quit", key: "q"},
+			}
 		}
 	} else if m.view.state == viewWeek || m.view.state == viewDay {
-		hints = "h/l: day  j/k: scroll  t: today  f: source  i: inspect  ?: help  q: quit"
+		hints = []footerHint{
+			{label: "move", key: "hjkl"},
+			{label: "today", key: "t"},
+			{label: "source", key: "f"},
+			{label: "inspect", key: "i"},
+			{label: "reload", key: "r"},
+			{label: "help", key: "?"},
+			{label: "quit", key: "q"},
+		}
 	} else if len(m.app.Providers) > 0 {
-		hints = "hjkl: move  t: today  f: source  i: inspect  r: reload  ?: help  q: quit"
+		hints = []footerHint{
+			{label: "move", key: "hjkl"},
+			{label: "today", key: "t"},
+			{label: "source", key: "f"},
+			{label: "inspect", key: "i"},
+			{label: "reload", key: "r"},
+			{label: "help", key: "?"},
+			{label: "quit", key: "q"},
+		}
 	}
 
 	statusNote := ""
@@ -1292,26 +1433,40 @@ func (m Model) renderFooter() string {
 	}
 
 	dateInfo := lipgloss.NewStyle().Foreground(softWhite).Render(m.view.cursor.Format("Mon 02 Jan 2006"))
-	prefix := fmt.Sprintf(" %s  %s  ", badge, dateInfo)
 	contentWidth := m.view.width - 2 // Padding(0, 1)
 	if contentWidth < 1 {
 		contentWidth = 1
 	}
-	remWidth := contentWidth - lipgloss.Width(prefix)
+	leftW := lipgloss.Width(badge)
+	rightW := lipgloss.Width(dateInfo)
+	centerWidth := contentWidth - leftW - rightW - 2 // 1-space gap on left & right
+
 	var line string
-	if remWidth <= 0 {
-		line = ansi.Truncate(prefix, contentWidth, "")
-	} else if statusNote != "" {
-		renderedNote := truncateWidth(statusNote, remWidth)
-		if statusIsErr {
-			line = prefix + errorTextStyle.Render(renderedNote)
-		} else if statusIsWarn {
-			line = prefix + warnTextStyle.Render(renderedNote)
+	if centerWidth <= 0 {
+		// Ultra-narrow terminal fallback: keep badge + date bounded cleanly.
+		combined := badge + " " + dateInfo
+		if lipgloss.Width(combined) <= contentWidth {
+			gap := contentWidth - lipgloss.Width(badge) - lipgloss.Width(dateInfo)
+			line = badge + strings.Repeat(" ", gap) + dateInfo
 		} else {
-			line = prefix + okTextStyle.Render(renderedNote)
+			line = ansi.Truncate(badge, contentWidth, "")
 		}
 	} else {
-		line = prefix + truncateWidth(hints, remWidth)
+		var centerContent string
+		if statusNote != "" {
+			renderedNote := truncateWidth(statusNote, centerWidth)
+			if statusIsErr {
+				centerContent = errorTextStyle.Render(renderedNote)
+			} else if statusIsWarn {
+				centerContent = warnTextStyle.Render(renderedNote)
+			} else {
+				centerContent = okTextStyle.Render(renderedNote)
+			}
+		} else {
+			centerContent = renderFooterHints(hints, centerWidth)
+		}
+		centered := lipgloss.NewStyle().Width(centerWidth).Align(lipgloss.Center).Render(centerContent)
+		line = badge + " " + centered + " " + dateInfo
 	}
 	return footerStyle.
 		Width(m.view.width).

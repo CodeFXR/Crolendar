@@ -174,7 +174,7 @@ rules:
 
 | Key | Action |
 |---|---|
-| `1` – `7` | Switch view: Agenda, Month, Week, Day, Hosts, Settings, Approval Inbox |
+| `1` – `7` | Switch view: Agenda, Month, Week, Day, Hosts, Approval Inbox, Settings |
 | `Tab` | Toggle focus between sidebar and main view |
 | `h`/`j`/`k`/`l` or arrows | Navigate dates, hours, or list items |
 | `PgUp` / `PgDown` | Previous / next month (or scroll Week/Day) |
@@ -211,7 +211,7 @@ crolendar show-proposal <proposal-id>
 crolendar set-k8s-output <proposal-id> /path/to/nightly-cleanup.yaml
 crolendar show-proposal <proposal-id>
 
-# Approve and export bound to the reviewed SHA-256 content hash (or review in TUI Inbox `7`)
+# Approve and export bound to the reviewed SHA-256 content hash (or review in TUI Inbox `6`)
 crolendar approve --hash <content-hash> <proposal-id>
 
 # Reject, withdraw, or cleanly remove exported artifacts (add --force-drift if hand-edited on disk)
@@ -244,7 +244,7 @@ Tools exposed:
 - `list_jobs` — bounded job list with source, namespace, and suspended filters (`readOnlyHint: true`)
 - `next_runs` — upcoming chronological occurrences from the core engine (`readOnlyHint: true`)
 - `get_run_history` — recent run outcomes and durations where supported (`readOnlyHint: true`)
-- `propose_job` — create a `pending` proposal in `proposals.json` (zero system effect; requires explicit human review and hash-bound approval in TUI Inbox `7` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
+- `propose_job` — create a `pending` proposal in `proposals.json` (zero system effect; requires explicit human review and hash-bound approval in TUI Inbox `6` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
 - `list_proposals` / `get_proposal` — read back proposal status (`waiting on you`, `done`, `rejected`, `failed`, `withdrawn`, `drifted`) and append-only audit history (`readOnlyHint: true`)
 
 ### MCP security model

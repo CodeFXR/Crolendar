@@ -9,7 +9,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-func renderLogo() string {
+func renderLogo(sbW int) string {
 	text := "/// CROLENDAR ///"
 	colors := []string{
 		"#7D56F4", "#745AF2", "#6B5EF0", "#6262EE", "#5966EC",
@@ -26,26 +26,27 @@ func renderLogo() string {
 		)
 	}
 	return lipgloss.NewStyle().
-		Width(sidebarWidth).
+		Width(sbW).
 		Height(3).
 		Align(lipgloss.Center, lipgloss.Center).
 		Render(grad.String())
 }
 
 func renderSidebar(m Model, bodyHeight int) string {
-	logo := renderLogo()
+	sbW := m.currentSidebarWidth()
+	logo := renderLogo(sbW)
 
 	viewsHeader := lipgloss.NewStyle().
-		Width(sidebarWidth).
+		Width(sbW).
 		Align(lipgloss.Center).
 		Foreground(mutedGray).
 		Bold(true).
 		Render("VIEWS")
 	separator := lipgloss.NewStyle().
-		Width(sidebarWidth).
+		Width(sbW).
 		Align(lipgloss.Center).
 		Foreground(borderGray).
-		Render(strings.Repeat("─", 14))
+		Render(strings.Repeat("─", sbW-6))
 
 	type navItem struct {
 		name string
@@ -62,10 +63,14 @@ func renderSidebar(m Model, bodyHeight int) string {
 		{name: "Week", icon: "▤", key: "3"},
 		{name: "Day", icon: "○", key: "4"},
 		{name: "Hosts", icon: "◎", key: "5"},
-		{name: "Settings", icon: "◇", key: "6"},
-		{name: inboxName, icon: "□", key: "7"},
+		{name: inboxName, icon: "□", key: "6"},
+		{name: "Settings", icon: "◇", key: "7"},
 	}
 
+	nameColW := sbW - 11 // 2 pad + 2 prefix + 1 icon + 1 space + name + 1 space + 1 key + 3 margin
+	if nameColW < 9 {
+		nameColW = 9
+	}
 	var lines []string
 	for i, item := range items {
 		style := navItemStyle
@@ -78,20 +83,20 @@ func renderSidebar(m Model, bodyHeight int) string {
 				style = selectedNavBlurStyle
 			}
 		}
-		label := fmt.Sprintf("%s%s %-9s %s", prefix, item.icon, item.name, mutedTextStyle.Render(item.key))
+		label := fmt.Sprintf("%s%s %-*s %s", prefix, item.icon, nameColW, item.name, mutedTextStyle.Render(item.key))
 		lines = append(lines, style.Render(label))
 	}
 
 	navBlock := lipgloss.JoinVertical(lipgloss.Left, lines...)
 	centeredNav := lipgloss.NewStyle().
-		Width(sidebarWidth).
+		Width(sbW).
 		PaddingLeft(2).
 		Render(navBlock)
 
 	sections := []string{logo, viewsHeader, separator, "", centeredNav}
 
 	// Render SOURCES / HOSTS section below VIEWS whenever vertical room allows.
-	usedLines := 3 + 1 + 1 + 1 + len(items) // 11 lines
+	usedLines := 3 + 1 + 1 + 1 + len(items) // 13 lines
 	entries := m.sourceEntries()
 	availSourceRows := bodyHeight - usedLines - 4 // blank + header + separator + "All" row
 	if len(entries) > 0 && availSourceRows >= 1 {
@@ -112,13 +117,13 @@ func renderSidebar(m Model, bodyHeight int) string {
 			srcTitle = "SOURCES / CLUSTERS"
 		}
 		srcHeader := lipgloss.NewStyle().
-			Width(sidebarWidth).
+			Width(sbW).
 			Align(lipgloss.Center).
 			Foreground(mutedGray).
 			Bold(true).
 			Render(srcTitle)
 
-		innerW := sidebarWidth - 3 // 2 left pad + 1 right margin
+		innerW := sbW - 3 // 2 left pad + 1 right margin
 		renderSourceRow := func(active bool, indicator string, indStyle lipgloss.Style, label string, count int) string {
 			countStr := fmt.Sprintf("%d", count)
 			prefix := "  "
@@ -178,7 +183,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 			srcLines = append(srcLines, mutedTextStyle.Render("  5: + Add host"))
 		}
 		srcBlock := lipgloss.NewStyle().
-			Width(sidebarWidth).
+			Width(sbW).
 			PaddingLeft(2).
 			Render(lipgloss.JoinVertical(lipgloss.Left, srcLines...))
 		sections = append(sections, "", srcHeader, separator, srcBlock)
@@ -193,7 +198,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 
 	return sidebarStyle.
 		BorderForeground(borderColor).
-		Width(sidebarWidth).
+		Width(sbW).
 		Height(bodyHeight).
 		MaxHeight(bodyHeight).
 		Align(lipgloss.Left, lipgloss.Top).
