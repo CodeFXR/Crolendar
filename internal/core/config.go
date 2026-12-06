@@ -25,7 +25,9 @@ const (
 	maxConfigWarnings         = 20
 	maxAliasRunes             = 48
 	maxHostLabelRunes         = 48
-	maxJobKeyBytes            = 256
+	// MaxJobKeyBytes is the maximum byte length of JobKey Source/ID components.
+	MaxJobKeyBytes = 256
+	maxJobKeyBytes = MaxJobKeyBytes
 )
 
 // HostConfig stores a single persisted SSH host entry in Crolendar's v2 config file.

@@ -1,4 +1,4 @@
-package core
+package k8s
 
 import (
 	"bytes"
@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/CodeFXR/Crolendar/internal/core"
+
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,9 +33,7 @@ import (
 )
 
 const (
-	k8sSourcePrefix        = "k8s:"
 	k8sDefaultColor        = "#0284C7"
-	maxK8sContextLen       = 200 // leaves "k8s:" prefix well inside maxJobKeyBytes (256)
 	maxK8sNamespaces       = 200
 	maxK8sPageSize         = 200
 	maxK8sPagesPerList     = 10
@@ -55,27 +55,9 @@ var (
 	k8sJobGVK     = schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
 )
 
-// ValidateKubeContext validates a kubeconfig context name for safe storage,
-// JobKey namespacing (k8s:<context>), and display. Context names are never
-// passed to a shell; printable non-whitespace ASCII (including ARN slashes/colons)
-// up to 200 bytes is accepted.
+// ValidateKubeContext delegates to core.ValidateKubeContext.
 func ValidateKubeContext(name string) error {
-	if name == "" {
-		return errors.New("kube context must not be empty")
-	}
-	if len(name) > maxK8sContextLen {
-		return fmt.Errorf("kube context exceeds %d-byte limit", maxK8sContextLen)
-	}
-	if name == "." || name == ".." {
-		return fmt.Errorf("invalid kube context %q", SanitizeText(name))
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c < 0x21 || c > 0x7E {
-			return fmt.Errorf("invalid character in kube context %q", SanitizeText(name))
-		}
-	}
-	return nil
+	return core.ValidateKubeContext(name)
 }
 
 // ResolveKubeConfig resolves a read-only Kubernetes rest.Config from kubeconfigPath
@@ -146,7 +128,7 @@ func ResolveKubeConfig(kubeconfigPath, requestedContext string) (restCfg *rest.C
 	} else {
 		contextName = req
 		if _, ok := rawCfg.Contexts[contextName]; !ok {
-			return nil, "", "", false, fmt.Errorf("kubeconfig context %q not found", SanitizeText(contextName))
+			return nil, "", "", false, fmt.Errorf("kubeconfig context %q not found", core.SanitizeText(contextName))
 		}
 	}
 
@@ -158,9 +140,9 @@ func ResolveKubeConfig(kubeconfigPath, requestedContext string) (restCfg *rest.C
 
 	restCfg, err = clientCfg.ClientConfig()
 	if err != nil {
-		return nil, "", "", false, fmt.Errorf("build kubernetes client config for context %q: %w", SanitizeText(contextName), err)
+		return nil, "", "", false, fmt.Errorf("build kubernetes client config for context %q: %w", core.SanitizeText(contextName), err)
 	}
-	restCfg.Timeout = defaultProviderTimeout
+	restCfg.Timeout = core.DefaultProviderTimeout
 	if restCfg.QPS == 0 {
 		restCfg.QPS = 25
 	}
@@ -193,6 +175,16 @@ type K8sProvider struct {
 	coreClient  rest.Interface
 	batchClient rest.Interface
 	clientErr   error
+}
+
+// NewProvider implements core.KubeProviderFactory, avoiding typed-nil
+// JobProvider interfaces when Kubernetes is disabled or unavailable.
+func NewProvider(kubeconfigPath, requestedContext string) (core.JobProvider, error) {
+	kp, err := NewK8sProvider(kubeconfigPath, requestedContext)
+	if err != nil || kp == nil {
+		return nil, err
+	}
+	return kp, nil
 }
 
 // NewK8sProvider creates a read-only Kubernetes provider for the given kubeconfig
@@ -247,7 +239,7 @@ func NewK8sProviderFromRESTConfig(contextName, defaultNS string, restCfg *rest.C
 	}
 	cfgCopy := rest.CopyConfig(restCfg)
 	if cfgCopy.Timeout == 0 {
-		cfgCopy.Timeout = defaultProviderTimeout
+		cfgCopy.Timeout = core.DefaultProviderTimeout
 	}
 	if cfgCopy.QPS == 0 {
 		cfgCopy.QPS = 25
@@ -276,26 +268,26 @@ func kubeCredentialPluginWarning(ctxName string, restCfg *rest.Config) string {
 		cmd := strings.TrimSpace(restCfg.ExecProvider.Command)
 		cmdLabel := "unknown"
 		if cmd != "" {
-			cmdLabel = SanitizeText(filepath.Base(cmd))
+			cmdLabel = core.SanitizeText(filepath.Base(cmd))
 			if cmdLabel == "" {
 				cmdLabel = "unknown"
 			}
 		}
-		return fmt.Sprintf("k8s context %s: kubeconfig uses exec credential plugin (%s); credential plugins execute as your OS user", SanitizeText(ctxName), cmdLabel)
+		return fmt.Sprintf("k8s context %s: kubeconfig uses exec credential plugin (%s); credential plugins execute as your OS user", core.SanitizeText(ctxName), cmdLabel)
 	}
 	if restCfg.AuthProvider != nil {
-		name := SanitizeText(strings.TrimSpace(restCfg.AuthProvider.Name))
+		name := core.SanitizeText(strings.TrimSpace(restCfg.AuthProvider.Name))
 		if name == "" {
 			name = "unknown"
 		}
-		return fmt.Sprintf("k8s context %s: kubeconfig uses auth-provider credential plugin (%s); credential plugins execute as your OS user", SanitizeText(ctxName), name)
+		return fmt.Sprintf("k8s context %s: kubeconfig uses auth-provider credential plugin (%s); credential plugins execute as your OS user", core.SanitizeText(ctxName), name)
 	}
 	return ""
 }
 
 // Name returns the cluster source identifier "k8s:<context>" (one cluster = one source, U-2/K-9).
 func (p *K8sProvider) Name() string {
-	return k8sSourcePrefix + p.contextName
+	return core.K8sSourcePrefix + p.contextName
 }
 
 func (p *K8sProvider) ensureClients() (coreClient, batchClient rest.Interface, err error) {
@@ -395,7 +387,7 @@ type k8sSafeJob struct {
 
 type k8sNSResult struct {
 	namespace      string
-	jobs           []JobSpec
+	jobs           []core.JobSpec
 	warnings       []string
 	skippedCount   int
 	strayCount     int
@@ -410,16 +402,16 @@ type k8sNSResult struct {
 
 // ListJobs queries the configured Kubernetes cluster read-only for all readable
 // namespaces' batch/v1 CronJobs and owned batch/v1 Jobs, honoring K-1..K-11.
-func (p *K8sProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
+func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	coreClient, batchClient, err := p.ensureClients()
 	if err != nil {
 		if p.pluginWarning != "" {
-			return ProviderResult{Warnings: []string{p.pluginWarning}}, err
+			return core.ProviderResult{Warnings: []string{p.pluginWarning}}, err
 		}
-		return ProviderResult{}, err
+		return core.ProviderResult{}, err
 	}
 
 	// Reserve a small margin before ProviderLoader's hard deadline so large/slow clusters
@@ -463,20 +455,20 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		if apierrors.IsForbidden(nsErr) {
 			// K-7: cluster-wide namespace listing denied -> warn and fall back to context namespace.
 			topPartialErr = true
-			topWarnings = append(topWarnings, fmt.Sprintf("k8s: cluster-wide namespace list forbidden; falling back to namespace %s", SanitizeText(p.defaultNS)))
+			topWarnings = append(topWarnings, fmt.Sprintf("k8s: cluster-wide namespace list forbidden; falling back to namespace %s", core.SanitizeText(p.defaultNS)))
 			namespaces = []string{p.defaultNS}
 		} else {
-			return ProviderResult{Warnings: sanitizeAndCapWarnings(topWarnings)}, fmt.Errorf("k8s context %s: %s", SanitizeText(p.contextName), sanitizeK8sErr(nsErr))
+			return core.ProviderResult{Warnings: core.SanitizeAndCapWarnings(topWarnings)}, fmt.Errorf("k8s context %s: %s", core.SanitizeText(p.contextName), sanitizeK8sErr(nsErr))
 		}
 	}
 	if len(namespaces) == 0 {
-		return ProviderResult{
-			Warnings:     sanitizeAndCapWarnings(topWarnings),
+		return core.ProviderResult{
+			Warnings:     core.SanitizeAndCapWarnings(topWarnings),
 			SkippedCount: topSkipped,
-			History: &HistorySummary{
-				Availability:   HistoryAvailable,
+			History: &core.HistorySummary{
+				Availability:   core.HistoryAvailable,
 				CoveredSources: []string{"kubernetes"},
-				Warnings:       sanitizeAndCapWarnings(topWarnings),
+				Warnings:       core.SanitizeAndCapWarnings(topWarnings),
 			},
 		}, nil
 	}
@@ -511,7 +503,7 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	wg.Wait()
 
 	// 3. Aggregate deterministically in namespace order, respecting maxK8sCronJobsTotal (K-8).
-	var allJobs []JobSpec
+	var allJobs []core.JobSpec
 	warnings := append([]string{}, topWarnings...)
 	skipped := topSkipped
 	unattributedTotal := 0
@@ -569,20 +561,20 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	}
 	if perJobDroppedTotal > 0 {
 		truncated = true
-		warnings = append(warnings, fmt.Sprintf("k8s: job history capped at %d runs/CronJob (%d older omitted)", MaxRunRecordsPerJob, perJobDroppedTotal))
+		warnings = append(warnings, fmt.Sprintf("k8s: job history capped at %d runs/CronJob (%d older omitted)", core.MaxRunRecordsPerJob, perJobDroppedTotal))
 	}
 
 	// If every single namespace timed out or failed with zero loaded jobs and zero accessible
 	// namespaces, surface an error only when the cluster was unreachable (not pure 403 RBAC).
 	if len(allJobs) == 0 && timedOutNS == len(namespaces) && forbiddenNS == 0 {
-		return ProviderResult{Warnings: sanitizeAndCapWarnings(warnings)}, fmt.Errorf("k8s context %s: timed out listing cluster CronJobs", SanitizeText(p.contextName))
+		return core.ProviderResult{Warnings: core.SanitizeAndCapWarnings(warnings)}, fmt.Errorf("k8s context %s: timed out listing cluster CronJobs", core.SanitizeText(p.contextName))
 	}
 
-	histAvail := HistoryAvailable
+	histAvail := core.HistoryAvailable
 	if coveredNS == 0 && (forbiddenNS > 0 || partialErrNS > 0 || timedOutNS > 0) {
-		histAvail = HistoryPartial
+		histAvail = core.HistoryPartial
 	} else if topPartialErr || forbiddenNS > 0 || partialErrNS > 0 || timedOutNS > 0 || truncated {
-		histAvail = HistoryPartial
+		histAvail = core.HistoryPartial
 	}
 
 	var unattrMap map[string]int
@@ -594,8 +586,8 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		coveredSources = []string{"kubernetes"}
 	}
 
-	cleanWarnings := sanitizeAndCapWarnings(warnings)
-	histSummary := &HistorySummary{
+	cleanWarnings := core.SanitizeAndCapWarnings(warnings)
+	histSummary := &core.HistorySummary{
 		Availability:            histAvail,
 		CoveredSources:          coveredSources,
 		UnattributedRuns:        unattributedTotal,
@@ -605,7 +597,7 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		Warnings:                cleanWarnings,
 	}
 
-	return ProviderResult{
+	return core.ProviderResult{
 		Jobs:         allJobs,
 		Warnings:     cleanWarnings,
 		SkippedCount: skipped,
@@ -642,7 +634,7 @@ func listK8sNamespaces(ctx context.Context, coreClient rest.Interface, pageSize,
 			return nil, false, skipped, warnings, fmt.Errorf("invalid namespace list JSON: %w", uErr)
 		}
 		if (env.APIVersion != "" && env.APIVersion != "v1") || (env.Kind != "" && env.Kind != "NamespaceList") {
-			return nil, false, skipped, warnings, fmt.Errorf("unexpected namespace list version/kind %q/%q", SanitizeText(env.APIVersion), SanitizeText(env.Kind))
+			return nil, false, skipped, warnings, fmt.Errorf("unexpected namespace list version/kind %q/%q", core.SanitizeText(env.APIVersion), core.SanitizeText(env.Kind))
 		}
 		for _, itemRaw := range env.Items {
 			var meta k8sNamespaceItemMeta
@@ -652,7 +644,7 @@ func listK8sNamespaces(ctx context.Context, coreClient rest.Interface, pageSize,
 				continue
 			}
 			name := strings.TrimSpace(meta.Metadata.Name)
-			if name == "" || len(name) > maxJobSpecOwnerBytes {
+			if name == "" || len(name) > core.MaxJobSpecOwnerBytes {
 				skipped++
 				continue
 			}
@@ -698,7 +690,7 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 	if cjErr != nil {
 		if apierrors.IsForbidden(cjErr) {
 			res.forbidden = true
-			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing cronjobs)", SanitizeText(ns)))
+			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing cronjobs)", core.SanitizeText(ns)))
 			return res
 		}
 		if errors.Is(cjErr, context.DeadlineExceeded) || errors.Is(cjErr, context.Canceled) || ctx.Err() != nil {
@@ -708,7 +700,7 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 			}
 		} else {
 			res.partialErr = true
-			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: cronjobs list failed: %s", SanitizeText(ns), sanitizeK8sErr(cjErr)))
+			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: cronjobs list failed: %s", core.SanitizeText(ns), sanitizeK8sErr(cjErr)))
 			if len(cronJobs) == 0 {
 				return res
 			}
@@ -731,12 +723,12 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 			res.strayCount = len(jobsInNS)
 		} else if apierrors.IsForbidden(jErr) {
 			res.forbidden = true
-			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs)", SanitizeText(ns)))
+			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs)", core.SanitizeText(ns)))
 		} else if errors.Is(jErr, context.DeadlineExceeded) || errors.Is(jErr, context.Canceled) || ctx.Err() != nil {
 			res.timedOut = true
 		} else {
 			res.partialErr = true
-			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: jobs list failed: %s", SanitizeText(ns), sanitizeK8sErr(jErr)))
+			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: jobs list failed: %s", core.SanitizeText(ns), sanitizeK8sErr(jErr)))
 		}
 		return res
 	}
@@ -757,12 +749,12 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 		jobsHistoryUncovered = true
 		if apierrors.IsForbidden(jErr) {
 			res.forbidden = true
-			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs; run history unavailable)", SanitizeText(ns)))
+			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs; run history unavailable)", core.SanitizeText(ns)))
 		} else if errors.Is(jErr, context.DeadlineExceeded) || errors.Is(jErr, context.Canceled) || ctx.Err() != nil {
 			res.timedOut = true
 		} else {
 			res.partialErr = true
-			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: jobs list failed: %s", SanitizeText(ns), sanitizeK8sErr(jErr)))
+			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: jobs list failed: %s", core.SanitizeText(ns), sanitizeK8sErr(jErr)))
 		}
 	} else {
 		res.historyCovered = true
@@ -778,7 +770,7 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 			cjIndexByUID[cj.UID] = i
 		}
 	}
-	runsByCJIdx := make(map[int][]RunRecord)
+	runsByCJIdx := make(map[int][]core.RunRecord)
 	if !jobsHistoryUncovered {
 		for _, job := range jobsInNS {
 			matchedIdx := -1
@@ -810,14 +802,14 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 	// 4. Build declarative JobSpecs from safe CronJob metadata (K-1..K-4, K-6, K-9, K-11).
 	sort.Slice(cronJobs, func(i, j int) bool { return cronJobs[i].Name < cronJobs[j].Name })
 	// Rebuild UID->sorted index map? We already matched using original indices, so preserve runs via UID!
-	runsByUID := make(map[string][]RunRecord, len(runsByCJIdx))
+	runsByUID := make(map[string][]core.RunRecord, len(runsByCJIdx))
 	for uid, origIdx := range cjIndexByUID {
 		if r := runsByCJIdx[origIdx]; len(r) > 0 {
 			runsByUID[uid] = r
 		}
 	}
 
-	res.jobs = make([]JobSpec, 0, len(cronJobs))
+	res.jobs = make([]core.JobSpec, 0, len(cronJobs))
 	for _, cj := range cronJobs {
 		spec, warns, dropped := p.buildCronJobSpec(cj, runsByUID[cj.UID], jobsHistoryIncomplete, now)
 		res.warnings = append(res.warnings, warns...)
@@ -827,10 +819,10 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 	return res
 }
 
-func (p *K8sProvider) buildCronJobSpec(cj k8sSafeCronJob, rawRuns []RunRecord, historyUncovered bool, now time.Time) (JobSpec, []string, int) {
+func (p *K8sProvider) buildCronJobSpec(cj k8sSafeCronJob, rawRuns []core.RunRecord, historyUncovered bool, now time.Time) (core.JobSpec, []string, int) {
 	var warns []string
-	ns := SanitizeText(cj.Namespace)
-	name := SanitizeText(cj.Name)
+	ns := core.SanitizeText(cj.Namespace)
+	name := core.SanitizeText(cj.Name)
 	rawSched := strings.TrimSpace(cj.Schedule)
 
 	// K-2: spec.timeZone vs controller default (UTC, never viewer's local timezone).
@@ -840,12 +832,12 @@ func (p *K8sProvider) buildCronJobSpec(cj k8sSafeCronJob, rawRuns []RunRecord, h
 		tzCandidate := strings.TrimSpace(cj.TimeZone)
 		if tzCandidate == "Local" {
 			tzValid = false
-			warns = append(warns, fmt.Sprintf("k8s %s/%s: invalid spec.timeZone %q (cannot use Local)", ns, name, SanitizeText(tzCandidate)))
+			warns = append(warns, fmt.Sprintf("k8s %s/%s: invalid spec.timeZone %q (cannot use Local)", ns, name, core.SanitizeText(tzCandidate)))
 		} else {
-			normTZ, _, tzErr := validateTimeZone(tzCandidate)
+			normTZ, _, tzErr := core.ValidateTimeZone(tzCandidate)
 			if tzErr != nil || normTZ == "" || normTZ == "Local" {
 				tzValid = false
-				warns = append(warns, fmt.Sprintf("k8s %s/%s: unknown spec.timeZone %q; schedule occurrences omitted", ns, name, SanitizeText(tzCandidate)))
+				warns = append(warns, fmt.Sprintf("k8s %s/%s: unknown spec.timeZone %q; schedule occurrences omitted", ns, name, core.SanitizeText(tzCandidate)))
 			} else {
 				effectiveTZ = normTZ
 			}
@@ -860,7 +852,7 @@ func (p *K8sProvider) buildCronJobSpec(cj k8sSafeCronJob, rawRuns []RunRecord, h
 	case "Allow", "Forbid", "Replace":
 		policy = cj.ConcurrencyPolicy
 	default:
-		warns = append(warns, fmt.Sprintf("k8s %s/%s: unknown concurrencyPolicy %q ignored", ns, name, SanitizeText(cj.ConcurrencyPolicy)))
+		warns = append(warns, fmt.Sprintf("k8s %s/%s: unknown concurrencyPolicy %q ignored", ns, name, core.SanitizeText(cj.ConcurrencyPolicy)))
 	}
 	var deadlinePtr *int64
 	if cj.StartingDeadlineSeconds != nil {
@@ -873,24 +865,24 @@ func (p *K8sProvider) buildCronJobSpec(cj k8sSafeCronJob, rawRuns []RunRecord, h
 	}
 
 	// K-1: parse spec.schedule via the audited 5-field cron parser (B-1/B-2/B-4 preserved).
-	sched := Schedule{Kind: ScheduleNone}
+	sched := core.Schedule{Kind: core.ScheduleNone}
 	var nextRun *time.Time
-	schedLabel := fmt.Sprintf("%s · %s", ns, SanitizeText(rawSched))
+	schedLabel := fmt.Sprintf("%s · %s", ns, core.SanitizeText(rawSched))
 
 	if !tzValid {
 		effectiveTZ = ""
-		schedLabel = fmt.Sprintf("%s · %s (invalid TZ)", ns, SanitizeText(rawSched))
+		schedLabel = fmt.Sprintf("%s · %s (invalid TZ)", ns, core.SanitizeText(rawSched))
 	} else {
-		parsed, sErr := NewCronSchedule(rawSched, effectiveTZ)
+		parsed, sErr := core.NewCronSchedule(rawSched, effectiveTZ)
 		if sErr != nil {
 			// K-1: unparseable schedule is a warning on that CronJob, never silently dropped.
-			warns = append(warns, fmt.Sprintf("k8s %s/%s: unsupported schedule %q: %s", ns, name, SanitizeText(rawSched), SanitizeText(sErr.Error())))
-			schedLabel = fmt.Sprintf("%s · %s (unparseable)", ns, SanitizeText(rawSched))
+			warns = append(warns, fmt.Sprintf("k8s %s/%s: unsupported schedule %q: %s", ns, name, core.SanitizeText(rawSched), core.SanitizeText(sErr.Error())))
+			schedLabel = fmt.Sprintf("%s · %s (unparseable)", ns, core.SanitizeText(rawSched))
 		} else {
 			sched = parsed
 			if cj.Suspend {
 				// K-3: suspended job stays visible with schedule shown and NO NextRun.
-				schedLabel = fmt.Sprintf("%s · %s (suspended)", ns, SanitizeText(rawSched))
+				schedLabel = fmt.Sprintf("%s · %s (suspended)", ns, core.SanitizeText(rawSched))
 			} else {
 				loc, lErr := time.LoadLocation(effectiveTZ)
 				if lErr != nil {
@@ -905,8 +897,8 @@ func (p *K8sProvider) buildCronJobSpec(cj k8sSafeCronJob, rawRuns []RunRecord, h
 	}
 
 	// K-5 & K-6: attach matched Job RunRecords and detect cluster-pruned history.
-	cleanRuns, dropped := normalizeJobRuns(rawRuns)
-	var lastRun *RunRecord
+	cleanRuns, dropped := core.NormalizeJobRuns(rawRuns)
+	var lastRun *core.RunRecord
 	var duration time.Duration
 	if len(cleanRuns) > 0 {
 		lr := cleanRuns[0]
@@ -915,8 +907,8 @@ func (p *K8sProvider) buildCronJobSpec(cj k8sSafeCronJob, rawRuns []RunRecord, h
 		for _, r := range cleanRuns {
 			if r.HasDuration && r.End != nil && r.Duration > 0 {
 				d := r.Duration
-				if d > MaxDurationLookback {
-					d = MaxDurationLookback
+				if d > core.MaxDurationLookback {
+					d = core.MaxDurationLookback
 				}
 				duration = d
 				break
@@ -943,15 +935,15 @@ func (p *K8sProvider) buildCronJobSpec(cj k8sSafeCronJob, rawRuns []RunRecord, h
 		}
 	}
 
-	return JobSpec{
-		SchemaVersion:           CurrentJobSpecSchemaVersion,
+	return core.JobSpec{
+		SchemaVersion:           core.CurrentJobSpecSchemaVersion,
 		ID:                      makeK8sJobID(ns, name),
 		Source:                  p.Name(),
 		Title:                   name, // K-11: CronJob name only, never pod command/args or env!
 		Owner:                   ns,
 		Namespace:               ns,
 		RawSchedule:             rawSched,
-		RawSourceRef:            truncateUTF8Bytes(p.Name()+"/"+ns+"/"+name, maxJobSpecRawSourceRefBytes),
+		RawSourceRef:            core.TruncateUTF8Bytes(p.Name()+"/"+ns+"/"+name, core.MaxJobSpecRawSourceRefBytes),
 		ScheduleLabel:           schedLabel,
 		TimeZone:                effectiveTZ,
 		Duration:                duration,
@@ -972,12 +964,12 @@ func (p *K8sProvider) buildCronJobSpec(cj k8sSafeCronJob, rawRuns []RunRecord, h
 
 func makeK8sJobID(ns, name string) string {
 	raw := ns + "/" + name
-	if len(raw) <= maxJobKeyBytes {
+	if len(raw) <= core.MaxJobKeyBytes {
 		return raw
 	}
 	sum := sha256.Sum256([]byte(raw))
 	suffix := "-" + hex.EncodeToString(sum[:8])
-	return truncateUTF8Bytes(raw, maxJobKeyBytes-len(suffix)) + suffix
+	return core.TruncateUTF8Bytes(raw, core.MaxJobKeyBytes-len(suffix)) + suffix
 }
 
 func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxCJs int) (out []k8sSafeCronJob, truncated bool, skipped int, warnings []string, err error) {
@@ -991,7 +983,7 @@ func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns str
 			return out, len(out) > 0, skipped, warnings, getErr
 		}
 		if len(raw) > maxK8sResponseBytes {
-			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: cronjobs page exceeded %d-byte cap", SanitizeText(ns), maxK8sResponseBytes))
+			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: cronjobs page exceeded %d-byte cap", core.SanitizeText(ns), maxK8sResponseBytes))
 			return out, true, skipped, warnings, nil
 		}
 		var env k8sRawListEnvelope
@@ -1000,13 +992,13 @@ func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns str
 		}
 		// K-10: reject API/kind skew rather than guess-parsing.
 		if (env.APIVersion != "" && env.APIVersion != "batch/v1") || (env.Kind != "" && env.Kind != "CronJobList") {
-			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: unsupported CronJobList version/kind %q/%q (expected batch/v1 CronJobList)", SanitizeText(ns), SanitizeText(env.APIVersion), SanitizeText(env.Kind)))
+			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: unsupported CronJobList version/kind %q/%q (expected batch/v1 CronJobList)", core.SanitizeText(ns), core.SanitizeText(env.APIVersion), core.SanitizeText(env.Kind)))
 			return out, len(out) > 0, skipped + len(env.Items), warnings, nil
 		}
 		for _, rawItem := range env.Items {
 			if maxCJs > 0 && len(out) >= maxCJs {
 				truncated = true
-				warnings = append(warnings, fmt.Sprintf("k8s namespace %s: cronjobs capped at %d", SanitizeText(ns), maxCJs))
+				warnings = append(warnings, fmt.Sprintf("k8s namespace %s: cronjobs capped at %d", core.SanitizeText(ns), maxCJs))
 				return out, truncated, skipped, warnings, nil
 			}
 			cj, decWarn, ok := decodeStrictCronJob(rawItem, ns)
@@ -1024,14 +1016,14 @@ func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns str
 		}
 		if env.Metadata.Continue == cont {
 			truncated = true
-			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: cronjobs pagination token repeated; stopping", SanitizeText(ns)))
+			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: cronjobs pagination token repeated; stopping", core.SanitizeText(ns)))
 			return out, truncated, skipped, warnings, nil
 		}
 		cont = env.Metadata.Continue
 	}
 	if cont != "" {
 		truncated = true
-		warnings = append(warnings, fmt.Sprintf("k8s namespace %s: cronjobs pagination cap (%d pages) reached", SanitizeText(ns), maxPages))
+		warnings = append(warnings, fmt.Sprintf("k8s namespace %s: cronjobs pagination cap (%d pages) reached", core.SanitizeText(ns), maxPages))
 	}
 	return out, truncated, skipped, warnings, nil
 }
@@ -1047,7 +1039,7 @@ func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string,
 			return out, len(out) > 0, skipped, warnings, getErr
 		}
 		if len(raw) > maxK8sResponseBytes {
-			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: jobs page exceeded %d-byte cap", SanitizeText(ns), maxK8sResponseBytes))
+			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: jobs page exceeded %d-byte cap", core.SanitizeText(ns), maxK8sResponseBytes))
 			return out, true, skipped, warnings, nil
 		}
 		var env k8sRawListEnvelope
@@ -1056,13 +1048,13 @@ func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string,
 		}
 		// K-10: reject API/kind skew rather than guess-parsing.
 		if (env.APIVersion != "" && env.APIVersion != "batch/v1") || (env.Kind != "" && env.Kind != "JobList") {
-			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: unsupported JobList version/kind %q/%q (expected batch/v1 JobList)", SanitizeText(ns), SanitizeText(env.APIVersion), SanitizeText(env.Kind)))
+			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: unsupported JobList version/kind %q/%q (expected batch/v1 JobList)", core.SanitizeText(ns), core.SanitizeText(env.APIVersion), core.SanitizeText(env.Kind)))
 			return out, false, skipped + len(env.Items), warnings, nil
 		}
 		for _, rawItem := range env.Items {
 			if len(out) >= maxJobs {
 				truncated = true
-				warnings = append(warnings, fmt.Sprintf("k8s namespace %s: job history truncated at %d Jobs", SanitizeText(ns), maxJobs))
+				warnings = append(warnings, fmt.Sprintf("k8s namespace %s: job history truncated at %d Jobs", core.SanitizeText(ns), maxJobs))
 				return out, truncated, skipped, warnings, nil
 			}
 			job, decWarn, ok := decodeStrictJob(rawItem, ns)
@@ -1080,14 +1072,14 @@ func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string,
 		}
 		if env.Metadata.Continue == cont {
 			truncated = true
-			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: jobs pagination token repeated; stopping", SanitizeText(ns)))
+			warnings = append(warnings, fmt.Sprintf("k8s namespace %s: jobs pagination token repeated; stopping", core.SanitizeText(ns)))
 			return out, truncated, skipped, warnings, nil
 		}
 		cont = env.Metadata.Continue
 	}
 	if cont != "" {
 		truncated = true
-		warnings = append(warnings, fmt.Sprintf("k8s namespace %s: jobs pagination cap (%d pages) reached", SanitizeText(ns), maxPages))
+		warnings = append(warnings, fmt.Sprintf("k8s namespace %s: jobs pagination cap (%d pages) reached", core.SanitizeText(ns), maxPages))
 	}
 	return out, truncated, skipped, warnings, nil
 }
@@ -1123,12 +1115,12 @@ func checkItemVersionKind(raw []byte, expectedAPI, expectedKind string) (nameHin
 	if uErr := json.Unmarshal(raw, &probe); uErr != nil {
 		return "", uErr
 	}
-	nameHint = SanitizeText(probe.Metadata.Name)
+	nameHint = core.SanitizeText(probe.Metadata.Name)
 	if probe.APIVersion != "" && probe.APIVersion != expectedAPI {
-		return nameHint, fmt.Errorf("apiVersion %q != %q", SanitizeText(probe.APIVersion), expectedAPI)
+		return nameHint, fmt.Errorf("apiVersion %q != %q", core.SanitizeText(probe.APIVersion), expectedAPI)
 	}
 	if probe.Kind != "" && probe.Kind != expectedKind {
-		return nameHint, fmt.Errorf("kind %q != %q", SanitizeText(probe.Kind), expectedKind)
+		return nameHint, fmt.Errorf("kind %q != %q", core.SanitizeText(probe.Kind), expectedKind)
 	}
 	return nameHint, nil
 }
@@ -1138,27 +1130,27 @@ func checkItemVersionKind(raw []byte, expectedAPI, expectedKind string) (nameHin
 func decodeStrictCronJob(raw []byte, fallbackNS string) (k8sSafeCronJob, string, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return k8sSafeCronJob{}, fmt.Sprintf("k8s namespace %s: skipped empty CronJob entry", SanitizeText(fallbackNS)), false
+		return k8sSafeCronJob{}, fmt.Sprintf("k8s namespace %s: skipped empty CronJob entry", core.SanitizeText(fallbackNS)), false
 	}
 	nameHint, vkErr := checkItemVersionKind(trimmed, "batch/v1", "CronJob")
 	if vkErr != nil {
-		return k8sSafeCronJob{}, fmt.Sprintf("k8s %s/%s: skipped skewed CronJob: %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), SanitizeText(vkErr.Error())), false
+		return k8sSafeCronJob{}, fmt.Sprintf("k8s %s/%s: skipped skewed CronJob: %s", core.SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), core.SanitizeText(vkErr.Error())), false
 	}
 	var cj batchv1.CronJob
 	_, gvk, err := k8sStrictCodec.Decode(trimmed, &k8sCronJobGVK, &cj)
 	if err != nil {
 		// K-10: unknown field, duplicate key, or malformed type -> warn + skip object, never guess-parse.
 		if runtime.IsStrictDecodingError(err) {
-			return k8sSafeCronJob{}, fmt.Sprintf("k8s %s/%s: skipped CronJob due to strict schema skew: %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), sanitizeK8sErr(err)), false
+			return k8sSafeCronJob{}, fmt.Sprintf("k8s %s/%s: skipped CronJob due to strict schema skew: %s", core.SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), sanitizeK8sErr(err)), false
 		}
-		return k8sSafeCronJob{}, fmt.Sprintf("k8s %s/%s: skipped unparseable CronJob: %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), sanitizeK8sErr(err)), false
+		return k8sSafeCronJob{}, fmt.Sprintf("k8s %s/%s: skipped unparseable CronJob: %s", core.SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), sanitizeK8sErr(err)), false
 	}
 	if gvk != nil && (gvk.Group != "batch" || gvk.Version != "v1" || gvk.Kind != "CronJob") {
-		return k8sSafeCronJob{}, fmt.Sprintf("k8s %s/%s: skipped CronJob with unexpected GVK %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), SanitizeText(gvk.String())), false
+		return k8sSafeCronJob{}, fmt.Sprintf("k8s %s/%s: skipped CronJob with unexpected GVK %s", core.SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), core.SanitizeText(gvk.String())), false
 	}
 	name := strings.TrimSpace(cj.Name)
 	if name == "" {
-		return k8sSafeCronJob{}, fmt.Sprintf("k8s namespace %s: skipped CronJob missing metadata.name", SanitizeText(fallbackNS)), false
+		return k8sSafeCronJob{}, fmt.Sprintf("k8s namespace %s: skipped CronJob missing metadata.name", core.SanitizeText(fallbackNS)), false
 	}
 	ns := strings.TrimSpace(cj.Namespace)
 	if ns == "" {
@@ -1210,15 +1202,15 @@ func decodeStrictJob(raw []byte, fallbackNS string) (k8sSafeJob, string, bool) {
 	}
 	nameHint, vkErr := checkItemVersionKind(trimmed, "batch/v1", "Job")
 	if vkErr != nil {
-		return k8sSafeJob{}, fmt.Sprintf("k8s %s/%s: skipped skewed Job: %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), SanitizeText(vkErr.Error())), false
+		return k8sSafeJob{}, fmt.Sprintf("k8s %s/%s: skipped skewed Job: %s", core.SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), core.SanitizeText(vkErr.Error())), false
 	}
 	var job batchv1.Job
 	_, gvk, err := k8sStrictCodec.Decode(trimmed, &k8sJobGVK, &job)
 	if err != nil {
-		return k8sSafeJob{}, fmt.Sprintf("k8s %s/%s: skipped unparseable Job: %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), sanitizeK8sErr(err)), false
+		return k8sSafeJob{}, fmt.Sprintf("k8s %s/%s: skipped unparseable Job: %s", core.SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), sanitizeK8sErr(err)), false
 	}
 	if gvk != nil && (gvk.Group != "batch" || gvk.Version != "v1" || gvk.Kind != "Job") {
-		return k8sSafeJob{}, fmt.Sprintf("k8s %s/%s: skipped Job with unexpected GVK %s", SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), SanitizeText(gvk.String())), false
+		return k8sSafeJob{}, fmt.Sprintf("k8s %s/%s: skipped Job with unexpected GVK %s", core.SanitizeText(fallbackNS), fallbackName(nameHint, "<unknown>"), core.SanitizeText(gvk.String())), false
 	}
 	ns := strings.TrimSpace(job.Namespace)
 	if ns == "" {
@@ -1262,7 +1254,7 @@ func decodeStrictJob(raw []byte, fallbackNS string) (k8sSafeJob, string, bool) {
 	return safe, "", true
 }
 
-func k8sJobToRunRecord(job k8sSafeJob) (RunRecord, bool) {
+func k8sJobToRunRecord(job k8sSafeJob) (core.RunRecord, bool) {
 	var start time.Time
 	hasStartTime := false
 	if job.StartTime != nil && !job.StartTime.IsZero() {
@@ -1271,22 +1263,22 @@ func k8sJobToRunRecord(job k8sSafeJob) (RunRecord, bool) {
 	} else if !job.CreationTimestamp.IsZero() {
 		start = job.CreationTimestamp
 	} else {
-		return RunRecord{}, false
+		return core.RunRecord{}, false
 	}
 
-	outcome := RunOutcomeUnknown
+	outcome := core.RunOutcomeUnknown
 	switch {
 	case job.FailedCondition:
-		outcome = RunOutcomeFailure
+		outcome = core.RunOutcomeFailure
 	case job.CompleteCondition:
-		outcome = RunOutcomeSuccess
+		outcome = core.RunOutcomeSuccess
 	case job.Active == 0 && job.Failed > 0 && job.Succeeded == 0:
-		outcome = RunOutcomeFailure
+		outcome = core.RunOutcomeFailure
 	case job.Active == 0 && job.Succeeded > 0 && job.Failed == 0:
-		outcome = RunOutcomeSuccess
+		outcome = core.RunOutcomeSuccess
 	}
 
-	rec := RunRecord{
+	rec := core.RunRecord{
 		Start:   start.UTC(),
 		Outcome: outcome,
 	}
@@ -1294,8 +1286,8 @@ func k8sJobToRunRecord(job k8sSafeJob) (RunRecord, bool) {
 	if hasStartTime && job.CompletionTime != nil && !job.CompletionTime.IsZero() && !job.CompletionTime.Before(start) {
 		endCopy := job.CompletionTime.UTC()
 		dur := endCopy.Sub(start)
-		if dur > MaxDurationLookback {
-			dur = MaxDurationLookback
+		if dur > core.MaxDurationLookback {
+			dur = core.MaxDurationLookback
 		}
 		if dur < 0 {
 			dur = 0
@@ -1320,7 +1312,7 @@ func sanitizeK8sErr(err error) string {
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr.Err != nil {
-		return truncateUTF8Bytes(SanitizeText(urlErr.Err.Error()), 200)
+		return core.TruncateUTF8Bytes(core.SanitizeText(urlErr.Err.Error()), 200)
 	}
-	return truncateUTF8Bytes(SanitizeText(err.Error()), 200)
+	return core.TruncateUTF8Bytes(core.SanitizeText(err.Error()), 200)
 }

@@ -42,8 +42,8 @@ Two static Linux (`amd64` and `arm64`) binaries are published on the [Releases](
 
 | Binary | Where to install | Contains |
 |---|---|---|
-| **`crolendar`** | Machine you look **at** (workstation) | TUI + `--dump` + read-only `crolendar mcp` |
-| **`crolendar-core`** | Machines you look **into** (SSH remotes) | `--dump` probe only (no TUI, no MCP) |
+| **`crolendar`** | Machine you look **at** (workstation) | TUI + `--dump` + Kubernetes + read-only `crolendar mcp` |
+| **`crolendar-core`** | Machines you look **into** (SSH remotes) | Host-local `--dump` probe only (cron, systemd, own jobs; no TUI, no MCP, no Kubernetes) |
 
 Kubernetes clusters need nothing installed on cluster nodes.
 
@@ -146,7 +146,7 @@ crolendar-core --dump
 | `--kubeconfig <path>` | Kubeconfig file path (default: `$KUBECONFIG` or `~/.kube/config`) |
 | `--jobs <path>` | Own-jobs JSON path (default: `$XDG_CONFIG_HOME/crolendar/jobs.json`) |
 | `--config <path>` | Config JSON path (default: `$XDG_CONFIG_HOME/crolendar/config.json`) |
-| `--dump` | Write versioned JSON schedule snapshot to stdout and exit |
+| `--dump` | Write host-local JSON schedule snapshot to stdout and exit (pass `--kube-context` to include Kubernetes) |
 | `--demo` | Populate TUI or `--dump` with sample jobs |
 | `--version` | Print version and exit |
 

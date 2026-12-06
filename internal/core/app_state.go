@@ -26,6 +26,7 @@ type AppState struct {
 	ConfigKubeContext    string
 	EphemeralKubeContext string
 	KubeConfigPath       string
+	K8sFactory           KubeProviderFactory
 	LocalCrontabPath     string
 	LocalSystemdScope    string
 	LocalJobsPath        string
@@ -189,6 +190,7 @@ func (s *AppState) RebuildProviders() error {
 		SSHHosts:       s.MergedSSHHosts(),
 		KubeConfigPath: s.KubeConfigPath,
 		KubeContext:    s.EffectiveKubeContext(),
+		K8sFactory:     s.K8sFactory,
 		JobsPath:       s.LocalJobsPath,
 	})
 	if err != nil {
@@ -383,13 +385,14 @@ func (s AppState) HasDuplicateKey(key JobKey) bool {
 	return false
 }
 
-// ProviderBuildOptions configures the read-only local, own-jobs, SSH, and Kubernetes providers.
+// ProviderBuildOptions configures the read-only local, own-jobs, SSH, and optional Kubernetes providers.
 type ProviderBuildOptions struct {
 	CrontabPath    string
 	SystemdScope   string
 	SSHHosts       []string
 	KubeConfigPath string
 	KubeContext    string
+	K8sFactory     KubeProviderFactory
 	JobsPath       string
 	DisableOwnJobs bool
 }
@@ -480,8 +483,8 @@ func BuildProvidersWithOptions(opts ProviderBuildOptions) ([]JobProvider, error)
 	if kubeEnabled && kubeCtx == "" && strings.TrimSpace(opts.CrontabPath) != "" && strings.TrimSpace(opts.KubeConfigPath) == "" {
 		kubeEnabled = false
 	}
-	if kubeEnabled {
-		kp, err := NewK8sProvider(opts.KubeConfigPath, kubeCtx)
+	if kubeEnabled && opts.K8sFactory != nil {
+		kp, err := opts.K8sFactory(opts.KubeConfigPath, kubeCtx)
 		if err != nil {
 			return nil, err
 		}

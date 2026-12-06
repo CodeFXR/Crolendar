@@ -181,6 +181,11 @@ func normalizeInstants(raw []time.Time) []time.Time {
 	return dedup
 }
 
+// ValidateTimeZone validates an optional IANA timezone name for JobSpec / Schedule fields.
+func ValidateTimeZone(raw string) (string, *time.Location, error) {
+	return validateTimeZone(raw)
+}
+
 func validateTimeZone(raw string) (string, *time.Location, error) {
 	if raw == "" {
 		return "", nil, nil

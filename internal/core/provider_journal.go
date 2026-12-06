@@ -1038,6 +1038,12 @@ func buildCronRuns(events []journalEvent, cronIdxByCmd map[string][]int, current
 	return out, unattributed
 }
 
+// NormalizeJobRuns validates, sorts newest-first, deduplicates, and caps runs
+// per job to MaxRunRecordsPerJob, returning the kept runs and dropped count.
+func NormalizeJobRuns(runs []RunRecord) ([]RunRecord, int) {
+	return normalizeJobRuns(runs)
+}
+
 func normalizeJobRuns(runs []RunRecord) ([]RunRecord, int) {
 	if len(runs) == 0 {
 		return nil, 0

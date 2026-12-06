@@ -155,7 +155,7 @@ func TestOwnJobsHandAuthoredDumpImportCorruptIsolationM6M7M9(t *testing.T) {
 	}
 
 	// 3. M-7: own job titled identically to a cron job stays distinct (no cross-source dedupe).
-	cronStub := &k8sTestStubProvider{
+	cronStub := &ownTestStubProvider{
 		name: "cron",
 		jobs: []JobSpec{
 			{
@@ -295,4 +295,15 @@ func TestOwnJobsHandAuthoredDumpImportCorruptIsolationM6M7M9(t *testing.T) {
 	if len(maxRuns) != MaxOccurrencesPerQuery || !maxTrunc {
 		t.Fatalf("SEC-43 expected NextNOccurrences at MaxOccurrencesPerQuery to return len=%d truncated=true, got len=%d truncated=%v", MaxOccurrencesPerQuery, len(maxRuns), maxTrunc)
 	}
+}
+
+type ownTestStubProvider struct {
+	name string
+	jobs []JobSpec
+}
+
+func (p *ownTestStubProvider) Name() string { return p.name }
+
+func (p *ownTestStubProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
+	return ProviderResult{Jobs: p.jobs}, nil
 }

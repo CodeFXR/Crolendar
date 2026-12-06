@@ -138,11 +138,15 @@ type jobSpecJSON struct {
 }
 
 const (
-	maxJobSpecTitleBytes         = 1024
-	maxJobSpecAliasBytes         = 1024
-	maxJobSpecOwnerBytes         = 256
-	maxJobSpecRawScheduleBytes   = 16 * 1024
-	maxJobSpecRawSourceRefBytes  = 1024
+	maxJobSpecTitleBytes = 1024
+	maxJobSpecAliasBytes = 1024
+	// MaxJobSpecOwnerBytes is the max byte length for Owner / Namespace fields.
+	MaxJobSpecOwnerBytes       = 256
+	maxJobSpecOwnerBytes       = MaxJobSpecOwnerBytes
+	maxJobSpecRawScheduleBytes = 16 * 1024
+	// MaxJobSpecRawSourceRefBytes is the max byte length for RawSourceRef.
+	MaxJobSpecRawSourceRefBytes  = 1024
+	maxJobSpecRawSourceRefBytes  = MaxJobSpecRawSourceRefBytes
 	maxJobSpecScheduleLabelBytes = 1024
 	maxJobSpecTimeZoneBytes      = 128
 	maxJobSpecColorBytes         = 32

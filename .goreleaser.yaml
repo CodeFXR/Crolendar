@@ -88,7 +88,7 @@ nfpms:
     vendor: CodeFXR
     homepage: https://github.com/CodeFXR/Crolendar
     maintainer: CodeFXR <CodeFXR@proton.me>
-    description: Read-only remote schedule probe for Crolendar SSH transport (no TUI, no MCP)
+    description: Read-only host-local schedule probe for Crolendar SSH transport (no TUI, no MCP, no Kubernetes)
     license: AGPL-3.0-only
     formats:
       - deb

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
+	k8sprovider "github.com/CodeFXR/Crolendar/internal/k8s"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -82,6 +83,7 @@ func NewFromConfig(version, configPath, jobsPath string) (Options, error) {
 	providers, err := core.BuildProvidersWithOptions(core.ProviderBuildOptions{
 		SSHHosts:    sshHosts,
 		KubeContext: cfgData.KubeContext,
+		K8sFactory:  k8sprovider.NewProvider,
 		JobsPath:    strings.TrimSpace(jobsPath),
 	})
 	if err != nil {

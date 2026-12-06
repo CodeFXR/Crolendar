@@ -1,4 +1,4 @@
-package core
+package k8s
 
 import (
 	"bytes"
@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/CodeFXR/Crolendar/internal/core"
 	"k8s.io/client-go/rest"
 )
 
@@ -215,21 +217,21 @@ func TestK8sRealClusterFixtureAndTrapsK1ToK6K9K11(t *testing.T) {
 	}
 	p.nowFn = func() time.Time { return now }
 
-	loader := NewProviderLoaderWithHistory([]JobProvider{p}, NewJournalHistoryProvider())
+	loader := core.NewProviderLoaderWithHistory([]core.JobProvider{p}, core.NewJournalHistoryProvider())
 	loadRes := loader.Load(context.Background())
 
 	if len(loadRes.Statuses) != 1 || loadRes.Statuses[0].Err != nil {
 		t.Fatalf("expected 1 healthy k8s status, got %+v", loadRes.Statuses)
 	}
 	st := loadRes.Statuses[0]
-	if st.Kind != SourceKindCluster || st.Name != "k8s:prod-cluster" {
-		t.Fatalf("U-2 expected SourceKindCluster k8s:prod-cluster, got kind=%q name=%q", st.Kind, st.Name)
+	if st.Kind != core.SourceKindCluster || st.Name != "k8s:prod-cluster" {
+		t.Fatalf("U-2 expected core.SourceKindCluster k8s:prod-cluster, got kind=%q name=%q", st.Kind, st.Name)
 	}
 	if len(loadRes.Jobs) != 7 {
 		t.Fatalf("expected 7 CronJobs (none dropped), got %d: %+v", len(loadRes.Jobs), loadRes.Jobs)
 	}
 
-	byID := make(map[string]JobSpec, len(loadRes.Jobs))
+	byID := make(map[string]core.JobSpec, len(loadRes.Jobs))
 	for _, j := range loadRes.Jobs {
 		byID[j.ID] = j
 	}
@@ -245,13 +247,13 @@ func TestK8sRealClusterFixtureAndTrapsK1ToK6K9K11(t *testing.T) {
 	if !payBilling.IsOccurrenceDeadlineAffected(now.Add(-2*time.Minute), now) || payBilling.IsOccurrenceDeadlineAffected(now.Add(-30*time.Second), now) {
 		t.Fatal("K-4 IsOccurrenceDeadlineAffected returned unexpected result")
 	}
-	if payBilling.LastRun == nil || payBilling.LastRun.Outcome != RunOutcomeSuccess || !payBilling.LastRun.HasDuration || payBilling.LastRun.Duration != 45*time.Second {
+	if payBilling.LastRun == nil || payBilling.LastRun.Outcome != core.RunOutcomeSuccess || !payBilling.LastRun.HasDuration || payBilling.LastRun.Duration != 45*time.Second {
 		t.Fatalf("K-5/K-6 expected completed success run (45s), got %+v", payBilling.LastRun)
 	}
 	if len(payBilling.RecentRuns) != 2 {
 		t.Fatalf("K-5 expected exactly 2 UID-owned runs (dangling UID & stray excluded), got %d: %+v", len(payBilling.RecentRuns), payBilling.RecentRuns)
 	}
-	if payBilling.RecentRuns[1].Outcome != RunOutcomeFailure || payBilling.RecentRuns[1].HasDuration || payBilling.RecentRuns[1].End != nil {
+	if payBilling.RecentRuns[1].Outcome != core.RunOutcomeFailure || payBilling.RecentRuns[1].HasDuration || payBilling.RecentRuns[1].End != nil {
 		t.Fatalf("J-5/K-6 expected failed run without completionTime to keep HasDuration=false, got %+v", payBilling.RecentRuns[1])
 	}
 
@@ -268,7 +270,7 @@ func TestK8sRealClusterFixtureAndTrapsK1ToK6K9K11(t *testing.T) {
 	if susp.HasOccurrenceInRange(now, now.AddDate(0, 1, 0)) || len(susp.OccurrencesInRange(now, now.AddDate(0, 1, 0))) != 0 {
 		t.Fatal("K-3 suspended CronJob must never produce calendar occurrences")
 	}
-	if susp.Schedule.Kind != ScheduleCron || susp.RawSchedule != "30 3 * * *" {
+	if susp.Schedule.Kind != core.ScheduleCron || susp.RawSchedule != "30 3 * * *" {
 		t.Fatalf("K-3 suspended CronJob must preserve schedule data, got kind=%q raw=%q", susp.Schedule.Kind, susp.RawSchedule)
 	}
 
@@ -298,13 +300,13 @@ func TestK8sRealClusterFixtureAndTrapsK1ToK6K9K11(t *testing.T) {
 
 	// K-1: bad schedule is NOT silently dropped; emits warning.
 	badSched := byID["ops/bad-schedule"]
-	if badSched.Schedule.Kind != ScheduleNone || badSched.NextRun != nil {
-		t.Fatalf("K-1 bad-schedule should degrade to ScheduleNone, got %+v", badSched)
+	if badSched.Schedule.Kind != core.ScheduleNone || badSched.NextRun != nil {
+		t.Fatalf("K-1 bad-schedule should degrade to core.ScheduleNone, got %+v", badSched)
 	}
 
 	// K-2: unknown spec.timeZone is NOT silently guessed as UTC; emits warning.
 	badTZ := byID["ops/bad-tz"]
-	if badTZ.TimeZone != "" || badTZ.Schedule.Kind != ScheduleNone || badTZ.NextRun != nil {
+	if badTZ.TimeZone != "" || badTZ.Schedule.Kind != core.ScheduleNone || badTZ.NextRun != nil {
 		t.Fatalf("K-2 unknown spec.timeZone must not guess UTC, got tz=%q sched=%+v", badTZ.TimeZone, badTZ.Schedule)
 	}
 	joinedWarns := strings.Join(st.Warnings, "\n")
@@ -312,30 +314,30 @@ func TestK8sRealClusterFixtureAndTrapsK1ToK6K9K11(t *testing.T) {
 		t.Fatalf("K-1/K-2 expected warnings for bad-schedule and bad-tz, got: %s", joinedWarns)
 	}
 
-	// K-11: zero secrets, env values, or pod command/args anywhere in JobSpec or DumpEnvelope JSON.
-	env, err := BuildDumpEnvelope(loadRes, "UTC", now)
+	// K-11: zero secrets, env values, or pod command/args anywhere in core.JobSpec or core.DumpEnvelope JSON.
+	env, err := core.BuildDumpEnvelope(loadRes, "UTC", now)
 	if err != nil {
-		t.Fatalf("BuildDumpEnvelope: %v", err)
+		t.Fatalf("core.BuildDumpEnvelope: %v", err)
 	}
-	blob, err := EncodeDumpEnvelope(env)
+	blob, err := core.EncodeDumpEnvelope(env)
 	if err != nil {
-		t.Fatalf("EncodeDumpEnvelope: %v", err)
+		t.Fatalf("core.EncodeDumpEnvelope: %v", err)
 	}
 	wireStr := string(blob)
 	for _, forbidden := range []string{secretValue, secretArg, secretCmd, "billing-creds", "DB_PASSWORD"} {
 		if strings.Contains(wireStr, forbidden) {
-			t.Fatalf("K-11 secret/pod-spec token %q leaked into JobSpec/DumpEnvelope JSON!", forbidden)
+			t.Fatalf("K-11 secret/pod-spec token %q leaked into core.JobSpec/core.DumpEnvelope JSON!", forbidden)
 		}
 	}
 
-	// K-9 across two clusters: same namespace/name in cluster-b has distinct JobKey.
+	// K-9 across two clusters: same namespace/name in cluster-b has distinct core.JobKey.
 	p2, _ := NewK8sProviderFromRESTConfig("staging-cluster", "default", &rest.Config{Host: srv.URL})
 	p2.nowFn = func() time.Time { return now }
-	res2 := NewProviderLoader([]JobProvider{p, p2}).Load(context.Background())
-	keys := make(map[JobKey]bool)
+	res2 := core.NewProviderLoader([]core.JobProvider{p, p2}).Load(context.Background())
+	keys := make(map[core.JobKey]bool)
 	for _, j := range res2.Jobs {
 		if keys[j.Key()] {
-			t.Fatalf("K-9 duplicate JobKey across clusters: %+v", j.Key())
+			t.Fatalf("K-9 duplicate core.JobKey across clusters: %+v", j.Key())
 		}
 		keys[j.Key()] = true
 	}
@@ -381,7 +383,7 @@ func TestK8sTrapK7_ForbiddenNamespaceAndFallback(t *testing.T) {
 	if !strings.Contains(warnText, "restricted") || !strings.Contains(warnText, "cron-only") {
 		t.Fatalf("K-7 expected warnings naming both forbidden namespaces, got: %s", warnText)
 	}
-	var cronOnlyJob JobSpec
+	var cronOnlyJob core.JobSpec
 	for _, j := range res.Jobs {
 		if j.Namespace == "cron-only" {
 			cronOnlyJob = j
@@ -390,8 +392,8 @@ func TestK8sTrapK7_ForbiddenNamespaceAndFallback(t *testing.T) {
 	if !cronOnlyJob.HistoryNotCovered {
 		t.Fatal("K-7 expected HistoryNotCovered=true when Jobs list is 403 in cron-only namespace")
 	}
-	if res.History == nil || res.History.Availability != HistoryPartial {
-		t.Fatalf("K-7 expected HistoryPartial on forbidden namespaces, got %+v", res.History)
+	if res.History == nil || res.History.Availability != core.HistoryPartial {
+		t.Fatalf("K-7 expected core.HistoryPartial on forbidden namespaces, got %+v", res.History)
 	}
 
 	// 2. Cluster-wide namespace list 403 -> falls back cleanly to context default namespace.
@@ -460,7 +462,7 @@ func TestK8sTrapK8_PaginationBoundsAndSlowServerDegradation(t *testing.T) {
 	if len(res.Jobs) != 2 {
 		t.Fatalf("K-8 expected cap at 2 CronJobs, got %d", len(res.Jobs))
 	}
-	if res.History == nil || !res.History.Truncated || res.History.Availability != HistoryPartial {
+	if res.History == nil || !res.History.Truncated || res.History.Availability != core.HistoryPartial {
 		t.Fatalf("K-8 expected Truncated+Partial when CronJob cap hit, got %+v", res.History)
 	}
 
@@ -499,14 +501,14 @@ func TestK8sTrapK8_PaginationBoundsAndSlowServerDegradation(t *testing.T) {
 	if len(resSlow.Jobs) != 1 || resSlow.Jobs[0].ID != "a-fast/fast-job" {
 		t.Fatalf("K-8 expected a-fast/fast-job preserved on partial timeout, got %+v", resSlow.Jobs)
 	}
-	if resSlow.History == nil || !resSlow.History.Truncated || resSlow.History.Availability != HistoryPartial {
+	if resSlow.History == nil || !resSlow.History.Truncated || resSlow.History.Availability != core.HistoryPartial {
 		t.Fatalf("K-8 expected Truncated+Partial on partial timeout, got %+v", resSlow.History)
 	}
 
 	// 3. Unreachable API server produces error on cluster provider without blanking local jobs.
 	pDead, _ := NewK8sProviderFromRESTConfig("dead-cluster", "default", &rest.Config{Host: "http://127.0.0.1:1", Timeout: 200 * time.Millisecond})
-	localStub := &k8sTestStubProvider{name: "cron", jobs: []JobSpec{{SchemaVersion: 1, ID: "local-1", Source: "cron", Title: "/bin/true", Schedule: mustCron(t, "0 1 * * *", "UTC")}}}
-	loadDead := NewProviderLoader([]JobProvider{localStub, pDead}).Load(context.Background())
+	localStub := &k8sTestStubProvider{name: "cron", jobs: []core.JobSpec{{SchemaVersion: 1, ID: "local-1", Source: "cron", Title: "/bin/true", Schedule: mustCron(t, "0 1 * * *", "UTC")}}}
+	loadDead := core.NewProviderLoader([]core.JobProvider{localStub, pDead}).Load(context.Background())
 	if len(loadDead.Jobs) != 1 || loadDead.Jobs[0].ID != "local-1" {
 		t.Fatalf("unreachable cluster must not blank local jobs: %+v", loadDead.Jobs)
 	}
@@ -567,7 +569,8 @@ func TestK8sTransportDumpWithAndWithoutKubeconfigAndConfigKubeContext(t *testing
 	missingKC := filepath.Join(tmpDir, "nonexistent-kubeconfig")
 	t.Setenv("KUBECONFIG", missingKC)
 
-	providersNoKC, err := BuildProvidersWithOptions(ProviderBuildOptions{
+	providersNoKC, err := core.BuildProvidersWithOptions(core.ProviderBuildOptions{
+		K8sFactory:   NewProvider,
 		CrontabPath:  filepath.Join(tmpDir, "empty.cron"),
 		SystemdScope: "off",
 		KubeContext:  "auto",
@@ -576,7 +579,7 @@ func TestK8sTransportDumpWithAndWithoutKubeconfigAndConfigKubeContext(t *testing
 		t.Fatalf("missing kubeconfig in auto mode must not error: %v", err)
 	}
 	for _, pr := range providersNoKC {
-		if strings.HasPrefix(pr.Name(), k8sSourcePrefix) {
+		if strings.HasPrefix(pr.Name(), core.K8sSourcePrefix) {
 			t.Fatalf("expected no K8s provider when kubeconfig is absent, got %q", pr.Name())
 		}
 	}
@@ -621,19 +624,15 @@ users:
 		t.Fatalf("expected k8s:remote-k8s from kubeconfig, got kp=%v err=%v", kp, err)
 	}
 	var dumpBuf bytes.Buffer
-	if err := RunDump(context.Background(), []JobProvider{kp}, false, &dumpBuf); err != nil {
-		t.Fatalf("RunDump with K8sProvider failed: %v", err)
+	if err := core.RunDump(context.Background(), []core.JobProvider{kp}, false, &dumpBuf); err != nil {
+		t.Fatalf("core.RunDump with K8sProvider failed: %v", err)
 	}
-	sshProv, _ := NewSSHProvider("bastion")
-	sshProv.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
-		return dumpBuf.Bytes(), false, "", 0, nil
-	}
-	sshRes, err := sshProv.ListJobs(context.Background())
+	env, err := core.DecodeDumpEnvelope(dumpBuf.Bytes())
 	if err != nil {
-		t.Fatalf("SSHProvider decoding remote K8s dump failed: %v", err)
+		t.Fatalf("core.DecodeDumpEnvelope decoding K8s dump failed: %v", err)
 	}
-	if len(sshRes.Jobs) != 1 || sshRes.Jobs[0].Namespace != "prod" || sshRes.Jobs[0].ConcurrencyPolicy != "Forbid" || sshRes.Jobs[0].TimeZone != "Europe/Berlin" {
-		t.Fatalf("remote K8s JobSpec lost fields over --dump transport: %+v", sshRes.Jobs)
+	if len(env.Jobs) != 1 || env.Jobs[0].Namespace != "prod" || env.Jobs[0].ConcurrencyPolicy != "Forbid" || env.Jobs[0].TimeZone != "Europe/Berlin" {
+		t.Fatalf("K8s core.JobSpec lost fields over --dump transport: %+v", env.Jobs)
 	}
 
 	// 3. Config v2 kube_context persistence, validation, and corrupt-config non-clobber guard.
@@ -647,25 +646,25 @@ users:
 		t.Fatal(err)
 	}
 	cfgPath := filepath.Join(cfgDir, "config.json")
-	if err := SaveConfigFull(cfgPath, ConfigData{
-		Overrides:   map[JobKey]JobOverride{{Source: "k8s:remote-k8s", ID: "prod/db-vacuum"}: {Alias: "Vacuum", HasAlias: true, Color: "#10B981"}},
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{
+		Overrides:   map[core.JobKey]core.JobOverride{{Source: "k8s:remote-k8s", ID: "prod/db-vacuum"}: {Alias: "Vacuum", HasAlias: true, Color: "#10B981"}},
 		KubeContext: "arn:aws:eks:us-east-1:123456789012:cluster/prod",
 	}); err != nil {
-		t.Fatalf("SaveConfigFull with kube_context failed: %v", err)
+		t.Fatalf("core.SaveConfigFull with kube_context failed: %v", err)
 	}
-	loaded, warns, err := LoadConfigFull(cfgPath)
+	loaded, warns, err := core.LoadConfigFull(cfgPath)
 	if err != nil || len(warns) != 0 || loaded.KubeContext != "arn:aws:eks:us-east-1:123456789012:cluster/prod" {
-		t.Fatalf("LoadConfigFull kube_context round-trip failed: data=%+v warns=%v err=%v", loaded, warns, err)
+		t.Fatalf("core.LoadConfigFull kube_context round-trip failed: data=%+v warns=%v err=%v", loaded, warns, err)
 	}
 	// Malformed kube_context pauses disk writes without dropping overrides.
 	if err := os.WriteFile(cfgPath, []byte(`{"version":2,"overrides":[],"kube_context":["bad"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store, err := NewConfigStore(cfgPath)
+	store, err := core.NewConfigStore(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := NewAppState(nil, nil)
+	app := core.NewAppState(nil, nil)
 	app.AttachConfigStore(store)
 	if !app.ConfigLoadFailed || !strings.Contains(app.ConfigErr, "kube_context") {
 		t.Fatalf("expected ConfigLoadFailed on malformed kube_context, got failed=%v err=%q", app.ConfigLoadFailed, app.ConfigErr)
@@ -681,18 +680,18 @@ users:
 
 type k8sTestStubProvider struct {
 	name string
-	jobs []JobSpec
+	jobs []core.JobSpec
 }
 
 func (s *k8sTestStubProvider) Name() string { return s.name }
-func (s *k8sTestStubProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
-	return ProviderResult{Jobs: s.jobs}, nil
+func (s *k8sTestStubProvider) ListJobs(ctx context.Context) (core.ProviderResult, error) {
+	return core.ProviderResult{Jobs: s.jobs}, nil
 }
 
 // Verify ValidateKubeContext JSON marshaling guard on suspended job with next_run.
 func TestJobSpecSuspendedCannotCarryNextRunInJSON(t *testing.T) {
 	now := time.Now().UTC()
-	bad := JobSpec{
+	bad := core.JobSpec{
 		SchemaVersion: 1,
 		ID:            "ns/susp",
 		Source:        "k8s:prod",
@@ -702,16 +701,16 @@ func TestJobSpecSuspendedCannotCarryNextRunInJSON(t *testing.T) {
 		Schedule:      mustCron(t, "0 1 * * *", "UTC"),
 	}
 	if _, err := json.Marshal(bad); err == nil {
-		t.Fatal("K-3 expected MarshalJSON to reject suspended JobSpec with non-nil NextRun")
+		t.Fatal("K-3 expected MarshalJSON to reject suspended core.JobSpec with non-nil NextRun")
 	}
 }
 
 func TestK8sHardeningSEC39_DumpInvalidTZOverflowDeadlineIncompleteJobHistory(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
-	// 1. K-2 over --dump: invalid-TZ Kubernetes CronJob keeps TimeZone=="" & ScheduleNone
-	//    across BuildDumpEnvelope -> EncodeDumpEnvelope -> DecodeDumpEnvelope (never stamped with hostTZ).
-	invalidTZJob := JobSpec{
+	// 1. K-2 over --dump: invalid-TZ Kubernetes CronJob keeps TimeZone=="" & core.ScheduleNone
+	//    across core.BuildDumpEnvelope -> core.EncodeDumpEnvelope -> core.DecodeDumpEnvelope (never stamped with hostTZ).
+	invalidTZJob := core.JobSpec{
 		SchemaVersion: 1,
 		ID:            "ops/bad-tz",
 		Source:        "k8s:prod",
@@ -719,31 +718,31 @@ func TestK8sHardeningSEC39_DumpInvalidTZOverflowDeadlineIncompleteJobHistory(t *
 		Title:         "bad-tz",
 		RawSchedule:   "0 5 * * *",
 		TimeZone:      "",
-		Schedule:      Schedule{Kind: ScheduleNone},
+		Schedule:      core.Schedule{Kind: core.ScheduleNone},
 	}
-	env, err := BuildDumpEnvelope(ProviderLoadResult{Jobs: []JobSpec{invalidTZJob}}, "America/New_York", now)
+	env, err := core.BuildDumpEnvelope(core.ProviderLoadResult{Jobs: []core.JobSpec{invalidTZJob}}, "America/New_York", now)
 	if err != nil {
-		t.Fatalf("BuildDumpEnvelope: %v", err)
+		t.Fatalf("core.BuildDumpEnvelope: %v", err)
 	}
 	if env.Jobs[0].TimeZone != "" {
-		t.Fatalf("K-2 BuildDumpEnvelope overwrote unknown K8s timezone with %q", env.Jobs[0].TimeZone)
+		t.Fatalf("K-2 core.BuildDumpEnvelope overwrote unknown K8s timezone with %q", env.Jobs[0].TimeZone)
 	}
-	blob, err := EncodeDumpEnvelope(env)
+	blob, err := core.EncodeDumpEnvelope(env)
 	if err != nil {
-		t.Fatalf("EncodeDumpEnvelope: %v", err)
+		t.Fatalf("core.EncodeDumpEnvelope: %v", err)
 	}
-	dec, err := DecodeDumpEnvelope(blob)
+	dec, err := core.DecodeDumpEnvelope(blob)
 	if err != nil {
-		t.Fatalf("DecodeDumpEnvelope: %v", err)
+		t.Fatalf("core.DecodeDumpEnvelope: %v", err)
 	}
 	if dec.Jobs[0].TimeZone != "" {
-		t.Fatalf("K-2 DecodeDumpEnvelope overwrote unknown K8s timezone with %q", dec.Jobs[0].TimeZone)
+		t.Fatalf("K-2 core.DecodeDumpEnvelope overwrote unknown K8s timezone with %q", dec.Jobs[0].TimeZone)
 	}
 
 	// 2. K-4 overflow guard: huge int64 startingDeadlineSeconds (math.MaxInt64) must NOT overflow
 	//    and falsely classify a recent occurrence as deadline-affected.
 	hugeDeadline := int64(1<<63 - 1)
-	jobHuge := JobSpec{
+	jobHuge := core.JobSpec{
 		SchemaVersion:           1,
 		ID:                      "ops/huge-deadline",
 		Source:                  "k8s:prod",
@@ -767,7 +766,7 @@ func TestK8sHardeningSEC39_DumpInvalidTZOverflowDeadlineIncompleteJobHistory(t *
 	}
 
 	// 3. K-6/K-10: skipped/unparseable Job in namespace marks HistoryNotCovered=true,
-	//    HistoryPruned=false, and HistorySummary.Availability=HistoryPartial.
+	//    HistoryPruned=false, and core.HistorySummary.Availability=core.HistoryPartial.
 	prunedSched := now.Add(-1 * time.Hour)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
@@ -800,12 +799,12 @@ func TestK8sHardeningSEC39_DumpInvalidTZOverflowDeadlineIncompleteJobHistory(t *
 	if !res.Jobs[0].HistoryNotCovered || res.Jobs[0].HistoryPruned {
 		t.Fatalf("K-6/K-10 skipped Job must mark HistoryNotCovered=true and HistoryPruned=false, got notCovered=%v pruned=%v", res.Jobs[0].HistoryNotCovered, res.Jobs[0].HistoryPruned)
 	}
-	if res.History == nil || res.History.Availability != HistoryPartial {
-		t.Fatalf("K-6/K-10 expected HistoryPartial when a Job was skipped, got %+v", res.History)
+	if res.History == nil || res.History.Availability != core.HistoryPartial {
+		t.Fatalf("K-6/K-10 expected core.HistoryPartial when a Job was skipped, got %+v", res.History)
 	}
 
 	// 4. SEC-40: extreme time.Unix() span (>MaxInt64 seconds) must NEVER overflow/wrap;
-	//    and a namespace with 0 CronJobs + a strictly-skipped Job must report HistoryPartial.
+	//    and a namespace with 0 CronJobs + a strictly-skipped Job must report core.HistoryPartial.
 	if !jobSmall.IsOccurrenceDeadlineAffected(time.Unix(-1<<62, 0).UTC(), time.Unix(1<<62, 0).UTC()) {
 		t.Fatal("SEC-40 extreme time span (>MaxInt64 seconds) wrapped and failed to report missed 60s deadline")
 	}
@@ -829,11 +828,186 @@ func TestK8sHardeningSEC39_DumpInvalidTZOverflowDeadlineIncompleteJobHistory(t *
 	if err != nil {
 		t.Fatalf("empty-cj ListJobs: %v", err)
 	}
-	if resEmptyCJ.History == nil || resEmptyCJ.History.Availability != HistoryPartial {
-		t.Fatalf("SEC-40 expected HistoryPartial when Job was skipped in zero-CronJob namespace, got %+v", resEmptyCJ.History)
+	if resEmptyCJ.History == nil || resEmptyCJ.History.Availability != core.HistoryPartial {
+		t.Fatalf("SEC-40 expected core.HistoryPartial when Job was skipped in zero-CronJob namespace, got %+v", resEmptyCJ.History)
 	}
 	// Equal/future wall-clock timestamps must return false without uint64 underflow.
 	if jobSmall.IsOccurrenceDeadlineAffected(now, now) || jobSmall.IsOccurrenceDeadlineAffected(now.Add(10*time.Second), now) {
 		t.Fatal("equal or future occurrence must never be marked deadline-affected")
+	}
+}
+
+func mustCron(t *testing.T, expr, tz string) core.Schedule {
+	t.Helper()
+	s, err := core.NewCronSchedule(expr, tz)
+	if err != nil {
+		t.Fatalf("NewCronSchedule(%q, %q): %v", expr, tz, err)
+	}
+	return s
+}
+
+func TestK8sCredentialPluginWarningVisibilityAndStaticTokenClean(t *testing.T) {
+	// Fake read-only HTTPS Kubernetes API server (client-go only activates auth/exec plugins on TLS).
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/namespaces":
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"NamespaceList","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"default"}}]}`))
+		case "/apis/batch/v1/namespaces/default/cronjobs":
+			_, _ = w.Write([]byte(`{"apiVersion":"batch/v1","kind":"CronJobList","items":[]}`))
+		case "/apis/batch/v1/namespaces/default/jobs":
+			_, _ = w.Write([]byte(`{"apiVersion":"batch/v1","kind":"JobList","items":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+
+	// 1. Plain static bearer-token kubeconfig -> ZERO credential-plugin warning.
+	plainPath := filepath.Join(dir, "plain.kubeconfig")
+	plainYAML := fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: plain-ctx
+clusters:
+- name: c1
+  cluster:
+    server: %s
+    insecure-skip-tls-verify: true
+contexts:
+- name: plain-ctx
+  context:
+    cluster: c1
+    user: u1
+users:
+- name: u1
+  user:
+    token: test-static-token
+`, srv.URL)
+	if err := os.WriteFile(plainPath, []byte(plainYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kpPlain, err := NewK8sProvider(plainPath, "plain-ctx")
+	if err != nil || kpPlain == nil {
+		t.Fatalf("NewK8sProvider(plain) failed: kp=%v err=%v", kpPlain, err)
+	}
+	plainRes, err := kpPlain.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("kpPlain.ListJobs failed: %v", err)
+	}
+	for _, w := range plainRes.Warnings {
+		if strings.Contains(w, "credential plugin") {
+			t.Fatalf("unexpected credential plugin warning on static token kubeconfig: %q", w)
+		}
+	}
+
+	// 2. Fixture kubeconfig with an exec credential plugin (harmless logging stub on Unix) ->
+	// surfaces warning in ListJobs AND RunDump without refusing, and stub executes as expected.
+	if runtime.GOOS != "windows" {
+		markerFile := filepath.Join(dir, "exec-ran.txt")
+		stubExec := filepath.Join(dir, "cred-stub.sh")
+		stubBody := fmt.Sprintf(`#!/bin/sh
+echo "ran" >> %q
+printf '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"token":"stub-token"}}\n'
+`, markerFile)
+		if err := os.WriteFile(stubExec, []byte(stubBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		execPath := filepath.Join(dir, "exec.kubeconfig")
+		execYAML := fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: exec-ctx
+clusters:
+- name: c1
+  cluster:
+    server: %s
+    insecure-skip-tls-verify: true
+contexts:
+- name: exec-ctx
+  context:
+    cluster: c1
+    user: u-exec
+users:
+- name: u-exec
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: %s
+      interactiveMode: Never
+`, srv.URL, stubExec)
+		if err := os.WriteFile(execPath, []byte(execYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		kpExec, err := NewK8sProvider(execPath, "exec-ctx")
+		if err != nil || kpExec == nil {
+			t.Fatalf("NewK8sProvider(exec) failed: kp=%v err=%v", kpExec, err)
+		}
+		execRes, err := kpExec.ListJobs(context.Background())
+		if err != nil {
+			t.Fatalf("kpExec.ListJobs failed: %v", err)
+		}
+		foundWarn := false
+		for _, w := range execRes.Warnings {
+			if strings.Contains(w, "exec-ctx") && strings.Contains(w, "exec credential plugin") && strings.Contains(w, "cred-stub.sh") {
+				foundWarn = true
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected exec credential plugin warning, got warnings=%v pluginWarning=%q exec=%+v auth=%+v", execRes.Warnings, kpExec.pluginWarning, kpExec.restCfg.ExecProvider, kpExec.restCfg.AuthProvider)
+		}
+		if _, statErr := os.Stat(markerFile); statErr != nil {
+			t.Fatalf("expected exec plugin stub to have executed during API call: %v", statErr)
+		}
+
+		// Also verify warning surfaces in headless --dump JSON output.
+		var dumpBuf bytes.Buffer
+		if err := core.RunDump(context.Background(), []core.JobProvider{kpExec}, false, &dumpBuf); err != nil {
+			t.Fatalf("core.RunDump(kpExec) failed: %v", err)
+		}
+		var env core.DumpEnvelope
+		if err := json.Unmarshal(dumpBuf.Bytes(), &env); err != nil {
+			t.Fatalf("decode dump failed: %v", err)
+		}
+		foundInDump := false
+		for _, st := range env.Statuses {
+			for _, w := range st.Warnings {
+				if strings.Contains(w, "exec credential plugin") {
+					foundInDump = true
+				}
+			}
+		}
+		if !foundInDump {
+			t.Fatalf("expected exec credential plugin warning in dump statuses, got %+v", env.Statuses)
+		}
+
+		// 3. Host-local BuildProvidersWithOptions without K8sFactory MUST NOT create a K8s provider
+		// or execute the kubeconfig exec plugin even when KubeConfigPath points directly at execPath.
+		markerHostLocal := filepath.Join(dir, "host-local-should-not-run.txt")
+		stubHostLocal := filepath.Join(dir, "host-local-stub.sh")
+		if err := os.WriteFile(stubHostLocal, []byte(fmt.Sprintf("#!/bin/sh\necho ran >> %q\n", markerHostLocal)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		hlKC := filepath.Join(dir, "hl.kubeconfig")
+		if err := os.WriteFile(hlKC, []byte(strings.ReplaceAll(execYAML, stubExec, stubHostLocal)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		provs, err := core.BuildProvidersWithOptions(core.ProviderBuildOptions{
+			SystemdScope:   "off",
+			KubeConfigPath: hlKC,
+			KubeContext:    "exec-ctx",
+			DisableOwnJobs: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProvidersWithOptions(host-local) failed: %v", err)
+		}
+		for _, pr := range provs {
+			if strings.HasPrefix(pr.Name(), core.K8sSourcePrefix) {
+				t.Fatalf("host-local BuildProvidersWithOptions unexpectedly created K8s provider %q", pr.Name())
+			}
+		}
+		if _, statErr := os.Stat(markerHostLocal); !os.IsNotExist(statErr) {
+			t.Fatalf("host-local BuildProvidersWithOptions executed kubeconfig plugin: statErr=%v", statErr)
+		}
 	}
 }

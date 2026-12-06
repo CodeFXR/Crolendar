@@ -40,12 +40,24 @@ func TestCrolendarCoreCLIContract(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"--dump", "--demo", "--kube-context", "prod"}, &out, &errBuf); code != 1 || out.Len() != 0 {
-		t.Fatalf("--demo + --kube-context expected exit=1, got code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	if code := run([]string{"--dump", "--kube-context", "prod"}, &out, &errBuf); code != 2 || out.Len() != 0 {
+		t.Fatalf("--kube-context must be rejected by host-local crolendar-core: code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--dump", "--kubeconfig", "/tmp/kc"}, &out, &errBuf); code != 2 || out.Len() != 0 {
+		t.Fatalf("--kubeconfig must be rejected by host-local crolendar-core: code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--dump", "--systemd", "invalid-scope"}, &out, &errBuf); code != 1 || out.Len() != 0 {
+		t.Fatalf("invalid --systemd expected exit=1, got code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 }
 
-func TestCrolendarCoreBuildInfoNoTUIOrMCP(t *testing.T) {
+func TestCrolendarCoreBuildInfoNoTUIOrMCPOrK8s(t *testing.T) {
 	binDir := t.TempDir()
 	coreBin := filepath.Join(binDir, "crolendar-core")
 	if runtime.GOOS == "windows" {
@@ -61,7 +73,7 @@ func TestCrolendarCoreBuildInfoNoTUIOrMCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildinfo.ReadFile(%s) failed: %v", coreBin, err)
 	}
-	forbidden := []string{"charmbracelet", "bubbletea", "lipgloss", "bubbles", "modelcontextprotocol"}
+	forbidden := []string{"charmbracelet", "bubbletea", "lipgloss", "bubbles", "modelcontextprotocol", "k8s.io/client-go", "k8s.io/api", "k8s.io/apimachinery"}
 	for _, dep := range info.Deps {
 		lower := strings.ToLower(dep.Path)
 		for _, bad := range forbidden {
@@ -78,7 +90,7 @@ func TestCrolendarCoreBuildInfoNoTUIOrMCP(t *testing.T) {
 	}
 	for _, pkg := range strings.Split(string(listOut), "\n") {
 		lower := strings.ToLower(strings.TrimSpace(pkg))
-		for _, bad := range append(forbidden, "github.com/codefxr/crolendar/internal/tui", "github.com/codefxr/crolendar/internal/mcp") {
+		for _, bad := range append(forbidden, "github.com/codefxr/crolendar/internal/tui", "github.com/codefxr/crolendar/internal/mcp", "github.com/codefxr/crolendar/internal/k8s") {
 			if strings.Contains(lower, bad) {
 				t.Fatalf("crolendar-core package deps contain forbidden package %q", pkg)
 			}
@@ -248,14 +260,48 @@ exit 0
 		t.Fatal(err)
 	}
 
+	// dec-dump-scope: place a kubeconfig with an exec credential plugin in KUBECONFIG
+	// and verify neither crolendar-core --dump nor bare crolendar --dump reads it or runs it.
+	kubeMarker := filepath.Join(fixDir, "kube-exec-must-not-run.txt")
+	kubeStub := filepath.Join(fixDir, "kube-exec-stub.sh")
+	if err := os.WriteFile(kubeStub, []byte(fmt.Sprintf("#!/bin/sh\necho ran >> %q\n", kubeMarker)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	kubeConfigFile := filepath.Join(fixDir, "remote.kubeconfig")
+	kubeYAML := fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: remote-ctx
+clusters:
+- name: c1
+  cluster:
+    server: https://127.0.0.1:1
+    insecure-skip-tls-verify: true
+contexts:
+- name: remote-ctx
+  context:
+    cluster: c1
+    user: u1
+users:
+- name: u1
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: %s
+      interactiveMode: Never
+`, kubeStub)
+	if err := os.WriteFile(kubeConfigFile, []byte(kubeYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	baseEnv := []string{
 		"PATH=" + stubBin + ":/usr/bin:/bin",
 		"HOME=" + fixDir,
 		"XDG_CONFIG_HOME=" + xdgDir,
+		"KUBECONFIG=" + kubeConfigFile,
 		"TZ=UTC",
 	}
 
-	dumpArgs := []string{"--dump", "--crontab", crontabPath, "--systemd", "user", "--jobs", jobsPath, "--kube-context", "off"}
+	dumpArgs := []string{"--dump", "--crontab", crontabPath, "--systemd", "user", "--jobs", jobsPath}
 	runBin := func(bin string) []byte {
 		c := exec.Command(bin, dumpArgs...)
 		c.Env = baseEnv
@@ -270,6 +316,9 @@ exit 0
 
 	coreOut := runBin(coreBin)
 	fullOut := runBin(fullBin)
+	if _, statErr := os.Stat(kubeMarker); !os.IsNotExist(statErr) {
+		t.Fatalf("host-local --dump must never execute KUBECONFIG exec credential plugin: statErr=%v", statErr)
+	}
 	if !bytes.Equal(normalizeDumpTimestamp(coreOut), normalizeDumpTimestamp(fullOut)) {
 		t.Fatalf("byte-identical dump equivalence failed:\ncore=%s\nfull=%s", coreOut, fullOut)
 	}
@@ -341,8 +390,8 @@ if [ ! -x "$REMOTE_BIN_DIR/$bin" ]; then
   echo "sh: 1: $bin: not found" >&2
   exit 127
 fi
-exec env PATH="$REMOTE_BIN_DIR:%s:/usr/bin:/bin" HOME=%q XDG_CONFIG_HOME=%q TZ=UTC "$REMOTE_BIN_DIR/$bin" --dump --systemd user --kube-context off
-`, stubBin, fixDir, xdgDir)
+exec env PATH="$REMOTE_BIN_DIR:%s:/usr/bin:/bin" HOME=%q XDG_CONFIG_HOME=%q KUBECONFIG=%q TZ=UTC "$REMOTE_BIN_DIR/$bin" --dump --systemd user
+`, stubBin, fixDir, xdgDir, kubeConfigFile)
 	if err := os.WriteFile(filepath.Join(sshShimDir, "ssh"), []byte(sshShimScript), 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
+	k8sprovider "github.com/CodeFXR/Crolendar/internal/k8s"
 	mcpserver "github.com/CodeFXR/Crolendar/internal/mcp"
 	"github.com/CodeFXR/Crolendar/internal/tui"
 )
@@ -108,11 +109,18 @@ func run() (exitCode int) {
 	if *dumpMode {
 		var providers []core.JobProvider
 		if !*demo {
+			// dec-dump-scope: bare `crolendar --dump` (including legacy SSH fallback)
+			// stays strictly host-local unless --kube-context or --kubeconfig is explicitly set.
+			var k8sFactory core.KubeProviderFactory
+			if trimmedKubeCtx != "" || strings.TrimSpace(*kubeConfigPath) != "" {
+				k8sFactory = k8sprovider.NewProvider
+			}
 			providers, err = core.BuildProvidersWithOptions(core.ProviderBuildOptions{
 				CrontabPath:    *crontabPath,
 				SystemdScope:   *systemdScope,
 				KubeConfigPath: *kubeConfigPath,
 				KubeContext:    trimmedKubeCtx,
+				K8sFactory:     k8sFactory,
 				JobsPath:       strings.TrimSpace(*jobsPath),
 			})
 			if err != nil {
@@ -137,6 +145,7 @@ func run() (exitCode int) {
 		app.EphemeralSSHHosts = normalizedHosts
 		app.EphemeralKubeContext = trimmedKubeCtx
 		app.KubeConfigPath = strings.TrimSpace(*kubeConfigPath)
+		app.K8sFactory = k8sprovider.NewProvider
 		app.LocalJobsPath = strings.TrimSpace(*jobsPath)
 	}
 

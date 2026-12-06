@@ -11,7 +11,9 @@ import (
 )
 
 const (
-	defaultProviderTimeout = 5 * time.Second
+	// DefaultProviderTimeout is the per-provider deadline enforced by ProviderLoader.
+	DefaultProviderTimeout = 5 * time.Second
+	defaultProviderTimeout = DefaultProviderTimeout
 	maxProviderWarnings    = 20
 	maxTotalLoadedJobs     = 10000
 )
@@ -283,6 +285,12 @@ func isSuppressedWarningSummary(s string) bool {
 	return err == nil && n > 0
 }
 
+// SanitizeAndCapWarnings sanitizes terminal escapes from warnings and enforces
+// the per-provider warning cap with a deterministic suppressed-count summary.
+func SanitizeAndCapWarnings(raw []string) []string {
+	return sanitizeAndCapWarnings(raw)
+}
+
 func sanitizeAndCapWarnings(raw []string) []string {
 	if len(raw) == 0 {
 		return nil
@@ -339,6 +347,11 @@ func loadSingleProviderSafe(ctx context.Context, s *providerSlot, idx int, nameC
 	out.history = res.History
 	out.err = err
 	return out
+}
+
+// TruncateUTF8Bytes truncates s to at most maxBytes without splitting a UTF-8 rune.
+func TruncateUTF8Bytes(s string, maxBytes int) string {
+	return truncateUTF8Bytes(s, maxBytes)
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {
