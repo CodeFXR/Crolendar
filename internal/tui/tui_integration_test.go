@@ -584,3 +584,97 @@ func TestBubbleTeaInboxReviewApproveExportAndDriftConfirmation(t *testing.T) {
 		t.Fatalf("expected timer unit deleted after drift-confirmed removal, statErr=%v", statErr)
 	}
 }
+
+func TestStep7SEC51_TUIReviewWrapsLongCommandAndDriftOverwriteWorks(t *testing.T) {
+	dir := t.TempDir()
+	propPath := filepath.Join(dir, "proposals.json")
+	unitDir := filepath.Join(dir, "systemd-user")
+
+	store, err := core.NewProposalStore(propPath)
+	if err != nil {
+		t.Fatalf("NewProposalStore failed: %v", err)
+	}
+	longCmd := "bash # " + strings.Repeat("decoy-padding-", 10) + " && TAIL_MARKER_999"
+	prop, err := store.Propose(core.ProposeInput{
+		Title:        "Long command wrap + drift overwrite",
+		Command:      longCmd,
+		ScheduleKind: core.ScheduleCron,
+		ScheduleExpr: "0 4 * * *",
+		Target:       core.ExportTargetSystemd,
+		Proposer:     "agent:test",
+	})
+	if err != nil {
+		t.Fatalf("Propose failed: %v", err)
+	}
+
+	app := core.NewAppState(nil, nil)
+	app.ProposalStore = store
+	m := NewModel(context.Background(), app)
+	m.exportOpts = core.ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+	}
+	// Narrow terminal width (80 cols) so longCmd exceeds a single line.
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 34})
+	m = next.(Model)
+
+	// Open Inbox -> load -> Enter review.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}})
+	m = next.(Model)
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+
+	reviewPlain := ansi.Strip(m.View())
+	// Rejoin wrapped right-pane content (stripping the left sidebar + border) to verify zero characters were dropped.
+	var rightPane strings.Builder
+	for _, line := range strings.Split(reviewPlain, "\n") {
+		if idx := strings.Index(line, "│"); idx >= 0 {
+			rightPane.WriteString(strings.TrimRight(line[idx+len("│"):], " "))
+		}
+	}
+	if !strings.Contains(rightPane.String(), "TAIL_MARKER_999") {
+		t.Fatalf("expected long command tail to wrap visibly without truncation at 80 cols:\n%s", reviewPlain)
+	}
+
+	// Approve and export.
+	next, approveCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = next.(Model)
+	next, _ = m.Update(approveCmd())
+	m = next.(Model)
+	next, _ = m.Update(loadProposalsCmd(context.Background(), store, m.exportOpts)())
+	m = next.(Model)
+
+	// Hand-edit timer unit on disk to trigger drift, reload, press 'a' -> drift confirm -> 'y' overwrite!
+	tmrPath := filepath.Join(unitDir, "crolendar-"+prop.ID+".timer")
+	orig, err := os.ReadFile(tmrPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmrPath, append(orig, []byte("# edited by user\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	next, _ = m.Update(loadProposalsCmd(context.Background(), store, m.exportOpts)())
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = next.(Model)
+	if m.view.inboxState != inboxModeConfirmDrift || m.view.inboxDriftAction != "export" {
+		t.Fatalf("expected drift confirmation for re-export, got state=%d action=%q", m.view.inboxState, m.view.inboxDriftAction)
+	}
+	next, reExportCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = next.(Model)
+	if reExportCmd == nil {
+		t.Fatal("expected drift-confirmed re-export cmd")
+	}
+	next, _ = m.Update(reExportCmd())
+	m = next.(Model)
+	if m.view.inboxError != "" {
+		t.Fatalf("drift-confirmed re-export failed in TUI: %q", m.view.inboxError)
+	}
+	next, _ = m.Update(loadProposalsCmd(context.Background(), store, m.exportOpts)())
+	m = next.(Model)
+	if m.view.inboxPreview == nil || m.view.inboxPreview.Drift != core.DriftClean {
+		t.Fatalf("expected DriftClean after TUI drift-confirmed re-export, got preview=%+v", m.view.inboxPreview)
+	}
+}

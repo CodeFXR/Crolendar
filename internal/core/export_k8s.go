@@ -152,24 +152,38 @@ func checkK8sYAMLDrift(p Proposal) (DriftState, string) {
 	return DriftClean, ""
 }
 
-func exportToK8sYAML(p Proposal, opts ExportOptions, now time.Time) (ExportRecord, string, error) {
-	outPath := strings.TrimSpace(opts.K8sOutputPath)
-	if outPath == "" {
-		outPath = strings.TrimSpace(p.K8sOutputPath)
+func normalizeK8sOutputPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("Kubernetes YAML export requires an explicit output file path confirmed by the user (EB-13)")
 	}
-	if outPath == "" {
-		return ExportRecord{}, "validate_output_path", errors.New("Kubernetes YAML export requires an explicit output file path confirmed by the user (EB-13)")
-	}
-	cleanPath, err := validateConfigPath(outPath)
+	cleanPath, err := validateConfigPath(trimmed)
 	if err != nil {
-		return ExportRecord{}, "validate_output_path", fmt.Errorf("invalid Kubernetes YAML output path: %w", err)
+		return "", fmt.Errorf("invalid Kubernetes YAML output path: %w", err)
 	}
 	if !filepath.IsAbs(cleanPath) {
 		abs, absErr := filepath.Abs(cleanPath)
 		if absErr != nil {
-			return ExportRecord{}, "validate_output_path", absErr
+			return "", absErr
 		}
 		cleanPath = abs
+	}
+	return cleanPath, nil
+}
+
+func exportToK8sYAML(p Proposal, opts ExportOptions, now time.Time) (ExportRecord, string, error) {
+	cleanPath, err := normalizeK8sOutputPath(p.K8sOutputPath)
+	if err != nil {
+		return ExportRecord{}, "validate_output_path", err
+	}
+	if strings.TrimSpace(opts.K8sOutputPath) != "" {
+		optPath, optErr := normalizeK8sOutputPath(opts.K8sOutputPath)
+		if optErr != nil {
+			return ExportRecord{}, "validate_output_path", optErr
+		}
+		if optPath != cleanPath {
+			return ExportRecord{}, "validate_output_path", errors.New("k8s_output_path does not match the approved proposal destination; update path via set-k8s-output and re-approve (EB-2)")
+		}
 	}
 
 	yamlContent, artifactHash, err := RenderK8sCronJobYAML(p, now)

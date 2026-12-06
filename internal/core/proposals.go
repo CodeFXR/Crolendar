@@ -307,17 +307,19 @@ func ComputeProposalContentHash(p Proposal) (string, error) {
 	cleanJob.LastSuccessfulTime = nil
 
 	payload := struct {
-		Job          JobSpec          `json:"job"`
-		Command      string           `json:"command"`
-		Target       ExportTargetKind `json:"target"`
-		K8sNamespace string           `json:"k8s_namespace,omitempty"`
-		K8sImage     string           `json:"k8s_image,omitempty"`
+		Job           JobSpec          `json:"job"`
+		Command       string           `json:"command"`
+		Target        ExportTargetKind `json:"target"`
+		K8sNamespace  string           `json:"k8s_namespace,omitempty"`
+		K8sImage      string           `json:"k8s_image,omitempty"`
+		K8sOutputPath string           `json:"k8s_output_path,omitempty"`
 	}{
-		Job:          cleanJob,
-		Command:      p.Command,
-		Target:       p.Target,
-		K8sNamespace: strings.TrimSpace(p.K8sNamespace),
-		K8sImage:     strings.TrimSpace(p.K8sImage),
+		Job:           cleanJob,
+		Command:       p.Command,
+		Target:        p.Target,
+		K8sNamespace:  strings.TrimSpace(p.K8sNamespace),
+		K8sImage:      strings.TrimSpace(p.K8sImage),
+		K8sOutputPath: strings.TrimSpace(p.K8sOutputPath),
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -617,9 +619,11 @@ func (s *ProposalStore) Propose(in ProposeInput) (Proposal, error) {
 			}
 		}
 		if k8sOut != "" {
-			if _, err := validateConfigPath(k8sOut); err != nil {
+			cleanOut, err := normalizeK8sOutputPath(k8sOut)
+			if err != nil {
 				return Proposal{}, fmt.Errorf("invalid k8s_output_path: %w", err)
 			}
+			k8sOut = cleanOut
 		}
 	} else {
 		// Reject unexpected K8s-only fields on non-K8s targets.
@@ -767,12 +771,9 @@ func RenderProposalPreview(p Proposal, opts ExportOptions, now time.Time) (Propo
 		if err != nil {
 			return ProposalPreview{}, err
 		}
-		outPath := strings.TrimSpace(opts.K8sOutputPath)
+		outPath := strings.TrimSpace(p.K8sOutputPath)
 		if outPath == "" {
-			outPath = strings.TrimSpace(p.K8sOutputPath)
-		}
-		if outPath == "" {
-			outPath = "<confirm output file path at approval>"
+			outPath = "<set output file path before approval>"
 		}
 		prev.ArtifactTitle = "Kubernetes CronJob YAML -> " + outPath
 		prev.ArtifactText = yamlBody
@@ -816,6 +817,219 @@ func CheckDrift(ctx context.Context, p Proposal, opts ExportOptions) (DriftState
 	}
 }
 
+// SetK8sOutputPath lets a human client set or confirm the destination file path
+// for a pending/failed k8s_yaml proposal, updating ContentHash and voiding any
+// prior approval so approval always binds to the exact destination path (EB-2).
+func (s *ProposalStore) SetK8sOutputPath(approver HumanApprover, id, outPath string) (Proposal, error) {
+	if err := approver.valid(); err != nil {
+		return Proposal{}, err
+	}
+	if err := validateProposalID(id); err != nil {
+		return Proposal{}, err
+	}
+	cleanPath, err := normalizeK8sOutputPath(outPath)
+	if err != nil {
+		return Proposal{}, fmt.Errorf("invalid k8s_output_path: %w", err)
+	}
+
+	var updated Proposal
+	err = s.withLock(func() error {
+		ps, _, loadErr := s.loadLocked()
+		if loadErr != nil {
+			return loadErr
+		}
+		idx := -1
+		for i := range ps {
+			if ps[i].ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("proposal %q not found", id)
+		}
+		p := &ps[idx]
+		if p.Target != ExportTargetK8sYAML {
+			return fmt.Errorf("proposal %s target is %s, not k8s_yaml", p.ID, p.Target)
+		}
+		if p.State != ProposalPending && p.State != ProposalExportFailed && p.State != ProposalApproved {
+			return fmt.Errorf("cannot update output path for proposal %s in state %q", p.ID, p.State)
+		}
+		p.K8sOutputPath = cleanPath
+		hash, err := ComputeProposalContentHash(*p)
+		if err != nil {
+			return err
+		}
+		now := s.now()
+		if p.ApprovedHash != "" && p.ApprovedHash != hash {
+			p.State = ProposalPending
+			p.ApprovedHash = ""
+			p.ApprovedAt = nil
+			appendAudit(p, ProposalAuditEvent{
+				Timestamp:   now,
+				Action:      "approval_voided",
+				Actor:       approver.Actor(),
+				ContentHash: hash,
+				Detail:      "k8s_output_path updated; re-approval required (EB-2)",
+			})
+		}
+		p.ContentHash = hash
+		appendAudit(p, ProposalAuditEvent{
+			Timestamp:   now,
+			Action:      "output_path_set",
+			Actor:       approver.Actor(),
+			ContentHash: hash,
+			Detail:      "k8s_yaml output path confirmed",
+		})
+		if err := s.saveLocked(ps); err != nil {
+			return err
+		}
+		updated = *p
+		return nil
+	})
+	return updated, err
+}
+
+func (s *ProposalStore) approveLocked(ps []Proposal, idx int, approver HumanApprover, expectedHash string) error {
+	p := &ps[idx]
+	if p.State != ProposalPending && p.State != ProposalExportFailed {
+		return fmt.Errorf("cannot approve proposal %s in state %q (EB-15)", p.ID, p.State)
+	}
+	if p.Target == ExportTargetK8sYAML && strings.TrimSpace(p.K8sOutputPath) == "" {
+		return fmt.Errorf("proposal %s requires a confirmed k8s_output_path before approval (set via TUI [o] or `crolendar set-k8s-output`; EB-2/EB-13)", p.ID)
+	}
+	computed, err := ComputeProposalContentHash(*p)
+	if err != nil {
+		return err
+	}
+	if computed != expectedHash || (p.ContentHash != "" && computed != p.ContentHash) {
+		now := s.now()
+		p.State = ProposalPending
+		p.ApprovedHash = ""
+		p.ApprovedAt = nil
+		p.ContentHash = computed
+		appendAudit(p, ProposalAuditEvent{
+			Timestamp:   now,
+			Action:      "approval_voided",
+			Actor:       approver.Actor(),
+			ContentHash: computed,
+			Detail:      "content hash mismatch during approval (EB-2)",
+		})
+		_ = s.saveLocked(ps)
+		return fmt.Errorf("proposal %s content changed before approval (expected %s, actual %s); approval refused (EB-2)", p.ID, expectedHash[:min(12, len(expectedHash))], computed[:min(12, len(computed))])
+	}
+
+	now := s.now()
+	p.State = ProposalApproved
+	p.ContentHash = computed
+	p.ApprovedHash = computed
+	p.ApprovedBy = approver.Actor()
+	p.ApprovedAt = &now
+	appendAudit(p, ProposalAuditEvent{
+		Timestamp:   now,
+		Action:      "approved",
+		Actor:       approver.Actor(),
+		ContentHash: computed,
+		Detail:      fmt.Sprintf("target=%s", p.Target),
+	})
+	return s.saveLocked(ps)
+}
+
+func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int, approver HumanApprover, opts ExportOptions) (Proposal, error) {
+	p := &ps[idx]
+	if p.State == ProposalExported && !opts.ForceDrift {
+		// EB-15: Concurrent second export on already-exported proposal is a clean refusal.
+		return Proposal{}, fmt.Errorf("proposal %s is already exported (EB-15)", p.ID)
+	}
+	if p.State != ProposalApproved && p.State != ProposalExportFailed && !(p.State == ProposalExported && opts.ForceDrift) {
+		return Proposal{}, fmt.Errorf("proposal %s must be approved before export (current state: %s)", p.ID, p.State)
+	}
+
+	// EB-2: Re-compute content hash right before export; any mutation voids approval!
+	computed, err := ComputeProposalContentHash(*p)
+	if err != nil {
+		return Proposal{}, err
+	}
+	if p.ApprovedHash == "" || computed != p.ApprovedHash || (p.ContentHash != "" && computed != p.ContentHash) {
+		now := s.now()
+		p.State = ProposalPending
+		p.ApprovedHash = ""
+		p.ApprovedAt = nil
+		p.ContentHash = computed
+		appendAudit(p, ProposalAuditEvent{
+			Timestamp:   now,
+			Action:      "approval_voided",
+			Actor:       approver.Actor(),
+			ContentHash: computed,
+			Detail:      "proposal content mutated after approval (EB-2)",
+		})
+		appendAudit(p, ProposalAuditEvent{
+			Timestamp:   now,
+			Action:      "export_refused",
+			Actor:       approver.Actor(),
+			ContentHash: computed,
+			Detail:      "hash mismatch between approved hash and current JobSpec/target",
+		})
+		if saveErr := s.saveLocked(ps); saveErr != nil {
+			return Proposal{}, saveErr
+		}
+		return *p, fmt.Errorf("proposal %s content mutated after approval; approval voided and export refused (EB-2)", p.ID)
+	}
+
+	now := s.now()
+	configDir := filepath.Dir(s.path)
+	var rec ExportRecord
+	var failedStep string
+	var exportErr error
+
+	switch p.Target {
+	case ExportTargetSystemd:
+		rec, failedStep, exportErr = exportToSystemd(ctx, *p, opts, now)
+	case ExportTargetCrontab:
+		rec, failedStep, exportErr = exportToCrontab(ctx, *p, opts, configDir, now)
+	case ExportTargetK8sYAML:
+		rec, failedStep, exportErr = exportToK8sYAML(*p, opts, now)
+	default:
+		failedStep = "validate_target"
+		exportErr = ValidateExportTarget(p.Target)
+	}
+
+	if exportErr != nil {
+		// EB-7: Partial export is a first-class state with failing step & written artifacts preserved.
+		rec.Target = p.Target
+		rec.FailedStep = failedStep
+		rec.FailureError = TruncateUTF8Bytes(SanitizeText(exportErr.Error()), 256)
+		p.State = ProposalExportFailed
+		p.Export = &rec
+		appendAudit(p, ProposalAuditEvent{
+			Timestamp:   now,
+			Action:      "export_failed",
+			Actor:       approver.Actor(),
+			ContentHash: computed,
+			Detail:      fmt.Sprintf("step=%s written=%d", failedStep, len(rec.WrittenPaths)),
+		})
+		if saveErr := s.saveLocked(ps); saveErr != nil {
+			return Proposal{}, saveErr
+		}
+		return *p, exportErr
+	}
+
+	p.State = ProposalExported
+	p.Export = &rec
+	appendAudit(p, ProposalAuditEvent{
+		Timestamp:    now,
+		Action:       "exported",
+		Actor:        approver.Actor(),
+		ContentHash:  computed,
+		ArtifactHash: rec.ArtifactHash,
+		Detail:       fmt.Sprintf("target=%s artifacts=%s", p.Target, strings.Join(rec.ArtifactIDs, ",")),
+	})
+	if err := s.saveLocked(ps); err != nil {
+		return Proposal{}, err
+	}
+	return *p, nil
+}
+
 // Approve binds a human approval strictly to expectedHash (EB-1, EB-2, EB-15).
 // Only pending or export_failed proposals may be approved.
 func (s *ProposalStore) Approve(approver HumanApprover, id string, expectedHash string) (Proposal, error) {
@@ -846,55 +1060,18 @@ func (s *ProposalStore) Approve(approver HumanApprover, id string, expectedHash 
 		if idx < 0 {
 			return fmt.Errorf("proposal %q not found", id)
 		}
-		p := &ps[idx]
-		if p.State != ProposalPending && p.State != ProposalExportFailed {
-			return fmt.Errorf("cannot approve proposal %s in state %q (EB-15)", p.ID, p.State)
-		}
-		computed, err := ComputeProposalContentHash(*p)
-		if err != nil {
+		if err := s.approveLocked(ps, idx, approver, expectedHash); err != nil {
 			return err
 		}
-		if computed != expectedHash || (p.ContentHash != "" && computed != p.ContentHash) {
-			now := s.now()
-			p.State = ProposalPending
-			p.ApprovedHash = ""
-			p.ApprovedAt = nil
-			p.ContentHash = computed
-			appendAudit(p, ProposalAuditEvent{
-				Timestamp:   now,
-				Action:      "approval_voided",
-				Actor:       approver.Actor(),
-				ContentHash: computed,
-				Detail:      "content hash mismatch during approval (EB-2)",
-			})
-			_ = s.saveLocked(ps)
-			return fmt.Errorf("proposal %s content changed before approval (expected %s, actual %s); approval refused (EB-2)", p.ID, expectedHash[:min(12, len(expectedHash))], computed[:min(12, len(computed))])
-		}
-
-		now := s.now()
-		p.State = ProposalApproved
-		p.ContentHash = computed
-		p.ApprovedHash = computed
-		p.ApprovedBy = approver.Actor()
-		p.ApprovedAt = &now
-		appendAudit(p, ProposalAuditEvent{
-			Timestamp:   now,
-			Action:      "approved",
-			Actor:       approver.Actor(),
-			ContentHash: computed,
-			Detail:      fmt.Sprintf("target=%s", p.Target),
-		})
-		if err := s.saveLocked(ps); err != nil {
-			return err
-		}
-		updated = *p
+		updated = ps[idx]
 		return nil
 	})
 	return updated, err
 }
 
-// Export materializes an already-approved (or retryable export_failed) proposal
-// to its native scheduler target after re-verifying its content hash (EB-1, EB-2, EB-7, EB-8, EB-15).
+// Export materializes an already-approved (or retryable export_failed, or
+// ForceDrift re-export of an exported) proposal to its native scheduler target
+// after re-verifying its content hash (EB-1, EB-2, EB-7, EB-8, EB-9, EB-15).
 func (s *ProposalStore) Export(ctx context.Context, approver HumanApprover, id string, opts ExportOptions) (Proposal, error) {
 	if err := approver.valid(); err != nil {
 		return Proposal{}, err
@@ -919,114 +1096,64 @@ func (s *ProposalStore) Export(ctx context.Context, approver HumanApprover, id s
 		if idx < 0 {
 			return fmt.Errorf("proposal %q not found", id)
 		}
-		p := &ps[idx]
-		if p.State == ProposalExported && !opts.ForceDrift {
-			// EB-15: Concurrent second export on already-exported proposal is a clean refusal.
-			return fmt.Errorf("proposal %s is already exported (EB-15)", p.ID)
-		}
-		if p.State != ProposalApproved && p.State != ProposalExportFailed && !(p.State == ProposalExported && opts.ForceDrift) {
-			return fmt.Errorf("proposal %s must be approved before export (current state: %s)", p.ID, p.State)
-		}
-
-		// EB-2: Re-compute content hash right before export; any mutation voids approval!
-		computed, err := ComputeProposalContentHash(*p)
-		if err != nil {
-			return err
-		}
-		if p.ApprovedHash == "" || computed != p.ApprovedHash || (p.ContentHash != "" && computed != p.ContentHash) {
-			now := s.now()
-			p.State = ProposalPending
-			p.ApprovedHash = ""
-			p.ApprovedAt = nil
-			p.ContentHash = computed
-			appendAudit(p, ProposalAuditEvent{
-				Timestamp:   now,
-				Action:      "approval_voided",
-				Actor:       approver.Actor(),
-				ContentHash: computed,
-				Detail:      "proposal content mutated after approval (EB-2)",
-			})
-			appendAudit(p, ProposalAuditEvent{
-				Timestamp:   now,
-				Action:      "export_refused",
-				Actor:       approver.Actor(),
-				ContentHash: computed,
-				Detail:      "hash mismatch between approved hash and current JobSpec/target",
-			})
-			if saveErr := s.saveLocked(ps); saveErr != nil {
-				return saveErr
-			}
-			updated = *p
-			return fmt.Errorf("proposal %s content mutated after approval; approval voided and export refused (EB-2)", p.ID)
-		}
-
-		now := s.now()
-		configDir := filepath.Dir(s.path)
-		var rec ExportRecord
-		var failedStep string
-		var exportErr error
-
-		switch p.Target {
-		case ExportTargetSystemd:
-			rec, failedStep, exportErr = exportToSystemd(ctx, *p, opts, now)
-		case ExportTargetCrontab:
-			rec, failedStep, exportErr = exportToCrontab(ctx, *p, opts, configDir, now)
-		case ExportTargetK8sYAML:
-			rec, failedStep, exportErr = exportToK8sYAML(*p, opts, now)
-		default:
-			failedStep = "validate_target"
-			exportErr = ValidateExportTarget(p.Target)
-		}
-
-		if exportErr != nil {
-			// EB-7: Partial export is a first-class state with failing step & written artifacts preserved.
-			rec.Target = p.Target
-			rec.FailedStep = failedStep
-			rec.FailureError = TruncateUTF8Bytes(SanitizeText(exportErr.Error()), 256)
-			p.State = ProposalExportFailed
-			p.Export = &rec
-			appendAudit(p, ProposalAuditEvent{
-				Timestamp:   now,
-				Action:      "export_failed",
-				Actor:       approver.Actor(),
-				ContentHash: computed,
-				Detail:      fmt.Sprintf("step=%s written=%d", failedStep, len(rec.WrittenPaths)),
-			})
-			if saveErr := s.saveLocked(ps); saveErr != nil {
-				return saveErr
-			}
-			updated = *p
-			return exportErr
-		}
-
-		if p.Target == ExportTargetK8sYAML && len(rec.WrittenPaths) > 0 {
-			p.K8sOutputPath = rec.WrittenPaths[0]
-		}
-		p.State = ProposalExported
-		p.Export = &rec
-		appendAudit(p, ProposalAuditEvent{
-			Timestamp:    now,
-			Action:       "exported",
-			Actor:        approver.Actor(),
-			ContentHash:  computed,
-			ArtifactHash: rec.ArtifactHash,
-			Detail:       fmt.Sprintf("target=%s artifacts=%s", p.Target, strings.Join(rec.ArtifactIDs, ",")),
-		})
-		if err := s.saveLocked(ps); err != nil {
-			return err
-		}
-		updated = *p
-		return nil
+		var err error
+		updated, err = s.exportLocked(ctx, ps, idx, approver, opts)
+		return err
 	})
 	return updated, err
 }
 
-// ApproveAndExport executes Approve bound to expectedHash followed immediately by Export.
+// ApproveAndExport executes Approve bound to expectedHash followed immediately
+// by Export under a single store lock acquisition (EB-2, EB-9, EB-15).
+// When opts.ForceDrift is true and the proposal is already exported, it verifies
+// expectedHash against the approved content hash and re-exports over the drifted artifact.
 func (s *ProposalStore) ApproveAndExport(ctx context.Context, approver HumanApprover, id string, expectedHash string, opts ExportOptions) (Proposal, error) {
-	if _, err := s.Approve(approver, id, expectedHash); err != nil {
+	if err := approver.valid(); err != nil {
 		return Proposal{}, err
 	}
-	return s.Export(ctx, approver, id, opts)
+	if err := validateProposalID(id); err != nil {
+		return Proposal{}, err
+	}
+	expectedHash = strings.TrimSpace(expectedHash)
+	if expectedHash == "" {
+		return Proposal{}, errors.New("approval must explicitly bind to the reviewed content hash (EB-2)")
+	}
+
+	var updated Proposal
+	err := s.withLock(func() error {
+		ps, _, loadErr := s.loadLocked()
+		if loadErr != nil {
+			return loadErr
+		}
+		idx := -1
+		for i := range ps {
+			if ps[i].ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("proposal %q not found", id)
+		}
+		p := &ps[idx]
+		if p.State == ProposalExported && opts.ForceDrift {
+			computed, err := ComputeProposalContentHash(*p)
+			if err != nil {
+				return err
+			}
+			if computed != expectedHash {
+				return fmt.Errorf("proposal %s content hash mismatch on drift re-export (EB-2)", p.ID)
+			}
+		} else {
+			if err := s.approveLocked(ps, idx, approver, expectedHash); err != nil {
+				return err
+			}
+		}
+		var err error
+		updated, err = s.exportLocked(ctx, ps, idx, approver, opts)
+		return err
+	})
+	return updated, err
 }
 
 // Reject transitions a pending or export_failed proposal to rejected (human only; EB-1).
@@ -1057,6 +1184,9 @@ func (s *ProposalStore) Reject(approver HumanApprover, id, reason string) (Propo
 		p := &ps[idx]
 		if p.State != ProposalPending && p.State != ProposalExportFailed && p.State != ProposalApproved {
 			return fmt.Errorf("cannot reject proposal %s in state %q", p.ID, p.State)
+		}
+		if p.State == ProposalExportFailed && p.Export != nil && len(p.Export.WrittenPaths) > 0 {
+			return fmt.Errorf("proposal %s has partial artifacts on disk (%d file(s)); run remove-export first so nothing is stranded (EB-7)", p.ID, len(p.Export.WrittenPaths))
 		}
 		now := s.now()
 		p.State = ProposalRejected
@@ -1106,6 +1236,9 @@ func (s *ProposalStore) Withdraw(approver HumanApprover, id string) (Proposal, e
 		if p.State != ProposalPending && p.State != ProposalExportFailed {
 			return fmt.Errorf("cannot withdraw proposal %s in state %q", p.ID, p.State)
 		}
+		if p.State == ProposalExportFailed && p.Export != nil && len(p.Export.WrittenPaths) > 0 {
+			return fmt.Errorf("proposal %s has partial artifacts on disk (%d file(s)); run remove-export first so nothing is stranded (EB-7)", p.ID, len(p.Export.WrittenPaths))
+		}
 		now := s.now()
 		p.State = ProposalWithdrawn
 		p.ApprovedHash = ""
@@ -1152,7 +1285,8 @@ func (s *ProposalStore) RemoveExport(ctx context.Context, approver HumanApprover
 			return fmt.Errorf("proposal %q not found", id)
 		}
 		p := &ps[idx]
-		if p.State != ProposalExported && p.State != ProposalExportFailed {
+		hasRecordedArtifacts := p.Export != nil && (len(p.Export.WrittenPaths) > 0 || len(p.Export.ArtifactIDs) > 0)
+		if p.State != ProposalExported && p.State != ProposalExportFailed && !hasRecordedArtifacts {
 			return fmt.Errorf("proposal %s has no exported artifact to remove (state: %s)", p.ID, p.State)
 		}
 

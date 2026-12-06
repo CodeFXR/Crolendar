@@ -77,6 +77,12 @@ func crontabMarkers(proposalID string) (startMarker, endMarker string) {
 	return crontabStartMarkerPrefix + proposalID, crontabEndMarkerPrefix + proposalID
 }
 
+// escapeCrontabCommand escapes every '%' as '\%' so Vixie cron / cronie never
+// interprets '%' as a command/stdin newline separator (EB-4).
+func escapeCrontabCommand(cmd string) string {
+	return strings.ReplaceAll(cmd, "%", `\%`)
+}
+
 // RenderCrontabBlock generates the exact managed crontab block and its SHA-256
 // artifact hash. When restoreTZ is non-empty or explicitTZ is set, CRON_TZ= is
 // scoped strictly to the managed block and restored immediately before the end marker (EB-12).
@@ -106,7 +112,7 @@ func RenderCrontabBlock(p Proposal, priorCRONTZ string, now time.Time) (block st
 		b.WriteString("CRON_TZ=\n")
 		needTZReset = true
 	}
-	b.WriteString(cronExpr + " " + p.Command + "\n")
+	b.WriteString(cronExpr + " " + escapeCrontabCommand(p.Command) + "\n")
 	if needTZReset {
 		b.WriteString("CRON_TZ=" + priorCRONTZ + "\n")
 	}
@@ -171,12 +177,9 @@ func findCrontabBlockSpan(raw, proposalID string) (crontabBlockSpan, error) {
 		}
 		if !inStart {
 			if k, v, ok := parseCronEnvLine(trimmed); ok && k == "CRON_TZ" {
-				tz := SanitizeText(v)
-				if tz == "" {
-					currentTZ = ""
-				} else if _, err := time.LoadLocation(tz); err == nil {
-					currentTZ = tz
-				}
+				// Track the exact raw sanitized CRON_TZ value (including POSIX TZ strings
+				// like EST5EDT) so resetting and restoring CRON_TZ never drops or stales it (EB-12).
+				currentTZ = strings.TrimSpace(SanitizeText(v))
 			}
 		}
 	}

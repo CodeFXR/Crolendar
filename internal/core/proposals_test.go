@@ -643,3 +643,246 @@ func TestStep7SystemdAnalyzeVerifyIfAvailable(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStep7SEC51_CrontabPercentEscapingAndPOSIXCronTZ(t *testing.T) {
+	store, _ := newTestProposalStore(t)
+	approver, _ := NewHumanApprover("cli")
+
+	// Attack payload: decoy comment followed by '%' stdin separator + command.
+	cmdWithPercent := "bash # benign-decoy%echo STDIN_PWNED"
+	prop, err := store.Propose(ProposeInput{
+		Title:        "Percent safety",
+		Command:      cmdWithPercent,
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "15 3 * * *",
+		Target:       ExportTargetCrontab,
+		Proposer:     "agent:test",
+	})
+	if err != nil {
+		t.Fatalf("Propose failed: %v", err)
+	}
+
+	// Pre-existing user crontab with POSIX TZ string rejected by time.LoadLocation.
+	current := "CRON_TZ=EST5EDT\n0 1 * * * /usr/local/bin/user-job\n"
+	opts := ExportOptions{
+		CrontabIO: CrontabExportIO{
+			Read: func(ctx context.Context) (string, bool, error) { return current, true, nil },
+			Install: func(ctx context.Context, path string) error {
+				b, rErr := os.ReadFile(path)
+				if rErr != nil {
+					return rErr
+				}
+				current = string(b)
+				return nil
+			},
+		},
+	}
+
+	exported, err := store.ApproveAndExport(context.Background(), approver, prop.ID, prop.ContentHash, opts)
+	if err != nil {
+		t.Fatalf("ApproveAndExport failed: %v", err)
+	}
+	if exported.State != ProposalExported {
+		t.Fatalf("expected exported state, got %s", exported.State)
+	}
+	// Verify '%' was escaped to '\%' so Vixie cron cannot split stdin.
+	if !strings.Contains(current, `bash # benign-decoy\%echo STDIN_PWNED`) {
+		t.Fatalf("expected escaped percent in crontab block, got:\n%s", current)
+	}
+	// Verify POSIX CRON_TZ=EST5EDT was reset before our local-time job and restored after!
+	if !strings.Contains(current, "CRON_TZ=\n15 3 * * * bash # benign-decoy\\%echo STDIN_PWNED\nCRON_TZ=EST5EDT\n") {
+		t.Fatalf("expected POSIX CRON_TZ reset and exact restoration, got:\n%s", current)
+	}
+	// Verify parseCrontabFull round-trips the escaped command back to the exact original command.
+	jobs, _, _ := parseCrontabFull(current, "test")
+	foundRoundTrip := false
+	for _, j := range jobs {
+		if j.Title == cmdWithPercent {
+			foundRoundTrip = true
+			break
+		}
+	}
+	if !foundRoundTrip {
+		t.Fatalf("expected parseCrontabFull to round-trip escaped percent command %q, got jobs=%+v", cmdWithPercent, jobs)
+	}
+}
+
+func TestStep7SEC51_SystemdTitleTrailingBackslashRejected(t *testing.T) {
+	store, _ := newTestProposalStore(t)
+	if _, err := store.Propose(ProposeInput{
+		Title:        `Trailing slash continuation \`,
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 2 * * *",
+		Target:       ExportTargetSystemd,
+		Proposer:     "agent:test",
+	}); err == nil {
+		t.Fatal("EB-3 expected systemd title ending with backslash to be rejected")
+	}
+}
+
+func TestStep7SEC51_DriftOverwriteReachableViaApproveAndExport(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+	approver, _ := NewHumanApprover("cli")
+	unitDir := filepath.Join(dir, "systemd-user")
+
+	prop, err := store.Propose(ProposeInput{
+		Title:        "Drift overwrite check",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 6 * * *",
+		Target:       ExportTargetSystemd,
+		Proposer:     "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+	}
+	exported, err := store.ApproveAndExport(context.Background(), approver, prop.ID, prop.ContentHash, opts)
+	if err != nil {
+		t.Fatalf("initial export failed: %v", err)
+	}
+
+	// Hand-edit timer unit on disk to trigger drift.
+	tmrPath := filepath.Join(unitDir, "crolendar-"+prop.ID+".timer")
+	orig, err := os.ReadFile(tmrPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmrPath, append(orig, []byte("# manual drift\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without ForceDrift: must fail cleanly.
+	if _, err := store.ApproveAndExport(context.Background(), approver, prop.ID, exported.ContentHash, opts); err == nil {
+		t.Fatal("expected ApproveAndExport without ForceDrift to refuse already-exported proposal")
+	}
+	// With ForceDrift: must succeed via ApproveAndExport and restore clean artifact!
+	forceOpts := opts
+	forceOpts.ForceDrift = true
+	reExported, err := store.ApproveAndExport(context.Background(), approver, prop.ID, exported.ContentHash, forceOpts)
+	if err != nil {
+		t.Fatalf("expected ApproveAndExport with ForceDrift=true to overwrite drifted artifact, got: %v", err)
+	}
+	if d, reason := CheckDrift(context.Background(), reExported, opts); d != DriftClean {
+		t.Fatalf("expected DriftClean after forced re-export, got %s (%s)", d, reason)
+	}
+}
+
+func TestStep7SEC51_PartialExportCannotBeStrandedByRejectOrWithdraw(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+	approver, _ := NewHumanApprover("cli")
+	unitDir := filepath.Join(dir, "systemd-user")
+
+	prop, err := store.Propose(ProposeInput{
+		Title:        "Partial export safety",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 7 * * *",
+		Target:       ExportTargetSystemd,
+		Proposer:     "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner: func(ctx context.Context, args ...string) (string, error) {
+			if strings.Contains(strings.Join(args, " "), "enable") {
+				return "simulated dbus failure", errors.New("exit status 1")
+			}
+			return "", nil
+		},
+	}
+	failedProp, err := store.ApproveAndExport(context.Background(), approver, prop.ID, prop.ContentHash, opts)
+	if err == nil || failedProp.State != ProposalExportFailed || len(failedProp.Export.WrittenPaths) != 2 {
+		t.Fatalf("expected partial export_failed with 2 written paths, got err=%v state=%s export=%+v", err, failedProp.State, failedProp.Export)
+	}
+
+	// Reject and Withdraw must both refuse while partial files remain on disk.
+	if _, err := store.Reject(approver, prop.ID, "abandon"); err == nil {
+		t.Fatal("expected Reject to refuse export_failed proposal with written partial artifacts")
+	}
+	if _, err := store.Withdraw(approver, prop.ID); err == nil {
+		t.Fatal("expected Withdraw to refuse export_failed proposal with written partial artifacts")
+	}
+
+	// RemoveExport cleans up the partial files and transitions cleanly to withdrawn.
+	rmOpts := ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+	}
+	cleaned, _, err := store.RemoveExport(context.Background(), approver, prop.ID, rmOpts)
+	if err != nil || cleaned.State != ProposalWithdrawn {
+		t.Fatalf("expected RemoveExport to clean up partial artifacts, got err=%v state=%s", err, cleaned.State)
+	}
+	for _, p := range failedProp.Export.WrittenPaths {
+		if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
+			t.Fatalf("expected partial artifact %s removed, statErr=%v", p, statErr)
+		}
+	}
+}
+
+func TestStep7SEC51_K8sOutputPathBoundInContentHash(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+	approver, _ := NewHumanApprover("cli")
+
+	// Propose k8s_yaml without an output path first (like an MCP agent would).
+	prop, err := store.Propose(ProposeInput{
+		Title:        "K8s hash-bound path",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 8 * * *",
+		Target:       ExportTargetK8sYAML,
+		Proposer:     "agent:k8s",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Approving before setting K8sOutputPath must fail!
+	if _, err := store.Approve(approver, prop.ID, prop.ContentHash); err == nil {
+		t.Fatal("EB-2 expected Approve to fail when k8s_output_path is unset")
+	}
+
+	// Confirm destination path via SetK8sOutputPath -> ContentHash must change!
+	outA := filepath.Join(dir, "a.yaml")
+	outB := filepath.Join(dir, "b.yaml")
+	bound, err := store.SetK8sOutputPath(approver, prop.ID, outA)
+	if err != nil {
+		t.Fatalf("SetK8sOutputPath failed: %v", err)
+	}
+	if bound.ContentHash == prop.ContentHash {
+		t.Fatal("EB-2 expected ContentHash to change when K8sOutputPath is set")
+	}
+
+	// Passing a mismatched opts.K8sOutputPath to ApproveAndExport must refuse!
+	if _, err := store.ApproveAndExport(context.Background(), approver, prop.ID, bound.ContentHash, ExportOptions{K8sOutputPath: outB}); err == nil {
+		t.Fatal("EB-2 expected mismatched opts.K8sOutputPath to be refused")
+	}
+	if _, statErr := os.Stat(outB); !os.IsNotExist(statErr) {
+		t.Fatal("EB-2 mismatched output path must not be written")
+	}
+
+	// Approve with bound hash, then tamper with K8sOutputPath on disk -> Export must void approval & refuse!
+	if _, err := store.Approve(approver, prop.ID, bound.ContentHash); err != nil {
+		t.Fatalf("Approve failed: %v", err)
+	}
+	raw, err := os.ReadFile(store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := strings.Replace(string(raw), outA, outB, 1)
+	if err := os.WriteFile(store.Path(), []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	afterTamper, err := store.Export(context.Background(), approver, prop.ID, ExportOptions{})
+	if err == nil || afterTamper.State != ProposalPending {
+		t.Fatalf("EB-2 expected Export to void approval and return pending after K8sOutputPath tamper, got err=%v state=%s", err, afterTamper.State)
+	}
+	if _, statErr := os.Stat(outB); !os.IsNotExist(statErr) {
+		t.Fatal("EB-2 tampered K8sOutputPath must not be written")
+	}
+}

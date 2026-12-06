@@ -100,9 +100,11 @@ func escapeSystemdExecArg(cmd string) string {
 }
 
 // escapeSystemdUnitValue escapes % specifiers in non-ExecStart unit header
-// fields (like Description=) so attacker-supplied titles cannot expand specifiers (EB-3).
+// fields (like Description=) and rejects trailing backslashes that would trigger
+// systemd line continuation into subsequent unit lines (EB-3).
 func escapeSystemdUnitValue(val string) string {
-	return strings.ReplaceAll(val, "%", "%%")
+	cleaned := strings.TrimRight(val, `\`)
+	return strings.ReplaceAll(cleaned, "%", "%%")
 }
 
 // RenderSystemdUnits generates the exact .service and .timer unit file contents
@@ -116,6 +118,9 @@ func RenderSystemdUnits(p Proposal, now time.Time) (serviceName, serviceContent,
 	}
 	if err := rejectControlOrNewline("job title", p.Job.Title); err != nil {
 		return "", "", "", "", "", err
+	}
+	if strings.HasSuffix(strings.TrimSpace(p.Job.Title), `\`) {
+		return "", "", "", "", "", errors.New("job title must not end with backslash (prevents systemd line continuation; EB-3)")
 	}
 	onCalendars, err := TranslateScheduleToSystemd(p.Job, now)
 	if err != nil {

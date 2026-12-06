@@ -22,6 +22,8 @@ func runProposalSubcommand(sub string, args []string) int {
 		return runProposeCLI(args)
 	case "show-proposal":
 		return runShowProposalCLI(args)
+	case "set-k8s-output":
+		return runSetK8sOutputCLI(args)
 	case "approve":
 		return runApproveCLI(ctx, args)
 	case "reject":
@@ -165,6 +167,13 @@ func runShowProposalCLI(args []string) int {
 	fmt.Printf("ID:       %s\n", prop.ID)
 	fmt.Printf("Status:   %s\n", core.UIStatusLabel(prop.State, prev.Drift))
 	fmt.Printf("Target:   %s\n", prop.Target)
+	if prop.Target == core.ExportTargetK8sYAML {
+		outDisp := prop.K8sOutputPath
+		if outDisp == "" {
+			outDisp = "<unset — run `crolendar set-k8s-output <id> <path>` before approving>"
+		}
+		fmt.Printf("K8sOut:   %s\n", outDisp)
+	}
 	fmt.Printf("Proposer: %s\n", prop.Proposer)
 	if prop.Reason != "" {
 		fmt.Printf("Reason:   %s\n", core.SanitizeText(prop.Reason))
@@ -187,6 +196,40 @@ func runShowProposalCLI(args []string) int {
 		fmt.Printf("DRIFTED:  %s\n", prev.DriftDetail)
 	}
 	fmt.Printf("\nExact Artifact (%s):\n%s\n", prev.ArtifactTitle, prev.ArtifactText)
+	return 0
+}
+
+func runSetK8sOutputCLI(args []string) int {
+	fs := flag.NewFlagSet("set-k8s-output", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	propPath := fs.String("proposals", "", "Path to proposals.json")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 2 {
+		fmt.Fprintln(os.Stderr, "usage: crolendar set-k8s-output [--proposals path] <proposal-id> <output-file-path>")
+		return 2
+	}
+	store, err := core.NewProposalStore(*propPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar set-k8s-output error: %v\n", err)
+		return 1
+	}
+	approver, err := core.NewHumanApprover("cli")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar set-k8s-output error: %v\n", err)
+		return 1
+	}
+	prop, err := store.SetK8sOutputPath(approver, fs.Arg(0), fs.Arg(1))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar set-k8s-output error: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Set k8s_output_path for %s -> %s (updated hash: %s)\n", prop.ID, prop.K8sOutputPath, prop.ContentHash)
+	fmt.Printf("Review with: crolendar show-proposal %s\n", prop.ID)
 	return 0
 }
 

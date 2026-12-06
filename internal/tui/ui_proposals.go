@@ -10,6 +10,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 const (
@@ -148,6 +149,43 @@ func createUserProposalCmd(store *core.ProposalStore, title, command, schedule s
 	}
 }
 
+func setK8sOutputPathCmd(store *core.ProposalStore, id, outPath string) tea.Cmd {
+	return func() tea.Msg {
+		approver, err := core.NewHumanApprover("tui")
+		if err != nil {
+			return proposalActionMsg{action: "k8s_path", err: err}
+		}
+		p, err := store.SetK8sOutputPath(approver, id, outPath)
+		return proposalActionMsg{
+			action:  "k8s_path",
+			prop:    p,
+			summary: fmt.Sprintf("Confirmed output path for %s (content hash updated)", id),
+			err:     err,
+		}
+	}
+}
+
+// wrapLinesToWidth wraps sanitized text into lines fitting within maxWidth cells
+// without ever dropping or truncating characters (critical for approval review).
+func wrapLinesToWidth(s string, maxWidth int) []string {
+	clean := core.SanitizeText(s)
+	if maxWidth <= 0 || clean == "" {
+		return []string{""}
+	}
+	wrapped := ansi.Hardwrap(clean, maxWidth, true)
+	return strings.Split(wrapped, "\n")
+}
+
+func appendWrappedPlain(dst *[]string, s string, maxWidth int) {
+	*dst = append(*dst, wrapLinesToWidth(s, maxWidth)...)
+}
+
+func appendWrappedStyled(dst *[]string, s string, style lipgloss.Style, maxWidth int) {
+	for _, line := range wrapLinesToWidth(s, maxWidth) {
+		*dst = append(*dst, style.Render(line))
+	}
+}
+
 func (m Model) pendingProposalCount() int {
 	n := 0
 	for _, p := range m.view.proposals {
@@ -165,13 +203,8 @@ func (m *Model) openProposalReview(idx int) {
 	idx = core.ClampInt(idx, 0, len(m.view.proposals)-1)
 	m.view.inboxCursor = idx
 	p := m.view.proposals[idx]
-	opts := m.exportOpts
-	if m.view.inboxK8sPath != "" {
-		opts.K8sOutputPath = m.view.inboxK8sPath
-	} else {
-		m.view.inboxK8sPath = p.K8sOutputPath
-	}
-	prev, err := core.RenderProposalPreview(p, opts, time.Now())
+	m.view.inboxK8sPath = p.K8sOutputPath
+	prev, err := core.RenderProposalPreview(p, m.exportOpts, time.Now())
 	if err != nil {
 		m.view.inboxError = core.SanitizeText(err.Error())
 		m.view.inboxPreview = nil
@@ -248,9 +281,19 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			val := strings.TrimSpace(m.view.input.Value())
 			switch m.view.inboxState {
 			case inboxModeK8sPath:
-				m.view.inboxK8sPath = val
+				if val == "" {
+					m.view.inboxError = "Output file path is required"
+					return m, nil
+				}
 				m.view.input.Blur()
 				m.view.input.CharLimit = 48
+				m.view.inboxState = inboxModeReview
+				if m.app.ProposalStore != nil && m.view.inboxPreview != nil {
+					m.view.inboxWorking = true
+					m.view.inboxError = ""
+					m.view.inboxNotice = "Saving confirmed output path..."
+					return m, setK8sOutputPathCmd(m.app.ProposalStore, m.view.inboxPreview.Proposal.ID, val)
+				}
 				m.openProposalReview(m.view.inboxCursor)
 				return m, nil
 			case inboxModeNewTitle:
@@ -573,52 +616,57 @@ func renderInboxView(m Model, width, height int) string {
 		}
 
 		var detailLines []string
-		detailLines = append(detailLines,
-			fmt.Sprintf("ID:       %s   Status: %s   Target: %s", p.ID, statusStr, p.Target),
-			fmt.Sprintf("Proposer: %s   Age: %s   Hash: %s...", core.SanitizeText(p.Proposer), formatProposalAge(p.CreatedAt, time.Now()), hashShort),
-			fmt.Sprintf("Title:    %s", core.SanitizeText(p.Job.Title)),
-		)
-		if p.Reason != "" {
-			detailLines = append(detailLines, fmt.Sprintf("Reason:   %s", core.SanitizeText(p.Reason)))
+		appendWrappedPlain(&detailLines, fmt.Sprintf("ID:       %s   Status: %s   Target: %s", p.ID, statusStr, p.Target), innerW)
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Proposer: %s   Age: %s   Hash: %s...", core.SanitizeText(p.Proposer), formatProposalAge(p.CreatedAt, time.Now()), hashShort), innerW)
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Title:    %s", core.SanitizeText(p.Job.Title)), innerW)
+		if p.Target == core.ExportTargetK8sYAML {
+			outDisp := p.K8sOutputPath
+			if outDisp == "" {
+				outDisp = "<unset — press [o] to set and bind output path>"
+			}
+			appendWrappedPlain(&detailLines, fmt.Sprintf("Output:   %s", outDisp), innerW)
 		}
-		// Full command shown unmasked for real approval review (EB-17).
-		detailLines = append(detailLines,
-			fmt.Sprintf("Command:  %s", core.SanitizeText(p.Command)),
-			fmt.Sprintf("Schedule: %s", prev.HumanSchedule),
-		)
+		if p.Reason != "" {
+			appendWrappedPlain(&detailLines, fmt.Sprintf("Reason:   %s", core.SanitizeText(p.Reason)), innerW)
+		}
+		// Full command wrapped without truncation so zero characters can hide off-screen (EB-17).
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Command:  %s", core.SanitizeText(p.Command)), innerW)
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Schedule: %s", prev.HumanSchedule), innerW)
 		if prev.FirstInPast {
-			detailLines = append(detailLines, warnTextStyle.Render("Warning:  first occurrence is already in the past (EB-14)"))
+			appendWrappedStyled(&detailLines, "Warning:  first occurrence is already in the past (EB-14)", warnTextStyle, innerW)
 		}
 		if len(prev.NextRuns) > 0 {
 			var rParts []string
 			for _, r := range prev.NextRuns {
 				rParts = append(rParts, r.Local().Format("2006-01-02 15:04 MST"))
 			}
-			detailLines = append(detailLines, "Next 3:   "+strings.Join(rParts, " | "))
+			appendWrappedPlain(&detailLines, "Next 3:   "+strings.Join(rParts, " | "), innerW)
 		} else {
-			detailLines = append(detailLines, "Next 3:   (none in next 366 days)")
+			appendWrappedPlain(&detailLines, "Next 3:   (none in next 366 days)", innerW)
 		}
-		detailLines = append(detailLines, okTextStyle.Render("Note:     First run is the next scheduled occurrence (never run on enable)."))
+		appendWrappedStyled(&detailLines, "Note:     First run is the next scheduled occurrence (never run on enable).", okTextStyle, innerW)
 		if prev.Drift == core.DriftDrifted {
-			detailLines = append(detailLines, errorTextStyle.Render("DRIFTED:  "+prev.DriftDetail))
+			appendWrappedStyled(&detailLines, "DRIFTED:  "+prev.DriftDetail, errorTextStyle, innerW)
 		}
 		if p.Export != nil && p.Export.FailedStep != "" {
-			detailLines = append(detailLines, errorTextStyle.Render(fmt.Sprintf("Failed step: %s (%s)", p.Export.FailedStep, p.Export.FailureError)))
+			appendWrappedStyled(&detailLines, fmt.Sprintf("Failed step: %s (%s)", p.Export.FailedStep, p.Export.FailureError), errorTextStyle, innerW)
 			if len(p.Export.WrittenPaths) > 0 {
-				detailLines = append(detailLines, warnTextStyle.Render("Written artifacts: "+strings.Join(p.Export.WrittenPaths, ", ")))
+				appendWrappedStyled(&detailLines, "Written artifacts: "+strings.Join(p.Export.WrittenPaths, ", "), warnTextStyle, innerW)
 			}
 		}
-		detailLines = append(detailLines,
-			"",
-			lipgloss.NewStyle().Bold(true).Foreground(purple).Render("Exact Artifact ("+prev.ArtifactTitle+"):"),
-		)
+		detailLines = append(detailLines, "")
+		appendWrappedStyled(&detailLines, "Exact Artifact ("+prev.ArtifactTitle+"):", lipgloss.NewStyle().Bold(true).Foreground(purple), innerW)
 		for _, al := range strings.Split(strings.TrimRight(prev.ArtifactText, "\n"), "\n") {
-			detailLines = append(detailLines, "  "+core.SanitizeText(al))
+			appendWrappedPlain(&detailLines, "  "+core.SanitizeText(al), innerW)
 		}
 
 		availRows := height - len(lines) - 2
 		if availRows < 3 {
 			availRows = 3
+		}
+		showScrollBar := len(detailLines) > availRows
+		if showScrollBar && availRows > 3 {
+			availRows--
 		}
 		maxScroll := len(detailLines) - availRows
 		if maxScroll < 0 {
@@ -630,7 +678,10 @@ func renderInboxView(m Model, width, height int) string {
 			end = len(detailLines)
 		}
 		for _, dl := range detailLines[scroll:end] {
-			lines = append(lines, truncateWidth(dl, innerW))
+			lines = append(lines, dl)
+		}
+		if showScrollBar {
+			lines = append(lines, mutedTextStyle.Render(fmt.Sprintf("Lines %d-%d of %d (j/k or PgUp/PgDn to inspect all lines)", scroll+1, end, len(detailLines))))
 		}
 		return strings.Join(lines, "\n")
 	}
