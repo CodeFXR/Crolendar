@@ -254,7 +254,9 @@ func exportToSystemd(ctx context.Context, p Proposal, opts ExportOptions, now ti
 	}
 
 	// EB-9: Refuse overwriting drifted Crolendar unit unless explicitly confirmed.
-	if p.Export != nil && p.Export.ArtifactHash != "" {
+	// Only enforce drift check when the proposal was previously fully exported;
+	// partial export_failed retries still enforce EB-6 marker ownership above.
+	if p.State == ProposalExported && p.Export != nil && p.Export.ArtifactHash != "" {
 		drift, reason := checkSystemdDrift(p, unitDir)
 		if drift == DriftDrifted && !opts.ForceDrift {
 			return ExportRecord{}, "drift_detected", fmt.Errorf("exported systemd units drifted (%s); confirm drift overwrite explicitly (EB-9)", reason)
@@ -308,20 +310,29 @@ func removeSystemdExport(ctx context.Context, p Proposal, opts ExportOptions) (s
 	svcPath := filepath.Join(unitDir, serviceName)
 	tmrPath := filepath.Join(unitDir, timerName)
 
-	// EB-6 & EB-9: Verify ownership and drift before removing.
-	for _, checkPath := range []string{svcPath, tmrPath} {
-		_, exists, managed, readErr := readSystemdUnitChecked(checkPath, marker)
-		if readErr != nil {
-			return "", fmt.Errorf("cannot inspect %s before removal: %w", filepath.Base(checkPath), readErr)
-		}
-		if exists && !managed {
-			return "", fmt.Errorf("refusing to remove foreign systemd unit %s (missing Crolendar marker; EB-6)", filepath.Base(checkPath))
-		}
+	// EB-6: Always verify Crolendar marker ownership on every existing file before removal.
+	_, svcExists, svcManaged, readErr := readSystemdUnitChecked(svcPath, marker)
+	if readErr != nil {
+		return "", fmt.Errorf("cannot inspect %s before removal: %w", serviceName, readErr)
+	}
+	if svcExists && !svcManaged {
+		return "", fmt.Errorf("refusing to remove foreign systemd unit %s (missing Crolendar marker; EB-6)", serviceName)
+	}
+	_, tmrExists, tmrManaged, readErr := readSystemdUnitChecked(tmrPath, marker)
+	if readErr != nil {
+		return "", fmt.Errorf("cannot inspect %s before removal: %w", timerName, readErr)
+	}
+	if tmrExists && !tmrManaged {
+		return "", fmt.Errorf("refusing to remove foreign systemd unit %s (missing Crolendar marker; EB-6)", timerName)
 	}
 
-	drift, reason := checkSystemdDrift(p, unitDir)
-	if drift == DriftDrifted && !opts.ForceDrift {
-		return "", fmt.Errorf("exported systemd units drifted (%s); confirm drift removal explicitly (EB-9)", reason)
+	var drift DriftState
+	var reason string
+	if p.State == ProposalExported {
+		drift, reason = checkSystemdDrift(p, unitDir)
+		if drift == DriftDrifted && !opts.ForceDrift {
+			return "", fmt.Errorf("exported systemd units drifted (%s); confirm drift removal explicitly (EB-9)", reason)
+		}
 	}
 
 	runner := opts.SystemdRunner
@@ -329,9 +340,13 @@ func removeSystemdExport(ctx context.Context, p Proposal, opts ExportOptions) (s
 		runner = defaultSystemdExportRunner
 	}
 
-	// Disable timer first (ignore not-found if user already removed unit file).
-	if _, err := runner(ctx, "--user", "disable", "--now", timerName); err != nil && drift != DriftMissing {
-		return "", fmt.Errorf("systemctl --user disable --now %s failed: %w", timerName, err)
+	// Disable timer first when present. For partial export_failed cleanup, the
+	// timer may never have been enabled/loaded, so disable errors must not strand
+	// marker-verified partial unit files on disk (EB-7).
+	if tmrExists {
+		if _, err := runner(ctx, "--user", "disable", "--now", timerName); err != nil && drift != DriftMissing && p.State != ProposalExportFailed {
+			return "", fmt.Errorf("systemctl --user disable --now %s failed: %w", timerName, err)
+		}
 	}
 
 	for _, rmPath := range []string{tmrPath, svcPath} {
@@ -340,8 +355,11 @@ func removeSystemdExport(ctx context.Context, p Proposal, opts ExportOptions) (s
 		}
 	}
 
-	if stderr, err := runner(ctx, "--user", "daemon-reload"); err != nil {
+	if stderr, err := runner(ctx, "--user", "daemon-reload"); err != nil && p.State != ProposalExportFailed {
 		return "", fmt.Errorf("systemctl --user daemon-reload after removal failed: %s", sanitizeExportErr(stderr, err))
+	}
+	if p.State == ProposalExportFailed {
+		return fmt.Sprintf("cleaned up partial systemd export artifacts (%s, %s)", timerName, serviceName), nil
 	}
 	return fmt.Sprintf("disabled %s and removed %s, %s", timerName, timerName, serviceName), nil
 }

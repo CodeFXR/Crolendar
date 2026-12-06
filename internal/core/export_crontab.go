@@ -291,7 +291,9 @@ func exportToCrontab(ctx context.Context, p Proposal, opts ExportOptions, config
 	}
 	nextRaw := nextBuf.String()
 
-	// EB-5: Keep a backup copy in the config directory before the first modification.
+	// EB-5: Keep a one-time safety backup in the config directory before the first
+	// modification. It is preserved as a read-only user backup (never treated as a
+	// removable scheduler artifact in WrittenPaths).
 	backupPath := filepath.Join(configDir, "crontab.backup")
 	rec := ExportRecord{
 		Target:       ExportTargetCrontab,
@@ -303,7 +305,6 @@ func exportToCrontab(ctx context.Context, p Proposal, opts ExportOptions, config
 		if bErr := writeConfigFileAtomic(backupPath, []byte(raw)); bErr != nil {
 			return rec, "write_backup", fmt.Errorf("save pre-edit crontab backup: %w", bErr)
 		}
-		rec.WrittenPaths = append(rec.WrittenPaths, backupPath)
 	}
 
 	// EB-5: Install atomically via a private 0600 temp file; failed install leaves original live.

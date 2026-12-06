@@ -886,3 +886,81 @@ func TestStep7SEC51_K8sOutputPathBoundInContentHash(t *testing.T) {
 		t.Fatal("EB-2 tampered K8sOutputPath must not be written")
 	}
 }
+
+func TestStep7SEC52_PartialSystemdServiceOnlyCleanupAndCrontabBackupNotStranded(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+	approver, _ := NewHumanApprover("cli")
+	unitDir := filepath.Join(dir, "systemd-user")
+
+	// 1. Service-only partial systemd failure (timer missing + systemctl failing):
+	// RemoveExport MUST clean up the marker-verified .service without needing ForceDrift or working systemctl.
+	prop, err := store.Propose(ProposeInput{
+		Title:        "Service only partial cleanup",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 9 * * *",
+		Target:       ExportTargetSystemd,
+		Proposer:     "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	optsFail := ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner: func(ctx context.Context, args ...string) (string, error) {
+			return "dbus unavailable", errors.New("exit status 1")
+		},
+	}
+	failedProp, err := store.ApproveAndExport(context.Background(), approver, prop.ID, prop.ContentHash, optsFail)
+	if err == nil || failedProp.State != ProposalExportFailed {
+		t.Fatalf("expected export_failed, got err=%v state=%s", err, failedProp.State)
+	}
+	// Simulate failure before timer existed by deleting the .timer file (leaving only .service).
+	svcPath := filepath.Join(unitDir, "crolendar-"+prop.ID+".service")
+	tmrPath := filepath.Join(unitDir, "crolendar-"+prop.ID+".timer")
+	if err := os.Remove(tmrPath); err != nil {
+		t.Fatal(err)
+	}
+	// RemoveExport without ForceDrift and with failing systemctl MUST still delete the orphaned .service!
+	cleaned, _, err := store.RemoveExport(context.Background(), approver, prop.ID, optsFail)
+	if err != nil || cleaned.State != ProposalWithdrawn {
+		t.Fatalf("SEC-52 expected RemoveExport to clean up partial service-only artifact, got err=%v state=%s", err, cleaned.State)
+	}
+	if _, statErr := os.Stat(svcPath); !os.IsNotExist(statErr) {
+		t.Fatalf("SEC-52 expected orphaned .service removed, statErr=%v", statErr)
+	}
+
+	// 2. Failed crontab install writes safety crontab.backup but MUST NOT record it in WrittenPaths,
+	// so Reject/Withdraw work cleanly and the backup file stays preserved on disk.
+	cronProp, err := store.Propose(ProposeInput{
+		Title:        "Failed crontab install backup safety",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 10 * * *",
+		Target:       ExportTargetCrontab,
+		Proposer:     "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cronOpts := ExportOptions{
+		CrontabIO: CrontabExportIO{
+			Read:    func(ctx context.Context) (string, bool, error) { return "0 1 * * * /usr/bin/existing\n", true, nil },
+			Install: func(ctx context.Context, path string) error { return errors.New("crontab install rejected") },
+		},
+	}
+	failedCron, err := store.ApproveAndExport(context.Background(), approver, cronProp.ID, cronProp.ContentHash, cronOpts)
+	if err == nil || failedCron.State != ProposalExportFailed {
+		t.Fatalf("expected crontab export_failed, got err=%v state=%s", err, failedCron.State)
+	}
+	if len(failedCron.Export.WrittenPaths) != 0 {
+		t.Fatalf("SEC-52 expected safety backup excluded from WrittenPaths, got %v", failedCron.Export.WrittenPaths)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "crontab.backup")); err != nil {
+		t.Fatalf("expected safety crontab.backup preserved on disk: %v", err)
+	}
+	rejected, err := store.Reject(approver, cronProp.ID, "abandon failed install")
+	if err != nil || rejected.State != ProposalRejected {
+		t.Fatalf("SEC-52 expected Reject to succeed after failed crontab install without stranded artifacts, got err=%v state=%s", err, rejected.State)
+	}
+}
