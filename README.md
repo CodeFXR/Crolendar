@@ -15,6 +15,7 @@
     <a href="#install">Install</a> &middot;
     <a href="#usage">Usage</a> &middot;
     <a href="#controls">Controls</a> &middot;
+    <a href="#export-bridge">Export Bridge</a> &middot;
     <a href="#mcp-server">MCP</a> &middot;
     <a href="#license">License</a>
   </p>
@@ -42,7 +43,7 @@ Two static Linux (`amd64` and `arm64`) binaries are published on the [Releases](
 
 | Binary | Where to install | Contains |
 |---|---|---|
-| **`crolendar`** | Machine you look **at** (workstation) | TUI + `--dump` + Kubernetes + read-only `crolendar mcp` |
+| **`crolendar`** | Machine you look **at** (workstation) | TUI + `--dump` + Kubernetes + Export Bridge + `crolendar mcp` |
 | **`crolendar-core`** | Machines you look **into** (SSH remotes) | Host-local `--dump` probe only (cron, systemd, own jobs; no TUI, no MCP, no Kubernetes) |
 
 Kubernetes clusters need nothing installed on cluster nodes.
@@ -145,6 +146,7 @@ crolendar-core --dump
 | `--kube-context <ctx>` | Kubeconfig context name, `auto`, or `off` |
 | `--kubeconfig <path>` | Kubeconfig file path (default: `$KUBECONFIG` or `~/.kube/config`) |
 | `--jobs <path>` | Own-jobs JSON path (default: `$XDG_CONFIG_HOME/crolendar/jobs.json`) |
+| `--proposals <path>` | Proposals JSON path (default: `$XDG_CONFIG_HOME/crolendar/proposals.json`) |
 | `--config <path>` | Config JSON path (default: `$XDG_CONFIG_HOME/crolendar/config.json`) |
 | `--dump` | Write host-local JSON schedule snapshot to stdout and exit (pass `--kube-context` to include Kubernetes) |
 | `--demo` | Populate TUI or `--dump` with sample jobs |
@@ -183,6 +185,40 @@ rules:
 | `r` | Reload providers |
 | `?` | Keyboard help overlay |
 | `q` / `Ctrl+c` | Quit |
+
+---
+
+<a id="export-bridge"></a>
+## Export Bridge
+
+Crolendar never runs jobs and never runs a background daemon. Approved proposals materialize into native scheduler artifacts owned by your local user:
+
+- **`systemd`** — user-scope units (`~/.config/systemd/user/crolendar-<id>.{service,timer}`) with `Persistent=false` (first run is the next scheduled occurrence, never run on enable).
+- **`crontab`** — a marker-delimited managed block in your user crontab, preserving all other bytes verbatim and keeping a one-time `crontab.backup` in your config directory.
+- **`k8s_yaml`** — writes a `batch/v1` `CronJob` YAML file to a human-confirmed local path (**file export only**; Crolendar never writes to the Kubernetes API — apply manually with `kubectl`).
+
+Every export requires explicit human review of the unmasked command, schedule, next 3 runs, and exact generated artifact, bound to its SHA-256 content hash. Any mutation after review voids approval.
+
+```bash
+# Create a pending proposal (or let an AI agent propose via `crolendar mcp`)
+crolendar propose --title "Nightly cleanup" --command "/usr/local/bin/cleanup.sh" --schedule "0 2 * * *" --target systemd
+
+# List proposals and inspect the full command, next runs, exact artifact, and content hash
+crolendar proposals
+crolendar show-proposal <proposal-id>
+
+# For k8s_yaml targets, bind the destination file path before reviewing the updated hash
+crolendar set-k8s-output <proposal-id> /path/to/nightly-cleanup.yaml
+crolendar show-proposal <proposal-id>
+
+# Approve and export bound to the reviewed SHA-256 content hash (or review in TUI Inbox `7`)
+crolendar approve --hash <content-hash> <proposal-id>
+
+# Reject, withdraw, or cleanly remove exported artifacts (add --force-drift if hand-edited on disk)
+crolendar reject --reason "not needed" <proposal-id>
+crolendar withdraw <proposal-id>
+crolendar remove-export <proposal-id>
+```
 
 ---
 
