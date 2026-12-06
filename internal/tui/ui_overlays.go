@@ -122,7 +122,7 @@ func (m Model) sourceEntries() []sourceEntry {
 	}
 	for _, j := range m.app.Jobs {
 		e := addOrGet(j.Source)
-		if e != nil {
+		if e != nil && (!m.view.hideSystemDefaults || !isSystemDefaultJob(j)) {
 			e.Count++
 		}
 	}
@@ -164,14 +164,37 @@ func (m Model) clusterNamespaces() []string {
 	return out
 }
 
-// visibleJobs returns the jobs active under the current sidebar source/host/cluster
-// and optional cluster namespace filter.
+// isSystemDefaultJob reports whether j is an OS-shipped system maintenance timer
+// (systemd system-scope units across local/SSH hosts, plus well-known distro
+// user maintenance timers such as systemd-tmpfiles-clean, grub-boot-success,
+// and launchpadlib-cache-clean). User crontabs, Crolendar own/exported jobs,
+// custom user timers, and Kubernetes CronJobs always return false.
+func isSystemDefaultJob(j core.JobSpec) bool {
+	if j.Owner == "system" || strings.HasPrefix(j.ID, "system:") || strings.HasPrefix(j.ID, "systemd:system:") {
+		return true
+	}
+	unit := j.ID
+	if idx := strings.LastIndex(unit, ":"); idx >= 0 {
+		unit = unit[idx+1:]
+	}
+	switch unit {
+	case "systemd-tmpfiles-clean.timer", "grub-boot-success.timer", "launchpadlib-cache-clean.timer":
+		return true
+	}
+	return false
+}
+
+// visibleJobs returns the jobs active under the current sidebar source/host/cluster,
+// optional cluster namespace filter, and system-default toggle.
 func (m Model) visibleJobs() []core.JobSpec {
-	if m.view.sourceFilter == "" && m.view.namespaceFilter == "" {
+	if m.view.sourceFilter == "" && m.view.namespaceFilter == "" && !m.view.hideSystemDefaults {
 		return m.app.Jobs
 	}
 	filtered := make([]core.JobSpec, 0, len(m.app.Jobs))
 	for _, j := range m.app.Jobs {
+		if m.view.hideSystemDefaults && isSystemDefaultJob(j) {
+			continue
+		}
 		if m.view.sourceFilter != "" && core.SanitizeText(j.Source) != m.view.sourceFilter {
 			continue
 		}
@@ -184,16 +207,21 @@ func (m Model) visibleJobs() []core.JobSpec {
 }
 
 func (m Model) formatFilterSuffix() string {
-	if m.view.sourceFilter == "" && m.view.namespaceFilter == "" {
+	var parts []string
+	if m.view.sourceFilter != "" && m.view.namespaceFilter != "" {
+		parts = append(parts, m.formatSourceDisplay(m.view.sourceFilter)+"/"+m.view.namespaceFilter)
+	} else if m.view.namespaceFilter != "" {
+		parts = append(parts, "ns:"+m.view.namespaceFilter)
+	} else if m.view.sourceFilter != "" {
+		parts = append(parts, m.formatSourceDisplay(m.view.sourceFilter))
+	}
+	if m.view.hideSystemDefaults {
+		parts = append(parts, "system hidden")
+	}
+	if len(parts) == 0 {
 		return ""
 	}
-	if m.view.sourceFilter != "" && m.view.namespaceFilter != "" {
-		return "  ·  " + m.formatSourceDisplay(m.view.sourceFilter) + "/" + m.view.namespaceFilter
-	}
-	if m.view.namespaceFilter != "" {
-		return "  ·  ns:" + m.view.namespaceFilter
-	}
-	return "  ·  " + m.formatSourceDisplay(m.view.sourceFilter)
+	return "  ·  " + strings.Join(parts, "  ·  ")
 }
 
 func (m *Model) cycleSourceFilter(delta int) {
@@ -325,8 +353,9 @@ func renderHelpOverlay(availWidth, bodyHeight int) string {
 		row("t", "Jump to Today (or test host in Hosts view)"),
 		sectionStyle.Render("Sources, Hosts & Inspection"),
 		row("f / F", "Cycle source / host / cluster filter"),
+		row("s", "Hide / show OS system default timers"),
 		row("n / N", "Cycle cluster namespace filter"),
-		row("0", "Reset filter to All sources"),
+		row("0", "Reset all filters"),
 		row("i", "Inspect selected day or Settings job"),
 		row("a / e / d", "Add / relabel / remove SSH host (Hosts view)"),
 		row("r", "Reload local and SSH providers"),

@@ -108,6 +108,7 @@ type ViewState struct {
 	hostsNotice          string
 	sourceFilter         string // "" means All sources; otherwise matches JobSpec.Source (e.g. "cron", "systemd", "ssh:host", "k8s:ctx")
 	namespaceFilter      string // "" means All namespaces; filters inside cluster jobs (U-2)
+	hideSystemDefaults   bool   // toggles visibility of OS-shipped system default timers
 	showHelp             bool
 	showInspector        bool
 	inspectorIdx         int
@@ -645,12 +646,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case "0":
-			if m.view.sourceFilter != "" || m.view.namespaceFilter != "" {
+			if m.view.sourceFilter != "" || m.view.namespaceFilter != "" || m.view.hideSystemDefaults {
 				m.view.sourceFilter = ""
 				m.view.namespaceFilter = ""
+				m.view.hideSystemDefaults = false
 				m.view.inspectorIdx = 0
 				m = updateViewContent(m)
 			}
+			return m, nil
+		case "s":
+			m.view.hideSystemDefaults = !m.view.hideSystemDefaults
+			m.view.inspectorIdx = 0
+			m = updateViewContent(m)
 			return m, nil
 		case "1":
 			return m.switchView(viewAgenda, false), nil
@@ -1289,6 +1296,7 @@ func (m Model) renderFooter() string {
 		{label: "move", key: "hjkl"},
 		{label: "today", key: "t"},
 		{label: "source", key: "f"},
+		{label: "system", key: "s"},
 		{label: "inspect", key: "i"},
 		{label: "help", key: "?"},
 		{label: "quit", key: "q"},
@@ -1383,6 +1391,7 @@ func (m Model) renderFooter() string {
 			{label: "move", key: "hjkl"},
 			{label: "today", key: "t"},
 			{label: "source", key: "f"},
+			{label: "system", key: "s"},
 			{label: "inspect", key: "i"},
 			{label: "reload", key: "r"},
 			{label: "help", key: "?"},
@@ -1393,6 +1402,7 @@ func (m Model) renderFooter() string {
 			{label: "move", key: "hjkl"},
 			{label: "today", key: "t"},
 			{label: "source", key: "f"},
+			{label: "system", key: "s"},
 			{label: "inspect", key: "i"},
 			{label: "reload", key: "r"},
 			{label: "help", key: "?"},

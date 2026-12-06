@@ -159,12 +159,6 @@ func renderSettingsView(m Model, availWidth, bodyHeight int) string {
 			} else if m.view.settingsNotice != "" {
 				itemLines = append(itemLines, okTextStyle.PaddingLeft(6).Render(truncateWidth(m.view.settingsNotice, maxLineWidth-6)))
 			}
-
-			hint := "[Enter] Edit  [j/k] Navigate"
-			if m.view.settingsState != 0 {
-				hint = "[Enter] Next/Save  [Esc] Cancel"
-			}
-			itemLines = append(itemLines, lipgloss.NewStyle().PaddingLeft(6).Foreground(mutedGray).Render(truncateWidth(hint, maxLineWidth-6)))
 			itemLines = append(itemLines, "")
 		}
 		return itemLines

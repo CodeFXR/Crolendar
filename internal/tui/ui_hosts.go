@@ -307,18 +307,15 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 			detailStyle := lipgloss.NewStyle().PaddingLeft(6).Foreground(mutedGray)
 			if m.view.hostsState == 4 {
 				out = append(out, detailStyle.Render(ansi.Truncate("Label: "+m.view.input.View(), maxLineWidth-6, "")))
-				out = append(out, lipgloss.NewStyle().PaddingLeft(6).Foreground(blue).Render(truncateWidth("[Enter] Save label  [Esc] Cancel", maxLineWidth-6)))
 			} else {
 				if m.view.hostsTesting && m.view.hostsDraftTarget == r.Target {
 					out = append(out, warnTextStyle.PaddingLeft(6).Render(truncateWidth("Status: testing connection...", maxLineWidth-6)))
 				} else {
 					out = append(out, indStyle.PaddingLeft(6).Render(truncateWidth("Status: "+statusTxt, maxLineWidth-6)))
 				}
-				hint := "[a] Add  [e/Enter] Relabel  [t] Test  [d] Remove"
 				if r.Ephemeral {
-					hint = "[a] Add to config  [t] Test  (ephemeral --ssh flag host)"
+					out = append(out, detailStyle.Render(truncateWidth("Source: ephemeral --ssh flag", maxLineWidth-6)))
 				}
-				out = append(out, lipgloss.NewStyle().PaddingLeft(6).Foreground(blue).Render(truncateWidth(hint, maxLineWidth-6)))
 			}
 		}
 		return out

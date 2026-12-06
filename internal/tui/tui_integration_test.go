@@ -747,3 +747,60 @@ func TestTUIQoLSidebarOrderWidthFooterAndFocusPassThrough(t *testing.T) {
 		t.Fatalf("expected pressing 'n' from sidebar on Inbox to open New Proposal wizard, got focusGrid=%v inboxState=%d", m.view.focusGrid, m.view.inboxState)
 	}
 }
+
+func TestTUIQoLSystemDefaultsToggleSidebarSectionsAndCleanRows(t *testing.T) {
+	cronSched, _ := core.NewCronSchedule("0 2 * * *", "")
+	app := core.NewAppState([]core.JobSpec{
+		{SchemaVersion: 1, ID: "system:logrotate.timer", Source: "systemd", Owner: "system", Title: "logrotate.timer", Schedule: cronSched},
+		{SchemaVersion: 1, ID: "user:grub-boot-success.timer", Source: "systemd", Owner: "user", Title: "grub-boot-success.timer", Schedule: cronSched},
+		{SchemaVersion: 1, ID: "systemd:system:pmlogger_check.timer", Source: "ssh:rocky-lab", Owner: "system", Title: "pmlogger_check.timer", Schedule: cronSched},
+		{SchemaVersion: 1, ID: "user:crolendar-p-1234567890ab.timer", Source: "systemd", Owner: "user", Title: "My Exported Backup", Schedule: cronSched},
+		{SchemaVersion: 1, ID: "cron:custom", Source: "cron", Title: "My Custom Cron", Schedule: cronSched},
+	}, nil)
+	app.ConfigHosts = []core.HostConfig{{Target: "rocky-lab", Label: "Rocky"}}
+	m := NewModel(context.Background(), app)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = next.(Model)
+
+	// 1. Sidebar separates CALENDAR and MANAGE cleanly.
+	plain := ansi.Strip(m.View())
+	calIdx := strings.Index(plain, "CALENDAR")
+	manIdx := strings.Index(plain, "MANAGE")
+	if calIdx < 0 || manIdx < 0 || manIdx < calIdx {
+		t.Fatalf("expected CALENDAR followed by MANAGE in sidebar:\n%s", plain)
+	}
+
+	// 2. Toggle system defaults via 's': hides OS system timers + distro user defaults, keeps user cron & exported timer.
+	if got := len(m.visibleJobs()); got != 5 {
+		t.Fatalf("expected 5 visible jobs initially, got %d", got)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m = next.(Model)
+	vis := m.visibleJobs()
+	if len(vis) != 2 {
+		t.Fatalf("expected 2 visible user jobs after pressing 's', got %d: %+v", len(vis), vis)
+	}
+	if !strings.Contains(m.formatFilterSuffix(), "system hidden") {
+		t.Fatalf("expected 'system hidden' in filter suffix, got %q", m.formatFilterSuffix())
+	}
+	// Pressing '0' resets filters including hideSystemDefaults.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})
+	m = next.(Model)
+	if len(m.visibleJobs()) != 5 || m.view.hideSystemDefaults {
+		t.Fatalf("expected '0' to restore system defaults, got visible=%d hidden=%v", len(m.visibleJobs()), m.view.hideSystemDefaults)
+	}
+
+	// 3. Hosts & Settings selected rows omit redundant inline keybind clutter.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}})
+	m = next.(Model)
+	hostsPlain := ansi.Strip(m.View())
+	if strings.Contains(hostsPlain, "[e/Enter] Relabel") {
+		t.Fatalf("expected redundant inline sub-control hint removed from Hosts view:\n%s", hostsPlain)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}})
+	m = next.(Model)
+	settingsPlain := ansi.Strip(m.View())
+	if strings.Contains(settingsPlain, "[Enter] Edit  [j/k] Navigate") {
+		t.Fatalf("expected redundant inline sub-control hint removed from Settings view:\n%s", settingsPlain)
+	}
+}

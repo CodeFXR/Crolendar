@@ -35,13 +35,16 @@ func renderLogo(sbW int) string {
 func renderSidebar(m Model, bodyHeight int) string {
 	sbW := m.currentSidebarWidth()
 	logo := renderLogo(sbW)
+	compact := bodyHeight < 18
 
-	viewsHeader := lipgloss.NewStyle().
-		Width(sbW).
-		Align(lipgloss.Center).
-		Foreground(mutedGray).
-		Bold(true).
-		Render("VIEWS")
+	sectionHeader := func(title string) string {
+		return lipgloss.NewStyle().
+			Width(sbW).
+			Align(lipgloss.Center).
+			Foreground(mutedGray).
+			Bold(true).
+			Render(title)
+	}
 	separator := lipgloss.NewStyle().
 		Width(sbW).
 		Align(lipgloss.Center).
@@ -49,54 +52,72 @@ func renderSidebar(m Model, bodyHeight int) string {
 		Render(strings.Repeat("─", sbW-6))
 
 	type navItem struct {
-		name string
-		icon string
-		key  string
+		state sessionState
+		name  string
+		icon  string
+		key   string
 	}
 	inboxName := "Inbox"
 	if pending := m.pendingProposalCount(); pending > 0 {
 		inboxName = fmt.Sprintf("Inbox(%d)", pending)
 	}
-	items := []navItem{
-		{name: "Agenda", icon: "≡", key: "1"},
-		{name: "Month", icon: "◈", key: "2"},
-		{name: "Week", icon: "▤", key: "3"},
-		{name: "Day", icon: "○", key: "4"},
-		{name: "Hosts", icon: "◎", key: "5"},
-		{name: inboxName, icon: "□", key: "6"},
-		{name: "Settings", icon: "◇", key: "7"},
+	calendarItems := []navItem{
+		{state: viewAgenda, name: "Agenda", icon: "≡", key: "1"},
+		{state: viewMonth, name: "Month", icon: "◈", key: "2"},
+		{state: viewWeek, name: "Week", icon: "▤", key: "3"},
+		{state: viewDay, name: "Day", icon: "○", key: "4"},
+	}
+	manageItems := []navItem{
+		{state: viewHosts, name: "Hosts", icon: "◎", key: "5"},
+		{state: viewInbox, name: inboxName, icon: "□", key: "6"},
+		{state: viewSettings, name: "Settings", icon: "◇", key: "7"},
 	}
 
 	nameColW := sbW - 11 // 2 pad + 2 prefix + 1 icon + 1 space + name + 1 space + 1 key + 3 margin
 	if nameColW < 9 {
 		nameColW = 9
 	}
-	var lines []string
-	for i, item := range items {
-		style := navItemStyle
-		prefix := "  "
-		if int(m.view.state) == i {
-			prefix = "• "
-			if !m.view.focusGrid {
-				style = selectedNavFocusStyle
-			} else {
-				style = selectedNavBlurStyle
+	renderNavBlock := func(items []navItem) string {
+		var lines []string
+		for _, item := range items {
+			style := navItemStyle
+			prefix := "  "
+			if m.view.state == item.state {
+				prefix = "• "
+				if !m.view.focusGrid {
+					style = selectedNavFocusStyle
+				} else {
+					style = selectedNavBlurStyle
+				}
 			}
+			label := fmt.Sprintf("%s%s %-*s %s", prefix, item.icon, nameColW, item.name, mutedTextStyle.Render(item.key))
+			lines = append(lines, style.Render(label))
 		}
-		label := fmt.Sprintf("%s%s %-*s %s", prefix, item.icon, nameColW, item.name, mutedTextStyle.Render(item.key))
-		lines = append(lines, style.Render(label))
+		return lipgloss.NewStyle().
+			Width(sbW).
+			PaddingLeft(2).
+			Render(lipgloss.JoinVertical(lipgloss.Left, lines...))
 	}
 
-	navBlock := lipgloss.JoinVertical(lipgloss.Left, lines...)
-	centeredNav := lipgloss.NewStyle().
-		Width(sbW).
-		PaddingLeft(2).
-		Render(navBlock)
+	calNav := renderNavBlock(calendarItems)
+	manageNav := renderNavBlock(manageItems)
 
-	sections := []string{logo, viewsHeader, separator, "", centeredNav}
+	var sections []string
+	var usedLines int
+	if compact {
+		sections = []string{logo, sectionHeader("CALENDAR"), calNav, sectionHeader("MANAGE"), manageNav}
+		usedLines = 3 + 1 + len(calendarItems) + 1 + len(manageItems) // 12 lines (fits 44x14)
+	} else {
+		sections = []string{
+			logo,
+			sectionHeader("CALENDAR"), separator, calNav,
+			"",
+			sectionHeader("MANAGE"), separator, manageNav,
+		}
+		usedLines = 3 + 2 + len(calendarItems) + 1 + 2 + len(manageItems) // 15 lines
+	}
 
-	// Render SOURCES / HOSTS section below VIEWS whenever vertical room allows.
-	usedLines := 3 + 1 + 1 + 1 + len(items) // 13 lines
+	// Render SOURCES / HOSTS section below MANAGE whenever vertical room allows.
 	entries := m.sourceEntries()
 	availSourceRows := bodyHeight - usedLines - 4 // blank + header + separator + "All" row
 	if len(entries) > 0 && availSourceRows >= 1 {
@@ -149,8 +170,14 @@ func renderSidebar(m Model, bodyHeight int) string {
 				mutedTextStyle.Render(countStr)
 		}
 
+		allCount := 0
+		for _, j := range m.app.Jobs {
+			if !m.view.hideSystemDefaults || !isSystemDefaultJob(j) {
+				allCount++
+			}
+		}
 		srcLines := []string{
-			renderSourceRow(m.view.sourceFilter == "", "◎", okTextStyle, "All", len(m.app.Jobs)),
+			renderSourceRow(m.view.sourceFilter == "", "◎", okTextStyle, "All", allCount),
 		}
 
 		showCount := len(entries)

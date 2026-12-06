@@ -179,7 +179,8 @@ rules:
 | `h`/`j`/`k`/`l` or arrows | Navigate dates, hours, or list items |
 | `PgUp` / `PgDown` | Previous / next month (or scroll Week/Day) |
 | `t` | Jump to Today (or test selected SSH host in Hosts view) |
-| `f` / `F` | Cycle source / host / cluster filter (`0` resets to All) |
+| `f` / `F` | Cycle source / host / cluster filter (`0` resets all filters) |
+| `s` | Hide / show OS system default timers |
 | `n` / `N` | Cycle Kubernetes namespace filter |
 | `i` | Open Job Inspector (schedule, timezone, recent runs) |
 | `r` | Reload providers |
