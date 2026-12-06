@@ -25,6 +25,7 @@ type AppState struct {
 	EphemeralSSHHosts    []string
 	ConfigKubeContext    string
 	EphemeralKubeContext string
+	HideSystemDefaults   bool
 	KubeConfigPath       string
 	K8sFactory           KubeProviderFactory
 	LocalCrontabPath     string
@@ -78,6 +79,7 @@ func (s *AppState) AttachConfigStore(store *ConfigStore) {
 	}
 	s.ConfigHosts = cloneHosts(data.Hosts)
 	s.ConfigKubeContext = data.KubeContext
+	s.HideSystemDefaults = data.HideSystemDefaults
 	if data.HostsRejected {
 		// Keep valid hosts & overrides loaded in memory, but pause disk writes
 		// so rejected entries in the user's config file are never silently clobbered.
@@ -95,17 +97,23 @@ func (s *AppState) AttachConfigStore(store *ConfigStore) {
 		s.ConfigErr = "config contains invalid kube_context entry; fix config file before saving"
 		return
 	}
+	if data.HideSystemDefaultsCorrupt {
+		s.ConfigLoadFailed = true
+		s.ConfigErr = "config hide_system_defaults field is malformed; fix config file before saving"
+		return
+	}
 	s.ConfigLoadFailed = false
 	s.ConfigErr = ""
 }
 
 // ConfigSnapshot returns a detached snapshot of persisted overrides, SSH hosts,
-// and optional kube_context for atomic ConfigStore writes. Ephemeral flags are excluded.
+// optional kube_context, and UI preferences for atomic ConfigStore writes. Ephemeral flags are excluded.
 func (s AppState) ConfigSnapshot() ConfigData {
 	return ConfigData{
-		Overrides:   cloneOverrides(s.Overrides),
-		Hosts:       cloneHosts(s.ConfigHosts),
-		KubeContext: s.ConfigKubeContext,
+		Overrides:          cloneOverrides(s.Overrides),
+		Hosts:              cloneHosts(s.ConfigHosts),
+		KubeContext:        s.ConfigKubeContext,
+		HideSystemDefaults: s.HideSystemDefaults,
 	}
 }
 

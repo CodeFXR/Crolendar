@@ -38,22 +38,25 @@ type HostConfig struct {
 	Label  string `json:"label,omitempty"`
 }
 
-// ConfigData represents the full persisted Crolendar configuration (overrides + SSH hosts + optional K8s context).
+// ConfigData represents the full persisted Crolendar configuration (overrides + SSH hosts + optional K8s context + UI preferences).
 type ConfigData struct {
-	Overrides           map[JobKey]JobOverride
-	Hosts               []HostConfig
-	KubeContext         string
-	HostsCorrupt        bool // true when a malformed hosts field was encountered (empty hosts + pause disk writes: HM-2)
-	HostsRejected       bool // true when any host entry failed ValidateSSHHost (rejected safely + pause disk writes so file is never clobbered)
-	KubeContextCorrupt  bool // true when a malformed/duplicate kube_context field was encountered
-	KubeContextRejected bool // true when kube_context failed ValidateKubeContext
+	Overrides                 map[JobKey]JobOverride
+	Hosts                     []HostConfig
+	KubeContext               string
+	HideSystemDefaults        bool
+	HostsCorrupt              bool // true when a malformed hosts field was encountered (empty hosts + pause disk writes: HM-2)
+	HostsRejected             bool // true when any host entry failed ValidateSSHHost (rejected safely + pause disk writes so file is never clobbered)
+	KubeContextCorrupt        bool // true when a malformed/duplicate kube_context field was encountered
+	KubeContextRejected       bool // true when kube_context failed ValidateKubeContext
+	HideSystemDefaultsCorrupt bool // true when a malformed/duplicate hide_system_defaults field was encountered
 }
 
 type configFileData struct {
-	Version     int                   `json:"version"`
-	Overrides   []configOverrideEntry `json:"overrides"`
-	Hosts       []HostConfig          `json:"hosts,omitempty"`
-	KubeContext string                `json:"kube_context,omitempty"`
+	Version            int                   `json:"version"`
+	Overrides          []configOverrideEntry `json:"overrides"`
+	Hosts              []HostConfig          `json:"hosts,omitempty"`
+	KubeContext        string                `json:"kube_context,omitempty"`
+	HideSystemDefaults bool                  `json:"hide_system_defaults,omitempty"`
 }
 
 type configOverrideEntry struct {
@@ -152,9 +155,10 @@ func (s *ConfigStore) EnqueueFull(gen uint64, data ConfigData) {
 		return
 	}
 	snap := ConfigData{
-		Overrides:   cloneOverrides(data.Overrides),
-		Hosts:       cloneHosts(data.Hosts),
-		KubeContext: strings.TrimSpace(data.KubeContext),
+		Overrides:          cloneOverrides(data.Overrides),
+		Hosts:              cloneHosts(data.Hosts),
+		KubeContext:        strings.TrimSpace(data.KubeContext),
+		HideSystemDefaults: data.HideSystemDefaults,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -440,6 +444,9 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	hasKubeContext := false
 	kubeContextCorrupt := false
 	kubeContextRejected := false
+	hideSystemDefaults := false
+	hasHideSystemDefaults := false
+	hideSystemDefaultsCorrupt := false
 	seenHosts := make(map[string]struct{})
 	processed := 0
 	capWarned := false
@@ -650,6 +657,34 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 			}
 			kubeContext = ctxStr
 
+		case "hide_system_defaults":
+			if hasHideSystemDefaults {
+				hideSystemDefaultsCorrupt = true
+				hideSystemDefaults = false
+				addWarn("config contains duplicate hide_system_defaults field; ignored and disk writes paused until fixed")
+				if err := skipJSONValue(dec); err != nil {
+					return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
+				}
+				continue
+			}
+			hasHideSystemDefaults = true
+			var rawHide json.RawMessage
+			if err := dec.Decode(&rawHide); err != nil {
+				return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
+			}
+			trimmedHide := bytes.TrimSpace(rawHide)
+			if bytes.Equal(trimmedHide, []byte("null")) {
+				continue
+			}
+			var hideVal bool
+			if err := json.Unmarshal(trimmedHide, &hideVal); err != nil {
+				hideSystemDefaultsCorrupt = true
+				hideSystemDefaults = false
+				addWarn("config hide_system_defaults field is malformed (expected boolean); ignored and disk writes paused until fixed")
+				continue
+			}
+			hideSystemDefaults = hideVal
+
 		default:
 			if err := skipJSONValue(dec); err != nil {
 				return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
@@ -675,18 +710,23 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	if kubeContextCorrupt {
 		kubeContext = ""
 	}
+	if hideSystemDefaultsCorrupt {
+		hideSystemDefaults = false
+	}
 
 	if suppressed > 0 {
 		warnings = append(warnings, formatSuppressedWarnings(suppressed))
 	}
 	return ConfigData{
-		Overrides:           overrides,
-		Hosts:               hosts,
-		KubeContext:         kubeContext,
-		HostsCorrupt:        hostsCorrupt,
-		HostsRejected:       hostsRejected,
-		KubeContextCorrupt:  kubeContextCorrupt,
-		KubeContextRejected: kubeContextRejected,
+		Overrides:                 overrides,
+		Hosts:                     hosts,
+		KubeContext:               kubeContext,
+		HideSystemDefaults:        hideSystemDefaults,
+		HostsCorrupt:              hostsCorrupt,
+		HostsRejected:             hostsRejected,
+		KubeContextCorrupt:        kubeContextCorrupt,
+		KubeContextRejected:       kubeContextRejected,
+		HideSystemDefaultsCorrupt: hideSystemDefaultsCorrupt,
 	}, warnings, nil
 }
 
@@ -800,10 +840,11 @@ func SaveConfigFull(path string, data ConfigData) error {
 	}
 
 	payload := configFileData{
-		Version:     currentConfigVersion,
-		Overrides:   entries,
-		Hosts:       cleanHosts,
-		KubeContext: cleanKubeCtx,
+		Version:            currentConfigVersion,
+		Overrides:          entries,
+		Hosts:              cleanHosts,
+		KubeContext:        cleanKubeCtx,
+		HideSystemDefaults: data.HideSystemDefaults,
 	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {

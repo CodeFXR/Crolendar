@@ -163,9 +163,10 @@ func NewModel(ctx context.Context, app core.AppState) Model {
 		appCtx:    appCtx,
 		appCancel: appCancel,
 		view: ViewState{
-			state:  viewAgenda,
-			cursor: time.Now(),
-			input:  ti,
+			state:              viewAgenda,
+			cursor:             time.Now(),
+			input:              ti,
+			hideSystemDefaults: app.HideSystemDefaults,
 		},
 	}
 	if len(app.Providers) > 0 {
@@ -646,18 +647,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case "0":
-			if m.view.sourceFilter != "" || m.view.namespaceFilter != "" || m.view.hideSystemDefaults {
+			if m.view.sourceFilter != "" || m.view.namespaceFilter != "" {
 				m.view.sourceFilter = ""
 				m.view.namespaceFilter = ""
-				m.view.hideSystemDefaults = false
 				m.view.inspectorIdx = 0
 				m = updateViewContent(m)
 			}
 			return m, nil
 		case "s":
 			m.view.hideSystemDefaults = !m.view.hideSystemDefaults
+			m.app.HideSystemDefaults = m.view.hideSystemDefaults
 			m.view.inspectorIdx = 0
 			m = updateViewContent(m)
+			if m.app.ConfigStore != nil && !m.app.ConfigLoadFailed {
+				m.view.saveGen++
+				m.app.ConfigStore.EnqueueFull(m.view.saveGen, m.app.ConfigSnapshot())
+				return m, saveConfigCmd(m.app.ConfigStore, m.view.saveGen)
+			}
 			return m, nil
 		case "1":
 			return m.switchView(viewAgenda, false), nil

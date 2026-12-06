@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
 
@@ -749,14 +750,22 @@ func TestTUIQoLSidebarOrderWidthFooterAndFocusPassThrough(t *testing.T) {
 }
 
 func TestTUIQoLSystemDefaultsToggleSidebarSectionsAndCleanRows(t *testing.T) {
+	dir := privateTempDir(t)
+	cfgPath := filepath.Join(dir, "config.json")
+	cfgStore, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cronSched, _ := core.NewCronSchedule("0 2 * * *", "")
-	app := core.NewAppState([]core.JobSpec{
+	sampleJobs := []core.JobSpec{
 		{SchemaVersion: 1, ID: "system:logrotate.timer", Source: "systemd", Owner: "system", Title: "logrotate.timer", Schedule: cronSched},
 		{SchemaVersion: 1, ID: "user:grub-boot-success.timer", Source: "systemd", Owner: "user", Title: "grub-boot-success.timer", Schedule: cronSched},
 		{SchemaVersion: 1, ID: "systemd:system:pmlogger_check.timer", Source: "ssh:rocky-lab", Owner: "system", Title: "pmlogger_check.timer", Schedule: cronSched},
 		{SchemaVersion: 1, ID: "user:crolendar-p-1234567890ab.timer", Source: "systemd", Owner: "user", Title: "My Exported Backup", Schedule: cronSched},
 		{SchemaVersion: 1, ID: "cron:custom", Source: "cron", Title: "My Custom Cron", Schedule: cronSched},
-	}, nil)
+	}
+	app := core.NewAppState(sampleJobs, nil)
+	app.AttachConfigStore(cfgStore)
 	app.ConfigHosts = []core.HostConfig{{Target: "rocky-lab", Label: "Rocky"}}
 	m := NewModel(context.Background(), app)
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
@@ -770,12 +779,17 @@ func TestTUIQoLSystemDefaultsToggleSidebarSectionsAndCleanRows(t *testing.T) {
 		t.Fatalf("expected VIEWS followed by MANAGE in sidebar:\n%s", plain)
 	}
 
-	// 2. Toggle system defaults via 's': hides OS system timers + distro user defaults, keeps user cron & exported timer.
-	// Top month/day header stays clean (no "system hidden" clutter); Settings shows the state instead.
+	// 2. Toggle system defaults via 's': hides OS system timers + distro user defaults, keeps user cron & exported timer,
+	// and persists hide_system_defaults=true to config.json across relaunch!
 	if got := len(m.visibleJobs()); got != 5 {
 		t.Fatalf("expected 5 visible jobs initially, got %d", got)
 	}
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	next, saveCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m = next.(Model)
+	if saveCmd == nil {
+		t.Fatal("expected pressing 's' with ConfigStore attached to return saveConfigCmd")
+	}
+	next, _ = m.Update(saveCmd())
 	m = next.(Model)
 	vis := m.visibleJobs()
 	if len(vis) != 2 {
@@ -790,14 +804,81 @@ func TestTUIQoLSystemDefaultsToggleSidebarSectionsAndCleanRows(t *testing.T) {
 	if !strings.Contains(settingsHiddenPlain, "System defaults: hidden") {
 		t.Fatalf("expected Settings view to display System defaults: hidden:\n%s", settingsHiddenPlain)
 	}
-	// Pressing '0' resets filters including hideSystemDefaults.
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'0'}})
-	m = next.(Model)
-	if len(m.visibleJobs()) != 5 || m.view.hideSystemDefaults {
-		t.Fatalf("expected '0' to restore system defaults, got visible=%d hidden=%v", len(m.visibleJobs()), m.view.hideSystemDefaults)
+
+	// Relaunch a fresh AppState + Model from disk -> system defaults MUST stay hidden!
+	reloadedStore, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app2 := core.NewAppState(sampleJobs, nil)
+	app2.AttachConfigStore(reloadedStore)
+	if !app2.HideSystemDefaults {
+		t.Fatal("expected HideSystemDefaults=true persisted across relaunch")
+	}
+	m2 := NewModel(context.Background(), app2)
+	if len(m2.visibleJobs()) != 2 {
+		t.Fatalf("expected relaunched model to keep system defaults hidden (2 visible), got %d", len(m2.visibleJobs()))
+	}
+	// Toggle 's' back ON -> persists hide_system_defaults=false across relaunch!
+	next2, saveCmd2 := m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m2 = next2.(Model)
+	if saveCmd2 != nil {
+		next2, _ = m2.Update(saveCmd2())
+		m2 = next2.(Model)
+	}
+	app3 := core.NewAppState(sampleJobs, nil)
+	app3.AttachConfigStore(reloadedStore)
+	if app3.HideSystemDefaults {
+		t.Fatal("expected HideSystemDefaults=false persisted after toggling back on")
 	}
 
-	// 3. Hosts & Settings selected rows omit redundant inline keybind clutter.
+	// 3. Agenda mini-calendar header alignment: weekday letter aligns with the ones digit of both 1-digit and 2-digit days!
+	mAlign := NewModel(context.Background(), core.NewAppState(nil, nil))
+	mAlign.view.cursor = time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC) // Dec 2026: Tue=1, Tue=8, Tue=15
+	nextA, _ := mAlign.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	mAlign = nextA.(Model)
+	agendaPlain := ansi.Strip(mAlign.View())
+	var hdrLine, week1Line, week3Line string
+	for _, line := range strings.Split(agendaPlain, "\n") {
+		if idx := strings.Index(line, "│"); idx >= 0 {
+			right := line[idx+len("│"):]
+			if strings.Contains(right, " M ") && strings.Contains(right, " W ") {
+				hdrLine = right
+			}
+			if strings.Contains(right, " 1 ") && strings.Contains(right, " 2 ") && strings.Contains(right, " 5 ") {
+				week1Line = right
+			}
+			if strings.Contains(right, " 15 ") && strings.Contains(right, " 16 ") {
+				week3Line = right
+			}
+		}
+	}
+	if hdrLine == "" || week1Line == "" || week3Line == "" {
+		t.Fatalf("could not locate agenda calendar rows for alignment check:\n%s", agendaPlain)
+	}
+	// In Dec 2026, Monday is Dec 14 (ones digit '4') and Wednesday is Dec 2 ('2') & Dec 16 (ones digit '6').
+	colW := strings.Index(hdrLine, "W")
+	colDay2 := strings.Index(week1Line, " 2 ") + 1
+	colDay16Ones := strings.Index(week3Line, "16") + 1
+	if colW != colDay2 || colW != colDay16Ones {
+		t.Fatalf("expected weekday 'W' (col %d) to align with '2' (col %d) and '6' in '16' (col %d):\nhdr:   %q\nweek1: %q\nweek3: %q",
+			colW, colDay2, colDay16Ones, hdrLine, week1Line, week3Line)
+	}
+
+	// 4. Month view when tabbed into GRID: selected day border turns blue, day number has NO solid blue background fill.
+	nextM, _ := mAlign.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	mAlign = nextM.(Model)
+	mAlign.view.focusGrid = true
+	monthRaw := mAlign.View()
+	// Check that no ANSI background sequence wraps the selected day label ("1") in Month view.
+	// Only the GRID footer badge uses a blue background.
+	monthLines := strings.Split(monthRaw, "\n")
+	monthBodyRaw := strings.Join(monthLines[:len(monthLines)-2], "\n")
+	if strings.Contains(monthBodyRaw, "48;2;0;82;212") || strings.Contains(monthBodyRaw, ";44m") {
+		t.Fatalf("expected Month view body to omit blue background highlight on selected day number")
+	}
+
+	// 5. Hosts & Settings selected rows omit redundant inline keybind clutter.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}})
 	m = next.(Model)
 	hostsPlain := ansi.Strip(m.View())

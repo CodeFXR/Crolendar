@@ -584,3 +584,39 @@ func TestConfigV2HostsMigrationCorruptGuardAndHM1ToHM6(t *testing.T) {
 		t.Fatalf("HM-5 expected timeout classification, got %q (%s)", timeoutRes.Kind, timeoutRes.Summary)
 	}
 }
+
+func TestConfigHideSystemDefaultsPersistenceAndMalformedGuard(t *testing.T) {
+	dir := privateTempDir(t)
+	cfgPath := filepath.Join(dir, "config.json")
+
+	// Round-trip true -> false.
+	if err := SaveConfigFull(cfgPath, ConfigData{HideSystemDefaults: true}); err != nil {
+		t.Fatalf("SaveConfigFull(true) failed: %v", err)
+	}
+	loaded, warns, err := LoadConfigFull(cfgPath)
+	if err != nil || len(warns) > 0 || !loaded.HideSystemDefaults {
+		t.Fatalf("expected HideSystemDefaults=true cleanly, got loaded=%+v warns=%v err=%v", loaded, warns, err)
+	}
+	if err := SaveConfigFull(cfgPath, ConfigData{HideSystemDefaults: false}); err != nil {
+		t.Fatalf("SaveConfigFull(false) failed: %v", err)
+	}
+	loaded2, warns2, err := LoadConfigFull(cfgPath)
+	if err != nil || len(warns2) > 0 || loaded2.HideSystemDefaults {
+		t.Fatalf("expected HideSystemDefaults=false cleanly, got loaded=%+v warns=%v err=%v", loaded2, warns2, err)
+	}
+
+	// Malformed hide_system_defaults pauses disk writes (HM-2).
+	if err := os.WriteFile(cfgPath, []byte(`{"version":2,"overrides":[],"hide_system_defaults":"yes"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewAppState(nil, nil)
+	app.AttachConfigStore(store)
+	if !app.ConfigLoadFailed || app.HideSystemDefaults {
+		t.Fatalf("expected malformed hide_system_defaults to pause disk writes and default false, got failed=%v hide=%v err=%q",
+			app.ConfigLoadFailed, app.HideSystemDefaults, app.ConfigErr)
+	}
+}

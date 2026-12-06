@@ -51,7 +51,13 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 	days := []string{"S", "M", "T", "W", "T", "F", "S"}
 	headerRow := make([]string, 0, 7)
 	for _, d := range days {
-		headerRow = append(headerRow, headerStyle.Render(d))
+		// Pad weekday labels to the same right-aligned 2-char width as "%2d" day
+		// numbers (or 3 chars in compact marker mode) so M aligns with 1 and the 0 in 10.
+		lbl := fmt.Sprintf("%2s", d)
+		if !showDotsRow {
+			lbl = fmt.Sprintf("%2s ", d)
+		}
+		headerRow = append(headerRow, headerStyle.Render(lbl))
 	}
 	gridHeaderPad := 1
 	if compactGrid {
@@ -96,6 +102,8 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 				}
 			} else if len(dayJobs) > 0 {
 				dayStr = fmt.Sprintf("%2d*", curr.Day())
+			} else {
+				dayStr = fmt.Sprintf("%2d ", curr.Day())
 			}
 		}
 		cell := style.Render(dayStr)

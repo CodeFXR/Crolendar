@@ -109,11 +109,7 @@ func renderMonthView(m Model, availWidth, bodyHeight int) string {
 		}
 		if isSelected {
 			style = style.BorderForeground(blue)
-			if m.view.focusGrid {
-				dayNumStyle = dayNumStyle.Background(blue).Foreground(white).Bold(true)
-			} else {
-				dayNumStyle = dayNumStyle.Foreground(blue).Bold(true)
-			}
+			dayNumStyle = dayNumStyle.Foreground(blue).Bold(true)
 		}
 
 		dayJobs := dayGrid[day-1]
@@ -240,7 +236,7 @@ func renderCompactMonthView(
 			Align(lipgloss.Center).
 			Foreground(purple).
 			Bold(true).
-			Render(d))
+			Render(fmt.Sprintf("%2s", d)))
 	}
 
 	showDots := bodyHeight-titleLines-1 >= numWeeks*2
