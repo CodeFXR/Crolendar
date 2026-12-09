@@ -60,7 +60,7 @@ func resolveFallbackLocation(tz string) *time.Location {
 	if tz == "UTC" {
 		return time.UTC
 	}
-	loc, err := time.LoadLocation(tz)
+	loc, err := loadCachedLocation(tz)
 	if err != nil {
 		return time.Local
 	}

@@ -219,7 +219,7 @@ func parseCrontabFull(content, sourceRef string) ([]JobSpec, []string, int) {
 				tz := sanitizeText(val)
 				if tz == "" {
 					currentTZ = ""
-				} else if _, err := time.LoadLocation(tz); err == nil {
+				} else if _, err := loadCachedLocation(tz); err == nil {
 					currentTZ = tz
 				} else {
 					currentTZ = ""

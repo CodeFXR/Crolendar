@@ -381,6 +381,29 @@ func (m Model) visibleJobs() []core.JobSpec {
 	if m.view.sourceFilter == "" && m.view.hostFilter == "" && m.view.namespaceFilter == "" && !m.view.hideSystemDefaults {
 		return m.app.Jobs
 	}
+	if m.view.cache != nil {
+		key := m.filterCacheKey()
+		c := m.view.cache
+		c.mu.Lock()
+		if c.visibleValid && c.visibleKey == key {
+			cached := c.visibleJobs
+			c.mu.Unlock()
+			return cached
+		}
+		c.mu.Unlock()
+
+		filtered := m.visibleJobsUncached()
+		c.mu.Lock()
+		c.visibleKey = key
+		c.visibleJobs = filtered
+		c.visibleValid = true
+		c.mu.Unlock()
+		return filtered
+	}
+	return m.visibleJobsUncached()
+}
+
+func (m Model) visibleJobsUncached() []core.JobSpec {
 	filtered := make([]core.JobSpec, 0, len(m.app.Jobs))
 	for _, j := range m.app.Jobs {
 		if m.view.hideSystemDefaults && isSystemDefaultJob(j) {

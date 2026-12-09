@@ -884,7 +884,7 @@ func (p *K8sProvider) buildCronJobSpec(cj k8sSafeCronJob, rawRuns []core.RunReco
 				// K-3: suspended job stays visible with schedule shown and NO NextRun.
 				schedLabel = fmt.Sprintf("%s · %s (suspended)", ns, core.SanitizeText(rawSched))
 			} else {
-				loc, lErr := time.LoadLocation(effectiveTZ)
+				loc, lErr := core.LoadLocationCached(effectiveTZ)
 				if lErr != nil {
 					loc = time.UTC
 				}

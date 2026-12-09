@@ -33,7 +33,7 @@ func renderWeekView(m Model, availWidth int) (string, string) {
 	startOfWeek := m.view.cursor.AddDate(0, 0, -int(m.view.cursor.Weekday()))
 	now := time.Now()
 	mins := now.Minute()
-	weekSlots := core.IndexWeekHourSlots(m.visibleJobs(), startOfWeek)
+	weekSlots := m.cachedWeekSlots(startOfWeek)
 
 	// 1. Sticky 3-line header row
 	headerCorner := lipgloss.NewStyle().

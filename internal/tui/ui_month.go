@@ -23,9 +23,7 @@ func renderMonthView(m Model, availWidth, bodyHeight int) string {
 	if numWeeks < 5 {
 		numWeeks = 5
 	}
-	visible := m.visibleJobs()
-	dayGrid := core.IndexDayJobs(visible, first, lastDay)
-	dayFailures := core.IndexDayFailures(visible, first, lastDay)
+	dayGrid, dayFailures := m.cachedMonthIndex(first, lastDay)
 
 	titlePadTop := 1
 	titlePadBottom := 1

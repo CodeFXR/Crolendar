@@ -46,7 +46,7 @@ func renderDayView(m Model, availWidth int) (string, string) {
 
 	header := lipgloss.JoinHorizontal(lipgloss.Top, timeHeader, gridHeader)
 
-	hourSlots := core.IndexDayHourSlots(m.visibleJobs(), m.view.cursor)
+	hourSlots := m.cachedDaySlots(m.view.cursor)
 
 	var hours []string
 	var bars []string

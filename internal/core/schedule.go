@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,6 +20,7 @@ const (
 	// impossible schedules such as Feb 30 without truncating multi-decade queries.
 	MaxSearchDays            = 36600
 	maxSearchDays            = MaxSearchDays
+	maxCachedLocations       = 512
 	maxJobSpecJSONBytes      = 64 * 1024
 	maxCalendarExprsPerTimer = 32
 	maxScheduleInstants      = 64
@@ -181,6 +183,47 @@ func normalizeInstants(raw []time.Time) []time.Time {
 	return dedup
 }
 
+var (
+	locationCacheMu sync.RWMutex
+	locationCache   = make(map[string]*time.Location)
+)
+
+// LoadLocationCached resolves an IANA timezone name via a process-wide bounded
+// cache so hot schedule-indexing loops avoid repeatedly opening zoneinfo files.
+// Invalid timezone names are never cached so untrusted inputs cannot grow the cache.
+func LoadLocationCached(tz string) (*time.Location, error) {
+	return loadCachedLocation(tz)
+}
+
+func loadCachedLocation(tz string) (*time.Location, error) {
+	switch tz {
+	case "", "UTC":
+		return time.UTC, nil
+	case "Local":
+		return time.Local, nil
+	}
+	locationCacheMu.RLock()
+	loc, ok := locationCache[tz]
+	locationCacheMu.RUnlock()
+	if ok {
+		return loc, nil
+	}
+	loaded, err := time.LoadLocation(tz)
+	if err != nil {
+		return nil, err
+	}
+	locationCacheMu.Lock()
+	if existing, exists := locationCache[tz]; exists {
+		locationCacheMu.Unlock()
+		return existing, nil
+	}
+	if len(locationCache) < maxCachedLocations {
+		locationCache[tz] = loaded
+	}
+	locationCacheMu.Unlock()
+	return loaded, nil
+}
+
 // ValidateTimeZone validates an optional IANA timezone name for JobSpec / Schedule fields.
 func ValidateTimeZone(raw string) (string, *time.Location, error) {
 	return validateTimeZone(raw)
@@ -203,7 +246,7 @@ func validateTimeZone(raw string) (string, *time.Location, error) {
 	if tz == "Local" {
 		return "Local", time.Local, nil
 	}
-	loc, err := time.LoadLocation(tz)
+	loc, err := loadCachedLocation(tz)
 	if err != nil {
 		return "", nil, fmt.Errorf("unknown timezone %q", tz)
 	}
@@ -331,7 +374,7 @@ func resolveOptionalLocation(tzName string) *time.Location {
 	if tzName == "UTC" {
 		return time.UTC
 	}
-	if loaded, err := time.LoadLocation(tzName); err == nil {
+	if loaded, err := loadCachedLocation(tzName); err == nil {
 		return loaded
 	}
 	return nil
@@ -1431,7 +1474,7 @@ func parseSystemdCalendarRule(raw string) (calendarRule, string, error) {
 			// Treat literal "Local" as host-local (inherits Schedule/JobSpec TZ under TR-7).
 			rule.loc = nil
 			rule.tzName = ""
-		} else if loaded, err := time.LoadLocation(tzTok); err == nil {
+		} else if loaded, err := loadCachedLocation(tzTok); err == nil {
 			rule.loc = loaded
 			rule.tzName = tzTok
 		} else {

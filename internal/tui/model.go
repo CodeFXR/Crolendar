@@ -58,8 +58,10 @@ func (s sessionState) String() string {
 }
 
 type providersLoadedMsg struct {
-	gen    uint64
-	result core.ProviderLoadResult
+	gen     uint64
+	result  core.ProviderLoadResult
+	partial bool
+	nextCh  <-chan providersLoadedMsg
 }
 
 type configSavedMsg struct {
@@ -85,8 +87,11 @@ type ViewState struct {
 	ready                bool
 	stickyHeader         string
 	loading              bool
+	loadingRemote        bool
 	loadGen              uint64
+	dataGen              uint64
 	saveGen              uint64
+	cache                *tuiRenderCache
 	input                textinput.Model
 	settingsState        int // 0: List, 1: EditAlias, 2: EditColor
 	settingsCursor       int
@@ -168,6 +173,7 @@ func NewModel(ctx context.Context, app core.AppState) Model {
 			cursor:             time.Now(),
 			input:              ti,
 			hideSystemDefaults: app.HideSystemDefaults,
+			cache:              &tuiRenderCache{},
 		},
 	}
 	if len(app.Providers) > 0 {
@@ -198,10 +204,55 @@ func loadProvidersCmd(ctx context.Context, loader *core.ProviderLoader, gen uint
 		ctx = context.Background()
 	}
 	return func() tea.Msg {
+		if loader == nil {
+			return providersLoadedMsg{gen: gen}
+		}
 		return providersLoadedMsg{
 			gen:    gen,
 			result: loader.Load(ctx),
 		}
+	}
+}
+
+func loadProvidersProgressiveCmd(ctx context.Context, loader *core.ProviderLoader, gen uint64) tea.Cmd {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return func() tea.Msg {
+		if loader == nil {
+			return providersLoadedMsg{gen: gen}
+		}
+		ch := make(chan providersLoadedMsg, 2)
+		go func() {
+			defer close(ch)
+			final := loader.LoadProgressive(ctx, func(partial core.ProviderLoadResult) {
+				ch <- providersLoadedMsg{
+					gen:     gen,
+					result:  partial,
+					partial: true,
+					nextCh:  ch,
+				}
+			})
+			ch <- providersLoadedMsg{
+				gen:    gen,
+				result: final,
+			}
+		}()
+		msg, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return msg
+	}
+}
+
+func waitProvidersMsgCmd(ch <-chan providersLoadedMsg) tea.Cmd {
+	return func() tea.Msg {
+		msg, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return msg
 	}
 }
 
@@ -277,7 +328,11 @@ func (m *Model) sanitizeLiveInput() {
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{tea.Tick(time.Minute, func(t time.Time) tea.Msg { return t })}
 	if len(m.app.Providers) > 0 {
-		cmds = append(cmds, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen))
+		if len(m.app.Jobs) == 0 {
+			cmds = append(cmds, loadProvidersProgressiveCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen))
+		} else {
+			cmds = append(cmds, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen))
+		}
 	}
 	if m.app.ProposalStore != nil {
 		cmds = append(cmds, loadProposalsCmd(m.appCtx, m.app.ProposalStore, m.exportOpts))
@@ -407,8 +462,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		m.view.loading = false
+		if msg.partial {
+			m.view.loading = true
+			m.view.loadingRemote = true
+		} else {
+			m.view.loading = false
+			m.view.loadingRemote = false
+		}
 		m.app.ApplyReload(msg.result)
+		m.view.dataGen++
 		m.reconcileSourceFilter()
 
 		if len(m.app.Jobs) == 0 {
@@ -452,6 +514,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.view.input.Blur()
 		}
 		m = updateViewContent(m)
+		if msg.partial && msg.nextCh != nil {
+			return m, waitProvidersMsgCmd(msg.nextCh)
+		}
 		return m, nil
 
 	case configSavedMsg:
@@ -826,6 +891,7 @@ func (m Model) handleSettingsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					Color:    colorVal,
 				}
 			}
+			m.view.dataGen++
 			m.view.settingsEditKey = core.JobKey{}
 			m.view.settingsInitialAlias = ""
 			m.view.settingsInitialColor = ""
@@ -973,6 +1039,7 @@ func (m Model) handleHostsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if m.app.ProviderLoader != nil && len(m.app.Providers) > 0 {
 				m.view.loadGen++
 				m.view.loading = true
+				m.view.loadingRemote = false
 				cmds = append(cmds, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen))
 			}
 			return m, tea.Batch(cmds...)
@@ -1125,6 +1192,7 @@ func (m Model) handleHostsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if removed {
+			m.view.dataGen++
 			m.reconcileSourceFilter()
 			newRows := m.hostRows()
 			if len(newRows) == 0 {
@@ -1147,6 +1215,7 @@ func (m Model) handleHostsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if m.app.ProviderLoader != nil && len(m.app.Providers) > 0 {
 				m.view.loadGen++
 				m.view.loading = true
+				m.view.loadingRemote = false
 				cmds = append(cmds, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen))
 			}
 			return m, tea.Batch(cmds...)
@@ -1428,7 +1497,11 @@ func (m Model) renderFooter() string {
 	statusIsErr := false
 	statusIsWarn := false
 	if m.view.loading {
-		statusNote = "Loading..."
+		if m.view.loadingRemote {
+			statusNote = "Loading remote sources..."
+		} else {
+			statusNote = "Loading..."
+		}
 	} else {
 		for _, st := range m.app.ProviderStatuses {
 			if st.Err != nil {

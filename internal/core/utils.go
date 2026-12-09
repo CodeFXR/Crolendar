@@ -64,12 +64,38 @@ func StripUnsafeInput(s string) string {
 	return b.String()
 }
 
+func isCleanASCII(s string) bool {
+	n := len(s)
+	if n == 0 || s[0] == ' ' || s[n-1] == ' ' {
+		return false
+	}
+	prevSpace := false
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if c < 0x20 || c > 0x7E {
+			return false
+		}
+		if c == ' ' {
+			if prevSpace {
+				return false
+			}
+			prevSpace = true
+		} else {
+			prevSpace = false
+		}
+	}
+	return true
+}
+
 // SanitizeText strips terminal escape sequences, control characters (Cc), and
 // unsafe Unicode format characters (Cf: bidi overrides, zero-width spaces),
 // collapsing whitespace runs into single spaces while preserving ZWJ graphemes.
 func SanitizeText(s string) string {
 	if s == "" {
 		return ""
+	}
+	if isCleanASCII(s) {
+		return s
 	}
 	cleaned := ansiEscapeRe.ReplaceAllString(s, "")
 	var b strings.Builder

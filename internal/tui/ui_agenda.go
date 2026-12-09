@@ -19,8 +19,7 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 	first := time.Date(m.view.cursor.Year(), m.view.cursor.Month(), 1, 0, 0, 0, 0, loc)
 	startDate := first.AddDate(0, 0, -int(first.Weekday()))
 	visible := m.visibleJobs()
-	dayGrid := core.IndexDayJobs(visible, startDate, 42)
-	dayFailures := core.IndexDayFailures(visible, startDate, 42)
+	dayGrid, dayFailures := m.cachedAgendaIndex(startDate, 42)
 
 	cellWidth := availWidth / 7
 	if cellWidth < 3 {

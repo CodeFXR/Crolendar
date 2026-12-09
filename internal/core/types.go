@@ -432,7 +432,7 @@ func (j JobSpec) Location() *time.Location {
 		return time.UTC
 	}
 	if tz := sanitizeText(j.TimeZone); tz != "" {
-		if loc, err := time.LoadLocation(tz); err == nil {
+		if loc, err := loadCachedLocation(tz); err == nil {
 			return loc
 		}
 	}
@@ -451,7 +451,7 @@ func (j JobSpec) EffectiveLocation(fallback *time.Location) *time.Location {
 		return time.UTC
 	}
 	if tz := sanitizeText(j.TimeZone); tz != "" {
-		if loc, err := time.LoadLocation(tz); err == nil {
+		if loc, err := loadCachedLocation(tz); err == nil {
 			return loc
 		}
 	}
@@ -648,10 +648,17 @@ func indexDayJobs(jobs []JobSpec, startDay time.Time, numDays int) [][]JobSpec {
 	}
 
 	for _, job := range jobs {
+		if job.Suspended {
+			continue
+		}
 		dur := job.clampedDuration()
 		if dur == 0 {
+			jobLoc := job.Location()
+			if numDays > 1 && numDays <= maxSearchDays-2 && !job.Schedule.HasOccurrenceInRange(start, end, jobLoc) {
+				continue
+			}
 			for d := 0; d < numDays; d++ {
-				if job.HasOccurrenceInRange(dayDates[d], dayEnds[d]) {
+				if job.Schedule.HasOccurrenceInRange(dayDates[d], dayEnds[d], jobLoc) {
 					grid[d] = append(grid[d], job)
 				}
 			}
@@ -755,14 +762,69 @@ func visitHourGrid(jobs []JobSpec, startDay time.Time, numDays int, record func(
 	start := time.Date(startDay.Year(), startDay.Month(), startDay.Day(), 0, 0, 0, 0, loc)
 	end := start.AddDate(0, 0, numDays)
 	dayDates, spans := buildHourSpans(start, numDays)
+	dayStarts := make([]time.Time, numDays)
+	dayEnds := make([]time.Time, numDays)
+	dayHasSpan := make([]bool, numDays)
+	var gridStart, gridEnd time.Time
+	gridHasSpan := false
+	for d := 0; d < numDays; d++ {
+		for h := 0; h < 24; h++ {
+			sp := spans[d][h]
+			if !sp.ok {
+				continue
+			}
+			if !dayHasSpan[d] {
+				dayStarts[d] = sp.start
+				dayEnds[d] = sp.end
+				dayHasSpan[d] = true
+			} else {
+				if sp.start.Before(dayStarts[d]) {
+					dayStarts[d] = sp.start
+				}
+				if sp.end.After(dayEnds[d]) {
+					dayEnds[d] = sp.end
+				}
+			}
+		}
+		if dayHasSpan[d] {
+			if !gridHasSpan {
+				gridStart = dayStarts[d]
+				gridEnd = dayEnds[d]
+				gridHasSpan = true
+			} else {
+				if dayStarts[d].Before(gridStart) {
+					gridStart = dayStarts[d]
+				}
+				if dayEnds[d].After(gridEnd) {
+					gridEnd = dayEnds[d]
+				}
+			}
+		}
+	}
 
 	for _, job := range jobs {
+		if job.Suspended {
+			continue
+		}
 		dur := job.clampedDuration()
 		if dur == 0 {
+			if !gridHasSpan {
+				continue
+			}
+			jobLoc := job.Location()
+			if numDays <= maxSearchDays-2 && !job.Schedule.HasOccurrenceInRange(gridStart, gridEnd, jobLoc) {
+				continue
+			}
 			for d := 0; d < numDays; d++ {
+				if !dayHasSpan[d] {
+					continue
+				}
+				if numDays > 1 && !job.Schedule.HasOccurrenceInRange(dayStarts[d], dayEnds[d], jobLoc) {
+					continue
+				}
 				for h := 0; h < 24; h++ {
 					sp := spans[d][h]
-					if sp.ok && job.HasOccurrenceInRange(sp.start, sp.end) {
+					if sp.ok && job.Schedule.HasOccurrenceInRange(sp.start, sp.end, jobLoc) {
 						record(d, h, job)
 					}
 				}

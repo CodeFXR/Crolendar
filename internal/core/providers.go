@@ -88,65 +88,192 @@ func NewProviderLoaderWithHistory(providers []JobProvider, enricher HistoryEnric
 // per-provider deadline, panic recovery in Name() and ListJobs(), warning capping
 // and sanitization, strict Source namespacing, and (Source, ID) uniqueness.
 func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
+	return l.LoadProgressive(ctx, nil)
+}
+
+// LoadProgressive executes all configured providers concurrently in a single pass.
+// When onPartial is non-nil and both local and remote (ssh:/k8s:) providers are
+// configured, onPartial is invoked once as soon as all local providers complete
+// while remote providers are still in flight, enriching local run history in
+// parallel with remote network latency without duplicating any provider or
+// enricher calls. The final returned ProviderLoadResult always contains the
+// complete merged result in slot order.
+func (l *ProviderLoader) LoadProgressive(ctx context.Context, onPartial func(ProviderLoadResult)) ProviderLoadResult {
 	if l == nil || len(l.slots) == 0 {
 		return ProviderLoadResult{}
-	}
-	res := ProviderLoadResult{
-		Statuses: make([]ProviderStatus, 0, len(l.slots)),
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	outcomes := make([]singleProviderOutcome, len(l.slots))
-	var wg sync.WaitGroup
-	for i, slot := range l.slots {
-		wg.Add(1)
-		go func(idx int, s *providerSlot) {
-			defer wg.Done()
-			if !s.busy.CompareAndSwap(false, true) {
-				outcomes[idx] = singleProviderOutcome{
-					name: s.fallbackName(idx),
-					err:  fmt.Errorf("provider timed out: previous load still running"),
-				}
-				return
+	var isRemote []bool
+	localCount := 0
+	remoteCount := 0
+	if onPartial != nil {
+		isRemote = make([]bool, len(l.slots))
+		for i, slot := range l.slots {
+			if ClassifySourceKind(safeProviderName(slot, i)) != SourceKindLocal {
+				isRemote[i] = true
+				remoteCount++
+			} else {
+				localCount++
 			}
-
-			pCtx, cancel := context.WithTimeout(ctx, defaultProviderTimeout)
-			defer cancel()
-
-			nameCh := make(chan string, 1)
-			ch := make(chan singleProviderOutcome, 1)
-			go func() {
-				var out singleProviderOutcome
-				defer func() {
-					s.busy.Store(false)
-					ch <- out
-				}()
-				out = loadSingleProviderSafe(pCtx, s, idx, nameCh)
-			}()
-
-			select {
-			case out := <-ch:
-				outcomes[idx] = out
-			case <-pCtx.Done():
-				name := s.fallbackName(idx)
-				select {
-				case n := <-nameCh:
-					if n != "" {
-						name = n
-					}
-				default:
-				}
-				outcomes[idx] = singleProviderOutcome{
-					name: name,
-					err:  fmt.Errorf("provider timed out: %w", pCtx.Err()),
-				}
-			}
-		}(i, slot)
+		}
 	}
-	wg.Wait()
+	wantPartial := onPartial != nil && localCount > 0 && remoteCount > 0
 
+	outcomes := make([]singleProviderOutcome, len(l.slots))
+	runSlot := func(idx int, s *providerSlot) {
+		if !s.busy.CompareAndSwap(false, true) {
+			outcomes[idx] = singleProviderOutcome{
+				name: s.fallbackName(idx),
+				err:  fmt.Errorf("provider timed out: previous load still running"),
+			}
+			return
+		}
+
+		pCtx, cancel := context.WithTimeout(ctx, defaultProviderTimeout)
+		defer cancel()
+
+		nameCh := make(chan string, 1)
+		ch := make(chan singleProviderOutcome, 1)
+		go func() {
+			var out singleProviderOutcome
+			defer func() {
+				s.busy.Store(false)
+				ch <- out
+			}()
+			out = loadSingleProviderSafe(pCtx, s, idx, nameCh)
+		}()
+
+		select {
+		case out := <-ch:
+			outcomes[idx] = out
+		case <-pCtx.Done():
+			name := s.fallbackName(idx)
+			select {
+			case n := <-nameCh:
+				if n != "" {
+					name = n
+				}
+			default:
+			}
+			outcomes[idx] = singleProviderOutcome{
+				name: name,
+				err:  fmt.Errorf("provider timed out: %w", pCtx.Err()),
+			}
+		}
+	}
+
+	didLocalEnrich := false
+	var localHistory HistorySummary
+	var enrichedByKey map[JobKey]JobSpec
+
+	if !wantPartial {
+		var wg sync.WaitGroup
+		for i, slot := range l.slots {
+			wg.Add(1)
+			go func(idx int, s *providerSlot) {
+				defer wg.Done()
+				runSlot(idx, s)
+			}(i, slot)
+		}
+		wg.Wait()
+	} else {
+		var localWG sync.WaitGroup
+		var remoteWG sync.WaitGroup
+		for i, slot := range l.slots {
+			if isRemote[i] {
+				remoteWG.Add(1)
+				go func(idx int, s *providerSlot) {
+					defer remoteWG.Done()
+					runSlot(idx, s)
+				}(i, slot)
+			} else {
+				localWG.Add(1)
+				go func(idx int, s *providerSlot) {
+					defer localWG.Done()
+					runSlot(idx, s)
+				}(i, slot)
+			}
+		}
+		remoteDone := make(chan struct{})
+		go func() {
+			remoteWG.Wait()
+			close(remoteDone)
+		}()
+
+		localWG.Wait()
+		select {
+		case <-remoteDone:
+			// Remote providers already completed alongside locals; emit final directly.
+		default:
+			if ctx.Err() == nil {
+				localOutcomes := make([]singleProviderOutcome, 0, localCount)
+				for i := range outcomes {
+					if !isRemote[i] {
+						localOutcomes = append(localOutcomes, outcomes[i])
+					}
+				}
+				partial := assembleProviderOutcomes(localOutcomes)
+				if l.enricher != nil {
+					partial.Jobs, partial.History = enrichJobsSafe(ctx, l.enricher, partial.Jobs)
+					didLocalEnrich = true
+					localHistory = partial.History
+					enrichedByKey = make(map[JobKey]JobSpec, len(partial.Jobs))
+					for _, j := range partial.Jobs {
+						if j.HasStableKey() {
+							enrichedByKey[j.Key()] = j
+						}
+					}
+				}
+				partialCopy := ProviderLoadResult{
+					Jobs:     append([]JobSpec(nil), partial.Jobs...),
+					Statuses: append([]ProviderStatus(nil), partial.Statuses...),
+					History:  partial.History,
+				}
+				onPartial(partialCopy)
+			}
+			<-remoteDone
+		}
+	}
+
+	res := assembleProviderOutcomes(outcomes)
+	if l.enricher != nil {
+		if didLocalEnrich {
+			for i := range res.Jobs {
+				if res.Jobs[i].HasStableKey() {
+					if enriched, ok := enrichedByKey[res.Jobs[i].Key()]; ok {
+						res.Jobs[i] = enriched
+					}
+				}
+			}
+			res.History = localHistory
+		} else {
+			res.Jobs, res.History = enrichJobsSafe(ctx, l.enricher, res.Jobs)
+		}
+	}
+	return res
+}
+
+func safeProviderName(s *providerSlot, idx int) (name string) {
+	name = s.fallbackName(idx)
+	defer func() {
+		if recover() != nil {
+			name = s.fallbackName(idx)
+		}
+	}()
+	if n := sanitizeText(s.provider.Name()); n != "" {
+		s.lastName.Store(n)
+		return n
+	}
+	return name
+}
+
+func assembleProviderOutcomes(outcomes []singleProviderOutcome) ProviderLoadResult {
+	res := ProviderLoadResult{
+		Statuses: make([]ProviderStatus, 0, len(outcomes)),
+	}
 	seenKeys := make(map[JobKey]struct{})
 	usedSources := make(map[string]struct{}, len(outcomes))
 	for _, out := range outcomes {
@@ -239,9 +366,6 @@ func (l *ProviderLoader) Load(ctx context.Context) ProviderLoadResult {
 			Warnings:     warnings,
 			History:      out.history,
 		})
-	}
-	if l.enricher != nil {
-		res.Jobs, res.History = enrichJobsSafe(ctx, l.enricher, res.Jobs)
 	}
 	return res
 }

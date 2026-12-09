@@ -490,7 +490,7 @@ func decodeSingleOwnJob(raw json.RawMessage, entryNum int, envHostTZ, filePath s
 	if !w.Suspended && sched.Kind != ScheduleNone {
 		loc := time.Local
 		if tz != "" {
-			if loadedLoc, lErr := time.LoadLocation(tz); lErr == nil {
+			if loadedLoc, lErr := loadCachedLocation(tz); lErr == nil {
 				loc = loadedLoc
 			}
 		}
