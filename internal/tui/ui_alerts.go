@@ -140,25 +140,78 @@ func (m Model) activeAlertSummary() (count int, highest alertSeverity) {
 	return len(alerts), highest
 }
 
+func (m *Model) recordAlertSources(items []alertItem) {
+	if len(items) == 0 {
+		return
+	}
+	if m.view.alertSources == nil {
+		m.view.alertSources = make(map[string]string, len(items))
+	}
+	for _, a := range items {
+		if a.ID != "" && a.Source != "" {
+			m.view.alertSources[a.ID] = a.Source
+		}
+	}
+}
+
 // syncDismissedAlerts prunes any dismissed alert fingerprint whose underlying
-// issue is no longer active (phone-style lifecycle: once resolved, a future
-// recurrence triggers as a brand-new notification).
+// issue is no longer active AND whose source actually loaded cleanly on this
+// reload (UX-2: a host that failed to load is unobservable, not resolved, so
+// its dismissed warnings are preserved until it loads cleanly).
 func (m *Model) syncDismissedAlerts() bool {
+	raw := m.collectRawAlerts()
+	m.recordAlertSources(raw)
 	if len(m.app.DismissedAlerts) == 0 {
 		return false
 	}
-	raw := m.collectRawAlerts()
 	activeIDs := make(map[string]struct{}, len(raw))
 	for _, a := range raw {
 		activeIDs[a.ID] = struct{}{}
 	}
+	failedSources := make(map[string]bool)
+	healthySources := make(map[string]bool)
+	for _, st := range m.app.ProviderStatuses {
+		name := core.SanitizeText(st.Name)
+		if name == "" {
+			continue
+		}
+		if st.Err != nil {
+			failedSources[name] = true
+		} else {
+			healthySources[name] = true
+		}
+	}
+
 	kept := make([]string, 0, len(m.app.DismissedAlerts))
 	changed := false
 	for _, id := range m.app.DismissedAlerts {
 		if _, stillPresent := activeIDs[id]; stillPresent {
 			kept = append(kept, id)
+			continue
+		}
+		src, known := m.view.alertSources[id]
+		shouldKeep := false
+		if known {
+			switch {
+			case src == "suspended":
+				shouldKeep = len(failedSources) > 0
+			case failedSources[src]:
+				shouldKeep = true
+			case src == "config" || src == "inbox" || healthySources[src]:
+				shouldKeep = false
+			default:
+				shouldKeep = len(failedSources) > 0
+			}
+		} else {
+			// Loaded from config on a cold restart before its source was observed:
+			// only prune once all providers load cleanly.
+			shouldKeep = len(failedSources) > 0
+		}
+		if shouldKeep {
+			kept = append(kept, id)
 		} else {
 			changed = true
+			delete(m.view.alertSources, id)
 		}
 	}
 	if changed {
@@ -195,6 +248,7 @@ func (m Model) handleAlertsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		idx := core.ClampInt(m.view.alertsCursor, 0, len(alerts)-1)
 		target := alerts[idx]
+		m.recordAlertSources([]alertItem{target})
 		m.app.DismissedAlerts = appendUniqueString(m.app.DismissedAlerts, target.ID)
 		if idx >= len(alerts)-1 && idx > 0 {
 			m.view.alertsCursor = idx - 1
@@ -208,6 +262,7 @@ func (m Model) handleAlertsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(alerts) == 0 {
 			return m, nil
 		}
+		m.recordAlertSources(alerts)
 		for _, a := range alerts {
 			m.app.DismissedAlerts = appendUniqueString(m.app.DismissedAlerts, a.ID)
 		}

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -352,5 +353,105 @@ func TestUXRound2_SettingsCollapsibleTreeGroupColorAndCompactNames(t *testing.T)
 	m = next.(Model)
 	if got := m.app.EffectiveJob(m.app.Jobs[1]).DisplayColor(); got != core.DefaultJobColor {
 		t.Fatalf("expected clearing group color to fall back to default %q, got %q", core.DefaultJobColor, got)
+	}
+}
+
+func TestUX2_DismissalNotPrunedDuringTransientHostOutage(t *testing.T) {
+	dir := privateTempDir(t)
+	cfgPath := filepath.Join(dir, "config.json")
+	store, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatalf("NewConfigStore: %v", err)
+	}
+
+	rockyWarn := "cron: line 4 malformed entry skipped"
+	k8sWarn := "k8s: job history capped at 10 runs/CronJob"
+
+	app := core.NewAppState(nil, []core.JobProvider{stubTUIProvider{name: "cron"}})
+	app.AttachConfigStore(store)
+	m := NewModel(context.Background(), app)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	m = next.(Model)
+
+	// 1. Both rocky-lab and k8s:prod emit warnings; user dismisses both ('c').
+	bothWarnRes := core.ProviderLoadResult{
+		Statuses: []core.ProviderStatus{
+			{Name: "ssh:rocky-lab", Kind: core.SourceKindHost, Warnings: []string{rockyWarn}},
+			{Name: "k8s:prod", Kind: core.SourceKindCluster, Warnings: []string{k8sWarn}},
+		},
+	}
+	next, _ = m.Update(providersLoadedMsg{gen: m.view.loadGen, result: bothWarnRes})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'8'}})
+	m = next.(Model)
+	next, saveCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m = next.(Model)
+	if saveCmd != nil {
+		next, _ = m.Update(saveCmd())
+		m = next.(Model)
+	}
+	if len(m.app.DismissedAlerts) != 2 {
+		t.Fatalf("expected 2 dismissed alerts, got %d", len(m.app.DismissedAlerts))
+	}
+
+	// 2. Transient outage on ssh:rocky-lab (Err != nil), while k8s:prod loads cleanly with its warning resolved.
+	//    k8s:prod's dismissed warning MUST be pruned, while ssh:rocky-lab's MUST stay preserved (unobservable, not resolved).
+	outageRes := core.ProviderLoadResult{
+		Statuses: []core.ProviderStatus{
+			{Name: "ssh:rocky-lab", Kind: core.SourceKindHost, Err: errors.New("connection timed out")},
+			{Name: "k8s:prod", Kind: core.SourceKindCluster},
+		},
+	}
+	next, pruneCmd := m.Update(providersLoadedMsg{gen: m.view.loadGen, result: outageRes})
+	m = next.(Model)
+	if pruneCmd != nil {
+		next, _ = m.Update(pruneCmd())
+		m = next.(Model)
+	}
+	if len(m.app.DismissedAlerts) != 1 {
+		t.Fatalf("UX-2 expected k8s warning pruned and rocky-lab dismissal preserved (1 left), got %v", m.app.DismissedAlerts)
+	}
+
+	// 3. rocky-lab recovers with the SAME dismissed warning -> must stay quietly dismissed (0 active warnings),
+	//    while if k8s:prod's resolved warning recurs later -> triggers fresh (1 active alert).
+	recoverRes := core.ProviderLoadResult{
+		Statuses: []core.ProviderStatus{
+			{Name: "ssh:rocky-lab", Kind: core.SourceKindHost, Warnings: []string{rockyWarn}},
+			{Name: "k8s:prod", Kind: core.SourceKindCluster, Warnings: []string{k8sWarn}},
+		},
+	}
+	next, _ = m.Update(providersLoadedMsg{gen: m.view.loadGen, result: recoverRes})
+	m = next.(Model)
+	active := m.activeAlerts()
+	if len(active) != 1 || active[0].Source != "k8s:prod" {
+		t.Fatalf("UX-2 expected rocky-lab warning to stay dismissed and only k8s:prod to re-trigger, got %+v", active)
+	}
+
+	// 4. Cold restart while rocky-lab is down: dismissed rocky-lab warning loaded from disk must NOT be pruned on the failed first reload.
+	store2, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app2 := core.NewAppState(nil, []core.JobProvider{stubTUIProvider{name: "cron"}})
+	app2.AttachConfigStore(store2)
+	m2 := NewModel(context.Background(), app2)
+	next, _ = m2.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	m2 = next.(Model)
+	next, _ = m2.Update(providersLoadedMsg{gen: m2.view.loadGen, result: outageRes})
+	m2 = next.(Model)
+	if len(m2.app.DismissedAlerts) != 1 {
+		t.Fatalf("UX-2 expected cold-restart dismissal preserved during host outage, got %v", m2.app.DismissedAlerts)
+	}
+	// When rocky-lab recovers cleanly with NO warning -> NOW it is genuinely resolved and pruned!
+	allHealthyClean := core.ProviderLoadResult{
+		Statuses: []core.ProviderStatus{
+			{Name: "ssh:rocky-lab", Kind: core.SourceKindHost},
+			{Name: "k8s:prod", Kind: core.SourceKindCluster},
+		},
+	}
+	next, _ = m2.Update(providersLoadedMsg{gen: m2.view.loadGen, result: allHealthyClean})
+	m2 = next.(Model)
+	if len(m2.app.DismissedAlerts) != 0 {
+		t.Fatalf("UX-2 expected dismissal pruned once rocky-lab loaded cleanly without warning, got %v", m2.app.DismissedAlerts)
 	}
 }

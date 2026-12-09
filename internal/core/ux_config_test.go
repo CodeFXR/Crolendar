@@ -7,7 +7,7 @@ import (
 )
 
 func TestConfigGroupOverridesAndDismissedAlertsPersistenceAndGuards(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTempDir(t)
 	cfgPath := filepath.Join(dir, "config.json")
 	store, err := NewConfigStore(cfgPath)
 	if err != nil {

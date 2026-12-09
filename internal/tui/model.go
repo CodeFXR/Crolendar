@@ -113,6 +113,7 @@ type ViewState struct {
 	historyFailuresOnly  bool
 	alertsCursor         int
 	alertsNotice         string
+	alertSources         map[string]string
 	hostsState           int // 0: List, 1: AddTarget, 2: AddLabel, 3: AddConfirm, 4: Relabel
 	hostsCursor          int
 	hostsDraftTarget     string
