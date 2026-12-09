@@ -701,3 +701,198 @@ func TestJournalHardeningSEC37_PerJobCoverageCacheInvalidationRawLineCapAndJobEx
 		t.Fatalf("expected JOB_RESULT=exec-condition to be ignored, got %+v", j3[0].LastRun)
 	}
 }
+
+func TestSoakFinding2_UserScopeFallbackNonSplitJournald(t *testing.T) {
+	t0 := time.Date(2026, 12, 8, 9, 30, 0, 0, time.UTC)
+	t1 := t0.Add(2 * time.Second)
+	userJobs := []JobSpec{
+		{
+			SchemaVersion: CurrentJobSpecSchemaVersion,
+			ID:            "user:soak-nightly-backup.timer",
+			Source:        "systemd",
+			Owner:         "user",
+			Title:         "soak-nightly-backup.timer",
+			TargetUnit:    "soak-nightly-backup.service",
+			Schedule:      mustCron(t, "30 2 * * *", "UTC"),
+		},
+	}
+
+	userRunLines := strings.Join([]string{
+		journalJSONLine(map[string]string{
+			"USER_UNIT": "soak-nightly-backup.service", "MESSAGE_ID": sdMsgUnitStarting,
+			"INVOCATION_ID": "inv-rocky-1", "_BOOT_ID": "boot-r",
+			"__REALTIME_TIMESTAMP": usecStr(t0), "__MONOTONIC_TIMESTAMP": "10000000",
+		}),
+		journalJSONLine(map[string]string{
+			"USER_UNIT": "soak-nightly-backup.service", "MESSAGE_ID": sdMsgUnitStarted,
+			"JOB_RESULT": "done", "INVOCATION_ID": "inv-rocky-1", "_BOOT_ID": "boot-r",
+			"__REALTIME_TIMESTAMP": usecStr(t1), "__MONOTONIC_TIMESTAMP": "12000000",
+		}),
+	}, "\n")
+
+	// (a) --user exits 0 with empty stdout (Rocky 10 non-split --output=json) + system-journal USER_UNIT= hit -> runs found.
+	t.Run("user_empty_fallback_hit", func(t *testing.T) {
+		var calls [][]string
+		p := NewJournalHistoryProvider()
+		p.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+			calls = append(calls, append([]string(nil), args...))
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "--user") {
+				return nil, false, "", nil
+			}
+			// SF-5: fallback must never match _SYSTEMD_UNIT or pass --user.
+			if strings.Contains(joined, "_SYSTEMD_UNIT") {
+				t.Fatalf("SF-5 violated: fallback args referenced _SYSTEMD_UNIT: %v", args)
+			}
+			if !strings.Contains(joined, "USER_UNIT=soak-nightly-backup.service") {
+				t.Fatalf("expected USER_UNIT= match in fallback args, got %v", args)
+			}
+			return []byte(userRunLines), false, "", nil
+		}
+		out, hist := p.EnrichJobs(context.Background(), userJobs)
+		if len(calls) != 2 {
+			t.Fatalf("expected exactly 2 calls (--user + fallback), got %d: %v", len(calls), calls)
+		}
+		if hist.Availability != HistoryAvailable || len(hist.Warnings) != 0 {
+			t.Fatalf("expected clean HistoryAvailable, got %+v", hist)
+		}
+		if out[0].LastRun == nil || out[0].LastRun.Outcome != RunOutcomeSuccess || out[0].LastRun.Duration != 2*time.Second || out[0].HistoryNotCovered {
+			t.Fatalf("expected fallback user run recovered cleanly, got job=%+v", out[0])
+		}
+	})
+
+	// (a2) --user returns "No journal files were found." (unavailable) + system-journal USER_UNIT= hit -> runs found.
+	t.Run("user_unavailable_fallback_hit", func(t *testing.T) {
+		calls := 0
+		p := NewJournalHistoryProvider()
+		p.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+			calls++
+			if strings.Contains(strings.Join(args, " "), "--user") {
+				return nil, false, "No journal files were found.\n", errors.New("exit status 1")
+			}
+			return []byte(userRunLines), false, "", nil
+		}
+		out, hist := p.EnrichJobs(context.Background(), userJobs)
+		if calls != 2 || hist.Availability != HistoryAvailable || out[0].LastRun == nil || out[0].HistoryNotCovered {
+			t.Fatalf("expected fallback recovery after user journal unavailable, calls=%d hist=%+v job=%+v", calls, hist, out[0])
+		}
+	})
+
+	// (b) SF-4: split-layout merged journal returning duplicate invocation (and no-inv duplicate) collapses to ONE run.
+	t.Run("dedupe_same_invocation_across_scopes", func(t *testing.T) {
+		noInvDup := strings.Join([]string{
+			journalJSONLine(map[string]string{
+				"USER_UNIT": "soak-nightly-backup.service", "MESSAGE_ID": sdMsgUnitStarting,
+				"_BOOT_ID": "boot-r", "__REALTIME_TIMESTAMP": usecStr(t0), "__MONOTONIC_TIMESTAMP": "10000000",
+			}),
+			journalJSONLine(map[string]string{
+				"USER_UNIT": "soak-nightly-backup.service", "MESSAGE_ID": sdMsgUnitStarted,
+				"JOB_RESULT": "done", "_BOOT_ID": "boot-r",
+				"__REALTIME_TIMESTAMP": usecStr(t1), "__MONOTONIC_TIMESTAMP": "12000000",
+			}),
+		}, "\n")
+		// Duplicate both the INVOCATION_ID lines AND a no-INVOCATION_ID copy at the same start timestamp.
+		mergedDup := userRunLines + "\n" + userRunLines + "\n" + noInvDup
+		p := NewJournalHistoryProvider()
+		p.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+			if strings.Contains(strings.Join(args, " "), "--user") {
+				return nil, false, "", nil
+			}
+			return []byte(mergedDup), false, "", nil
+		}
+		out, _ := p.EnrichJobs(context.Background(), userJobs)
+		if len(out[0].RecentRuns) != 1 {
+			t.Fatalf("SF-4 expected exactly 1 deduplicated run, got %d: %+v", len(out[0].RecentRuns), out[0].RecentRuns)
+		}
+		if out[0].RecentRuns[0].Outcome != RunOutcomeSuccess || out[0].RecentRuns[0].Duration != 2*time.Second {
+			t.Fatalf("unexpected deduplicated run: %+v", out[0].RecentRuns[0])
+		}
+	})
+
+	// (c) Both --user and fallback empty -> honest no_runs (no new wire strings; SF-9).
+	t.Run("both_empty_honest_no_runs", func(t *testing.T) {
+		calls := 0
+		p := NewJournalHistoryProvider()
+		p.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+			calls++
+			return nil, false, "", nil
+		}
+		out, hist := p.EnrichJobs(context.Background(), userJobs)
+		if calls != 2 {
+			t.Fatalf("expected 2 queries (primary + conditional fallback), got %d", calls)
+		}
+		if hist.Availability != HistoryAvailable || out[0].LastRun != nil || len(out[0].RecentRuns) != 0 || out[0].HistoryNotCovered {
+			t.Fatalf("expected honest no_runs with HistoryAvailable, got hist=%+v job=%+v", hist, out[0])
+		}
+	})
+
+	// (d) --user hard error or missing binary -> ZERO fallback query, existing error/unavailable path unchanged.
+	t.Run("user_hard_error_no_fallback", func(t *testing.T) {
+		for name, ret := range map[string]struct {
+			stderr string
+			err    error
+			wantAv HistoryAvailability
+		}{
+			"missing_binary": {"", exec.ErrNotFound, HistoryUnavailable},
+			"hard_error":     {"permission denied on user journal\n", errors.New("exit status 1"), HistoryPartial},
+		} {
+			calls := 0
+			p := NewJournalHistoryProvider()
+			p.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+				calls++
+				return nil, false, ret.stderr, ret.err
+			}
+			out, hist := p.EnrichJobs(context.Background(), userJobs)
+			if calls != 1 {
+				t.Fatalf("%s: expected 0 fallback calls (1 total), got %d", name, calls)
+			}
+			if hist.Availability != ret.wantAv || !out[0].HistoryNotCovered {
+				t.Fatalf("%s: expected avail=%q HistoryNotCovered=true, got hist=%+v job=%+v", name, ret.wantAv, hist, out[0])
+			}
+		}
+	})
+
+	// (e) SF-6: split-layout host where --user already returns entries must NEVER issue a second query.
+	t.Run("split_layout_no_extra_query", func(t *testing.T) {
+		calls := 0
+		p := NewJournalHistoryProvider()
+		p.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+			calls++
+			return []byte(userRunLines), false, "", nil
+		}
+		out, hist := p.EnrichJobs(context.Background(), userJobs)
+		if calls != 1 {
+			t.Fatalf("SF-6 violated: expected 1 query on split-layout host, got %d", calls)
+		}
+		if hist.Availability != HistoryAvailable || out[0].LastRun == nil {
+			t.Fatalf("expected clean run from --user, got hist=%+v job=%+v", hist, out[0])
+		}
+	})
+
+	// (f) SF-7: failed fallback batch retains last-known runs under J-9 (never wipes history).
+	t.Run("fallback_failure_retains_last_known_runs", func(t *testing.T) {
+		phase := 1
+		p := NewJournalHistoryProvider()
+		p.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+			if strings.Contains(strings.Join(args, " "), "--user") {
+				return nil, false, "", nil
+			}
+			if phase == 1 {
+				return []byte(userRunLines), false, "", nil
+			}
+			return nil, false, "temporary system journal I/O error\n", errors.New("exit status 1")
+		}
+		out1, _ := p.EnrichJobs(context.Background(), userJobs)
+		if out1[0].LastRun == nil {
+			t.Fatal("phase 1 expected fallback run")
+		}
+		phase = 2
+		out2, hist2 := p.EnrichJobs(context.Background(), userJobs)
+		if out2[0].LastRun == nil || len(out2[0].RecentRuns) != 1 {
+			t.Fatalf("SF-7 violated: failed fallback wiped retained history: %+v", out2[0])
+		}
+		if !out2[0].HistoryNotCovered || hist2.Availability != HistoryPartial || len(hist2.Warnings) == 0 {
+			t.Fatalf("SF-7 expected HistoryNotCovered + HistoryPartial + warning, got job=%+v hist=%+v", out2[0], hist2)
+		}
+	})
+}

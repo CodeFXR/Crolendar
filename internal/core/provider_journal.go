@@ -30,7 +30,26 @@ const (
 	sdMsgUnitFailed      = "be02cf6855d2428ba40df7e9d022f03d"
 	sdMsgUnitProcessExit = "98e322203f7a4ed290d09fe03c09fe15"
 	sdMsgUnitOOM         = "d9b373ed55a64feb8242e02dbe79a49c"
+
+	// Manager-only lifecycle fields (never _SYSTEMD_UNIT) so untrusted service
+	// output cannot forge unit start/stop/failure transitions (SF-5).
+	journalSystemdOutputFields = "UNIT,USER_UNIT,MESSAGE_ID,EXIT_CODE,EXIT_STATUS,JOB_RESULT,JOB_TYPE,UNIT_RESULT,INVOCATION_ID,_BOOT_ID,__REALTIME_TIMESTAMP,__MONOTONIC_TIMESTAMP,SYSLOG_IDENTIFIER,MESSAGE"
 )
+
+func buildUserJournalFallbackArgs(sinceArg, linesArg string, batch []string) []string {
+	args := make([]string, 0, 8+len(batch))
+	args = append(args,
+		"--no-pager",
+		"--output=json",
+		"--output-fields="+journalSystemdOutputFields,
+		"--since="+sinceArg,
+		"-n", linesArg,
+	)
+	for _, u := range batch {
+		args = append(args, "USER_UNIT="+u)
+	}
+	return args
+}
 
 type journalRunnerFunc func(ctx context.Context, args ...string) (stdout []byte, truncated bool, stderr string, err error)
 
@@ -232,7 +251,7 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 			args = append(args,
 				"--no-pager",
 				"--output=json",
-				"--output-fields=UNIT,USER_UNIT,MESSAGE_ID,EXIT_CODE,EXIT_STATUS,JOB_RESULT,JOB_TYPE,UNIT_RESULT,INVOCATION_ID,_BOOT_ID,__REALTIME_TIMESTAMP,__MONOTONIC_TIMESTAMP,SYSLOG_IDENTIFIER,MESSAGE",
+				"--output-fields="+journalSystemdOutputFields,
 				"--since="+sinceArg,
 				"-n", linesArg,
 				scopeFlag,
@@ -243,27 +262,89 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 
 			totalQueries++
 			stdout, byteTrunc, stderr, err := runner(ctx, args...)
+
+			var events []journalEvent
+			var lineCount, oversized int
+			var batchTruncated bool
+
 			if err != nil {
-				for _, u := range batch {
-					for _, jobIdx := range sysJobIndexByScopeUnit[scope][u] {
-						outJobs[jobIdx].HistoryNotCovered = true
+				// SOAK-FINDING-2: on non-split journald hosts (e.g. volatile /run/log/journal/system.journal
+				// only), `journalctl --user` may report unavailable ("No journal files were found")
+				// while USER_UNIT= entries live in the merged system journal. Retry conditionally
+				// only when --user is unavailable (never on missing binary or hard --user errors).
+				if scope == "user" && isJournalUnavailable(err, stderr) && !errors.Is(err, exec.ErrNotFound) {
+					fbArgs := buildUserJournalFallbackArgs(sinceArg, linesArg, batch)
+					fbOut, fbByteTrunc, fbStderr, fbErr := runner(ctx, fbArgs...)
+					if fbErr != nil {
+						for _, u := range batch {
+							for _, jobIdx := range sysJobIndexByScopeUnit[scope][u] {
+								outJobs[jobIdx].HistoryNotCovered = true
+							}
+						}
+						if isJournalUnavailable(fbErr, fbStderr) {
+							unavailQueries++
+						} else {
+							failedQueries++
+							warnings = append(warnings, fmt.Sprintf("journald user fallback: %s", sanitizeJournalErr(fbStderr, fbErr)))
+							// SF-7 / J-9: retain last-known history when fallback batch errors.
+							p.applyRetainedBatchRuns(outJobs, sysJobIndexByScopeUnit[scope], batch, runsByJobIdx)
+						}
+						continue
+					}
+					stdout, byteTrunc = fbOut, fbByteTrunc
+					events, lineCount, oversized = parseJournalJSONLines(stdout)
+					batchTruncated = byteTrunc || lineCount >= maxLines || oversized > 0
+				} else {
+					for _, u := range batch {
+						for _, jobIdx := range sysJobIndexByScopeUnit[scope][u] {
+							outJobs[jobIdx].HistoryNotCovered = true
+						}
+					}
+					if isJournalUnavailable(err, stderr) {
+						unavailQueries++
+					} else {
+						failedQueries++
+						warnings = append(warnings, fmt.Sprintf("journald %s: %s", scope, sanitizeJournalErr(stderr, err)))
+						// J-9: retain last-known history for the exact units in this failed batch.
+						p.applyRetainedBatchRuns(outJobs, sysJobIndexByScopeUnit[scope], batch, runsByJobIdx)
+					}
+					continue
+				}
+			} else {
+				events, lineCount, oversized = parseJournalJSONLines(stdout)
+				batchTruncated = byteTrunc || lineCount >= maxLines || oversized > 0
+
+				// SOAK-FINDING-2: under --output=json on non-split journald hosts, `journalctl --user`
+				// exits 0 with 0 bytes. Conditionally retry against the merged journal matching strictly
+				// on USER_UNIT= (never a permanent second query on split-layout hosts; SF-5, SF-6).
+				if scope == "user" && !batchTruncated && len(events) == 0 {
+					fbArgs := buildUserJournalFallbackArgs(sinceArg, linesArg, batch)
+					fbOut, fbByteTrunc, fbStderr, fbErr := runner(ctx, fbArgs...)
+					if fbErr != nil {
+						if !isJournalUnavailable(fbErr, fbStderr) {
+							for _, u := range batch {
+								for _, jobIdx := range sysJobIndexByScopeUnit[scope][u] {
+									outJobs[jobIdx].HistoryNotCovered = true
+								}
+							}
+							failedQueries++
+							warnings = append(warnings, fmt.Sprintf("journald user fallback: %s", sanitizeJournalErr(fbStderr, fbErr)))
+							// SF-7 / J-9: retain last-known history when fallback batch errors.
+							p.applyRetainedBatchRuns(outJobs, sysJobIndexByScopeUnit[scope], batch, runsByJobIdx)
+							continue
+						}
+						// System journal unavailable while --user succeeded cleanly with 0 entries:
+						// keep honest empty result from --user.
+					} else {
+						events, lineCount, oversized = parseJournalJSONLines(fbOut)
+						byteTrunc = fbByteTrunc
+						batchTruncated = byteTrunc || lineCount >= maxLines || oversized > 0
 					}
 				}
-				if isJournalUnavailable(err, stderr) {
-					unavailQueries++
-				} else {
-					failedQueries++
-					warnings = append(warnings, fmt.Sprintf("journald %s: %s", scope, sanitizeJournalErr(stderr, err)))
-					// J-9: retain last-known history for the exact units in this failed batch.
-					p.applyRetainedBatchRuns(outJobs, sysJobIndexByScopeUnit[scope], batch, runsByJobIdx)
-				}
-				continue
 			}
 
 			succeededQueries++
 			systemdCovered = true
-			events, lineCount, oversized := parseJournalJSONLines(stdout)
-			batchTruncated := byteTrunc || lineCount >= maxLines || oversized > 0
 			if oversized > 0 {
 				skippedOversizedLines += oversized
 				summary.Truncated = true
@@ -638,7 +719,22 @@ func buildSystemdUnitRuns(events []journalEvent, scope string) map[string][]RunR
 
 	// Fallback open run per unit when INVOCATION_ID is absent (older systemd).
 	openNoInv := make(map[string]*pendingSystemdRun)
+	noInvRuns := make(map[string][]RunRecord)
 	out := make(map[string][]RunRecord)
+
+	// SF-4: deduplicate identical lifecycle events (e.g. merged split-layout journals
+	// emitting the same record twice) by invocation + realtime timestamp.
+	type eventDedupeKey struct {
+		unit       string
+		inv        string
+		msgID      string
+		rtNano     int64
+		jobResult  string
+		unitResult string
+		exitCode   string
+		exitStatus string
+	}
+	seenEvents := make(map[eventDedupeKey]struct{}, len(events))
 
 	ensureInv := func(unit, inv string, ev journalEvent) *pendingSystemdRun {
 		k := invKey{unit: unit, inv: inv}
@@ -680,6 +776,21 @@ func buildSystemdUnitRuns(events []journalEvent, scope string) map[string][]RunR
 			continue
 		}
 
+		dk := eventDedupeKey{
+			unit:       unit,
+			inv:        ev.InvocationID,
+			msgID:      ev.MessageID,
+			rtNano:     ev.Realtime.UnixNano(),
+			jobResult:  ev.JobResult,
+			unitResult: ev.UnitResult,
+			exitCode:   ev.ExitCode,
+			exitStatus: ev.ExitStatus,
+		}
+		if _, dup := seenEvents[dk]; dup {
+			continue
+		}
+		seenEvents[dk] = struct{}{}
+
 		if ev.InvocationID != "" {
 			r := ensureInv(unit, ev.InvocationID, ev)
 			if isStart {
@@ -712,7 +823,7 @@ func buildSystemdUnitRuns(events []journalEvent, scope string) map[string][]RunR
 		// No INVOCATION_ID fallback: pair Starting -> terminal event chronologically.
 		if isStart {
 			if prev, ok := openNoInv[unit]; ok {
-				out[unit] = append(out[unit], prev.toRecord())
+				noInvRuns[unit] = append(noInvRuns[unit], prev.toRecord())
 			}
 			openNoInv[unit] = &pendingSystemdRun{
 				start:     ev.Realtime,
@@ -732,7 +843,7 @@ func buildSystemdUnitRuns(events []journalEvent, scope string) map[string][]RunR
 			} else if isSuccess {
 				rec.Outcome = RunOutcomeSuccess
 			}
-			out[unit] = append(out[unit], rec)
+			noInvRuns[unit] = append(noInvRuns[unit], rec)
 			continue
 		}
 		if isFail {
@@ -747,16 +858,33 @@ func buildSystemdUnitRuns(events []journalEvent, scope string) map[string][]RunR
 				r.endMono = ev.MonoUsec
 				r.hasEndM = true
 			}
-			out[unit] = append(out[unit], r.toRecord())
+			noInvRuns[unit] = append(noInvRuns[unit], r.toRecord())
 			delete(openNoInv, unit)
 		}
 	}
 
+	invStartSeen := make(map[string]map[int64]struct{})
 	for _, k := range invOrder {
-		out[k.unit] = append(out[k.unit], invRuns[k].toRecord())
+		rec := invRuns[k].toRecord()
+		out[k.unit] = append(out[k.unit], rec)
+		if invStartSeen[k.unit] == nil {
+			invStartSeen[k.unit] = make(map[int64]struct{})
+		}
+		invStartSeen[k.unit][rec.Start.UnixNano()] = struct{}{}
 	}
 	for unit, r := range openNoInv {
-		out[unit] = append(out[unit], r.toRecord())
+		noInvRuns[unit] = append(noInvRuns[unit], r.toRecord())
+	}
+	for unit, runs := range noInvRuns {
+		seenStarts := invStartSeen[unit]
+		for _, rec := range runs {
+			if seenStarts != nil {
+				if _, dup := seenStarts[rec.Start.UnixNano()]; dup {
+					continue
+				}
+			}
+			out[unit] = append(out[unit], rec)
+		}
 	}
 	return out
 }
@@ -1063,7 +1191,14 @@ func normalizeJobRuns(runs []RunRecord) ([]RunRecord, int) {
 			return valid[i].Start.After(valid[j].Start)
 		}
 		// Prefer failure > success > unknown on identical start timestamp.
-		return outcomeRank(valid[i].Outcome) > outcomeRank(valid[j].Outcome)
+		if outcomeRank(valid[i].Outcome) != outcomeRank(valid[j].Outcome) {
+			return outcomeRank(valid[i].Outcome) > outcomeRank(valid[j].Outcome)
+		}
+		// Prefer completed duration when start and outcome match.
+		if valid[i].HasDuration != valid[j].HasDuration {
+			return valid[i].HasDuration
+		}
+		return valid[i].Duration > valid[j].Duration
 	})
 	dedup := make([]RunRecord, 0, min(len(valid), MaxRunRecordsPerJob))
 	dropped := 0

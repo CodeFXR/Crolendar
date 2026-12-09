@@ -355,11 +355,14 @@ func removeSystemdExport(ctx context.Context, p Proposal, opts ExportOptions) (s
 		}
 	}
 
-	if stderr, err := runner(ctx, "--user", "daemon-reload"); err != nil && p.State != ProposalExportFailed {
+	if stderr, err := runner(ctx, "--user", "daemon-reload"); err != nil && p.State != ProposalExportFailed && drift != DriftMissing {
 		return "", fmt.Errorf("systemctl --user daemon-reload after removal failed: %s", sanitizeExportErr(stderr, err))
 	}
 	if p.State == ProposalExportFailed {
 		return fmt.Sprintf("cleaned up partial systemd export artifacts (%s, %s)", timerName, serviceName), nil
+	}
+	if drift == DriftMissing {
+		return fmt.Sprintf("exported systemd units (%s, %s) were already missing; cleaned proposal record", timerName, serviceName), nil
 	}
 	return fmt.Sprintf("disabled %s and removed %s, %s", timerName, timerName, serviceName), nil
 }

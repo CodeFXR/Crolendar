@@ -964,3 +964,289 @@ func TestStep7SEC52_PartialSystemdServiceOnlyCleanupAndCrontabBackupNotStranded(
 		t.Fatalf("SEC-52 expected Reject to succeed after failed crontab install without stranded artifacts, got err=%v state=%s", err, rejected.State)
 	}
 }
+
+func TestSoakFinding1_UIStatusLabelMatrix(t *testing.T) {
+	cases := []struct {
+		state ProposalState
+		drift DriftState
+		want  string
+	}{
+		{ProposalExported, DriftNone, "done"},
+		{ProposalExported, DriftClean, "done"},
+		{ProposalExported, DriftDrifted, "drifted"},
+		{ProposalExported, DriftMissing, "missing"},
+		{ProposalPending, DriftNone, "waiting on you"},
+		{ProposalPending, DriftDrifted, "waiting on you"},
+		{ProposalPending, DriftMissing, "waiting on you"},
+		{ProposalApproved, DriftMissing, "working"},
+		{ProposalRejected, DriftMissing, "rejected"},
+		{ProposalExportFailed, DriftMissing, "failed"},
+		{ProposalWithdrawn, DriftMissing, "withdrawn"},
+	}
+	for _, tc := range cases {
+		if got := UIStatusLabel(tc.state, tc.drift); got != tc.want {
+			t.Fatalf("UIStatusLabel(%q, %q) = %q, want %q", tc.state, tc.drift, got, tc.want)
+		}
+	}
+}
+
+func TestSoakFinding1_MissingArtifactGatesAllThreeExporters(t *testing.T) {
+	ctx := context.Background()
+	approver, err := NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Crontab exporter: missing managed block & missing crontab both yield DriftMissing,
+	//    re-export succeeds WITHOUT ForceDrift, and remove-export succeeds reporting already absent.
+	t.Run("crontab", func(t *testing.T) {
+		store, _ := newTestProposalStore(t)
+		liveCrontab := "0 1 * * * /usr/bin/existing\n"
+		crontabExists := true
+		opts := ExportOptions{
+			CrontabIO: CrontabExportIO{
+				Read: func(ctx context.Context) (string, bool, error) {
+					return liveCrontab, crontabExists, nil
+				},
+				Install: func(ctx context.Context, path string) error {
+					b, err := os.ReadFile(path)
+					if err != nil {
+						return err
+					}
+					liveCrontab = string(b)
+					crontabExists = true
+					return nil
+				},
+			},
+		}
+		prop, err := store.Propose(ProposeInput{
+			Title:        "Missing crontab test",
+			Command:      "/usr/bin/true",
+			ScheduleKind: ScheduleCron,
+			ScheduleExpr: "15 * * * *",
+			Target:       ExportTargetCrontab,
+			Proposer:     "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exported, err := store.ApproveAndExport(ctx, approver, prop.ID, prop.ContentHash, opts)
+		if err != nil {
+			t.Fatalf("initial crontab export failed: %v", err)
+		}
+		// EB-15: intact DriftClean second export without ForceDrift still refuses.
+		if _, err := store.ApproveAndExport(ctx, approver, prop.ID, exported.ContentHash, opts); err == nil {
+			t.Fatal("EB-15 expected intact crontab re-export without ForceDrift to refuse")
+		}
+		// Wholesale crontab replacement removes managed block -> DriftMissing.
+		liveCrontab = "0 1 * * * /usr/bin/existing\n"
+		drift, detail := CheckDrift(ctx, exported, opts)
+		if drift != DriftMissing || UIStatusLabel(exported.State, drift) != "missing" {
+			t.Fatalf("expected DriftMissing/missing, got %q/%q (%q)", drift, UIStatusLabel(exported.State, drift), detail)
+		}
+		// EB-2: wrong hash still refused on missing re-export.
+		if _, err := store.ApproveAndExport(ctx, approver, prop.ID, "badhash", opts); err == nil {
+			t.Fatal("EB-2 expected wrong hash to refuse missing re-export")
+		}
+		// SF-2: re-export WITHOUT ForceDrift succeeds and restores managed block.
+		recovered, err := store.ApproveAndExport(ctx, approver, prop.ID, exported.ContentHash, opts)
+		if err != nil {
+			t.Fatalf("SF-2 expected crontab re-export under DriftMissing without ForceDrift to succeed, got: %v", err)
+		}
+		if d, reason := CheckDrift(ctx, recovered, opts); d != DriftClean {
+			t.Fatalf("expected DriftClean after missing crontab recovery, got %q (%q)", d, reason)
+		}
+		// Now remove the entire crontab -> DriftMissing -> Export() without ForceDrift also recovers.
+		liveCrontab = ""
+		crontabExists = false
+		if d, _ := CheckDrift(ctx, recovered, opts); d != DriftMissing {
+			t.Fatalf("expected DriftMissing when crontab deleted, got %q", d)
+		}
+		recovered2, err := store.Export(ctx, approver, prop.ID, opts)
+		if err != nil {
+			t.Fatalf("SF-2 expected Export() under DriftMissing without ForceDrift to succeed, got: %v", err)
+		}
+		if d, _ := CheckDrift(ctx, recovered2, opts); d != DriftClean {
+			t.Fatalf("expected DriftClean after Export() recovery, got %q", d)
+		}
+		// Remove managed block again -> RemoveExport WITHOUT ForceDrift cleans proposal and reports absent.
+		liveCrontab = "0 1 * * * /usr/bin/existing\n"
+		removed, summary, err := store.RemoveExport(ctx, approver, prop.ID, opts)
+		if err != nil {
+			t.Fatalf("SF-2 expected RemoveExport under DriftMissing without ForceDrift to succeed, got: %v", err)
+		}
+		if removed.State != ProposalWithdrawn || removed.Export != nil {
+			t.Fatalf("expected withdrawn with cleared Export, got state=%q export=%+v", removed.State, removed.Export)
+		}
+		if !strings.Contains(strings.ToLower(summary), "absent") && !strings.Contains(strings.ToLower(summary), "empty") {
+			t.Fatalf("expected summary to report crontab block already gone, got %q", summary)
+		}
+	})
+
+	// 2. Systemd exporter: both unit files gone -> DriftMissing (SF-2),
+	//    partial-missing (1 of 2 files gone) -> stays DriftDrifted (SF-3).
+	t.Run("systemd", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		unitDir := filepath.Join(dir, "systemd-user")
+		opts := ExportOptions{
+			SystemdUnitDir: unitDir,
+			SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+		}
+		prop, err := store.Propose(ProposeInput{
+			Title:        "Missing systemd test",
+			Command:      "/usr/bin/true",
+			ScheduleKind: ScheduleCron,
+			ScheduleExpr: "20 * * * *",
+			Target:       ExportTargetSystemd,
+			Proposer:     "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exported, err := store.ApproveAndExport(ctx, approver, prop.ID, prop.ContentHash, opts)
+		if err != nil {
+			t.Fatalf("initial systemd export failed: %v", err)
+		}
+		svcPath := filepath.Join(unitDir, "crolendar-"+prop.ID+".service")
+		tmrPath := filepath.Join(unitDir, "crolendar-"+prop.ID+".timer")
+
+		// SF-3: deleting ONLY .timer leaves partial-missing as DriftDrifted (blocks without ForceDrift).
+		if err := os.Remove(tmrPath); err != nil {
+			t.Fatal(err)
+		}
+		if d, _ := CheckDrift(ctx, exported, opts); d != DriftDrifted {
+			t.Fatalf("SF-3 expected partial-missing systemd unit to stay DriftDrifted, got %q", d)
+		}
+		if _, err := store.ApproveAndExport(ctx, approver, prop.ID, exported.ContentHash, opts); err == nil {
+			t.Fatal("SF-3 expected partial-missing DriftDrifted re-export without ForceDrift to refuse")
+		}
+		if _, _, err := store.RemoveExport(ctx, approver, prop.ID, opts); err == nil {
+			t.Fatal("SF-3 expected partial-missing DriftDrifted RemoveExport without ForceDrift to refuse")
+		}
+
+		// Deleting BOTH unit files -> DriftMissing (SF-2).
+		if err := os.Remove(svcPath); err != nil {
+			t.Fatal(err)
+		}
+		drift, detail := CheckDrift(ctx, exported, opts)
+		if drift != DriftMissing || UIStatusLabel(exported.State, drift) != "missing" {
+			t.Fatalf("expected DriftMissing/missing, got %q/%q (%q)", drift, UIStatusLabel(exported.State, drift), detail)
+		}
+		// SF-2: re-export WITHOUT ForceDrift recovers both unit files.
+		recovered, err := store.ApproveAndExport(ctx, approver, prop.ID, exported.ContentHash, opts)
+		if err != nil {
+			t.Fatalf("SF-2 expected systemd re-export under DriftMissing without ForceDrift to succeed, got: %v", err)
+		}
+		if d, reason := CheckDrift(ctx, recovered, opts); d != DriftClean {
+			t.Fatalf("expected DriftClean after missing systemd recovery, got %q (%q)", d, reason)
+		}
+		// Delete both unit files again -> RemoveExport WITHOUT ForceDrift cleans proposal and reports already missing.
+		_ = os.Remove(svcPath)
+		_ = os.Remove(tmrPath)
+		removed, summary, err := store.RemoveExport(ctx, approver, prop.ID, opts)
+		if err != nil {
+			t.Fatalf("SF-2 expected systemd RemoveExport under DriftMissing without ForceDrift to succeed, got: %v", err)
+		}
+		if removed.State != ProposalWithdrawn || removed.Export != nil {
+			t.Fatalf("expected withdrawn with cleared Export, got state=%q export=%+v", removed.State, removed.Export)
+		}
+		if !strings.Contains(strings.ToLower(summary), "already missing") {
+			t.Fatalf("expected summary to report systemd units already missing, got %q", summary)
+		}
+	})
+
+	// 3. K8s YAML exporter: deleted file -> DriftMissing, re-export & remove-export succeed without ForceDrift.
+	t.Run("k8s_yaml", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		outPath := filepath.Join(dir, "cronjob.yaml")
+		prop, err := store.Propose(ProposeInput{
+			Title:         "Missing k8s test",
+			Command:       "/usr/bin/true",
+			ScheduleKind:  ScheduleCron,
+			ScheduleExpr:  "25 * * * *",
+			Target:        ExportTargetK8sYAML,
+			K8sOutputPath: outPath,
+			Proposer:      "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := ExportOptions{K8sOutputPath: outPath}
+		exported, err := store.ApproveAndExport(ctx, approver, prop.ID, prop.ContentHash, opts)
+		if err != nil {
+			t.Fatalf("initial k8s export failed: %v", err)
+		}
+		if err := os.Remove(outPath); err != nil {
+			t.Fatal(err)
+		}
+		drift, detail := CheckDrift(ctx, exported, opts)
+		if drift != DriftMissing || UIStatusLabel(exported.State, drift) != "missing" {
+			t.Fatalf("expected DriftMissing/missing, got %q/%q (%q)", drift, UIStatusLabel(exported.State, drift), detail)
+		}
+		// SF-2: re-export WITHOUT ForceDrift restores YAML file.
+		recovered, err := store.ApproveAndExport(ctx, approver, prop.ID, exported.ContentHash, opts)
+		if err != nil {
+			t.Fatalf("SF-2 expected k8s re-export under DriftMissing without ForceDrift to succeed, got: %v", err)
+		}
+		if d, reason := CheckDrift(ctx, recovered, opts); d != DriftClean {
+			t.Fatalf("expected DriftClean after missing k8s recovery, got %q (%q)", d, reason)
+		}
+		// Delete YAML again -> RemoveExport WITHOUT ForceDrift cleans proposal and reports already missing.
+		if err := os.Remove(outPath); err != nil {
+			t.Fatal(err)
+		}
+		removed, summary, err := store.RemoveExport(ctx, approver, prop.ID, opts)
+		if err != nil {
+			t.Fatalf("SF-2 expected k8s RemoveExport under DriftMissing without ForceDrift to succeed, got: %v", err)
+		}
+		if removed.State != ProposalWithdrawn || removed.Export != nil {
+			t.Fatalf("expected withdrawn with cleared Export, got state=%q export=%+v", removed.State, removed.Export)
+		}
+		if !strings.Contains(strings.ToLower(summary), "already missing") {
+			t.Fatalf("expected summary to report k8s YAML already missing, got %q", summary)
+		}
+	})
+}
+
+func TestSoakFix3_ProposalsStoreErrorWordingAndDuplicateKeyRejection(t *testing.T) {
+	// 1. Truncated JSON must be reported as a parse failure, NOT as a duplicate JSON key.
+	t.Run("truncated_json", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		p := filepath.Join(dir, "proposals.json")
+		if err := os.WriteFile(p, []byte(`{"schema_version":1,"proposals":[{"id":"p-1234567890ab"`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := store.List()
+		if err == nil {
+			t.Fatal("expected error on truncated proposals.json")
+		}
+		msg := err.Error()
+		if strings.Contains(strings.ToLower(msg), "duplicate json key") {
+			t.Fatalf("Fix 3 regression: truncated file mislabelled as duplicate JSON key: %q", msg)
+		}
+		if !strings.Contains(msg, "parse proposals store:") {
+			t.Fatalf("expected parse failure wording, got %q", msg)
+		}
+	})
+
+	// 2. Genuine duplicate JSON key (exact & case-folded) must STILL be rejected and labelled clearly (SF-8).
+	for name, payload := range map[string]string{
+		"exact_duplicate":       `{"schema_version":1,"proposals":[],"proposals":[]}`,
+		"case_folded_duplicate": `{"schema_version":1,"proposals":[],"Proposals":[]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, dir := newTestProposalStore(t)
+			p := filepath.Join(dir, "proposals.json")
+			if err := os.WriteFile(p, []byte(payload), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := store.List()
+			if err == nil {
+				t.Fatalf("SF-8 expected %s to be rejected", name)
+			}
+			if !strings.Contains(err.Error(), "duplicate JSON key") {
+				t.Fatalf("SF-8 expected duplicate JSON key error wording, got %q", err.Error())
+			}
+		})
+	}
+}

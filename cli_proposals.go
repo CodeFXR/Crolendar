@@ -192,8 +192,11 @@ func runShowProposalCLI(args []string) int {
 		}
 	}
 	fmt.Println("Note:     First run is the next scheduled occurrence (never run on enable).")
-	if prev.Drift == core.DriftDrifted {
+	switch prev.Drift {
+	case core.DriftDrifted:
 		fmt.Printf("DRIFTED:  %s\n", prev.DriftDetail)
+	case core.DriftMissing:
+		fmt.Printf("MISSING:  %s\n", prev.DriftDetail)
 	}
 	fmt.Printf("\nExact Artifact (%s):\n%s\n", prev.ArtifactTitle, prev.ArtifactText)
 	return 0

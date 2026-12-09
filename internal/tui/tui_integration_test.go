@@ -892,3 +892,166 @@ func TestTUIQoLSystemDefaultsToggleSidebarSectionsAndCleanRows(t *testing.T) {
 		t.Fatalf("expected redundant inline sub-control hint removed from Settings view:\n%s", settingsPlain)
 	}
 }
+
+func TestSoakFinding1_TUIMissingExportPresentationAndRecoveryAllThreeExporters(t *testing.T) {
+	ctx := context.Background()
+	approver, err := core.NewHumanApprover("tui")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type exporterCase struct {
+		name           string
+		target         core.ExportTargetKind
+		setup          func(t *testing.T, dir string) (core.ExportOptions, string, func())
+		expectedDetail string
+	}
+
+	cases := []exporterCase{
+		{
+			name:   "crontab",
+			target: core.ExportTargetCrontab,
+			setup: func(t *testing.T, dir string) (core.ExportOptions, string, func()) {
+				live := "0 1 * * * /usr/bin/existing\n"
+				opts := core.ExportOptions{
+					CrontabIO: core.CrontabExportIO{
+						Read: func(ctx context.Context) (string, bool, error) { return live, true, nil },
+						Install: func(ctx context.Context, path string) error {
+							b, err := os.ReadFile(path)
+							if err != nil {
+								return err
+							}
+							live = string(b)
+							return nil
+						},
+					},
+				}
+				return opts, "", func() { live = "0 1 * * * /usr/bin/existing\n" }
+			},
+			expectedDetail: "managed crontab block is missing",
+		},
+		{
+			name:   "systemd",
+			target: core.ExportTargetSystemd,
+			setup: func(t *testing.T, dir string) (core.ExportOptions, string, func()) {
+				unitDir := filepath.Join(dir, "systemd-user")
+				opts := core.ExportOptions{
+					SystemdUnitDir: unitDir,
+					SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+				}
+				return opts, "", func() {
+					entries, _ := os.ReadDir(unitDir)
+					for _, e := range entries {
+						_ = os.Remove(filepath.Join(unitDir, e.Name()))
+					}
+				}
+			},
+			expectedDetail: "exported systemd unit files are missing from disk",
+		},
+		{
+			name:   "k8s_yaml",
+			target: core.ExportTargetK8sYAML,
+			setup: func(t *testing.T, dir string) (core.ExportOptions, string, func()) {
+				outPath := filepath.Join(dir, "cronjob.yaml")
+				return core.ExportOptions{K8sOutputPath: outPath}, outPath, func() { _ = os.Remove(outPath) }
+			},
+			expectedDetail: "exported Kubernetes YAML file is missing from disk",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := privateTempDir(t)
+			store, err := core.NewProposalStore(filepath.Join(dir, "proposals.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts, k8sPath, deleteArtifact := tc.setup(t, dir)
+			prop, err := store.Propose(core.ProposeInput{
+				Title:         "Missing TUI " + tc.name,
+				Command:       "/usr/bin/true",
+				ScheduleKind:  core.ScheduleCron,
+				ScheduleExpr:  "15 * * * *",
+				Target:        tc.target,
+				K8sOutputPath: k8sPath,
+				Proposer:      "user",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApproveAndExport(ctx, approver, prop.ID, prop.ContentHash, opts); err != nil {
+				t.Fatalf("initial export failed: %v", err)
+			}
+
+			// Delete artifact externally -> must show [missing] in list and Status: missing + MISSING: <detail> in review.
+			deleteArtifact()
+
+			app := core.NewAppState(nil, []core.JobProvider{stubTUIProvider{name: "cron", items: nil}})
+			app.ProposalStore = store
+			m := NewModel(ctx, app)
+			m.exportOpts = opts
+			m.view.loading = false
+			next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+			m = next.(Model)
+			next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}}) // Inbox
+			m = next.(Model)
+			next, _ = m.Update(loadProposalsCmd(ctx, store, opts)())
+			m = next.(Model)
+
+			listPlain := ansi.Strip(m.View())
+			if !strings.Contains(listPlain, "[missing") {
+				t.Fatalf("expected [missing] badge in Inbox list for %s:\n%s", tc.name, listPlain)
+			}
+
+			// Open review -> check Status: missing and MISSING: detail banner.
+			next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+			m = next.(Model)
+			reviewPlain := ansi.Strip(m.View())
+			if !strings.Contains(reviewPlain, "Status: missing") || !strings.Contains(reviewPlain, "MISSING:") || !strings.Contains(reviewPlain, tc.expectedDetail) {
+				t.Fatalf("expected Status: missing and MISSING detail %q in TUI review for %s:\n%s", tc.expectedDetail, tc.name, reviewPlain)
+			}
+
+			// SF-2: pressing [a] re-exports directly WITHOUT inboxModeConfirmDrift and WITHOUT ForceDrift!
+			next, reExportCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+			m = next.(Model)
+			if m.view.inboxState == inboxModeConfirmDrift {
+				t.Fatalf("SF-2 violated: pressing [a] on DriftMissing opened drift confirmation modal for %s", tc.name)
+			}
+			if reExportCmd == nil {
+				t.Fatalf("expected immediate re-export cmd on [a] for missing %s", tc.name)
+			}
+			next, _ = m.Update(reExportCmd())
+			m = next.(Model)
+			if m.view.inboxError != "" {
+				t.Fatalf("TUI missing re-export failed for %s: %q", tc.name, m.view.inboxError)
+			}
+			next, _ = m.Update(loadProposalsCmd(ctx, store, opts)())
+			m = next.(Model)
+			if m.view.inboxPreview == nil || m.view.inboxPreview.Drift != core.DriftClean {
+				t.Fatalf("expected DriftClean after TUI missing re-export for %s, got %+v", tc.name, m.view.inboxPreview)
+			}
+
+			// Delete artifact again -> pressing [d] removes directly WITHOUT inboxModeConfirmDrift!
+			deleteArtifact()
+			next, _ = m.Update(loadProposalsCmd(ctx, store, opts)())
+			m = next.(Model)
+			next, removeCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+			m = next.(Model)
+			if m.view.inboxState == inboxModeConfirmDrift {
+				t.Fatalf("SF-2 violated: pressing [d] on DriftMissing opened drift confirmation modal for %s", tc.name)
+			}
+			if removeCmd == nil {
+				t.Fatalf("expected immediate remove cmd on [d] for missing %s", tc.name)
+			}
+			next, _ = m.Update(removeCmd())
+			m = next.(Model)
+			if m.view.inboxError != "" {
+				t.Fatalf("TUI missing remove-export failed for %s: %q", tc.name, m.view.inboxError)
+			}
+			gotProp, err := store.Get(prop.ID)
+			if err != nil || gotProp.State != core.ProposalWithdrawn {
+				t.Fatalf("expected withdrawn proposal after TUI remove-export for %s, got err=%v state=%q", tc.name, err, gotProp.State)
+			}
+		})
+	}
+}

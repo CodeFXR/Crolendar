@@ -49,8 +49,13 @@ const (
 // UIStatusLabel maps a ProposalState (and optional DriftState) to the canonical
 // user-facing vocabulary shared across TUI, CLI, and MCP read-back (P-2).
 func UIStatusLabel(state ProposalState, drift DriftState) string {
-	if state == ProposalExported && drift == DriftDrifted {
-		return "drifted"
+	if state == ProposalExported {
+		switch drift {
+		case DriftDrifted:
+			return "drifted"
+		case DriftMissing:
+			return "missing"
+		}
 	}
 	switch state {
 	case ProposalPending:
@@ -389,7 +394,7 @@ func (s *ProposalStore) loadLocked() ([]Proposal, []string, error) {
 		return nil, dirWarns, errors.New("proposals store is empty/corrupt; refusing writes (EB-18)")
 	}
 	if err := rejectDuplicateJSONKeys(data, maxDumpJSONDepth); err != nil {
-		return nil, dirWarns, fmt.Errorf("proposals store duplicate JSON key: %w", err)
+		return nil, dirWarns, fmt.Errorf("parse proposals store: %w", err)
 	}
 
 	var env proposalsFileEnvelope
@@ -938,10 +943,15 @@ func (s *ProposalStore) approveLocked(ps []Proposal, idx int, approver HumanAppr
 func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int, approver HumanApprover, opts ExportOptions) (Proposal, error) {
 	p := &ps[idx]
 	if p.State == ProposalExported && !opts.ForceDrift {
-		// EB-15: Concurrent second export on already-exported proposal is a clean refusal.
-		return Proposal{}, fmt.Errorf("proposal %s is already exported (EB-15)", p.ID)
+		// Re-exporting a missing artifact is the recovery path and does not
+		// require --force-drift; intact or drifted exports still refuse (EB-9, EB-15).
+		drift, _ := CheckDrift(ctx, *p, opts)
+		if drift != DriftMissing {
+			// EB-15: Concurrent second export on already-exported proposal is a clean refusal.
+			return Proposal{}, fmt.Errorf("proposal %s is already exported (EB-15)", p.ID)
+		}
 	}
-	if p.State != ProposalApproved && p.State != ProposalExportFailed && !(p.State == ProposalExported && opts.ForceDrift) {
+	if p.State != ProposalApproved && p.State != ProposalExportFailed && p.State != ProposalExported {
 		return Proposal{}, fmt.Errorf("proposal %s must be approved before export (current state: %s)", p.ID, p.State)
 	}
 
@@ -1105,8 +1115,9 @@ func (s *ProposalStore) Export(ctx context.Context, approver HumanApprover, id s
 
 // ApproveAndExport executes Approve bound to expectedHash followed immediately
 // by Export under a single store lock acquisition (EB-2, EB-9, EB-15).
-// When opts.ForceDrift is true and the proposal is already exported, it verifies
-// expectedHash against the approved content hash and re-exports over the drifted artifact.
+// When the proposal is already exported and either opts.ForceDrift is true or
+// the exported artifact is missing on disk (DriftMissing), it verifies
+// expectedHash against the approved content hash and re-exports the artifact.
 func (s *ProposalStore) ApproveAndExport(ctx context.Context, approver HumanApprover, id string, expectedHash string, opts ExportOptions) (Proposal, error) {
 	if err := approver.valid(); err != nil {
 		return Proposal{}, err
@@ -1136,7 +1147,15 @@ func (s *ProposalStore) ApproveAndExport(ctx context.Context, approver HumanAppr
 			return fmt.Errorf("proposal %q not found", id)
 		}
 		p := &ps[idx]
-		if p.State == ProposalExported && opts.ForceDrift {
+		allowReexport := false
+		if p.State == ProposalExported {
+			allowReexport = opts.ForceDrift
+			if !allowReexport {
+				drift, _ := CheckDrift(ctx, *p, opts)
+				allowReexport = drift == DriftMissing
+			}
+		}
+		if allowReexport {
 			computed, err := ComputeProposalContentHash(*p)
 			if err != nil {
 				return err

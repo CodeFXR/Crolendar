@@ -743,11 +743,12 @@ func TestMCPStep7ProposeAndStatusReadbackEB1(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unitDir := filepath.Join(dir, "systemd-user")
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	unitDir := filepath.Join(dir, "systemd", "user")
 	if err := os.MkdirAll(unitDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_, err = store.ApproveAndExport(context.Background(), approver, proposed.ProposalID, proposed.ContentHash, core.ExportOptions{
+	expProp, err := store.ApproveAndExport(context.Background(), approver, proposed.ProposalID, proposed.ContentHash, core.ExportOptions{
 		SystemdUnitDir: unitDir,
 		SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
 	})
@@ -756,7 +757,23 @@ func TestMCPStep7ProposeAndStatusReadbackEB1(t *testing.T) {
 	}
 
 	gotAfter := callToolJSON[GetProposalOutput](t, session, "get_proposal", map[string]any{"proposal_id": proposed.ProposalID})
-	if gotAfter.Proposal.State != "exported" || gotAfter.Proposal.UIStatus != "done" || len(gotAfter.History) < 3 {
-		t.Fatalf("expected exported/done after human approval, got %+v", gotAfter)
+	if gotAfter.Proposal.State != "exported" || gotAfter.Proposal.UIStatus != "done" || gotAfter.Proposal.Drift != "clean" || len(gotAfter.History) < 3 {
+		t.Fatalf("expected exported/done/clean after human approval, got %+v", gotAfter)
+	}
+
+	// SOAK-FINDING-1: deleting the exported artifacts externally must surface
+	// UIStatus "missing" (never "done") in both get_proposal and list_proposals.
+	for _, wp := range expProp.Export.WrittenPaths {
+		if err := os.Remove(wp); err != nil {
+			t.Fatalf("remove exported unit %s: %v", wp, err)
+		}
+	}
+	gotMissing := callToolJSON[GetProposalOutput](t, session, "get_proposal", map[string]any{"proposal_id": proposed.ProposalID})
+	if gotMissing.Proposal.State != "exported" || gotMissing.Proposal.UIStatus != "missing" || gotMissing.Proposal.Drift != "missing" {
+		t.Fatalf("SOAK-FINDING-1: expected exported/missing in get_proposal, got %+v", gotMissing.Proposal)
+	}
+	listedMissing := callToolJSON[ListProposalsOutput](t, session, "list_proposals", map[string]any{"state": "exported"})
+	if len(listedMissing.Proposals) != 1 || listedMissing.Proposals[0].UIStatus != "missing" || listedMissing.Proposals[0].Drift != "missing" {
+		t.Fatalf("SOAK-FINDING-1: expected exported/missing in list_proposals, got %+v", listedMissing.Proposals)
 	}
 }

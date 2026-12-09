@@ -46,7 +46,7 @@ func (s *Server) registerProposalTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_proposals",
 		Title:       "List Job Proposals",
-		Description: "List job proposals and their lifecycle states (waiting on you, done, rejected, failed, withdrawn, drifted) so an agent can observe approval progress.",
+		Description: "List job proposals and their lifecycle states (waiting on you, done, rejected, failed, withdrawn, drifted, missing) so an agent can observe approval progress.",
 		Annotations: readProposalsAnn,
 	}, s.handleListProposals)
 

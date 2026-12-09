@@ -451,6 +451,16 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.view.inboxState = inboxModeConfirmDrift
 			return m, nil
 		}
+		if p.State == core.ProposalExported && drift == core.DriftMissing {
+			opts := m.exportOpts
+			if p.Target == core.ExportTargetK8sYAML {
+				opts.K8sOutputPath = strings.TrimSpace(m.view.inboxK8sPath)
+			}
+			m.view.inboxWorking = true
+			m.view.inboxError = ""
+			m.view.inboxNotice = "working: re-exporting missing artifact..."
+			return m, retryExportProposalCmd(m.appCtx, m.app.ProposalStore, p.ID, p.ContentHash, opts)
+		}
 		if p.State != core.ProposalPending && p.State != core.ProposalExportFailed {
 			m.view.inboxError = fmt.Sprintf("Cannot approve proposal in state %q", core.UIStatusLabel(p.State, drift))
 			return m, nil
@@ -645,8 +655,11 @@ func renderInboxView(m Model, width, height int) string {
 			appendWrappedPlain(&detailLines, "Next 3:   (none in next 366 days)", innerW)
 		}
 		appendWrappedStyled(&detailLines, "Note:     First run is the next scheduled occurrence (never run on enable).", okTextStyle, innerW)
-		if prev.Drift == core.DriftDrifted {
+		switch prev.Drift {
+		case core.DriftDrifted:
 			appendWrappedStyled(&detailLines, "DRIFTED:  "+prev.DriftDetail, errorTextStyle, innerW)
+		case core.DriftMissing:
+			appendWrappedStyled(&detailLines, "MISSING:  "+prev.DriftDetail, warnTextStyle, innerW)
 		}
 		if p.Export != nil && p.Export.FailedStep != "" {
 			appendWrappedStyled(&detailLines, fmt.Sprintf("Failed step: %s (%s)", p.Export.FailedStep, p.Export.FailureError), errorTextStyle, innerW)
