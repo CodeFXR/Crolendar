@@ -1,0 +1,356 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/CodeFXR/Crolendar/internal/core"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+)
+
+func TestUXRound2_PhoneStyleAlertsLifecycleAndCleanFooter(t *testing.T) {
+	dir := privateTempDir(t)
+	cfgPath := filepath.Join(dir, "config.json")
+	store, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatalf("NewConfigStore: %v", err)
+	}
+
+	sched, _ := core.NewCronSchedule("0 9 * * *", "Etc/UTC")
+	longWarn := "k8s: job history capped at 10 runs/CronJob (12 older omitted) and full diagnostic tail MARKER_END_99"
+
+	var jobs []core.JobSpec
+	for i := 1; i <= 10; i++ {
+		jobs = append(jobs, core.JobSpec{
+			ID:        fmt.Sprintf("susp-%02d", i),
+			Source:    "crolendar",
+			Title:     fmt.Sprintf("Soak Own Job %02d (America/Denver)", i),
+			Schedule:  sched,
+			Suspended: true,
+		})
+	}
+
+	app := core.NewAppState(nil, []core.JobProvider{stubTUIProvider{name: "cron"}})
+	app.AttachConfigStore(store)
+	m := NewModel(context.Background(), app)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	m = next.(Model)
+
+	resWithWarn := core.ProviderLoadResult{
+		Jobs: jobs,
+		Statuses: []core.ProviderStatus{
+			{Name: "k8s:rocky-k3s", Kind: core.SourceKindCluster, Warnings: []string{longWarn}},
+		},
+	}
+	next, _ = m.Update(providersLoadedMsg{gen: m.view.loadGen, result: resWithWarn})
+	m = next.(Model)
+
+	// 1. Agenda does NOT truncate 10 suspended jobs mid-name, and footer keeps controls visible!
+	agendaPlain := ansi.Strip(m.View())
+	if !strings.Contains(agendaPlain, "Suspended (10) - press 8 for Alerts") {
+		t.Fatalf("expected non-truncated suspended summary pointing to Alerts:\n%s", agendaPlain)
+	}
+	footerPlain := ansi.Strip(m.renderFooter())
+	if !strings.Contains(footerPlain, "alerts(2): 8") || !strings.Contains(footerPlain, "move: hjkl") || !strings.Contains(footerPlain, "source: f") {
+		t.Fatalf("expected footer to keep controls visible alongside alerts(2): 8, got:\n%s", footerPlain)
+	}
+
+	// 2. Press '8' -> Alerts view displays FULL wrapped warning (including tail marker) + all 10 suspended jobs.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'8'}})
+	m = next.(Model)
+	if m.view.state != viewAlerts {
+		t.Fatalf("expected viewAlerts on key 8, got %v", m.view.state)
+	}
+	alertsPlain := ansi.Strip(m.View())
+	if !strings.Contains(alertsPlain, "MARKER_END_99") {
+		t.Fatalf("expected Alerts view to display full wrapped warning without truncation:\n%s", alertsPlain)
+	}
+
+	// 3. Dismiss the first alert ('d') -> persists to config.json and stays dismissed across relaunch!
+	next, saveCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = next.(Model)
+	if saveCmd == nil {
+		t.Fatalf("expected dismissing alert to persist config")
+	}
+	next, _ = m.Update(saveCmd())
+	m = next.(Model)
+	if cnt, _ := m.activeAlertSummary(); cnt != 1 {
+		t.Fatalf("expected 1 remaining active alert after dismissing 1, got %d", cnt)
+	}
+
+	// Relaunch a fresh model pointing at the same config.json -> dismissed warning MUST stay cleared!
+	store2, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app2 := core.NewAppState(nil, []core.JobProvider{stubTUIProvider{name: "cron"}})
+	app2.AttachConfigStore(store2)
+	m2 := NewModel(context.Background(), app2)
+	next, _ = m2.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	m2 = next.(Model)
+	next, _ = m2.Update(providersLoadedMsg{gen: m2.view.loadGen, result: resWithWarn})
+	m2 = next.(Model)
+	if cnt, _ := m2.activeAlertSummary(); cnt != 1 {
+		t.Fatalf("expected dismissed alert to stay cleared after relaunch, got %d active alerts", cnt)
+	}
+
+	// 4. Phone-style resolution: reload where the warning is GONE prunes its dismissed fingerprint!
+	resResolved := core.ProviderLoadResult{
+		Jobs: jobs,
+		Statuses: []core.ProviderStatus{
+			{Name: "k8s:rocky-k3s", Kind: core.SourceKindCluster},
+		},
+	}
+	next, pruneCmd := m2.Update(providersLoadedMsg{gen: m2.view.loadGen, result: resResolved})
+	m2 = next.(Model)
+	if pruneCmd != nil {
+		next, _ = m2.Update(pruneCmd())
+		m2 = next.(Model)
+	}
+	if len(m2.app.DismissedAlerts) != 0 {
+		t.Fatalf("expected resolved alert fingerprint pruned from DismissedAlerts, got %v", m2.app.DismissedAlerts)
+	}
+
+	// 5. Same warning recurs later -> triggers as a brand-new notification!
+	next, _ = m2.Update(providersLoadedMsg{gen: m2.view.loadGen, result: resWithWarn})
+	m2 = next.(Model)
+	if cnt, _ := m2.activeAlertSummary(); cnt != 2 {
+		t.Fatalf("expected recurring warning after resolution to re-trigger (2 active alerts), got %d", cnt)
+	}
+
+	// 6. Clear all ('c') empties alerts cleanly.
+	next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'8'}})
+	m2 = next.(Model)
+	next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m2 = next.(Model)
+	if cnt, _ := m2.activeAlertSummary(); cnt != 0 {
+		t.Fatalf("expected 0 active alerts after clear-all, got %d", cnt)
+	}
+	if !strings.Contains(ansi.Strip(m2.View()), "No active alerts.") {
+		t.Fatalf("expected empty alerts message after clear-all:\n%s", ansi.Strip(m2.View()))
+	}
+}
+
+func TestUXRound2_DedicatedHistoryViewSortingFilteringAndInspect(t *testing.T) {
+	sched, _ := core.NewCronSchedule("0 * * * *", "Etc/UTC")
+	tOld := time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC)
+	tMid := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+
+	jobs := []core.JobSpec{
+		{
+			ID:       "cron-ok",
+			Source:   "cron",
+			Title:    "/usr/local/bin/healthy-job.sh",
+			Schedule: sched,
+			RecentRuns: []core.RunRecord{
+				{Start: tOld, Duration: 2 * time.Second, HasDuration: true, Outcome: core.RunOutcomeSuccess},
+			},
+		},
+		{
+			ID:       "systemd:user:fail-job.timer",
+			Source:   "ssh:rocky-lab",
+			Title:    "systemd:user:fail-job.timer",
+			Schedule: sched,
+			RecentRuns: []core.RunRecord{
+				{Start: tNew, Duration: 75 * time.Second, HasDuration: true, Outcome: core.RunOutcomeFailure},
+			},
+		},
+		{
+			ID:       "cron-unknown",
+			Source:   "cron",
+			Title:    "unknown-outcome-job",
+			Schedule: sched,
+			RecentRuns: []core.RunRecord{
+				{Start: tMid, HasDuration: false, Outcome: core.RunOutcomeUnknown},
+			},
+		},
+	}
+
+	app := core.NewAppState(jobs, nil)
+	app.LocalHistory = core.HistorySummary{Availability: core.HistoryAvailable}
+	m := NewModel(context.Background(), app)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	m = next.(Model)
+
+	// Press '5' -> History view, newest-first order: fail-job (10:00) -> unknown (09:00) -> healthy (08:00).
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}})
+	m = next.(Model)
+	if m.view.state != viewHistory {
+		t.Fatalf("expected viewHistory on key 5, got %v", m.view.state)
+	}
+	entries := m.historyEntries()
+	if len(entries) != 3 || entries[0].job.ID != "systemd:user:fail-job.timer" || entries[2].job.ID != "cron-ok" {
+		t.Fatalf("expected newest-first history ordering, got %+v", entries)
+	}
+	histPlain := ansi.Strip(m.View())
+	if !strings.Contains(histPlain, "[FAIL]") || !strings.Contains(histPlain, "fail-job") || !strings.Contains(histPlain, "healthy-job.sh") {
+		t.Fatalf("expected formatted compact history rows:\n%s", histPlain)
+	}
+
+	// Press 'e' -> failures-only filter shows only the 1 failed run.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	m = next.(Model)
+	if len(m.historyEntries()) != 1 || !strings.Contains(ansi.Strip(m.View()), "failures only") {
+		t.Fatalf("expected failures-only toggle to show 1 run, got %d", len(m.historyEntries()))
+	}
+
+	// Press Enter -> opens Job Inspector on that failed job!
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if !m.view.showInspector || !strings.Contains(ansi.Strip(m.View()), "fail-job.timer") {
+		t.Fatalf("expected Enter in History to open Inspector on selected run's job:\n%s", ansi.Strip(m.View()))
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+
+	// Verify 44x14 compact bounds in History view.
+	next, _ = m.Update(tea.WindowSizeMsg{Width: minTermWidth, Height: minTermHeight})
+	m = next.(Model)
+	outMin := m.View()
+	if lipgloss.Width(outMin) > minTermWidth || lipgloss.Height(outMin) > minTermHeight {
+		t.Fatalf("History view overflowed 44x14: %dx%d", lipgloss.Width(outMin), lipgloss.Height(outMin))
+	}
+}
+
+func TestUXRound2_SettingsCollapsibleTreeGroupColorAndCompactNames(t *testing.T) {
+	dir := privateTempDir(t)
+	cfgPath := filepath.Join(dir, "config.json")
+	store, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatalf("NewConfigStore: %v", err)
+	}
+
+	sched, _ := core.NewCronSchedule("0 * * * *", "Etc/UTC")
+	jobs := []core.JobSpec{
+		{ID: "cron:local-1", Source: "cron", Title: "/home/user/soak/canary.sh min5", Schedule: sched},
+		{ID: "systemd:user:nightly-backup.timer", Source: "ssh:rocky-lab", Title: "systemd:user:nightly-backup.timer", Schedule: sched},
+		{ID: "systemd:user:oneshot-container.timer", Source: "ssh:rocky-lab", Title: "systemd:user:oneshot-container.timer", Schedule: sched},
+		{ID: "cron:health-check", Source: "ssh:rocky-lab", Title: "/usr/local/bin/health-check.sh", Schedule: sched},
+	}
+
+	app := core.NewAppState(jobs, nil)
+	app.AttachConfigStore(store)
+	m := NewModel(context.Background(), app)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
+	m = next.(Model)
+
+	// 1. Open Settings (key '9'): starts collapsed (Row 0 toggle + 2 Host rows = 3 rows total).
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'9'}})
+	m = next.(Model)
+	if m.view.state != viewSettings {
+		t.Fatalf("expected viewSettings on key 9, got %v", m.view.state)
+	}
+	rows := m.settingsTreeRows()
+	if len(rows) != 3 {
+		t.Fatalf("expected collapsed Settings tree (1 toggle + 2 hosts = 3 rows), got %d: %+v", len(rows), rows)
+	}
+
+	// 2. Toggle Hide system defaults right on Row 0 -> persists to config.json.
+	next, saveCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if !m.view.hideSystemDefaults || saveCmd == nil {
+		t.Fatalf("expected Row 0 Enter to toggle hideSystemDefaults and persist")
+	}
+	next, _ = m.Update(saveCmd())
+	m = next.(Model)
+
+	// 3. Navigate to rocky-lab (row 2), expand -> shows cron (1) and systemd (2).
+	m.view.settingsCursor = 2
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	rows = m.settingsTreeRows()
+	if len(rows) != 5 {
+		t.Fatalf("expected 5 rows after expanding rocky-lab (toggle + Local + rocky-lab + cron + systemd), got %d", len(rows))
+	}
+
+	// 4. Select rocky-lab -> systemd (row 4), press 'c', set #22C55E -> all rocky-lab systemd jobs turn green!
+	m.view.settingsCursor = 4
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m = next.(Model)
+	if m.view.settingsState != settingsModeEditGroupColor {
+		t.Fatalf("expected settingsModeEditGroupColor, got %d", m.view.settingsState)
+	}
+	m.view.input.SetValue("#22c55e")
+	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if saveCmd == nil {
+		t.Fatalf("expected group color edit to persist config")
+	}
+	next, _ = m.Update(saveCmd())
+	m = next.(Model)
+
+	if got := m.app.EffectiveJob(m.app.Jobs[1]).DisplayColor(); got != "#22C55E" {
+		t.Fatalf("expected nightly-backup to inherit group color #22C55E, got %q", got)
+	}
+	if got := m.app.EffectiveJob(m.app.Jobs[2]).DisplayColor(); got != "#22C55E" {
+		t.Fatalf("expected oneshot-container to inherit group color #22C55E, got %q", got)
+	}
+	if got := m.app.EffectiveJob(m.app.Jobs[3]).DisplayColor(); got != core.DefaultJobColor {
+		t.Fatalf("expected rocky-lab cron job to stay default color, got %q", got)
+	}
+
+	// 5. Expand rocky-lab -> systemd -> shows compact job names ("nightly-backup", "oneshot-container").
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	treePlain := ansi.Strip(m.View())
+	if !strings.Contains(treePlain, "nightly-backup") || strings.Contains(treePlain, "systemd:user:nightly-backup.timer") {
+		t.Fatalf("expected compact job name 'nightly-backup' in Settings tree:\n%s", treePlain)
+	}
+
+	// 6. Highlight ONLY oneshot-container in orange (#F97316) via 'c' while sibling stays green (#22C55E).
+	m = expandAndSelectSettingsJob(t, m, 2)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m = next.(Model)
+	m.view.input.SetValue("#F97316")
+	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if saveCmd != nil {
+		next, _ = m.Update(saveCmd())
+		m = next.(Model)
+	}
+	if got := m.app.EffectiveJob(m.app.Jobs[2]).DisplayColor(); got != "#F97316" {
+		t.Fatalf("expected oneshot-container custom highlight #F97316, got %q", got)
+	}
+	if got := m.app.EffectiveJob(m.app.Jobs[1]).DisplayColor(); got != "#22C55E" {
+		t.Fatalf("expected sibling nightly-backup to remain green #22C55E, got %q", got)
+	}
+
+	// 7. Relaunch from disk -> group color, single-job highlight, and hideSystemDefaults all persist!
+	store2, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app2 := core.NewAppState(jobs, nil)
+	app2.AttachConfigStore(store2)
+	if !app2.HideSystemDefaults {
+		t.Fatal("expected HideSystemDefaults persisted across restart")
+	}
+	if got := app2.EffectiveJob(jobs[1]).DisplayColor(); got != "#22C55E" {
+		t.Fatalf("expected group color #22C55E persisted across restart, got %q", got)
+	}
+	if got := app2.EffectiveJob(jobs[2]).DisplayColor(); got != "#F97316" {
+		t.Fatalf("expected per-job color #F97316 persisted across restart, got %q", got)
+	}
+
+	// 8. Clear per-job override via 'x' -> falls back to green group color; clear group color -> falls back to default.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = next.(Model)
+	if got := m.app.EffectiveJob(m.app.Jobs[2]).DisplayColor(); got != "#22C55E" {
+		t.Fatalf("expected clearing per-job override to fall back to #22C55E, got %q", got)
+	}
+	// Jump up to parent group via 'h' and press 'x' to clear group color.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = next.(Model)
+	if got := m.app.EffectiveJob(m.app.Jobs[1]).DisplayColor(); got != core.DefaultJobColor {
+		t.Fatalf("expected clearing group color to fall back to default %q, got %q", core.DefaultJobColor, got)
+	}
+}

@@ -9,7 +9,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-func renderLogo(sbW int) string {
+func renderLogo(sbW, height int) string {
 	text := "/// CROLENDAR ///"
 	colors := []string{
 		"#7D56F4", "#745AF2", "#6B5EF0", "#6262EE", "#5966EC",
@@ -27,15 +27,19 @@ func renderLogo(sbW int) string {
 	}
 	return lipgloss.NewStyle().
 		Width(sbW).
-		Height(3).
+		Height(height).
 		Align(lipgloss.Center, lipgloss.Center).
 		Render(grad.String())
 }
 
 func renderSidebar(m Model, bodyHeight int) string {
 	sbW := m.currentSidebarWidth()
-	logo := renderLogo(sbW)
-	compact := bodyHeight < 18
+	compact := bodyHeight < 20
+	logoH := 3
+	if bodyHeight <= 14 {
+		logoH = 1
+	}
+	logo := renderLogo(sbW, logoH)
 
 	sectionHeader := func(title string) string {
 		return lipgloss.NewStyle().
@@ -52,25 +56,40 @@ func renderSidebar(m Model, bodyHeight int) string {
 		Render(strings.Repeat("─", sbW-6))
 
 	type navItem struct {
-		state sessionState
-		name  string
-		icon  string
-		key   string
+		state      sessionState
+		name       string
+		icon       string
+		key        string
+		badgeStyle *lipgloss.Style
 	}
 	inboxName := "Inbox"
 	if pending := m.pendingProposalCount(); pending > 0 {
 		inboxName = fmt.Sprintf("Inbox(%d)", pending)
+	}
+	alertsName := "Alerts"
+	var alertsBadgeStyle *lipgloss.Style
+	if alertCnt, sev := m.activeAlertSummary(); alertCnt > 0 {
+		alertsName = fmt.Sprintf("Alerts(%d)", alertCnt)
+		st := warnTextStyle.Bold(true)
+		if sev == alertError {
+			st = errorTextStyle.Bold(true)
+		} else if sev == alertInfo {
+			st = lipgloss.NewStyle().Foreground(blue).Bold(true)
+		}
+		alertsBadgeStyle = &st
 	}
 	calendarItems := []navItem{
 		{state: viewAgenda, name: "Agenda", icon: "≡", key: "1"},
 		{state: viewMonth, name: "Month", icon: "◈", key: "2"},
 		{state: viewWeek, name: "Week", icon: "▤", key: "3"},
 		{state: viewDay, name: "Day", icon: "○", key: "4"},
+		{state: viewHistory, name: "History", icon: "◷", key: "5"},
 	}
 	manageItems := []navItem{
-		{state: viewHosts, name: "Hosts", icon: "◎", key: "5"},
-		{state: viewInbox, name: inboxName, icon: "□", key: "6"},
-		{state: viewSettings, name: "Settings", icon: "◇", key: "7"},
+		{state: viewHosts, name: "Hosts", icon: "◎", key: "6"},
+		{state: viewInbox, name: inboxName, icon: "□", key: "7"},
+		{state: viewAlerts, name: alertsName, icon: "!", key: "8", badgeStyle: alertsBadgeStyle},
+		{state: viewSettings, name: "Settings", icon: "◇", key: "9"},
 	}
 
 	nameColW := sbW - 11 // 2 pad + 2 prefix + 1 icon + 1 space + name + 1 space + 1 key + 3 margin
@@ -89,8 +108,15 @@ func renderSidebar(m Model, bodyHeight int) string {
 				} else {
 					style = selectedNavBlurStyle
 				}
+			} else if item.badgeStyle != nil {
+				style = *item.badgeStyle
 			}
-			label := fmt.Sprintf("%s%s %-*s %s", prefix, item.icon, nameColW, item.name, mutedTextStyle.Render(item.key))
+			trimmed := truncateWidth(item.name, nameColW)
+			pad := nameColW - lipgloss.Width(trimmed)
+			if pad < 0 {
+				pad = 0
+			}
+			label := fmt.Sprintf("%s%s %s%s %s", prefix, item.icon, trimmed, strings.Repeat(" ", pad), mutedTextStyle.Render(item.key))
 			lines = append(lines, style.Render(label))
 		}
 		return lipgloss.NewStyle().
@@ -106,7 +132,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 	var usedLines int
 	if compact {
 		sections = []string{logo, sectionHeader("VIEWS"), calNav, sectionHeader("MANAGE"), manageNav}
-		usedLines = 3 + 1 + len(calendarItems) + 1 + len(manageItems) // 12 lines (fits 44x14)
+		usedLines = logoH + 1 + len(calendarItems) + 1 + len(manageItems) // 12 lines at 44x14
 	} else {
 		sections = []string{
 			logo,
@@ -114,7 +140,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 			"",
 			sectionHeader("MANAGE"), separator, manageNav,
 		}
-		usedLines = 3 + 2 + len(calendarItems) + 1 + 2 + len(manageItems) // 15 lines
+		usedLines = logoH + 2 + len(calendarItems) + 1 + 2 + len(manageItems) // 17 lines
 	}
 
 	// Render separated SOURCES (scheduler types) and HOSTS (remote hosts/clusters)
@@ -214,7 +240,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 		}
 		addHostHint := ""
 		if !hasRemotes {
-			addHostHint = "  5: + Add host"
+			addHostHint = "  6: + Add host"
 		}
 		srcLines := renderEntryList(schedEntries, m.view.sourceFilter, allSchedCount, availSourceRows, addHostHint)
 		srcBlock := lipgloss.NewStyle().

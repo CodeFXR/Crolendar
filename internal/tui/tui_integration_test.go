@@ -77,6 +77,7 @@ func TestBubbleTeaSettingsPersistenceCorruptGuardAndReload(t *testing.T) {
 
 	m = m.switchView(viewSettings, false)
 	m.view.focusGrid = true
+	m = expandAndSelectSettingsJob(t, m, 0)
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 	m.view.input.SetValue("Nightly Backup")
@@ -155,11 +156,15 @@ func TestBubbleTeaSettingsPersistenceCorruptGuardAndReload(t *testing.T) {
 	mc = nextC.(Model)
 	mc = mc.switchView(viewSettings, false)
 	mc.view.focusGrid = true
+	mc = expandAndSelectSettingsJob(t, mc, 0)
 	if view := renderSettingsView(mc, 79, 28); !strings.Contains(view, "config error:") {
 		t.Fatalf("expected Settings banner to show config error, got:\n%s", view)
 	}
-	if footer := mc.renderFooter(); !strings.Contains(footer, "config error:") {
-		t.Fatalf("expected footer to show config error, got:\n%s", footer)
+	if footer := mc.renderFooter(); !strings.Contains(footer, "alerts(1): 8") {
+		t.Fatalf("expected footer to show compact alerts(1): 8 hint without hiding controls, got:\n%s", footer)
+	}
+	if alertsView := renderAlertsView(mc, 79, 28); !strings.Contains(alertsView, "config error") {
+		t.Fatalf("expected Alerts view to display full config error, got:\n%s", alertsView)
 	}
 	nextC, _ = mc.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	mc = nextC.(Model)
@@ -257,8 +262,16 @@ func TestBubbleTeaAsyncProviderRefreshAndBoundedErrorViews(t *testing.T) {
 	if lipgloss.Width(out) > 44 || lipgloss.Height(out) > 14 {
 		t.Fatalf("provider error footer overflowed 44x14: got %dx%d", lipgloss.Width(out), lipgloss.Height(out))
 	}
-	if !strings.Contains(ansi.Strip(out), "cron") {
-		t.Fatalf("expected provider error indicator in footer, got:\n%s", ansi.Strip(out))
+	if !strings.Contains(ansi.Strip(out), "Alerts(1)") || !strings.Contains(ansi.Strip(out), "alerts(1): 8") {
+		t.Fatalf("expected unread alert badge in sidebar and compact footer hint, got:\n%s", ansi.Strip(out))
+	}
+	mAlerts := m.switchView(viewAlerts, false)
+	outAlerts := mAlerts.View()
+	if lipgloss.Width(outAlerts) > 44 || lipgloss.Height(outAlerts) > 14 {
+		t.Fatalf("Alerts view overflowed 44x14: got %dx%d", lipgloss.Width(outAlerts), lipgloss.Height(outAlerts))
+	}
+	if !strings.Contains(ansi.Strip(outAlerts), "cron") {
+		t.Fatalf("expected cron error surfaced in Alerts view, got:\n%s", ansi.Strip(outAlerts))
 	}
 
 	next, _ = m.Update(providersLoadedMsg{gen: 2, result: core.ProviderLoadResult{
@@ -266,13 +279,13 @@ func TestBubbleTeaAsyncProviderRefreshAndBoundedErrorViews(t *testing.T) {
 		Statuses: res.Statuses[:1],
 	}})
 	m = next.(Model)
-	m = m.switchView(viewSettings, false)
+	m = m.switchView(viewAlerts, false)
 	outWarn := m.View()
 	if lipgloss.Width(outWarn) > 44 || lipgloss.Height(outWarn) > 14 {
-		t.Fatalf("warning Settings view overflowed 44x14: got %dx%d", lipgloss.Width(outWarn), lipgloss.Height(outWarn))
+		t.Fatalf("warning Alerts view overflowed 44x14: got %dx%d", lipgloss.Width(outWarn), lipgloss.Height(outWarn))
 	}
-	if !strings.Contains(ansi.Strip(outWarn), "warning") {
-		t.Fatalf("expected warning surfaced in Settings/footer, got:\n%s", ansi.Strip(outWarn))
+	if !strings.Contains(ansi.Strip(outWarn), "WARN") {
+		t.Fatalf("expected warning surfaced in Alerts view, got:\n%s", ansi.Strip(outWarn))
 	}
 
 	mEmptyErr := newModelWithProviders(nil, providers)
@@ -315,11 +328,11 @@ func TestBubbleTeaHostsAddRelabelRemovePersistAndFailedTestSave(t *testing.T) {
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 	m = next.(Model)
 
-	// Jump to view 5 (Hosts) and start Add flow ('a').
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}})
+	// Jump to view 6 (Hosts) and start Add flow ('a').
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
 	m = next.(Model)
 	if m.view.state != viewHosts {
-		t.Fatalf("expected viewHosts after pressing 5, got %v", m.view.state)
+		t.Fatalf("expected viewHosts after pressing 6, got %v", m.view.state)
 	}
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
 	m = next.(Model)
@@ -412,7 +425,7 @@ func TestBubbleTeaHostsAddRelabelRemovePersistAndFailedTestSave(t *testing.T) {
 	m2 := NewModel(context.Background(), app2)
 	next, _ = m2.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 	m2 = next.(Model)
-	next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}})
+	next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
 	m2 = next.(Model)
 	next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 	m2 = next.(Model)
@@ -498,8 +511,8 @@ func TestBubbleTeaInboxReviewApproveExportAndDriftConfirmation(t *testing.T) {
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 	m = next.(Model)
 
-	// Switch to Inbox (key '6') and run the initial proposals load cmd.
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
+	// Switch to Inbox (key '7') and run the initial proposals load cmd.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}})
 	m = next.(Model)
 	if cmd == nil {
 		t.Fatal("expected switching to Inbox to issue loadProposalsCmd")
@@ -619,8 +632,8 @@ func TestStep7SEC51_TUIReviewWrapsLongCommandAndDriftOverwriteWorks(t *testing.T
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 34})
 	m = next.(Model)
 
-	// Open Inbox (key '6') -> load -> Enter review.
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
+	// Open Inbox (key '7') -> load -> Enter review.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}})
 	m = next.(Model)
 	next, _ = m.Update(cmd())
 	m = next.(Model)
@@ -720,7 +733,7 @@ func TestTUIQoLSidebarOrderWidthFooterAndFocusPassThrough(t *testing.T) {
 
 	// 3. Sidebar-focus trap fixed: arrowing down to Hosts (focus still SIDEBAR) and pressing 'a' opens Add Host!
 	m.view.focusGrid = false
-	for i := 0; i < 4; i++ { // Agenda -> Month -> Week -> Day -> Hosts
+	for i := 0; i < 5; i++ { // Agenda -> Month -> Week -> Day -> History -> Hosts
 		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
 		m = next.(Model)
 	}
@@ -798,11 +811,11 @@ func TestTUIQoLSystemDefaultsToggleSidebarSectionsAndCleanRows(t *testing.T) {
 	if m.formatFilterSuffix() != "" {
 		t.Fatalf("expected month/day header filter suffix to omit system-hidden text, got %q", m.formatFilterSuffix())
 	}
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}})
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'9'}})
 	m = next.(Model)
 	settingsHiddenPlain := ansi.Strip(m.View())
-	if !strings.Contains(settingsHiddenPlain, "System defaults: hidden") {
-		t.Fatalf("expected Settings view to display System defaults: hidden:\n%s", settingsHiddenPlain)
+	if !strings.Contains(settingsHiddenPlain, "Hide system defaults (hidden)") {
+		t.Fatalf("expected Settings view to display Hide system defaults (hidden):\n%s", settingsHiddenPlain)
 	}
 
 	// Relaunch a fresh AppState + Model from disk -> system defaults MUST stay hidden!
@@ -993,7 +1006,7 @@ func TestSoakFinding1_TUIMissingExportPresentationAndRecoveryAllThreeExporters(t
 			m.view.loading = false
 			next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
 			m = next.(Model)
-			next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}}) // Inbox
+			next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}}) // Inbox
 			m = next.(Model)
 			next, _ = m.Update(loadProposalsCmd(ctx, store, opts)())
 			m = next.(Model)

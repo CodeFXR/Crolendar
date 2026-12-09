@@ -241,6 +241,9 @@ func (l *ProviderLoader) LoadProgressive(ctx context.Context, onPartial func(Pro
 	res := assembleProviderOutcomes(outcomes)
 	if l.enricher != nil {
 		if didLocalEnrich {
+			// Guard note (O-1): reusing localHistory assumes HistoryEnricher is local-only
+			// (remote ssh:/k8s: providers carry their own history in ProviderResult). If a
+			// future enricher ever aggregates remote jobs, re-enrich the merged slice here.
 			for i := range res.Jobs {
 				if res.Jobs[i].HasStableKey() {
 					if enriched, ok := enrichedByKey[res.Jobs[i].Key()]; ok {

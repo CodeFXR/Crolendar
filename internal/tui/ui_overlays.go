@@ -138,36 +138,7 @@ func (m Model) sourceEntries() []sourceEntry {
 // ("cron", "systemd", "crolendar", "k8s") regardless of whether j is local
 // or collected from a remote SSH host.
 func jobSchedulerSource(j core.JobSpec) string {
-	src := core.SanitizeText(j.Source)
-	switch core.ClassifySourceKind(src) {
-	case core.SourceKindCluster:
-		return "k8s"
-	case core.SourceKindHost:
-		if idx := strings.IndexByte(j.ID, ':'); idx > 0 {
-			switch j.ID[:idx] {
-			case "cron", "systemd", core.OwnJobsSource:
-				return j.ID[:idx]
-			}
-		}
-		if owner := core.SanitizeText(j.Owner); owner != "" {
-			if idx := strings.IndexByte(owner, '/'); idx > 0 {
-				owner = owner[:idx]
-			}
-			switch owner {
-			case "cron", "systemd", core.OwnJobsSource:
-				return owner
-			}
-		}
-		if j.Schedule.Kind == core.ScheduleCalendar {
-			return "systemd"
-		}
-		return "cron"
-	default:
-		if src == "" {
-			return "other"
-		}
-		return src
-	}
+	return core.JobSchedulerKind(j)
 }
 
 // schedulerEntries returns the ordered scheduler source entries ("cron", "systemd",
@@ -563,12 +534,46 @@ func (m *Model) reconcileSourceFilter() {
 }
 
 func (m Model) inspectableJobs() []core.JobSpec {
-	if m.view.state == viewSettings {
-		if len(m.app.Jobs) == 0 {
+	if m.view.state == viewHistory {
+		entries := m.historyEntries()
+		if len(entries) == 0 {
 			return nil
 		}
-		idx := core.ClampInt(m.view.settingsCursor, 0, len(m.app.Jobs)-1)
-		return []core.JobSpec{m.app.Jobs[idx]}
+		idx := core.ClampInt(m.view.historyCursor, 0, len(entries)-1)
+		return []core.JobSpec{entries[idx].job}
+	}
+	if m.view.state == viewSettings {
+		rows := m.settingsTreeRows()
+		if len(rows) == 0 {
+			return nil
+		}
+		idx := core.ClampInt(m.view.settingsCursor, 0, len(rows)-1)
+		row := rows[idx]
+		switch row.kind {
+		case settingsRowJob:
+			if row.jobIdx >= 0 && row.jobIdx < len(m.app.Jobs) {
+				return []core.JobSpec{m.app.Jobs[row.jobIdx]}
+			}
+		case settingsRowGroup:
+			var out []core.JobSpec
+			for _, j := range m.app.Jobs {
+				_, sk := core.JobGroupKeys(j)
+				if sk == row.key {
+					out = append(out, j)
+				}
+			}
+			return out
+		case settingsRowHost:
+			var out []core.JobSpec
+			for _, j := range m.app.Jobs {
+				hk, _ := core.JobGroupKeys(j)
+				if hk == row.key {
+					out = append(out, j)
+				}
+			}
+			return out
+		}
+		return nil
 	}
 	return core.JobsForDay(m.visibleJobs(), m.view.cursor)
 }
@@ -602,11 +607,12 @@ func renderHelpOverlay(availWidth, bodyHeight int) string {
 		lipgloss.NewStyle().Width(innerW).Align(lipgloss.Center).Foreground(blue).Bold(true).Render(truncateWidth("Keyboard Reference", innerW)),
 		lipgloss.NewStyle().Foreground(borderGray).Render(strings.Repeat("─", innerW)),
 		sectionStyle.Render("Views & Focus"),
-		row("1 - 7", "Agenda, Month, Week, Day, Hosts, Inbox, Settings"),
+		row("1 - 5", "Agenda, Month, Week, Day, History"),
+		row("6 - 9", "Hosts, Inbox, Alerts, Settings"),
 		row("Tab", "Switch focus between Sidebar and Grid"),
 		sectionStyle.Render("Navigation"),
-		row("h/j/k/l", "Move cursor or scroll hourly grid"),
-		row("PgUp / PgDn", "Previous / next month"),
+		row("h/j/k/l", "Move cursor, scroll grid, or expand/collapse tree"),
+		row("PgUp / PgDn", "Previous / next month or page History"),
 		row("[ / ] or H/L", "Previous / next week (Week/Day)"),
 		row("t", "Jump to Today (or test host in Hosts view)"),
 		sectionStyle.Render("Sources, Hosts & Inspection"),
@@ -615,11 +621,13 @@ func renderHelpOverlay(availWidth, bodyHeight int) string {
 		row("s", "Hide / show OS system default timers"),
 		row("n / N", "Cycle cluster namespace filter"),
 		row("0", "Reset source, host & namespace filters"),
-		row("i", "Inspect selected day or Settings job"),
-		row("a / e / d", "Add / relabel / remove SSH host (Hosts view)"),
-		row("r", "Reload local and SSH providers"),
+		row("i", "Inspect selected day, History, or Settings job"),
+		row("e", "Toggle failures-only in History (or relabel Host)"),
+		row("d / c", "Alerts: clear one / clear all"),
+		row("a / e / d", "Hosts: add / relabel / remove SSH host"),
+		row("r", "Reload local and remote providers"),
 		sectionStyle.Render("Settings & General"),
-		row("Enter / Esc", "Edit alias & color / cancel or close"),
+		row("Enter / c / x", "Settings: expand/edit, group color, clear override"),
 		row("? / q", "Toggle help / Quit"),
 	}
 

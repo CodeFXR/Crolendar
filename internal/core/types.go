@@ -34,6 +34,61 @@ func ClassifySourceKind(source string) SourceKind {
 	}
 }
 
+// JobSchedulerKind returns the normalized scheduler/source type for j
+// ("cron", "systemd", "crolendar", "k8s", or "other") regardless of whether j
+// is local or collected from a remote SSH host.
+func JobSchedulerKind(j JobSpec) string {
+	src := sanitizeText(j.Source)
+	switch ClassifySourceKind(src) {
+	case SourceKindCluster:
+		return "k8s"
+	case SourceKindHost:
+		if idx := strings.IndexByte(j.ID, ':'); idx > 0 {
+			switch j.ID[:idx] {
+			case "cron", "systemd", OwnJobsSource:
+				return j.ID[:idx]
+			}
+		}
+		if owner := sanitizeText(j.Owner); owner != "" {
+			if idx := strings.IndexByte(owner, '/'); idx > 0 {
+				owner = owner[:idx]
+			}
+			switch owner {
+			case "cron", "systemd", OwnJobsSource:
+				return owner
+			}
+		}
+		if j.Schedule.Kind == ScheduleCalendar {
+			return "systemd"
+		}
+		return "cron"
+	default:
+		if src == "" {
+			return "other"
+		}
+		return src
+	}
+}
+
+// JobGroupKeys returns the canonical host-level and scheduler/namespace-level
+// group override keys for j (e.g. ("local", "local|systemd"),
+// ("ssh:rocky-lab", "ssh:rocky-lab|cron"), ("k8s:prod", "k8s:prod|batch")).
+func JobGroupKeys(j JobSpec) (hostGroupKey, schedGroupKey string) {
+	src := sanitizeText(j.Source)
+	switch ClassifySourceKind(src) {
+	case SourceKindHost:
+		return src, src + "|" + JobSchedulerKind(j)
+	case SourceKindCluster:
+		ns := sanitizeText(j.Namespace)
+		if ns == "" {
+			ns = "k8s"
+		}
+		return src, src + "|" + ns
+	default:
+		return "local", "local|" + JobSchedulerKind(j)
+	}
+}
+
 const (
 	CurrentJobSpecSchemaVersion = 1
 	DefaultJobColor             = "#0052D4"

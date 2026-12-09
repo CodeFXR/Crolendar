@@ -8,6 +8,7 @@ import (
 	"github.com/CodeFXR/Crolendar/internal/core"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func renderAgendaView(m Model, availWidth, bodyHeight int) string {
@@ -189,14 +190,21 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 		maxLineWidth = 8
 	}
 
+	formatSuspendedLine := func() string {
+		full := fmt.Sprintf("Suspended (%d): %s (no upcoming runs)", len(suspendedNames), strings.Join(suspendedNames, ", "))
+		if ansi.StringWidth(full) <= maxLineWidth {
+			return full
+		}
+		return truncateWidth(fmt.Sprintf("Suspended (%d) - press 8 for Alerts", len(suspendedNames)), maxLineWidth)
+	}
+
 	var jobBlock string
 	if len(selectedJobs) == 0 {
 		if len(suspendedNames) > 0 && maxEventLines >= 2 {
-			suspSummary := fmt.Sprintf("Suspended (%d): %s (no upcoming runs)", len(suspendedNames), strings.Join(suspendedNames, ", "))
 			jobBlock = lipgloss.JoinVertical(
 				lipgloss.Left,
 				mutedTextStyle.Render("No scheduled events"),
-				warnTextStyle.Render(truncateWidth(suspSummary, maxLineWidth)),
+				warnTextStyle.Render(formatSuspendedLine()),
 			)
 		} else {
 			jobBlock = mutedTextStyle.Render("No scheduled events")
@@ -256,8 +264,7 @@ func renderAgendaView(m Model, availWidth, bodyHeight int) string {
 			lines = append(lines, mutedTextStyle.Render(truncateWidth(fmt.Sprintf("+%d more", overflow), maxLineWidth)))
 		}
 		if showSuspLine {
-			suspSummary := fmt.Sprintf("Suspended (%d): %s (no upcoming runs)", len(suspendedNames), strings.Join(suspendedNames, ", "))
-			lines = append(lines, warnTextStyle.Render(truncateWidth(suspSummary, maxLineWidth)))
+			lines = append(lines, warnTextStyle.Render(formatSuspendedLine()))
 		}
 		jobBlock = lipgloss.JoinVertical(lipgloss.Left, lines...)
 	}

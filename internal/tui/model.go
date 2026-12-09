@@ -30,8 +30,10 @@ const (
 	viewMonth
 	viewWeek
 	viewDay
+	viewHistory
 	viewHosts
 	viewInbox
+	viewAlerts
 	viewSettings
 	viewCount
 )
@@ -46,12 +48,16 @@ func (s sessionState) String() string {
 		return "Week"
 	case viewDay:
 		return "Day"
+	case viewHistory:
+		return "History"
 	case viewSettings:
 		return "Settings"
 	case viewHosts:
 		return "Hosts"
 	case viewInbox:
 		return "Inbox"
+	case viewAlerts:
+		return "Alerts"
 	default:
 		return "Unknown"
 	}
@@ -93,14 +99,20 @@ type ViewState struct {
 	saveGen              uint64
 	cache                *tuiRenderCache
 	input                textinput.Model
-	settingsState        int // 0: List, 1: EditAlias, 2: EditColor
+	settingsState        int // 0: Tree, 1: EditAlias, 2: EditColor, 3: EditGroupColor
 	settingsCursor       int
+	settingsExpanded     map[string]bool
 	settingsEditKey      core.JobKey
+	settingsEditGroupKey string
 	settingsInitialAlias string
 	settingsInitialColor string
 	settingsDraftAlias   string
 	settingsError        string
 	settingsNotice       string
+	historyCursor        int
+	historyFailuresOnly  bool
+	alertsCursor         int
+	alertsNotice         string
 	hostsState           int // 0: List, 1: AddTarget, 2: AddLabel, 3: AddConfirm, 4: Relabel
 	hostsCursor          int
 	hostsDraftTarget     string
@@ -159,6 +171,9 @@ func NewModel(ctx context.Context, app core.AppState) Model {
 
 	if app.Overrides == nil {
 		app.Overrides = make(map[core.JobKey]core.JobOverride)
+	}
+	if app.GroupOverrides == nil {
+		app.GroupOverrides = make(map[string]string)
 	}
 	if app.ProviderLoader == nil && len(app.Providers) > 0 {
 		app.ProviderLoader = core.NewProviderLoader(app.Providers)
@@ -413,11 +428,13 @@ func (m Model) switchView(next sessionState, scrollToNow bool) Model {
 	m.view.state = next
 	m.view.settingsState = 0
 	m.view.settingsEditKey = core.JobKey{}
+	m.view.settingsEditGroupKey = ""
 	m.view.settingsInitialAlias = ""
 	m.view.settingsInitialColor = ""
 	m.view.settingsDraftAlias = ""
 	m.view.settingsError = ""
 	m.view.settingsNotice = ""
+	m.view.alertsNotice = ""
 	m.view.hostsState = 0
 	m.view.hostsDraftTarget = ""
 	m.view.hostsDraftLabel = ""
@@ -454,11 +471,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.gen < m.view.loadGen {
 			return m, nil
 		}
-		var prevSelectedKey core.JobKey
-		if len(m.app.Jobs) > 0 {
-			idx := core.ClampInt(m.view.settingsCursor, 0, len(m.app.Jobs)-1)
-			if m.app.Jobs[idx].HasStableKey() {
-				prevSelectedKey = m.app.Jobs[idx].Key()
+		var prevRowKey string
+		var prevSelectedJobKey core.JobKey
+		prevRows := m.settingsTreeRows()
+		if len(prevRows) > 0 {
+			pIdx := core.ClampInt(m.view.settingsCursor, 0, len(prevRows)-1)
+			prevRowKey = prevRows[pIdx].key
+			if prevRows[pIdx].kind == settingsRowJob {
+				prevSelectedJobKey = prevRows[pIdx].jobKey
 			}
 		}
 
@@ -473,12 +493,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.view.dataGen++
 		m.reconcileSourceFilter()
 
-		if len(m.app.Jobs) == 0 {
-			m.view.settingsCursor = 0
-		} else if m.view.settingsState != 0 {
+		// Re-track Settings tree cursor and any active inline edit across reload.
+		if m.view.settingsState == settingsModeEditAlias || m.view.settingsState == settingsModeEditColor {
 			if idx, ok := m.app.FindJobIndexByKey(m.view.settingsEditKey); ok {
-				m.view.settingsCursor = idx
-				if m.view.settingsState == 2 {
+				hk, sk := core.JobGroupKeys(m.app.Jobs[idx])
+				m.ensureSettingsExpandedMap()
+				m.view.settingsExpanded[hk] = true
+				m.view.settingsExpanded[sk] = true
+				rows := m.settingsTreeRows()
+				if rIdx := m.findSettingsRowByJobKey(rows, m.view.settingsEditKey); rIdx >= 0 {
+					m.view.settingsCursor = rIdx
+				}
+				if m.view.settingsState == settingsModeEditColor {
 					ov, hadOv := m.app.Overrides[m.view.settingsEditKey]
 					if (!hadOv || ov.Color == "") && m.view.input.Value() == m.view.settingsInitialColor {
 						freshColor := m.app.EffectiveJob(m.app.Jobs[idx]).DisplayColor()
@@ -490,8 +516,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 			} else {
-				m.view.settingsCursor = core.ClampInt(m.view.settingsCursor, 0, len(m.app.Jobs)-1)
-				m.view.settingsState = 0
+				rows := m.settingsTreeRows()
+				m.view.settingsCursor = core.ClampInt(m.view.settingsCursor, 0, len(rows)-1)
+				m.view.settingsState = settingsModeTree
 				m.view.settingsEditKey = core.JobKey{}
 				m.view.settingsInitialAlias = ""
 				m.view.settingsInitialColor = ""
@@ -499,23 +526,54 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.view.settingsError = "Job removed during refresh"
 				m.view.input.Blur()
 			}
-		} else if idx, ok := m.app.FindJobIndexByKey(prevSelectedKey); ok {
-			m.view.settingsCursor = idx
+		} else if m.view.settingsState == settingsModeEditGroupColor {
+			rows := m.settingsTreeRows()
+			if rIdx := m.findSettingsRowByKey(rows, m.view.settingsEditGroupKey); rIdx >= 0 {
+				m.view.settingsCursor = rIdx
+			} else {
+				m.view.settingsCursor = core.ClampInt(m.view.settingsCursor, 0, len(rows)-1)
+				m.view.settingsState = settingsModeTree
+				m.view.settingsEditGroupKey = ""
+				m.view.settingsInitialColor = ""
+				m.view.input.Blur()
+			}
 		} else {
-			m.view.settingsCursor = core.ClampInt(m.view.settingsCursor, 0, len(m.app.Jobs)-1)
+			rows := m.settingsTreeRows()
+			if prevSelectedJobKey.ID != "" {
+				if rIdx := m.findSettingsRowByJobKey(rows, prevSelectedJobKey); rIdx >= 0 {
+					m.view.settingsCursor = rIdx
+				} else {
+					m.view.settingsCursor = core.ClampInt(m.view.settingsCursor, 0, len(rows)-1)
+				}
+			} else if prevRowKey != "" {
+				if rIdx := m.findSettingsRowByKey(rows, prevRowKey); rIdx >= 0 {
+					m.view.settingsCursor = rIdx
+				} else {
+					m.view.settingsCursor = core.ClampInt(m.view.settingsCursor, 0, len(rows)-1)
+				}
+			} else {
+				m.view.settingsCursor = core.ClampInt(m.view.settingsCursor, 0, len(rows)-1)
+			}
 		}
-		if len(m.app.Jobs) == 0 && m.view.settingsState != 0 {
-			m.view.settingsState = 0
-			m.view.settingsEditKey = core.JobKey{}
-			m.view.settingsInitialAlias = ""
-			m.view.settingsInitialColor = ""
-			m.view.settingsDraftAlias = ""
-			m.view.settingsError = "Job removed during refresh"
-			m.view.input.Blur()
+
+		// Phone-style alert pruning: on a complete reload, drop any dismissed
+		// alert fingerprint whose underlying issue is no longer active.
+		var cmds []tea.Cmd
+		if !msg.partial && m.syncDismissedAlerts() {
+			if saveCmd := m.persistConfigIfAllowed(); saveCmd != nil {
+				cmds = append(cmds, saveCmd)
+			}
 		}
+
 		m = updateViewContent(m)
 		if msg.partial && msg.nextCh != nil {
-			return m, waitProvidersMsgCmd(msg.nextCh)
+			cmds = append(cmds, waitProvidersMsgCmd(msg.nextCh))
+		}
+		if len(cmds) == 1 {
+			return m, cmds[0]
+		}
+		if len(cmds) > 1 {
+			return m, tea.Batch(cmds...)
 		}
 		return m, nil
 
@@ -749,17 +807,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "4":
 			return m.switchView(viewDay, true), nil
 		case "5":
-			m = m.switchView(viewHosts, false)
+			m = m.switchView(viewHistory, false)
 			m.view.focusGrid = true
 			return m, nil
 		case "6":
+			m = m.switchView(viewHosts, false)
+			m.view.focusGrid = true
+			return m, nil
+		case "7":
 			m = m.switchView(viewInbox, false)
 			m.view.focusGrid = true
 			if m.app.ProposalStore != nil {
 				return m, loadProposalsCmd(m.appCtx, m.app.ProposalStore, m.exportOpts)
 			}
 			return m, nil
-		case "7":
+		case "8":
+			m = m.switchView(viewAlerts, false)
+			m.view.focusGrid = true
+			return m, nil
+		case "9":
 			m = m.switchView(viewSettings, false)
 			m.view.focusGrid = true
 			return m, nil
@@ -818,43 +884,86 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) handleSettingsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.Type == tea.KeyEsc {
-		m.view.settingsState = 0
+		m.view.settingsState = settingsModeTree
 		m.view.settingsEditKey = core.JobKey{}
+		m.view.settingsEditGroupKey = ""
 		m.view.settingsInitialAlias = ""
 		m.view.settingsInitialColor = ""
 		m.view.settingsDraftAlias = ""
 		m.view.settingsError = ""
+		m.view.input.CharLimit = 48
 		m.view.input.Blur()
 		return m, nil
 	}
 
 	if msg.Type == tea.KeyEnter {
+		if m.view.settingsState == settingsModeEditGroupColor {
+			rawVal := strings.TrimSpace(m.view.input.Value())
+			if m.app.GroupOverrides == nil {
+				m.app.GroupOverrides = make(map[string]string)
+			}
+			if rawVal == "" {
+				delete(m.app.GroupOverrides, m.view.settingsEditGroupKey)
+			} else {
+				hex, ok := core.NormalizeHexColor(rawVal)
+				if !ok {
+					m.view.settingsError = "Invalid color: use #RGB or #RRGGBB"
+					return m, nil
+				}
+				m.app.GroupOverrides[m.view.settingsEditGroupKey] = hex
+			}
+			m.view.dataGen++
+			m.view.settingsEditGroupKey = ""
+			m.view.settingsInitialColor = ""
+			m.view.settingsError = ""
+			m.view.settingsState = settingsModeTree
+			m.view.input.CharLimit = 48
+			m.view.input.Blur()
+			if cmd := m.persistConfigIfAllowed(); cmd != nil {
+				m.view.settingsNotice = "Saving settings..."
+				return m, cmd
+			}
+			if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
+				m.view.settingsNotice = "Updated in-memory only (fix config error first)"
+				return m, nil
+			}
+			m.view.settingsNotice = "Updated group color"
+			return m, nil
+		}
+
 		rawJob, ok := m.app.FindJobByKey(m.view.settingsEditKey)
 		if !ok {
-			m.view.settingsState = 0
+			m.view.settingsState = settingsModeTree
 			m.view.settingsEditKey = core.JobKey{}
 			m.view.settingsInitialAlias = ""
 			m.view.settingsInitialColor = ""
 			m.view.settingsDraftAlias = ""
 			m.view.settingsError = "Job no longer available"
+			m.view.input.CharLimit = 48
 			m.view.input.Blur()
 			return m, nil
 		}
 		job := m.app.EffectiveJob(rawJob)
-		if m.view.settingsState == 1 {
+		if m.view.settingsState == settingsModeEditAlias {
 			m.view.settingsDraftAlias = core.SanitizeText(m.view.input.Value())
 			m.view.settingsInitialColor = job.DisplayColor()
 			m.view.settingsError = ""
-			m.view.settingsState = 2
+			m.view.settingsState = settingsModeEditColor
+			m.view.input.CharLimit = 16
 			m.view.input.SetValue(m.view.settingsInitialColor)
 			m.view.input.CursorEnd()
 			return m, nil
 		}
-		if m.view.settingsState == 2 {
-			hex, ok := core.NormalizeHexColor(m.view.input.Value())
-			if !ok {
-				m.view.settingsError = "Invalid color: use #RGB or #RRGGBB"
-				return m, nil
+		if m.view.settingsState == settingsModeEditColor {
+			rawColor := strings.TrimSpace(m.view.input.Value())
+			var hex string
+			if rawColor != "" {
+				var ok bool
+				hex, ok = core.NormalizeHexColor(rawColor)
+				if !ok {
+					m.view.settingsError = "Invalid color: use #RGB or #RRGGBB"
+					return m, nil
+				}
 			}
 			if m.app.Overrides == nil {
 				m.app.Overrides = make(map[core.JobKey]core.JobOverride)
@@ -875,7 +984,7 @@ func (m Model) handleSettingsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				aliasVal = ""
 			}
 			colorVal := hex
-			if hex == m.view.settingsInitialColor {
+			if rawColor != "" && hex == m.view.settingsInitialColor {
 				if hadPrev {
 					colorVal = prevOv.Color
 				} else {
@@ -892,12 +1001,16 @@ func (m Model) handleSettingsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 			}
 			m.view.dataGen++
+			if rIdx := m.findSettingsRowByJobKey(m.settingsTreeRows(), m.view.settingsEditKey); rIdx >= 0 {
+				m.view.settingsCursor = rIdx
+			}
 			m.view.settingsEditKey = core.JobKey{}
 			m.view.settingsInitialAlias = ""
 			m.view.settingsInitialColor = ""
 			m.view.settingsDraftAlias = ""
 			m.view.settingsError = ""
-			m.view.settingsState = 0
+			m.view.settingsState = settingsModeTree
+			m.view.input.CharLimit = 48
 			m.view.input.Blur()
 			if m.app.ConfigStore != nil && !m.app.ConfigLoadFailed {
 				m.view.saveGen++
@@ -958,6 +1071,19 @@ func (m Model) handleSidebarKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.view.state == viewHosts {
 			m.view.focusGrid = true
 			return m.handleHostsListKey(msg)
+		}
+		if m.view.state == viewAlerts && (msg.String() == "d" || msg.String() == "x") {
+			m.view.focusGrid = true
+			return m.handleAlertsListKey(msg)
+		}
+		if m.view.state == viewHistory && msg.String() == "e" {
+			m.view.focusGrid = true
+			return m.handleHistoryListKey(msg)
+		}
+	case "c", "C":
+		if m.view.state == viewAlerts {
+			m.view.focusGrid = true
+			return m.handleAlertsListKey(msg)
 		}
 	case "n":
 		if m.view.state == viewInbox {
@@ -1225,56 +1351,20 @@ func (m Model) handleHostsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleGridKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.view.state == viewHistory {
+		return m.handleHistoryListKey(msg)
+	}
 	if m.view.state == viewHosts {
 		return m.handleHostsListKey(msg)
 	}
 	if m.view.state == viewInbox {
 		return m.handleInboxListKey(msg)
 	}
+	if m.view.state == viewAlerts {
+		return m.handleAlertsListKey(msg)
+	}
 	if m.view.state == viewSettings {
-		switch msg.String() {
-		case "up", "k":
-			if len(m.app.Jobs) > 0 {
-				m.view.settingsCursor = (m.view.settingsCursor - 1 + len(m.app.Jobs)) % len(m.app.Jobs)
-				m.view.settingsError = ""
-				m.view.settingsNotice = ""
-			}
-		case "down", "j":
-			if len(m.app.Jobs) > 0 {
-				m.view.settingsCursor = (m.view.settingsCursor + 1) % len(m.app.Jobs)
-				m.view.settingsError = ""
-				m.view.settingsNotice = ""
-			}
-		case "enter":
-			if len(m.app.Jobs) > 0 {
-				idx := core.ClampInt(m.view.settingsCursor, 0, len(m.app.Jobs)-1)
-				m.view.settingsCursor = idx
-				rawJob := m.app.Jobs[idx]
-				if !rawJob.HasStableKey() {
-					m.view.settingsError = "Cannot edit job without ID"
-					m.view.settingsNotice = ""
-					return m, nil
-				}
-				if m.app.HasDuplicateKey(rawJob.Key()) {
-					m.view.settingsError = "Duplicate job key; cannot edit"
-					m.view.settingsNotice = ""
-					return m, nil
-				}
-				job := m.app.EffectiveJob(rawJob)
-				prefill := ansi.Truncate(job.DisplayName(), m.view.input.CharLimit, "")
-				m.view.settingsState = 1
-				m.view.settingsEditKey = rawJob.Key()
-				m.view.settingsInitialAlias = prefill
-				m.view.settingsDraftAlias = job.DisplayName()
-				m.view.settingsError = ""
-				m.view.settingsNotice = ""
-				m.syncInputWidth()
-				m.view.input.SetValue(prefill)
-				m.view.input.CursorEnd()
-				return m, m.view.input.Focus()
-			}
-		}
-		return m, nil
+		return m.handleSettingsTreeKey(msg)
 	}
 
 	if m.view.state == viewWeek || m.view.state == viewDay {
@@ -1409,6 +1499,30 @@ func (m Model) renderFooter() string {
 			{label: "move", key: "j/k"},
 			{label: "close", key: "i/Esc"},
 		}
+	} else if m.view.state == viewHistory {
+		hints = []footerHint{
+			{label: "move", key: "j/k"},
+			{label: "failures", key: "e"},
+			{label: "inspect", key: "Enter/i"},
+			{label: "source", key: "f"},
+		}
+		if hasRemotes {
+			hints = append(hints, footerHint{label: "host", key: "g"})
+		}
+		hints = append(hints,
+			footerHint{label: "reload", key: "r"},
+			footerHint{label: "help", key: "?"},
+			footerHint{label: "quit", key: "q"},
+		)
+	} else if m.view.state == viewAlerts {
+		hints = []footerHint{
+			{label: "move", key: "j/k"},
+			{label: "clear", key: "d"},
+			{label: "clear all", key: "c"},
+			{label: "reload", key: "r"},
+			{label: "help", key: "?"},
+			{label: "quit", key: "q"},
+		}
 	} else if m.view.state == viewHosts {
 		if m.view.hostsState == 3 {
 			hints = []footerHint{
@@ -1464,28 +1578,26 @@ func (m Model) renderFooter() string {
 			}
 		}
 	} else if m.view.state == viewSettings {
-		if m.view.settingsState != 0 {
+		if m.view.settingsState != settingsModeTree {
 			hints = []footerHint{
 				{label: "save", key: "Enter"},
 				{label: "cancel", key: "Esc"},
 			}
-		} else if len(m.app.Providers) > 0 {
-			hints = []footerHint{
-				{label: "move", key: "j/k"},
-				{label: "edit", key: "Enter"},
-				{label: "inspect", key: "i"},
-				{label: "reload", key: "r"},
-				{label: "help", key: "?"},
-				{label: "quit", key: "q"},
-			}
 		} else {
 			hints = []footerHint{
 				{label: "move", key: "j/k"},
-				{label: "edit", key: "Enter"},
+				{label: "open/edit", key: "Enter"},
+				{label: "color", key: "c"},
+				{label: "clear", key: "x"},
 				{label: "inspect", key: "i"},
-				{label: "help", key: "?"},
-				{label: "quit", key: "q"},
 			}
+			if len(m.app.Providers) > 0 {
+				hints = append(hints, footerHint{label: "reload", key: "r"})
+			}
+			hints = append(hints,
+				footerHint{label: "help", key: "?"},
+				footerHint{label: "quit", key: "q"},
+			)
 		}
 	} else if m.view.state == viewWeek || m.view.state == viewDay {
 		hints = calendarHints(true)
@@ -1493,41 +1605,22 @@ func (m Model) renderFooter() string {
 		hints = calendarHints(true)
 	}
 
+	// Append compact Alerts hint when unread alerts exist (outside modal overlays and Alerts view)
+	// without ever hiding the control hints.
+	alertCount, alertSev := m.activeAlertSummary()
+	if alertCount > 0 && !m.view.showHelp && !m.view.showInspector && m.view.state != viewAlerts && m.view.settingsState == settingsModeTree && m.view.hostsState == 0 && m.view.inboxState == inboxModeList {
+		hints = append([]footerHint{{label: fmt.Sprintf("alerts(%d)", alertCount), key: "8"}}, hints...)
+	}
+
 	statusNote := ""
-	statusIsErr := false
-	statusIsWarn := false
 	if m.view.loading {
 		if m.view.loadingRemote {
 			statusNote = "Loading remote sources..."
 		} else {
 			statusNote = "Loading..."
 		}
-	} else {
-		for _, st := range m.app.ProviderStatuses {
-			if st.Err != nil {
-				statusNote = fmt.Sprintf("%s error: %s", st.Name, core.SanitizeText(st.Err.Error()))
-				statusIsErr = true
-				break
-			}
-		}
-		if !statusIsErr && m.app.ConfigErr != "" {
-			statusNote = "config error: " + m.app.ConfigErr
-			statusIsErr = true
-		}
-		if !statusIsErr {
-			for _, st := range m.app.ProviderStatuses {
-				if len(st.Warnings) > 0 {
-					statusNote = fmt.Sprintf("%s: %d warning(s) (%s)", st.Name, len(st.Warnings), core.SanitizeText(st.Warnings[0]))
-					statusIsWarn = true
-					break
-				}
-			}
-		}
-		if !statusIsErr && !statusIsWarn && len(m.app.ConfigWarnings) > 0 {
-			statusNote = fmt.Sprintf("config: %d warning(s) (%s)", len(m.app.ConfigWarnings), core.SanitizeText(m.app.ConfigWarnings[0]))
-			statusIsWarn = true
-		}
 	}
+	_ = alertSev
 
 	dateInfo := lipgloss.NewStyle().Foreground(softWhite).Render(m.view.cursor.Format("Mon 02 Jan 2006"))
 	contentWidth := m.view.width - 2 // Padding(0, 1)
@@ -1552,13 +1645,7 @@ func (m Model) renderFooter() string {
 		var centerContent string
 		if statusNote != "" {
 			renderedNote := truncateWidth(statusNote, centerWidth)
-			if statusIsErr {
-				centerContent = errorTextStyle.Render(renderedNote)
-			} else if statusIsWarn {
-				centerContent = warnTextStyle.Render(renderedNote)
-			} else {
-				centerContent = okTextStyle.Render(renderedNote)
-			}
+			centerContent = okTextStyle.Render(renderedNote)
 		} else {
 			centerContent = renderFooterHints(hints, centerWidth)
 		}
@@ -1601,12 +1688,16 @@ func (m Model) View() string {
 			content = renderMonthView(m, availWidth, bodyHeight)
 		case viewWeek, viewDay:
 			content = lipgloss.JoinVertical(lipgloss.Left, m.view.stickyHeader, m.view.viewport.View())
+		case viewHistory:
+			content = renderHistoryView(m, availWidth, bodyHeight)
 		case viewSettings:
 			content = renderSettingsView(m, availWidth, bodyHeight)
 		case viewHosts:
 			content = renderHostsView(m, availWidth, bodyHeight)
 		case viewInbox:
 			content = renderInboxView(m, availWidth, bodyHeight)
+		case viewAlerts:
+			content = renderAlertsView(m, availWidth, bodyHeight)
 		}
 	}
 

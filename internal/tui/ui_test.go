@@ -123,7 +123,7 @@ func TestRenderAllViewsAcrossSizesBoundedAndMonthComplete(t *testing.T) {
 		{80, 24},  // standard terminal
 		{140, 42}, // wide terminal
 	}
-	views := []sessionState{viewAgenda, viewMonth, viewWeek, viewDay, viewSettings, viewHosts}
+	views := []sessionState{viewAgenda, viewMonth, viewWeek, viewDay, viewHistory, viewHosts, viewInbox, viewAlerts, viewSettings}
 	cursors := []time.Time{
 		time.Date(2026, 1, 15, 10, 0, 0, 0, time.Local), // 5-week month
 		time.Date(2026, 5, 15, 10, 0, 0, 0, time.Local), // 6-week month
@@ -233,6 +233,26 @@ func TestMonthClampAndDSTWallHour(t *testing.T) {
 	}
 }
 
+func expandAndSelectSettingsJob(t *testing.T, m Model, jobIdx int) Model {
+	t.Helper()
+	if jobIdx < 0 || jobIdx >= len(m.app.Jobs) {
+		t.Fatalf("jobIdx %d out of bounds (len=%d)", jobIdx, len(m.app.Jobs))
+	}
+	hk, sk := core.JobGroupKeys(m.app.Jobs[jobIdx])
+	m.ensureSettingsExpandedMap()
+	m.view.settingsExpanded[hk] = true
+	m.view.settingsExpanded[sk] = true
+	rows := m.settingsTreeRows()
+	for i, r := range rows {
+		if r.kind == settingsRowJob && r.jobIdx == jobIdx {
+			m.view.settingsCursor = i
+			return m
+		}
+	}
+	t.Fatalf("could not find jobIdx %d in settings tree rows", jobIdx)
+	return m
+}
+
 func TestSettingsAtomicCancelAndKeyedOverrides(t *testing.T) {
 	// Empty jobs must never crash or underflow settingsCursor.
 	mEmpty := newModel(nil)
@@ -251,6 +271,7 @@ func TestSettingsAtomicCancelAndKeyedOverrides(t *testing.T) {
 	m = next.(Model)
 	m = m.switchView(viewSettings, false)
 	m.view.focusGrid = true
+	m = expandAndSelectSettingsJob(t, m, 0)
 
 	// Start editing job 0 alias -> change to "Temp", advance to color, then press Esc.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -413,6 +434,7 @@ func TestSettingsKeyCaptureBlankAliasNoIDAndResizeDuringEdit(t *testing.T) {
 	mNoID = next.(Model)
 	mNoID = mNoID.switchView(viewSettings, false)
 	mNoID.view.focusGrid = true
+	mNoID = expandAndSelectSettingsJob(t, mNoID, 0)
 	next, _ = mNoID.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	mNoID = next.(Model)
 	if mNoID.view.settingsState != 0 || mNoID.view.settingsError == "" {
@@ -428,6 +450,7 @@ func TestSettingsKeyCaptureBlankAliasNoIDAndResizeDuringEdit(t *testing.T) {
 	m = next.(Model)
 	m = m.switchView(viewSettings, false)
 	m.view.focusGrid = true
+	m = expandAndSelectSettingsJob(t, m, 0)
 
 	// Start editing job 0 -> enter edit -> clear alias -> BiDi rune filtered -> reorder jobs mid-edit -> save.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -661,12 +684,13 @@ func TestRound3EdgeCasesDenseC1DSTCombosClipboardAndDuplicates(t *testing.T) {
 	mDup = next.(Model)
 	mDup = mDup.switchView(viewSettings, false)
 	mDup.view.focusGrid = true
+	mDup = expandAndSelectSettingsJob(t, mDup, 0)
 	next, _ = mDup.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	mDup = next.(Model)
 	if mDup.view.settingsState != 0 || mDup.view.settingsError == "" {
 		t.Fatalf("expected duplicate key edit blocked, got state=%d err=%q", mDup.view.settingsState, mDup.view.settingsError)
 	}
-	mDup.view.settingsCursor = 2
+	mDup = expandAndSelectSettingsJob(t, mDup, 2)
 	next, _ = mDup.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	mDup = next.(Model)
 	// Put unsafe runes both before and after cursor and verify exact sanitized cursor index.
@@ -731,9 +755,9 @@ func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *
 	m = next.(Model)
 	m = m.switchView(viewSettings, false)
 	m.view.focusGrid = true
-	m.view.settingsCursor = 1 // selects ("systemd", "j2")
+	m = expandAndSelectSettingsJob(t, m, 1) // selects ("systemd", "j2")
 
-	// Reload prepends two new jobs while browsing -> cursor must track ("systemd", "j2") to index 3.
+	// Reload prepends two new jobs while browsing -> cursor must still point to ("systemd", "j2").
 	next, _ = m.Update(providersLoadedMsg{
 		gen: m.view.loadGen,
 		result: core.ProviderLoadResult{
@@ -746,8 +770,9 @@ func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *
 		},
 	})
 	m = next.(Model)
-	if m.view.settingsCursor != 3 || m.app.Jobs[m.view.settingsCursor].ID != "j2" {
-		t.Fatalf("expected settingsCursor to follow j2 to index 3, got idx=%d", m.view.settingsCursor)
+	rowsAfter := m.settingsTreeRows()
+	if m.view.settingsCursor < 0 || m.view.settingsCursor >= len(rowsAfter) || rowsAfter[m.view.settingsCursor].jobKey != (core.JobKey{Source: "systemd", ID: "j2"}) {
+		t.Fatalf("expected settingsCursor to follow j2 across reload, got cursor=%d row=%+v", m.view.settingsCursor, rowsAfter[core.ClampInt(m.view.settingsCursor, 0, len(rowsAfter)-1)])
 	}
 
 	// Enter edit on j2, clear alias -> step 2 must show "(default)" instead of stale "Old Alias".
@@ -765,7 +790,7 @@ func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *
 	}
 
 	// While in step 2 with untouched color, reload reorders j2 to index 0 and changes its provider color to #33AA33.
-	// Cursor must re-pin to index 0, and untouched color input must refresh to #33AA33.
+	// Cursor must re-pin to j2, and untouched color input must refresh to #33AA33.
 	next, _ = m.Update(providersLoadedMsg{
 		gen: m.view.loadGen,
 		result: core.ProviderLoadResult{
@@ -776,8 +801,9 @@ func TestSettingsReloadCursorTrackingColorReconciliationAndNamePanicFallback(t *
 		},
 	})
 	m = next.(Model)
-	if m.view.settingsCursor != 0 || m.app.Jobs[m.view.settingsCursor].ID != "j2" {
-		t.Fatalf("expected editing cursor to re-pin to j2 at index 0, got idx=%d", m.view.settingsCursor)
+	rowsEdit := m.settingsTreeRows()
+	if m.view.settingsCursor < 0 || m.view.settingsCursor >= len(rowsEdit) || rowsEdit[m.view.settingsCursor].jobKey != (core.JobKey{Source: "systemd", ID: "j2"}) {
+		t.Fatalf("expected editing cursor to re-pin to j2, got idx=%d", m.view.settingsCursor)
 	}
 	if m.view.input.Value() != "#33AA33" {
 		t.Fatalf("expected untouched color draft to refresh to #33AA33, got %q", m.view.input.Value())
@@ -1317,9 +1343,9 @@ func TestK8sClusterSidebarTaxonomyNamespaceFilterSuspendedPolicyAndPrunedHistory
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	m = next.(Model)
 
-	// Switch to Settings (6), select suspended job (index 1), inspect -> K-3 "None (suspended)".
+	// Switch to Settings (9), select suspended job (index 1), inspect -> K-3 "None (suspended)".
 	m = m.switchView(viewSettings, true)
-	m.view.settingsCursor = 1
+	m = expandAndSelectSettingsJob(t, m, 1)
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
 	m = next.(Model)
 	inspSusp := ansi.Strip(m.View())
@@ -1398,7 +1424,7 @@ func TestK8sClusterSidebarTaxonomyNamespaceFilterSuspendedPolicyAndPrunedHistory
 	}
 	// Inspector for invalid-TZ K8s job in Settings shows "Invalid / unknown", never "Local (".
 	m39 = m39.switchView(viewSettings, true)
-	m39.view.settingsCursor = 1
+	m39 = expandAndSelectSettingsJob(t, m39, 1)
 	next, _ = m39.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
 	m39 = next.(Model)
 	inspBadTZ := ansi.Strip(m39.View())

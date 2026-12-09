@@ -1,0 +1,436 @@
+package tui
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/CodeFXR/Crolendar/internal/core"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+)
+
+type alertSeverity int
+
+const (
+	alertError alertSeverity = iota
+	alertWarn
+	alertInfo
+)
+
+type alertItem struct {
+	ID       string
+	Severity alertSeverity
+	Source   string
+	Title    string
+	Message  string
+}
+
+func alertFingerprint(sev alertSeverity, source, msg string) string {
+	h := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s", sev, source, msg)))
+	return hex.EncodeToString(h[:8]) // 16-char lowercase hex
+}
+
+// collectRawAlerts gathers all active error, warning, and suspended-job notices
+// deterministically before dismissed-alert filtering.
+func (m Model) collectRawAlerts() []alertItem {
+	var out []alertItem
+	seen := make(map[string]struct{})
+	add := func(sev alertSeverity, source, title, msg string) {
+		source = core.SanitizeText(source)
+		title = core.SanitizeText(title)
+		msg = core.SanitizeText(msg)
+		if msg == "" {
+			return
+		}
+		id := alertFingerprint(sev, source, msg)
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, alertItem{
+			ID:       id,
+			Severity: sev,
+			Source:   source,
+			Title:    title,
+			Message:  msg,
+		})
+	}
+
+	for _, st := range m.app.ProviderStatuses {
+		if st.Err != nil {
+			add(alertError, st.Name, fmt.Sprintf("%s error", m.formatSourceDisplay(st.Name)), st.Err.Error())
+		}
+	}
+	if m.app.ConfigErr != "" {
+		add(alertError, "config", "config error", m.app.ConfigErr)
+	}
+	if m.view.inboxStoreErr != "" {
+		add(alertError, "inbox", "proposals store error", m.view.inboxStoreErr)
+	}
+	for _, st := range m.app.ProviderStatuses {
+		for _, w := range st.Warnings {
+			add(alertWarn, st.Name, fmt.Sprintf("%s warning", m.formatSourceDisplay(st.Name)), w)
+		}
+	}
+	for _, w := range m.app.ConfigWarnings {
+		add(alertWarn, "config", "config warning", w)
+	}
+
+	var suspendedLabels []string
+	for _, j := range m.app.Jobs {
+		if j.Suspended {
+			eff := m.app.EffectiveJob(j)
+			name := eff.DisplayName()
+			if src := eff.DisplaySource(); src != "" {
+				suspendedLabels = append(suspendedLabels, fmt.Sprintf("%s [%s]", name, src))
+			} else {
+				suspendedLabels = append(suspendedLabels, name)
+			}
+		}
+	}
+	if len(suspendedLabels) > 0 {
+		sort.Strings(suspendedLabels)
+		add(
+			alertInfo,
+			"suspended",
+			fmt.Sprintf("Suspended jobs (%d)", len(suspendedLabels)),
+			strings.Join(suspendedLabels, ", ")+" (no upcoming runs)",
+		)
+	}
+
+	return out
+}
+
+// activeAlerts returns all current alerts that have not been dismissed by the user.
+func (m Model) activeAlerts() []alertItem {
+	raw := m.collectRawAlerts()
+	if len(raw) == 0 || len(m.app.DismissedAlerts) == 0 {
+		return raw
+	}
+	dismissed := make(map[string]struct{}, len(m.app.DismissedAlerts))
+	for _, id := range m.app.DismissedAlerts {
+		dismissed[id] = struct{}{}
+	}
+	out := make([]alertItem, 0, len(raw))
+	for _, a := range raw {
+		if _, gone := dismissed[a.ID]; !gone {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// activeAlertSummary returns total unread alert count and highest severity present.
+func (m Model) activeAlertSummary() (count int, highest alertSeverity) {
+	alerts := m.activeAlerts()
+	if len(alerts) == 0 {
+		return 0, alertInfo
+	}
+	highest = alertInfo
+	for _, a := range alerts {
+		if a.Severity < highest {
+			highest = a.Severity
+		}
+	}
+	return len(alerts), highest
+}
+
+// syncDismissedAlerts prunes any dismissed alert fingerprint whose underlying
+// issue is no longer active (phone-style lifecycle: once resolved, a future
+// recurrence triggers as a brand-new notification).
+func (m *Model) syncDismissedAlerts() bool {
+	if len(m.app.DismissedAlerts) == 0 {
+		return false
+	}
+	raw := m.collectRawAlerts()
+	activeIDs := make(map[string]struct{}, len(raw))
+	for _, a := range raw {
+		activeIDs[a.ID] = struct{}{}
+	}
+	kept := make([]string, 0, len(m.app.DismissedAlerts))
+	changed := false
+	for _, id := range m.app.DismissedAlerts {
+		if _, stillPresent := activeIDs[id]; stillPresent {
+			kept = append(kept, id)
+		} else {
+			changed = true
+		}
+	}
+	if changed {
+		m.app.DismissedAlerts = kept
+	}
+	return changed
+}
+
+func (m *Model) persistConfigIfAllowed() tea.Cmd {
+	if m.app.ConfigStore != nil && !m.app.ConfigLoadFailed {
+		m.view.saveGen++
+		m.app.ConfigStore.EnqueueFull(m.view.saveGen, m.app.ConfigSnapshot())
+		return saveConfigCmd(m.app.ConfigStore, m.view.saveGen)
+	}
+	return nil
+}
+
+func (m Model) handleAlertsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	alerts := m.activeAlerts()
+	switch msg.String() {
+	case "up", "k":
+		if len(alerts) > 0 {
+			m.view.alertsCursor = (m.view.alertsCursor - 1 + len(alerts)) % len(alerts)
+			m.view.alertsNotice = ""
+		}
+	case "down", "j":
+		if len(alerts) > 0 {
+			m.view.alertsCursor = (m.view.alertsCursor + 1) % len(alerts)
+			m.view.alertsNotice = ""
+		}
+	case "d", "x":
+		if len(alerts) == 0 {
+			return m, nil
+		}
+		idx := core.ClampInt(m.view.alertsCursor, 0, len(alerts)-1)
+		target := alerts[idx]
+		m.app.DismissedAlerts = appendUniqueString(m.app.DismissedAlerts, target.ID)
+		if idx >= len(alerts)-1 && idx > 0 {
+			m.view.alertsCursor = idx - 1
+		}
+		m.view.alertsNotice = "Cleared 1 alert"
+		if cmd := m.persistConfigIfAllowed(); cmd != nil {
+			return m, cmd
+		}
+		return m, nil
+	case "c", "C":
+		if len(alerts) == 0 {
+			return m, nil
+		}
+		for _, a := range alerts {
+			m.app.DismissedAlerts = appendUniqueString(m.app.DismissedAlerts, a.ID)
+		}
+		m.view.alertsCursor = 0
+		m.view.alertsNotice = fmt.Sprintf("Cleared %d alert(s)", len(alerts))
+		if cmd := m.persistConfigIfAllowed(); cmd != nil {
+			return m, cmd
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
+func appendUniqueString(slice []string, val string) []string {
+	for _, s := range slice {
+		if s == val {
+			return slice
+		}
+	}
+	return append(slice, val)
+}
+
+func wrapAlertText(text string, maxWidth int) []string {
+	if maxWidth < 8 {
+		maxWidth = 8
+	}
+	words := strings.Fields(text)
+	if len(words) == 0 {
+		return nil
+	}
+	var lines []string
+	cur := ""
+	for _, w := range words {
+		if ansi.StringWidth(w) > maxWidth {
+			if cur != "" {
+				lines = append(lines, cur)
+				cur = ""
+			}
+			// Hard-wrap long single tokens (e.g. file paths/URLs) without losing text.
+			rem := w
+			for ansi.StringWidth(rem) > maxWidth {
+				chunk := ansi.Truncate(rem, maxWidth, "")
+				if chunk == "" {
+					break
+				}
+				lines = append(lines, chunk)
+				rem = strings.TrimPrefix(rem, chunk)
+			}
+			cur = rem
+			continue
+		}
+		if cur == "" {
+			cur = w
+		} else if ansi.StringWidth(cur)+1+ansi.StringWidth(w) <= maxWidth {
+			cur += " " + w
+		} else {
+			lines = append(lines, cur)
+			cur = w
+		}
+	}
+	if cur != "" {
+		lines = append(lines, cur)
+	}
+	return lines
+}
+
+func renderAlertsView(m Model, availWidth, bodyHeight int) string {
+	alerts := m.activeAlerts()
+	titleText := "Alerts"
+	if len(alerts) > 0 {
+		titleText = fmt.Sprintf("Alerts (%d)", len(alerts))
+	}
+	header := viewTitleStyle.
+		Width(availWidth).
+		PaddingTop(1).
+		PaddingBottom(1).
+		Render(truncateWidth(titleText, availWidth))
+	headerLines := lipgloss.Height(header)
+
+	maxLineWidth := availWidth - 4
+	if maxLineWidth < 12 {
+		maxLineWidth = 12
+	}
+
+	if len(alerts) == 0 {
+		emptyLines := []string{
+			okTextStyle.Bold(true).Render("No active alerts."),
+			"",
+			mutedTextStyle.Render(truncateWidth("Errors, provider warnings, and suspended-job notices appear here in full.", maxLineWidth)),
+			mutedTextStyle.Render(truncateWidth("Cleared alerts stay hidden until the issue resolves and recurs.", maxLineWidth)),
+		}
+		if m.view.alertsNotice != "" {
+			emptyLines = append(emptyLines, "", okTextStyle.Render(truncateWidth(m.view.alertsNotice, maxLineWidth)))
+		}
+		box := lipgloss.NewStyle().
+			Width(availWidth).
+			Padding(1, 3).
+			Render(lipgloss.JoinVertical(lipgloss.Left, emptyLines...))
+		return lipgloss.NewStyle().
+			Width(availWidth).
+			Height(bodyHeight).
+			MaxHeight(bodyHeight).
+			Render(lipgloss.JoinVertical(lipgloss.Top, header, box))
+	}
+
+	cursor := core.ClampInt(m.view.alertsCursor, 0, len(alerts)-1)
+
+	renderCard := func(idx int, selected bool) []string {
+		a := alerts[idx]
+		sevLabel := "[INFO]"
+		sevStyle := lipgloss.NewStyle().Foreground(blue).Bold(true)
+		switch a.Severity {
+		case alertError:
+			sevLabel = "[ERROR]"
+			sevStyle = errorTextStyle.Bold(true)
+		case alertWarn:
+			sevLabel = "[WARN]"
+			sevStyle = warnTextStyle.Bold(true)
+		}
+
+		prefix := "  "
+		titleStyle := lipgloss.NewStyle().Foreground(softWhite).Bold(true)
+		if selected {
+			prefix = "> "
+			titleStyle = lipgloss.NewStyle().Foreground(purple).Bold(true)
+		}
+		headBudget := maxLineWidth - len(prefix) - len(sevLabel) - 1
+		if headBudget < 4 {
+			headBudget = 4
+		}
+		headLine := lipgloss.NewStyle().PaddingLeft(2).Render(
+			titleStyle.Render(prefix) + sevStyle.Render(sevLabel) + " " + titleStyle.Render(truncateWidth(a.Title, headBudget)),
+		)
+		lines := []string{headLine}
+
+		bodyWidth := maxLineWidth - 6
+		if bodyWidth < 10 {
+			bodyWidth = 10
+		}
+		wrapped := wrapAlertText(a.Message, bodyWidth)
+		msgStyle := lipgloss.NewStyle().PaddingLeft(6).Foreground(softWhite)
+		if !selected {
+			msgStyle = lipgloss.NewStyle().PaddingLeft(6).Foreground(mutedGray)
+			if len(wrapped) > 2 {
+				wrapped = append(wrapped[:2], "…")
+			}
+		}
+		for _, wl := range wrapped {
+			lines = append(lines, msgStyle.Render(wl))
+		}
+		lines = append(lines, "")
+		return lines
+	}
+
+	availLines := bodyHeight - headerLines
+	if m.view.alertsNotice != "" && availLines > 2 {
+		availLines--
+	}
+	if availLines < 1 {
+		availLines = 1
+	}
+
+	cards := make([][]string, len(alerts))
+	for i := range alerts {
+		cards[i] = renderCard(i, i == cursor)
+	}
+
+	startIdx := cursor
+	endIdx := cursor + 1
+	used := len(cards[cursor])
+	markerLines := func(s, e int) int {
+		n := 0
+		if s > 0 {
+			n++
+		}
+		if e < len(alerts) {
+			n++
+		}
+		return n
+	}
+	for startIdx > 0 {
+		nextUsed := used + len(cards[startIdx-1])
+		if nextUsed+markerLines(startIdx-1, endIdx) > availLines {
+			break
+		}
+		startIdx--
+		used = nextUsed
+	}
+	for endIdx < len(alerts) {
+		nextUsed := used + len(cards[endIdx])
+		if nextUsed+markerLines(startIdx, endIdx+1) > availLines {
+			break
+		}
+		endIdx++
+		used = nextUsed
+	}
+
+	var visible []string
+	if m.view.alertsNotice != "" {
+		visible = append(visible, okTextStyle.PaddingLeft(2).Render(truncateWidth(m.view.alertsNotice, maxLineWidth)))
+	}
+	if startIdx > 0 {
+		visible = append(visible, mutedTextStyle.PaddingLeft(2).Render("▲ more alerts above"))
+	}
+	for i := startIdx; i < endIdx; i++ {
+		visible = append(visible, cards[i]...)
+	}
+	if endIdx < len(alerts) {
+		visible = append(visible, mutedTextStyle.PaddingLeft(2).Render("▼ more alerts below"))
+	}
+
+	maxTotal := bodyHeight - headerLines
+	if maxTotal < 1 {
+		maxTotal = 1
+	}
+	if len(visible) > maxTotal {
+		visible = visible[:maxTotal]
+	}
+
+	content := lipgloss.JoinVertical(lipgloss.Left, visible...)
+	return lipgloss.NewStyle().
+		Width(availWidth).
+		Height(bodyHeight).
+		MaxHeight(bodyHeight).
+		Render(lipgloss.JoinVertical(lipgloss.Top, header, content))
+}

@@ -22,6 +22,9 @@ const (
 	currentConfigVersion      = 2
 	maxConfigBytes            = 1 << 20 // 1 MiB
 	maxConfigOverrides        = 5000
+	maxConfigGroupOverrides   = 512
+	maxConfigDismissedAlerts  = 512
+	maxAlertFingerprintBytes  = 64
 	maxConfigWarnings         = 20
 	maxAliasRunes             = 48
 	maxHostLabelRunes         = 48
@@ -38,9 +41,11 @@ type HostConfig struct {
 	Label  string `json:"label,omitempty"`
 }
 
-// ConfigData represents the full persisted Crolendar configuration (overrides + SSH hosts + optional K8s context + UI preferences).
+// ConfigData represents the full persisted Crolendar configuration (overrides + group colors + SSH hosts + optional K8s context + UI preferences + dismissed alerts).
 type ConfigData struct {
 	Overrides                 map[JobKey]JobOverride
+	GroupOverrides            map[string]string
+	DismissedAlerts           []string
 	Hosts                     []HostConfig
 	KubeContext               string
 	HideSystemDefaults        bool
@@ -49,11 +54,15 @@ type ConfigData struct {
 	KubeContextCorrupt        bool // true when a malformed/duplicate kube_context field was encountered
 	KubeContextRejected       bool // true when kube_context failed ValidateKubeContext
 	HideSystemDefaultsCorrupt bool // true when a malformed/duplicate hide_system_defaults field was encountered
+	GroupOverridesCorrupt     bool // true when a malformed/duplicate group_overrides field was encountered
+	DismissedAlertsCorrupt    bool // true when a malformed/duplicate dismissed_alerts field was encountered
 }
 
 type configFileData struct {
 	Version            int                   `json:"version"`
 	Overrides          []configOverrideEntry `json:"overrides"`
+	GroupOverrides     map[string]string     `json:"group_overrides,omitempty"`
+	DismissedAlerts    []string              `json:"dismissed_alerts,omitempty"`
 	Hosts              []HostConfig          `json:"hosts,omitempty"`
 	KubeContext        string                `json:"kube_context,omitempty"`
 	HideSystemDefaults bool                  `json:"hide_system_defaults,omitempty"`
@@ -156,6 +165,8 @@ func (s *ConfigStore) EnqueueFull(gen uint64, data ConfigData) {
 	}
 	snap := ConfigData{
 		Overrides:          cloneOverrides(data.Overrides),
+		GroupOverrides:     cloneGroupOverrides(data.GroupOverrides),
+		DismissedAlerts:    cloneStrings(data.DismissedAlerts),
 		Hosts:              cloneHosts(data.Hosts),
 		KubeContext:        strings.TrimSpace(data.KubeContext),
 		HideSystemDefaults: data.HideSystemDefaults,
@@ -447,6 +458,12 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	hideSystemDefaults := false
 	hasHideSystemDefaults := false
 	hideSystemDefaultsCorrupt := false
+	groupOverrides := make(map[string]string)
+	hasGroupOverrides := false
+	groupOverridesCorrupt := false
+	var dismissedAlerts []string
+	hasDismissedAlerts := false
+	dismissedAlertsCorrupt := false
 	seenHosts := make(map[string]struct{})
 	processed := 0
 	capWarned := false
@@ -685,6 +702,84 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 			}
 			hideSystemDefaults = hideVal
 
+		case "group_overrides":
+			if hasGroupOverrides {
+				groupOverridesCorrupt = true
+				groupOverrides = make(map[string]string)
+				addWarn("config contains duplicate group_overrides field; ignored and disk writes paused until fixed")
+				if err := skipJSONValue(dec); err != nil {
+					return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
+				}
+				continue
+			}
+			hasGroupOverrides = true
+			var rawGroups json.RawMessage
+			if err := dec.Decode(&rawGroups); err != nil {
+				return ConfigData{}, nil, fmt.Errorf("invalid config group_overrides JSON syntax: %w", err)
+			}
+			trimmedGroups := bytes.TrimSpace(rawGroups)
+			if bytes.Equal(trimmedGroups, []byte("null")) {
+				continue
+			}
+			parsedGroups, gWarns, gCorrupt := parseGroupOverridesJSON(trimmedGroups)
+			for _, gw := range gWarns {
+				addWarn(gw)
+			}
+			if gCorrupt {
+				groupOverridesCorrupt = true
+				groupOverrides = make(map[string]string)
+				continue
+			}
+			groupOverrides = parsedGroups
+
+		case "dismissed_alerts":
+			if hasDismissedAlerts {
+				dismissedAlertsCorrupt = true
+				dismissedAlerts = nil
+				addWarn("config contains duplicate dismissed_alerts field; ignored and disk writes paused until fixed")
+				if err := skipJSONValue(dec); err != nil {
+					return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
+				}
+				continue
+			}
+			hasDismissedAlerts = true
+			var rawAlerts json.RawMessage
+			if err := dec.Decode(&rawAlerts); err != nil {
+				return ConfigData{}, nil, fmt.Errorf("invalid config dismissed_alerts JSON syntax: %w", err)
+			}
+			trimmedAlerts := bytes.TrimSpace(rawAlerts)
+			if bytes.Equal(trimmedAlerts, []byte("null")) {
+				continue
+			}
+			var rawList []string
+			if err := json.Unmarshal(trimmedAlerts, &rawList); err != nil {
+				dismissedAlertsCorrupt = true
+				dismissedAlerts = nil
+				addWarn("config dismissed_alerts field is malformed (expected string array); ignored and disk writes paused until fixed")
+				continue
+			}
+			seenAlerts := make(map[string]struct{}, len(rawList))
+			alertCapWarned := false
+			for i, fp := range rawList {
+				fp = strings.TrimSpace(fp)
+				if !validateAlertFingerprint(fp) {
+					addWarn(fmt.Sprintf("config dismissed_alerts[%d]: invalid fingerprint skipped", i))
+					continue
+				}
+				if _, dup := seenAlerts[fp]; dup {
+					continue
+				}
+				if len(dismissedAlerts) >= maxConfigDismissedAlerts {
+					if !alertCapWarned {
+						addWarn(fmt.Sprintf("config dismissed_alerts cap (%d) reached; remaining entries ignored", maxConfigDismissedAlerts))
+						alertCapWarned = true
+					}
+					continue
+				}
+				seenAlerts[fp] = struct{}{}
+				dismissedAlerts = append(dismissedAlerts, fp)
+			}
+
 		default:
 			if err := skipJSONValue(dec); err != nil {
 				return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
@@ -713,12 +808,20 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	if hideSystemDefaultsCorrupt {
 		hideSystemDefaults = false
 	}
+	if groupOverridesCorrupt {
+		groupOverrides = make(map[string]string)
+	}
+	if dismissedAlertsCorrupt {
+		dismissedAlerts = nil
+	}
 
 	if suppressed > 0 {
 		warnings = append(warnings, formatSuppressedWarnings(suppressed))
 	}
 	return ConfigData{
 		Overrides:                 overrides,
+		GroupOverrides:            groupOverrides,
+		DismissedAlerts:           dismissedAlerts,
 		Hosts:                     hosts,
 		KubeContext:               kubeContext,
 		HideSystemDefaults:        hideSystemDefaults,
@@ -727,6 +830,8 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 		KubeContextCorrupt:        kubeContextCorrupt,
 		KubeContextRejected:       kubeContextRejected,
 		HideSystemDefaultsCorrupt: hideSystemDefaultsCorrupt,
+		GroupOverridesCorrupt:     groupOverridesCorrupt,
+		DismissedAlertsCorrupt:    dismissedAlertsCorrupt,
 	}, warnings, nil
 }
 
@@ -776,6 +881,12 @@ func SaveConfigFull(path string, data ConfigData) error {
 	}
 	if len(data.Overrides) > maxConfigOverrides {
 		return fmt.Errorf("override count %d exceeds maximum %d", len(data.Overrides), maxConfigOverrides)
+	}
+	if len(data.GroupOverrides) > maxConfigGroupOverrides {
+		return fmt.Errorf("group override count %d exceeds maximum %d", len(data.GroupOverrides), maxConfigGroupOverrides)
+	}
+	if len(data.DismissedAlerts) > maxConfigDismissedAlerts {
+		return fmt.Errorf("dismissed alert count %d exceeds maximum %d", len(data.DismissedAlerts), maxConfigDismissedAlerts)
 	}
 	if len(data.Hosts) > maxSSHHosts {
 		return fmt.Errorf("host count %d exceeds maximum %d", len(data.Hosts), maxSSHHosts)
@@ -839,9 +950,46 @@ func SaveConfigFull(path string, data ConfigData) error {
 		cleanKubeCtx = strings.ToLower(cleanKubeCtx)
 	}
 
+	var cleanGroups map[string]string
+	if len(data.GroupOverrides) > 0 {
+		cleanGroups = make(map[string]string, len(data.GroupOverrides))
+		for k, rawColor := range data.GroupOverrides {
+			if !validateJobKeyComponent(k) {
+				return errors.New("cannot persist group override with invalid group key")
+			}
+			norm, ok := normalizeHexColor(rawColor)
+			if !ok {
+				continue
+			}
+			cleanGroups[k] = norm
+		}
+		if len(cleanGroups) == 0 {
+			cleanGroups = nil
+		}
+	}
+
+	var cleanDismissed []string
+	if len(data.DismissedAlerts) > 0 {
+		seen := make(map[string]struct{}, len(data.DismissedAlerts))
+		for _, fp := range data.DismissedAlerts {
+			fp = strings.TrimSpace(fp)
+			if !validateAlertFingerprint(fp) {
+				continue
+			}
+			if _, dup := seen[fp]; dup {
+				continue
+			}
+			seen[fp] = struct{}{}
+			cleanDismissed = append(cleanDismissed, fp)
+		}
+		sort.Strings(cleanDismissed)
+	}
+
 	payload := configFileData{
 		Version:            currentConfigVersion,
 		Overrides:          entries,
+		GroupOverrides:     cleanGroups,
+		DismissedAlerts:    cleanDismissed,
 		Hosts:              cleanHosts,
 		KubeContext:        cleanKubeCtx,
 		HideSystemDefaults: data.HideSystemDefaults,
@@ -876,6 +1024,94 @@ func cloneOverrides(src map[JobKey]JobOverride) map[JobKey]JobOverride {
 		dst[k] = v
 	}
 	return dst
+}
+
+func cloneGroupOverrides(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return make(map[string]string)
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func cloneStrings(src []string) []string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]string, len(src))
+	copy(dst, src)
+	return dst
+}
+
+func validateAlertFingerprint(fp string) bool {
+	if len(fp) < 8 || len(fp) > maxAlertFingerprintBytes {
+		return false
+	}
+	for i := 0; i < len(fp); i++ {
+		c := fp[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseGroupOverridesJSON(raw []byte) (map[string]string, []string, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, []string{"config group_overrides field is malformed (expected JSON object); ignored and disk writes paused until fixed"}, true
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, []string{"config group_overrides field is malformed (expected JSON object); ignored and disk writes paused until fixed"}, true
+	}
+	out := make(map[string]string)
+	seen := make(map[string]struct{})
+	var warns []string
+	capWarned := false
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return nil, []string{"config group_overrides field is malformed; ignored and disk writes paused until fixed"}, true
+		}
+		k, ok := kTok.(string)
+		if !ok {
+			return nil, []string{"config group_overrides key is malformed; ignored and disk writes paused until fixed"}, true
+		}
+		var val string
+		if err := dec.Decode(&val); err != nil {
+			return nil, []string{"config group_overrides value is malformed (expected hex color string); ignored and disk writes paused until fixed"}, true
+		}
+		if _, dup := seen[k]; dup {
+			return nil, []string{fmt.Sprintf("config group_overrides contains duplicate key %q; ignored and disk writes paused until fixed", sanitizeText(k))}, true
+		}
+		seen[k] = struct{}{}
+		if !validateJobKeyComponent(k) {
+			warns = append(warns, fmt.Sprintf("config group_overrides: invalid group key %q skipped", sanitizeText(k)))
+			continue
+		}
+		norm, ok := normalizeHexColor(val)
+		if !ok {
+			warns = append(warns, fmt.Sprintf("config group_overrides (%s): invalid hex color ignored", sanitizeText(k)))
+			continue
+		}
+		if len(out) >= maxConfigGroupOverrides {
+			if !capWarned {
+				warns = append(warns, fmt.Sprintf("config group_overrides cap (%d) reached; remaining entries ignored", maxConfigGroupOverrides))
+				capWarned = true
+			}
+			continue
+		}
+		out[k] = norm
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, []string{"config group_overrides field is malformed; ignored and disk writes paused until fixed"}, true
+	}
+	return out, warns, false
 }
 
 func trimToRunes(s string, maxRunes int) string {

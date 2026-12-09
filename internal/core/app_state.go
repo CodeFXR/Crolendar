@@ -21,6 +21,8 @@ type AppState struct {
 	ConfigErr            string
 	ConfigWarnings       []string
 	Overrides            map[JobKey]JobOverride
+	GroupOverrides       map[string]string
+	DismissedAlerts      []string
 	ConfigHosts          []HostConfig
 	EphemeralSSHHosts    []string
 	ConfigKubeContext    string
@@ -43,6 +45,7 @@ func NewAppState(jobs []JobSpec, providers []JobProvider) AppState {
 		Providers:      providers,
 		ProviderLoader: NewProviderLoader(providers),
 		Overrides:      make(map[JobKey]JobOverride),
+		GroupOverrides: make(map[string]string),
 	}
 }
 
@@ -69,6 +72,15 @@ func (s *AppState) AttachConfigStore(store *ConfigStore) {
 			s.Overrides[k] = v
 		}
 	}
+	if len(data.GroupOverrides) > 0 {
+		if s.GroupOverrides == nil {
+			s.GroupOverrides = make(map[string]string, len(data.GroupOverrides))
+		}
+		for k, v := range data.GroupOverrides {
+			s.GroupOverrides[k] = v
+		}
+	}
+	s.DismissedAlerts = cloneStrings(data.DismissedAlerts)
 	if data.HostsCorrupt {
 		// HM-2: keep valid overrides loaded, empty host list, warn clearly,
 		// and pause disk writes so the user's file is never clobbered.
@@ -102,15 +114,28 @@ func (s *AppState) AttachConfigStore(store *ConfigStore) {
 		s.ConfigErr = "config hide_system_defaults field is malformed; fix config file before saving"
 		return
 	}
+	if data.GroupOverridesCorrupt {
+		s.ConfigLoadFailed = true
+		s.ConfigErr = "config group_overrides field is malformed; fix config file before saving"
+		return
+	}
+	if data.DismissedAlertsCorrupt {
+		s.ConfigLoadFailed = true
+		s.ConfigErr = "config dismissed_alerts field is malformed; fix config file before saving"
+		return
+	}
 	s.ConfigLoadFailed = false
 	s.ConfigErr = ""
 }
 
-// ConfigSnapshot returns a detached snapshot of persisted overrides, SSH hosts,
-// optional kube_context, and UI preferences for atomic ConfigStore writes. Ephemeral flags are excluded.
+// ConfigSnapshot returns a detached snapshot of persisted overrides, group colors,
+// dismissed alerts, SSH hosts, optional kube_context, and UI preferences for
+// atomic ConfigStore writes. Ephemeral flags are excluded.
 func (s AppState) ConfigSnapshot() ConfigData {
 	return ConfigData{
 		Overrides:          cloneOverrides(s.Overrides),
+		GroupOverrides:     cloneGroupOverrides(s.GroupOverrides),
+		DismissedAlerts:    cloneStrings(s.DismissedAlerts),
 		Hosts:              cloneHosts(s.ConfigHosts),
 		KubeContext:        s.ConfigKubeContext,
 		HideSystemDefaults: s.HideSystemDefaults,
@@ -345,8 +370,28 @@ func MergeReloadJobs(prev []JobSpec, res ProviderLoadResult) []JobSpec {
 	return merged
 }
 
-// EffectiveJob applies any stored user override (alias, color) to j.
+// InheritedGroupColor returns the highest-precedence group color applying to j
+// (host+scheduler group color before host-level group color) and its group key.
+func (s AppState) InheritedGroupColor(j JobSpec) (color, groupKey string) {
+	if len(s.GroupOverrides) == 0 {
+		return "", ""
+	}
+	hostKey, schedKey := JobGroupKeys(j)
+	if c, ok := s.GroupOverrides[schedKey]; ok && c != "" {
+		return c, schedKey
+	}
+	if c, ok := s.GroupOverrides[hostKey]; ok && c != "" {
+		return c, hostKey
+	}
+	return "", ""
+}
+
+// EffectiveJob applies stored group color overrides and per-job user overrides
+// (alias, color) to j. Color precedence: per-job > host+scheduler group > host group > default.
 func (s AppState) EffectiveJob(j JobSpec) JobSpec {
+	if groupColor, _ := s.InheritedGroupColor(j); groupColor != "" {
+		j.Color = groupColor
+	}
 	if !j.HasStableKey() {
 		return j
 	}
