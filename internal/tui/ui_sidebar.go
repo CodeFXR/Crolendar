@@ -174,7 +174,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 			mutedTextStyle.Render(countStr)
 	}
 
-	renderEntryList := func(entries []sourceEntry, activeName string, allCount int, maxItemRows int, emptyHint string) []string {
+	renderEntryList := func(entries []sourceEntry, activeName string, allCount int, maxItemRows int) []string {
 		lines := []string{
 			renderFilterRow(activeName == "", "◎", okTextStyle, "All", allCount),
 		}
@@ -204,8 +204,6 @@ func renderSidebar(m Model, bodyHeight int) string {
 		}
 		if overflow > 0 {
 			lines = append(lines, mutedTextStyle.Render(fmt.Sprintf("  +%d more", overflow)))
-		} else if emptyHint != "" && len(entries)+1 <= maxItemRows {
-			lines = append(lines, mutedTextStyle.Render(emptyHint))
 		}
 		return lines
 	}
@@ -238,11 +236,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 			}
 			allSchedCount++
 		}
-		addHostHint := ""
-		if !hasRemotes {
-			addHostHint = "  6: + Add host"
-		}
-		srcLines := renderEntryList(schedEntries, m.view.sourceFilter, allSchedCount, availSourceRows, addHostHint)
+		srcLines := renderEntryList(schedEntries, m.view.sourceFilter, allSchedCount, availSourceRows)
 		srcBlock := lipgloss.NewStyle().
 			Width(sbW).
 			PaddingLeft(2).
@@ -279,7 +273,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 			}
 			allHostCount++
 		}
-		hostLines := renderEntryList(remoteEntries, m.view.hostFilter, allHostCount, availHostRows, "")
+		hostLines := renderEntryList(remoteEntries, m.view.hostFilter, allHostCount, availHostRows)
 		hostBlock := lipgloss.NewStyle().
 			Width(sbW).
 			PaddingLeft(2).
