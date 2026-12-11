@@ -8,7 +8,7 @@
   <p>
     <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square" alt="Go 1.26+" />
     <img src="https://img.shields.io/badge/License-AGPL--3.0-00ADD8?style=flat-square" alt="AGPL-3.0 License" />
-    <img src="https://img.shields.io/badge/Status-v0.1--rc-00ADD8?style=flat-square" alt="v0.1-rc" />
+    <img src="https://img.shields.io/badge/Version-v0.1.0-00ADD8?style=flat-square" alt="v0.1.0" />
   </p>
 
   <p>
@@ -16,8 +16,7 @@
     <a href="#usage">Usage</a> &middot;
     <a href="#controls">Controls</a> &middot;
     <a href="#export-bridge">Export Bridge</a> &middot;
-    <a href="#mcp-server">MCP</a> &middot;
-    <a href="#license">License</a>
+    <a href="#mcp-server">MCP</a>
   </p>
 </div>
 
@@ -258,7 +257,4 @@ Tools exposed:
 
 ---
 
-<a id="license"></a>
-## License
-
-[AGPL-3.0](LICENSE) &copy; 2026 CodeFXR
+<p align="center">&copy; 2026 CodeFXR. All rights reserved.</p>

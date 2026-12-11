@@ -4,3 +4,6 @@
 /dist/
 *.out
 *.test
+
+# Local-only high-res source icon (not tracked in repo)
+/internal/assets/crolendar-icon-2048.png
