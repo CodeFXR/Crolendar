@@ -66,6 +66,8 @@ func run() (exitCode int) {
 		switch os.Args[1] {
 		case "mcp":
 			return runMCP(os.Args[2:])
+		case "skill":
+			return runSkillSubcommand(os.Args[2:])
 		case "proposals", "propose", "show-proposal", "set-k8s-output", "approve", "reject", "withdraw", "remove-export":
 			return runProposalSubcommand(os.Args[1], os.Args[2:])
 		}
