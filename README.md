@@ -124,8 +124,8 @@ crolendar
 # Preview with built-in sample jobs (no system reads)
 crolendar --demo
 
-# Include remote SSH hosts (also manageable inside the TUI Hosts view)
-crolendar --ssh prod-1 --ssh ops@db-1
+# Include remote SSH hosts (aliases, hostnames, or IPs; also manageable inside the TUI Hosts view)
+crolendar --ssh prod-1 --ssh ops@192.168.1.50
 
 # Query a specific Kubernetes kubeconfig context
 crolendar --kube-context prod-cluster
@@ -141,7 +141,7 @@ crolendar-core --dump
 |---|---|
 | `--crontab <path>` | Read a 5-field user crontab file instead of `crontab -l` |
 | `--systemd <scope>` | `auto`, `all`, `user`, `system`, or `off` |
-| `--ssh <host>` | Remote SSH target (`alias` or `user@host`, repeatable or comma-separated) |
+| `--ssh <host>` | Remote SSH target (`alias`, hostname, IPv4/IPv6, or `user@host`, repeatable or comma-separated) |
 | `--kube-context <ctx>` | Kubeconfig context name, `auto`, or `off` |
 | `--kubeconfig <path>` | Kubeconfig file path (default: `$KUBECONFIG` or `~/.kube/config`) |
 | `--jobs <path>` | Own-jobs JSON path (default: `$XDG_CONFIG_HOME/crolendar/jobs.json`) |
@@ -173,7 +173,7 @@ rules:
 
 | Key | Action |
 |---|---|
-| `1` – `7` | Switch view: Agenda, Month, Week, Day, Hosts, Approval Inbox, Settings |
+| `1` – `9` | Switch view: Agenda, Month, Week, Day, History, Hosts, Inbox, Alerts, Settings |
 | `Tab` | Toggle focus between sidebar and main view |
 | `h`/`j`/`k`/`l` or arrows | Navigate dates, hours, or list items |
 | `PgUp` / `PgDown` | Previous / next month (or scroll Week/Day) |
@@ -212,7 +212,7 @@ crolendar show-proposal <proposal-id>
 crolendar set-k8s-output <proposal-id> /path/to/nightly-cleanup.yaml
 crolendar show-proposal <proposal-id>
 
-# Approve and export bound to the reviewed SHA-256 content hash (or review in TUI Inbox `6`)
+# Approve and export bound to the reviewed SHA-256 content hash (or review in TUI Inbox `7`)
 crolendar approve --hash <content-hash> <proposal-id>
 
 # Reject, withdraw, or cleanly remove exported artifacts (add --force-drift if hand-edited on disk)
@@ -245,8 +245,8 @@ Tools exposed:
 - `list_jobs` — bounded job list with source, namespace, and suspended filters (`readOnlyHint: true`)
 - `next_runs` — upcoming chronological occurrences from the core engine (`readOnlyHint: true`)
 - `get_run_history` — recent run outcomes and durations where supported (`readOnlyHint: true`)
-- `propose_job` — create a `pending` proposal in `proposals.json` (zero system effect; requires explicit human review and hash-bound approval in TUI Inbox `6` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
-- `list_proposals` / `get_proposal` — read back proposal status (`waiting on you`, `done`, `rejected`, `failed`, `withdrawn`, `drifted`) and append-only audit history (`readOnlyHint: true`)
+- `propose_job` — create a `pending` proposal in `proposals.json` (zero system effect; requires explicit human review and hash-bound approval in TUI Inbox `7` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
+- `list_proposals` / `get_proposal` — read back proposal status (`waiting on you`, `done`, `rejected`, `failed`, `withdrawn`, `drifted`, `missing`) and append-only audit history (`readOnlyHint: true`)
 
 ### MCP security model
 
