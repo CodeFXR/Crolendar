@@ -22,6 +22,8 @@
 
 ---
 
+![Crolendar Agenda view: scheduled jobs from cron, systemd, and Kubernetes on one timeline](docs/assets/crolendar-agenda.gif)
+
 Crolendar puts scheduled jobs from multiple systems onto one timeline, with a human-approved Export Bridge (`propose -> approve -> create`) for native schedulers.
 
 ### What it does
@@ -117,6 +119,8 @@ sudo apk add --allow-untrusted "crolendar-core_${VERSION}_linux_${ARCH}.apk"
 <a id="usage"></a>
 ## Usage
 
+![Crolendar Month, Week, and History views showing failed runs highlighted and the failures-only filter](docs/assets/crolendar-views.gif)
+
 ```bash
 # Open the TUI with local cron, systemd timers, own jobs, and configured hosts/cluster
 crolendar
@@ -199,6 +203,8 @@ Crolendar never runs jobs and never runs a background daemon. Approved proposals
 - **`k8s_yaml`** — writes a `batch/v1` `CronJob` YAML file to a human-confirmed local path (**file export only**; Crolendar never writes to the Kubernetes API — apply manually with `kubectl`).
 
 Every export requires explicit human review of the unmasked command, schedule, next 3 runs, and exact generated artifact, bound to its SHA-256 content hash. Any mutation after review voids approval.
+
+![Crolendar Inbox view showing two waiting-on-you proposals and the human review screen with the exact crontab artifact](docs/assets/crolendar-inbox.gif)
 
 ```bash
 # Create a pending proposal (or let an AI agent propose via `crolendar mcp`)
