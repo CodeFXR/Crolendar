@@ -13,7 +13,8 @@ Limits: full coverage is Linux and Kubernetes; macOS is legacy user `crontab` on
 
 ## Documentation
 
-- [README](https://github.com/CodeFXR/Crolendar/blob/main/README.md): Install steps, CLI flags, TUI controls, Export Bridge usage, and MCP server setup.
+- [README](https://github.com/CodeFXR/Crolendar/blob/main/README.md): Project overview, quick install, usage examples, Export Bridge summary, and MCP setup.
+- [Reference Documentation](https://github.com/CodeFXR/Crolendar/blob/main/docs/REFERENCE.md): Tarball and Cosign verification steps, full CLI flags, TUI controls, Kubernetes RBAC, Export Bridge CLI, and MCP security model.
 - [Security Policy](https://github.com/CodeFXR/Crolendar/blob/main/docs/SECURITY.md): Vulnerability reporting and supported versions.
 - [Agent Skill](https://github.com/CodeFXR/Crolendar/blob/main/skills/crolendar/SKILL.md): Restraint rules, proposal etiquette, 7-tool MCP contract, and CLI/TUI reference for AI agents using Crolendar.
 - [Coding Agent Guidelines](https://github.com/CodeFXR/Crolendar/blob/main/AGENTS.md): Build/test commands, architecture summary, and security guardrails for contributors and coding agents working on Crolendar.
