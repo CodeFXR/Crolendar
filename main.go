@@ -66,6 +66,8 @@ func run() (exitCode int) {
 		switch os.Args[1] {
 		case "mcp":
 			return runMCP(os.Args[2:])
+		case "host":
+			return runHostSubcommand(os.Args[2:])
 		case "skill":
 			return runSkillSubcommand(os.Args[2:])
 		case "proposals", "propose", "show-proposal", "set-k8s-output", "approve", "reject", "withdraw", "remove-export":
@@ -165,6 +167,7 @@ func run() (exitCode int) {
 		}
 	}
 
+	app.Version = core.ResolveVersion(version)
 	explicitConfig := strings.TrimSpace(*configPath) != ""
 	var configStore *core.ConfigStore
 	if !*demo || explicitConfig {

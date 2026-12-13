@@ -3,10 +3,12 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
+	"github.com/CodeFXR/Crolendar/internal/sshinit"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -81,6 +83,37 @@ type hostTestMsg struct {
 	res    core.SSHTestResult
 }
 
+type hostKeyInspMsg struct {
+	gen    uint64
+	target string
+	insp   sshinit.HostKeyInspection
+}
+
+type hostKeyTrustMsg struct {
+	gen    uint64
+	target string
+	err    error
+}
+
+type hostLocalKeysMsg struct {
+	gen    uint64
+	target string
+	keys   sshinit.LocalKeyInfo
+}
+
+type hostRemoteArchMsg struct {
+	gen    uint64
+	target string
+	info   sshinit.RemoteArchInfo
+}
+
+type hostExecDoneMsg struct {
+	gen    uint64
+	target string
+	action string // "copy-id", "keygen", "host-key"
+	err    error
+}
+
 // ViewState holds TUI-only layout, navigation, viewport, and Settings/Hosts edit state,
 // cleanly separated from client-agnostic core.AppState.
 type ViewState struct {
@@ -121,6 +154,13 @@ type ViewState struct {
 	hostsTesting         bool
 	hostTestGen          uint64
 	hostsTestResult      *core.SSHTestResult
+	hostsInitBusy        bool
+	hostsInitExisting    bool
+	hostsKeyInsp         *sshinit.HostKeyInspection
+	hostsLocalKeys       *sshinit.LocalKeyInfo
+	hostsRemoteArch      *sshinit.RemoteArchInfo
+	hostsInitNotice      string
+	hostsInitErr         string
 	hostLastResults      map[string]core.SSHTestResult
 	hostsError           string
 	hostsNotice          string
@@ -151,12 +191,17 @@ type ViewState struct {
 // Model is the Bubble Tea TUI client wrapping client-agnostic core.AppState
 // alongside terminal-specific ViewState.
 type Model struct {
-	app        core.AppState
-	view       ViewState
-	appCtx     context.Context
-	appCancel  context.CancelFunc
-	hostTester func(ctx context.Context, target string) core.SSHTestResult
-	exportOpts core.ExportOptions
+	app                core.AppState
+	view               ViewState
+	appCtx             context.Context
+	appCancel          context.CancelFunc
+	hostTester         func(ctx context.Context, target string) core.SSHTestResult
+	hostKeyInspector   func(ctx context.Context, target string) sshinit.HostKeyInspection
+	hostKeyTruster     func(insp sshinit.HostKeyInspection) error
+	localKeyInspector  func(ctx context.Context, target string) sshinit.LocalKeyInfo
+	remoteArchDetector func(ctx context.Context, target, version string) sshinit.RemoteArchInfo
+	execProcessFn      func(cmd *exec.Cmd, fn tea.ExecCallback) tea.Cmd
+	exportOpts         core.ExportOptions
 }
 
 // NewModel constructs a Bubble Tea TUI model for the given client-agnostic AppState.
@@ -296,6 +341,76 @@ func testSSHHostCmd(ctx context.Context, tester func(context.Context, string) co
 			res:    res,
 		}
 	}
+}
+
+func inspectHostKeyCmd(ctx context.Context, fn func(context.Context, string) sshinit.HostKeyInspection, gen uint64, target string) tea.Cmd {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		fn = sshinit.InspectHostKey
+	}
+	return func() tea.Msg {
+		return hostKeyInspMsg{
+			gen:    gen,
+			target: target,
+			insp:   fn(ctx, target),
+		}
+	}
+}
+
+func trustHostKeysCmd(fn func(sshinit.HostKeyInspection) error, gen uint64, target string, insp sshinit.HostKeyInspection) tea.Cmd {
+	if fn == nil {
+		fn = sshinit.TrustHostKeys
+	}
+	return func() tea.Msg {
+		return hostKeyTrustMsg{
+			gen:    gen,
+			target: target,
+			err:    fn(insp),
+		}
+	}
+}
+
+func inspectLocalKeysCmd(ctx context.Context, fn func(context.Context, string) sshinit.LocalKeyInfo, gen uint64, target string) tea.Cmd {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		fn = sshinit.InspectLocalKeys
+	}
+	return func() tea.Msg {
+		return hostLocalKeysMsg{
+			gen:    gen,
+			target: target,
+			keys:   fn(ctx, target),
+		}
+	}
+}
+
+func detectRemoteArchCmd(ctx context.Context, fn func(context.Context, string, string) sshinit.RemoteArchInfo, gen uint64, target, version string) tea.Cmd {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		fn = sshinit.DetectRemoteArch
+	}
+	return func() tea.Msg {
+		return hostRemoteArchMsg{
+			gen:    gen,
+			target: target,
+			info:   fn(ctx, target, version),
+		}
+	}
+}
+
+func (m *Model) resetHostsInitState() {
+	m.view.hostsInitBusy = false
+	m.view.hostsKeyInsp = nil
+	m.view.hostsLocalKeys = nil
+	m.view.hostsRemoteArch = nil
+	m.view.hostsInitNotice = ""
+	m.view.hostsInitErr = ""
 }
 
 func jobLipglossColor(j core.JobSpec) lipgloss.Color {
@@ -441,6 +556,8 @@ func (m Model) switchView(next sessionState, scrollToNow bool) Model {
 	m.view.hostsDraftLabel = ""
 	m.view.hostsTesting = false
 	m.view.hostsTestResult = nil
+	m.view.hostsInitExisting = false
+	m.resetHostsInitState()
 	m.view.hostsError = ""
 	m.view.hostsNotice = ""
 	m.view.input.CharLimit = 48
@@ -613,6 +730,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.view.hostLastResults[msg.target] = resCopy
 		if m.view.hostsState == 3 && m.view.hostsDraftTarget == msg.target {
 			m.view.hostsTestResult = &resCopy
+			m.resetHostsInitState()
+			switch resCopy.Kind {
+			case core.SSHTestHostKey:
+				m.view.hostsInitBusy = true
+				return m, inspectHostKeyCmd(m.appCtx, m.hostKeyInspector, m.view.hostTestGen, msg.target)
+			case core.SSHTestAuthFailed:
+				m.view.hostsInitBusy = true
+				return m, inspectLocalKeysCmd(m.appCtx, m.localKeyInspector, m.view.hostTestGen, msg.target)
+			case core.SSHTestNoCrolendar:
+				m.view.hostsInitBusy = true
+				return m, detectRemoteArchCmd(m.appCtx, m.remoteArchDetector, m.view.hostTestGen, msg.target, m.app.Version)
+			}
 		} else if m.view.state == viewHosts {
 			if resCopy.Kind == core.SSHTestOK {
 				m.view.hostsNotice = fmt.Sprintf("%s: %s", msg.target, resCopy.Summary)
@@ -623,6 +752,75 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+
+	case hostKeyInspMsg:
+		if msg.gen < m.view.hostTestGen || m.view.hostsState != 3 || m.view.hostsDraftTarget != msg.target {
+			return m, nil
+		}
+		m.view.hostsInitBusy = false
+		inspCopy := msg.insp
+		m.view.hostsKeyInsp = &inspCopy
+		return m, nil
+
+	case hostKeyTrustMsg:
+		if msg.gen < m.view.hostTestGen || m.view.hostsState != 3 || m.view.hostsDraftTarget != msg.target {
+			return m, nil
+		}
+		m.view.hostsInitBusy = false
+		if msg.err != nil {
+			m.view.hostsInitErr = core.SanitizeText(msg.err.Error())
+			return m, nil
+		}
+		m.resetHostsInitState()
+		m.view.hostsInitNotice = "Host key saved to known_hosts; re-testing SSH..."
+		m.view.hostsTesting = true
+		m.view.hostsTestResult = nil
+		m.view.hostTestGen++
+		return m, testSSHHostCmd(m.appCtx, m.hostTester, m.view.hostTestGen, msg.target)
+
+	case hostLocalKeysMsg:
+		if msg.gen < m.view.hostTestGen || m.view.hostsState != 3 || m.view.hostsDraftTarget != msg.target {
+			return m, nil
+		}
+		m.view.hostsInitBusy = false
+		keysCopy := msg.keys
+		m.view.hostsLocalKeys = &keysCopy
+		return m, nil
+
+	case hostRemoteArchMsg:
+		if msg.gen < m.view.hostTestGen || m.view.hostsState != 3 || m.view.hostsDraftTarget != msg.target {
+			return m, nil
+		}
+		m.view.hostsInitBusy = false
+		infoCopy := msg.info
+		m.view.hostsRemoteArch = &infoCopy
+		return m, nil
+
+	case hostExecDoneMsg:
+		if msg.gen < m.view.hostTestGen || m.view.hostsState != 3 || m.view.hostsDraftTarget != msg.target {
+			return m, nil
+		}
+		m.view.hostsInitBusy = false
+		if msg.action == "keygen" {
+			if msg.err != nil {
+				m.view.hostsInitErr = fmt.Sprintf("ssh-keygen exited with error: %s", core.SanitizeText(msg.err.Error()))
+				return m, nil
+			}
+			m.view.hostsInitErr = ""
+			m.view.hostsInitNotice = "SSH key generated; checking local keys..."
+			m.view.hostsInitBusy = true
+			return m, inspectLocalKeysCmd(m.appCtx, m.localKeyInspector, m.view.hostTestGen, msg.target)
+		}
+		if msg.err != nil {
+			m.view.hostsInitErr = fmt.Sprintf("OpenSSH (%s) exited with error: %s", msg.action, core.SanitizeText(msg.err.Error()))
+		} else {
+			m.view.hostsInitErr = ""
+			m.view.hostsInitNotice = "OpenSSH completed; re-testing SSH..."
+		}
+		m.view.hostsTesting = true
+		m.view.hostsTestResult = nil
+		m.view.hostTestGen++
+		return m, testSSHHostCmd(m.appCtx, m.hostTester, m.view.hostTestGen, msg.target)
 
 	case proposalsLoadedMsg:
 		if msg.err != nil {
@@ -1117,6 +1315,8 @@ func (m Model) handleHostsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.view.hostsDraftLabel = ""
 		m.view.hostsTesting = false
 		m.view.hostsTestResult = nil
+		m.view.hostsInitExisting = false
+		m.resetHostsInitState()
 		m.view.hostsError = ""
 		m.view.input.CharLimit = 48
 		m.view.input.Blur()
@@ -1124,24 +1324,98 @@ func (m Model) handleHostsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.view.hostsState == 3 {
+		execFn := m.execProcessFn
+		if execFn == nil {
+			execFn = tea.ExecProcess
+		}
 		switch msg.String() {
 		case "t":
 			m.view.hostsTesting = true
 			m.view.hostsTestResult = nil
+			m.resetHostsInitState()
 			m.view.hostTestGen++
 			return m, testSSHHostCmd(m.appCtx, m.hostTester, m.view.hostTestGen, m.view.hostsDraftTarget)
+		case "y":
+			// Strictly allowed ONLY when host key is genuinely unknown (never on HostKeyChanged, TR-1).
+			if m.view.hostsKeyInsp != nil && m.view.hostsKeyInsp.State == sshinit.HostKeyUnknown && !m.view.hostsInitBusy {
+				m.view.hostsInitBusy = true
+				m.view.hostsInitErr = ""
+				m.view.hostsInitNotice = "Appending host key to known_hosts..."
+				insp := *m.view.hostsKeyInsp
+				return m, trustHostKeysCmd(m.hostKeyTruster, m.view.hostTestGen, m.view.hostsDraftTarget, insp)
+			}
+			return m, nil
+		case "o":
+			if m.view.hostsKeyInsp != nil && m.view.hostsKeyInsp.State == sshinit.HostKeyViaProxy && !m.view.hostsInitBusy {
+				cmd, err := sshinit.BuildInteractiveHostKeyCmd(m.view.hostsDraftTarget)
+				if err != nil {
+					m.view.hostsInitErr = core.SanitizeText(err.Error())
+					return m, nil
+				}
+				gen := m.view.hostTestGen
+				target := m.view.hostsDraftTarget
+				m.view.hostsInitBusy = true
+				m.view.hostsInitErr = ""
+				return m, execFn(cmd, func(err error) tea.Msg {
+					return hostExecDoneMsg{gen: gen, target: target, action: "host-key", err: err}
+				})
+			}
+			return m, nil
+		case "c":
+			if m.view.hostsTestResult != nil && m.view.hostsTestResult.Kind == core.SSHTestAuthFailed &&
+				m.view.hostsLocalKeys != nil && m.view.hostsLocalKeys.HasAnyKey() && !m.view.hostsInitBusy {
+				pubPath := ""
+				if !m.view.hostsLocalKeys.HasAgentKeys {
+					pubPath = m.view.hostsLocalKeys.PubKeyPath
+				}
+				cmd, err := sshinit.BuildCopyIDCmd(m.view.hostsDraftTarget, pubPath)
+				if err != nil {
+					m.view.hostsInitErr = core.SanitizeText(err.Error())
+					return m, nil
+				}
+				gen := m.view.hostTestGen
+				target := m.view.hostsDraftTarget
+				m.view.hostsInitBusy = true
+				m.view.hostsInitErr = ""
+				return m, execFn(cmd, func(err error) tea.Msg {
+					return hostExecDoneMsg{gen: gen, target: target, action: "copy-id", err: err}
+				})
+			}
+			return m, nil
+		case "k":
+			if m.view.hostsTestResult != nil && m.view.hostsTestResult.Kind == core.SSHTestAuthFailed &&
+				m.view.hostsLocalKeys != nil && !m.view.hostsLocalKeys.HasAnyKey() && !m.view.hostsInitBusy {
+				cmd, err := sshinit.BuildKeygenCmd(m.view.hostsLocalKeys.DefaultPath)
+				if err != nil {
+					m.view.hostsInitErr = core.SanitizeText(err.Error())
+					return m, nil
+				}
+				gen := m.view.hostTestGen
+				target := m.view.hostsDraftTarget
+				m.view.hostsInitBusy = true
+				m.view.hostsInitErr = ""
+				return m, execFn(cmd, func(err error) tea.Msg {
+					return hostExecDoneMsg{gen: gen, target: target, action: "keygen", err: err}
+				})
+			}
+			return m, nil
 		case "enter":
 			target := m.view.hostsDraftTarget
 			label := m.view.hostsDraftLabel
-			if _, err := m.app.UpsertConfigHost(target, label); err != nil {
-				m.view.hostsError = core.SanitizeText(err.Error())
-				return m, nil
+			existing := m.view.hostsInitExisting
+			if !existing {
+				if _, err := m.app.UpsertConfigHost(target, label); err != nil {
+					m.view.hostsError = core.SanitizeText(err.Error())
+					return m, nil
+				}
 			}
 			m.view.hostsState = 0
 			m.view.hostsDraftTarget = ""
 			m.view.hostsDraftLabel = ""
 			m.view.hostsTesting = false
 			m.view.hostsTestResult = nil
+			m.view.hostsInitExisting = false
+			m.resetHostsInitState()
 			m.view.hostsError = ""
 			m.view.input.CharLimit = 48
 			rows := m.hostRows()
@@ -1153,15 +1427,19 @@ func (m Model) handleHostsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 
 			var cmds []tea.Cmd
-			if m.app.ConfigStore != nil && !m.app.ConfigLoadFailed {
-				m.view.saveGen++
-				m.app.ConfigStore.EnqueueFull(m.view.saveGen, m.app.ConfigSnapshot())
-				m.view.hostsNotice = "Saving hosts..."
-				cmds = append(cmds, saveConfigCmd(m.app.ConfigStore, m.view.saveGen))
-			} else if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
-				m.view.hostsNotice = fmt.Sprintf("Added %s in-memory only (fix config error first)", target)
+			if !existing {
+				if m.app.ConfigStore != nil && !m.app.ConfigLoadFailed {
+					m.view.saveGen++
+					m.app.ConfigStore.EnqueueFull(m.view.saveGen, m.app.ConfigSnapshot())
+					m.view.hostsNotice = "Saving hosts..."
+					cmds = append(cmds, saveConfigCmd(m.app.ConfigStore, m.view.saveGen))
+				} else if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
+					m.view.hostsNotice = fmt.Sprintf("Added %s in-memory only (fix config error first)", target)
+				} else {
+					m.view.hostsNotice = fmt.Sprintf("Added %s", target)
+				}
 			} else {
-				m.view.hostsNotice = fmt.Sprintf("Added %s", target)
+				m.view.hostsNotice = fmt.Sprintf("Finished setup for %s", target)
 			}
 			if m.app.ProviderLoader != nil && len(m.app.Providers) > 0 {
 				m.view.loadGen++
@@ -1275,6 +1553,8 @@ func (m Model) handleHostsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.view.hostsDraftLabel = ""
 		m.view.hostsTesting = false
 		m.view.hostsTestResult = nil
+		m.view.hostsInitExisting = false
+		m.resetHostsInitState()
 		m.view.hostsError = ""
 		m.view.hostsNotice = ""
 		m.syncInputWidth()
@@ -1282,6 +1562,23 @@ func (m Model) handleHostsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.view.input.SetValue("")
 		m.view.input.CursorEnd()
 		return m, m.view.input.Focus()
+	case "i":
+		if len(rows) == 0 {
+			return m, nil
+		}
+		idx := core.ClampInt(m.view.hostsCursor, 0, len(rows)-1)
+		r := rows[idx]
+		m.view.hostsState = 3
+		m.view.hostsDraftTarget = r.Target
+		m.view.hostsDraftLabel = r.Label
+		m.view.hostsInitExisting = !r.Ephemeral
+		m.view.hostsTesting = true
+		m.view.hostsTestResult = nil
+		m.resetHostsInitState()
+		m.view.hostsError = ""
+		m.view.hostsNotice = ""
+		m.view.hostTestGen++
+		return m, testSSHHostCmd(m.appCtx, m.hostTester, m.view.hostTestGen, r.Target)
 	case "e", "enter":
 		if len(rows) == 0 {
 			return m, nil
@@ -1526,11 +1823,27 @@ func (m Model) renderFooter() string {
 		}
 	} else if m.view.state == viewHosts {
 		if m.view.hostsState == 3 {
-			hints = []footerHint{
-				{label: "save", key: "Enter"},
-				{label: "test", key: "t"},
-				{label: "cancel", key: "Esc"},
+			hints = []footerHint{}
+			if m.view.hostsKeyInsp != nil && m.view.hostsKeyInsp.State == sshinit.HostKeyUnknown {
+				hints = append(hints, footerHint{label: "trust key", key: "y"})
+			} else if m.view.hostsKeyInsp != nil && m.view.hostsKeyInsp.State == sshinit.HostKeyViaProxy {
+				hints = append(hints, footerHint{label: "verify ssh", key: "o"})
+			} else if m.view.hostsTestResult != nil && m.view.hostsTestResult.Kind == core.SSHTestAuthFailed && m.view.hostsLocalKeys != nil {
+				if m.view.hostsLocalKeys.HasAnyKey() {
+					hints = append(hints, footerHint{label: "copy key", key: "c"})
+				} else {
+					hints = append(hints, footerHint{label: "gen key", key: "k"})
+				}
 			}
+			saveLbl := "save"
+			if m.view.hostsInitExisting {
+				saveLbl = "done"
+			}
+			hints = append(hints,
+				footerHint{label: saveLbl, key: "Enter"},
+				footerHint{label: "retry", key: "t"},
+				footerHint{label: "cancel", key: "Esc"},
+			)
 		} else if m.view.hostsState != 0 {
 			hints = []footerHint{
 				{label: "next", key: "Enter"},
@@ -1539,6 +1852,7 @@ func (m Model) renderFooter() string {
 		} else {
 			hints = []footerHint{
 				{label: "add", key: "a"},
+				{label: "setup", key: "i"},
 				{label: "relabel", key: "e"},
 				{label: "test", key: "t"},
 				{label: "remove", key: "d"},

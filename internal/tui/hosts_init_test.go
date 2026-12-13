@@ -1,0 +1,182 @@
+package tui
+
+import (
+	"context"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"github.com/CodeFXR/Crolendar/internal/core"
+	"github.com/CodeFXR/Crolendar/internal/sshinit"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+func TestHostsGuidedOnboardingFullWorkflow(t *testing.T) {
+	probeCalls := 0
+	trusted := false
+	execCount := 0
+	var execCmdName string
+	var execCmdArgs []string
+
+	app := core.NewAppState(nil, nil)
+	app.Version = "0.1.0"
+	m := NewModel(context.Background(), app)
+	m.view.width = 120
+	m.view.height = 40
+	m.view.ready = true
+
+	m.hostTester = func(ctx context.Context, target string) core.SSHTestResult {
+		probeCalls++
+		switch probeCalls {
+		case 1:
+			return core.SSHTestResult{Target: target, Kind: core.SSHTestHostKey, Summary: "host-key: SSH host key verification failed"}
+		case 2:
+			return core.SSHTestResult{Target: target, Kind: core.SSHTestAuthFailed, Summary: "auth-failed: non-interactive SSH authentication failed"}
+		case 3:
+			return core.SSHTestResult{Target: target, Kind: core.SSHTestNoCrolendar, Summary: "no-crolendar: crolendar binary not found"}
+		default:
+			return core.SSHTestResult{Target: target, Kind: core.SSHTestOK, JobCount: 4, Summary: "ok (4 jobs)"}
+		}
+	}
+	m.hostKeyInspector = func(ctx context.Context, target string) sshinit.HostKeyInspection {
+		return sshinit.HostKeyInspection{
+			Target:         target,
+			State:          sshinit.HostKeyUnknown,
+			KnownHostsPath: "/tmp/known_hosts",
+			Keys: []sshinit.ScannedKey{{
+				KeyType:     "ssh-ed25519",
+				Fingerprint: "SHA256:TestFingerprintValue1234567890",
+				Line:        "192.168.1.50 ssh-ed25519 AAAA",
+			}},
+		}
+	}
+	m.hostKeyTruster = func(insp sshinit.HostKeyInspection) error {
+		trusted = true
+		return nil
+	}
+	m.localKeyInspector = func(ctx context.Context, target string) sshinit.LocalKeyInfo {
+		return sshinit.LocalKeyInfo{
+			HasAgentKeys: false,
+			PubKeyPath:   "/home/jvm/.ssh/id_ed25519.pub",
+		}
+	}
+	m.execProcessFn = func(cmd *exec.Cmd, fn tea.ExecCallback) tea.Cmd {
+		execCount++
+		execCmdName = cmd.Path
+		execCmdArgs = append([]string(nil), cmd.Args...)
+		return func() tea.Msg {
+			return fn(nil)
+		}
+	}
+	m.remoteArchDetector = func(ctx context.Context, target, version string) sshinit.RemoteArchInfo {
+		return sshinit.FormatCoreInstallInfo("Linux x86_64", version)
+	}
+
+	// Switch to Hosts (6) and start Add Host wizard.
+	m2, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
+	m = m2.(Model)
+	m2, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = m2.(Model)
+	m.view.input.SetValue("ops@192.168.1.50")
+	m2, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = m2.(Model)
+	m.view.input.SetValue("prod-db")
+	m2, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = m2.(Model)
+
+	// Step 1: initial probe returns host-key failure -> triggers InspectHostKey.
+	m2, cmd = m.Update(cmd())
+	m = m2.(Model)
+	if cmd == nil || !m.view.hostsInitBusy {
+		t.Fatalf("expected InspectHostKey cmd after SSHTestHostKey")
+	}
+	m2, _ = m.Update(cmd())
+	m = m2.(Model)
+	rendered := renderHostsView(m, 95, 34)
+	if !strings.Contains(rendered, "SHA256:TestFingerprintValue1234567890") || !strings.Contains(rendered, "[y] Trust key") {
+		t.Fatalf("expected fingerprint and [y] Trust key in view, got:\n%s", rendered)
+	}
+
+	// Step 2: press 'y' -> trusts key -> automatically re-probes -> auth-failed -> inspects local keys.
+	m2, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = m2.(Model)
+	m2, cmd = m.Update(cmd()) // hostKeyTrustMsg -> re-probe cmd
+	m = m2.(Model)
+	if !trusted {
+		t.Fatalf("expected hostKeyTruster to be invoked")
+	}
+	m2, cmd = m.Update(cmd()) // hostTestMsg (auth-failed) -> inspectLocalKeysCmd
+	m = m2.(Model)
+	m2, _ = m.Update(cmd()) // hostLocalKeysMsg
+	m = m2.(Model)
+	rendered = renderHostsView(m, 95, 34)
+	if !strings.Contains(rendered, "[c] Copy key (OpenSSH)") {
+		t.Fatalf("expected [c] Copy key prompt, got:\n%s", rendered)
+	}
+
+	// Step 3: press 'c' -> hands off to OpenSSH ssh-copy-id -> returns -> auto re-probes -> no-crolendar -> detects arch.
+	m2, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m = m2.(Model)
+	if execCount != 1 || !strings.Contains(strings.Join(execCmdArgs, " "), "-o StrictHostKeyChecking=yes") {
+		t.Fatalf("expected ssh-copy-id handover with StrictHostKeyChecking=yes, got name=%q args=%v", execCmdName, execCmdArgs)
+	}
+	m2, cmd = m.Update(cmd()) // hostExecDoneMsg -> re-probe cmd
+	m = m2.(Model)
+	m2, cmd = m.Update(cmd()) // hostTestMsg (no-crolendar) -> detectRemoteArchCmd
+	m = m2.(Model)
+	m2, _ = m.Update(cmd()) // hostRemoteArchMsg
+	m = m2.(Model)
+	rendered = renderHostsView(m, 95, 34)
+	if !strings.Contains(rendered, "crolendar-core_0.1.0_linux_amd64.tar.gz") || !strings.Contains(rendered, "/usr/local/bin/crolendar-core") {
+		t.Fatalf("expected arch-matched install command in card, got:\n%s", rendered)
+	}
+
+	// Step 4: press 't' after user installs crolendar-core -> ok (4 jobs) -> press Enter to save!
+	m2, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	m = m2.(Model)
+	m2, _ = m.Update(cmd())
+	m = m2.(Model)
+	if m.view.hostsTestResult == nil || m.view.hostsTestResult.Kind != core.SSHTestOK {
+		t.Fatalf("expected SSHTestOK after retry, got %+v", m.view.hostsTestResult)
+	}
+	m2, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = m2.(Model)
+	if m.view.hostsState != 0 || len(m.app.ConfigHosts) != 1 || m.app.ConfigHosts[0].Target != "ops@192.168.1.50" {
+		t.Fatalf("expected saved host in list, state=%d hosts=%+v", m.view.hostsState, m.app.ConfigHosts)
+	}
+}
+
+func TestHostsGuidedOnboardingHostKeyChangedBlocksTrust(t *testing.T) {
+	trustCalled := false
+	m := NewModel(context.Background(), core.NewAppState(nil, nil))
+	m.view.width = 120
+	m.view.height = 40
+	m.view.ready = true
+	m.view.state = viewHosts
+	m.view.focusGrid = true
+	m.view.hostsState = 3
+	m.view.hostsDraftTarget = "prod-1"
+	m.view.hostsTestResult = &core.SSHTestResult{Target: "prod-1", Kind: core.SSHTestHostKey, Summary: "host-key: mismatch"}
+	m.view.hostsKeyInsp = &sshinit.HostKeyInspection{
+		Target: "prod-1",
+		State:  sshinit.HostKeyChanged,
+		Error:  "existing host key mismatch in ~/.ssh/known_hosts",
+	}
+	m.hostKeyTruster = func(insp sshinit.HostKeyInspection) error {
+		trustCalled = true
+		return nil
+	}
+
+	rendered := renderHostsView(m, 95, 34)
+	if !strings.Contains(rendered, "HARD STOP") || strings.Contains(rendered, "[y] Trust") {
+		t.Fatalf("expected HARD STOP without [y] Trust option, got:\n%s", rendered)
+	}
+
+	// Pressing 'y' MUST do nothing on HostKeyChanged (TR-1).
+	m2, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	_ = m2
+	if cmd != nil || trustCalled {
+		t.Fatalf("pressing 'y' on HostKeyChanged must be ignored (cmd=%v trustCalled=%v)", cmd != nil, trustCalled)
+	}
+}

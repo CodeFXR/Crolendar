@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
+	"github.com/CodeFXR/Crolendar/internal/sshinit"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -153,8 +154,8 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 		if compact {
 			cardW = availWidth - 2
 		}
-		if cardW > 72 {
-			cardW = 72
+		if cardW > 78 {
+			cardW = 78
 		}
 		if cardW < 20 {
 			cardW = availWidth
@@ -164,15 +165,22 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 			innerW = 10
 		}
 
+		cardTitle := "Add SSH Host (alias, hostname, IP, or user@host)"
+		if m.view.hostsInitExisting {
+			cardTitle = "Setup SSH Host"
+		} else if compact {
+			cardTitle = "Add SSH Host"
+		}
+
 		var formLines []string
 		if compact {
 			formLines = append(formLines,
-				lipgloss.NewStyle().Foreground(purple).Bold(true).Render(truncateWidth("Add SSH Host", innerW)),
+				lipgloss.NewStyle().Foreground(purple).Bold(true).Render(truncateWidth(cardTitle, innerW)),
 			)
 		} else {
 			formLines = append(formLines,
-				lipgloss.NewStyle().Foreground(purple).Bold(true).Render(truncateWidth("Add SSH Host (alias or user@host)", innerW)),
-				mutedTextStyle.Render(truncateWidth("Uses ~/.ssh/config & ssh-agent (no credentials stored).", innerW)),
+				lipgloss.NewStyle().Foreground(purple).Bold(true).Render(truncateWidth(cardTitle, innerW)),
+				mutedTextStyle.Render(truncateWidth("Uses OpenSSH (~/.ssh/config, known_hosts, ssh-agent). Zero credentials stored.", innerW)),
 				"",
 			)
 		}
@@ -195,7 +203,7 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 				formLines = append(formLines, "")
 			}
 			formLines = append(formLines,
-				mutedTextStyle.Render(truncateWidth("[Enter] Test  [Esc] Cancel", innerW)),
+				mutedTextStyle.Render(truncateWidth("[Enter] Probe  [Esc] Cancel", innerW)),
 			)
 		} else {
 			labelDisp := m.view.hostsDraftLabel
@@ -211,8 +219,21 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 					"",
 				)
 			}
+
+			actionHint := "[Enter] Save  [t] Retry  [Esc] Cancel"
+			if m.view.hostsInitExisting {
+				actionHint = "[Enter] Done  [t] Retry  [Esc] Cancel"
+			}
+
+			if m.view.hostsInitErr != "" {
+				formLines = append(formLines, errorTextStyle.Render(truncateWidth("Error: "+m.view.hostsInitErr, innerW)))
+			}
+			if m.view.hostsInitNotice != "" {
+				formLines = append(formLines, warnTextStyle.Render(truncateWidth(m.view.hostsInitNotice, innerW)))
+			}
+
 			if m.view.hostsTesting {
-				formLines = append(formLines, warnTextStyle.Render(truncateWidth("Status: testing SSH...", innerW)))
+				formLines = append(formLines, warnTextStyle.Render(truncateWidth("Status: probing SSH (BatchMode=yes, StrictHostKeyChecking=yes)...", innerW)))
 			} else if m.view.hostsTestResult != nil {
 				res := m.view.hostsTestResult
 				stStyle := errorTextStyle
@@ -220,15 +241,105 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 					stStyle = okTextStyle
 				}
 				formLines = append(formLines, stStyle.Render(truncateWidth("Status: "+res.Summary, innerW)))
-				if !compact && res.Kind != core.SSHTestOK {
-					formLines = append(formLines, mutedTextStyle.Render(truncateWidth("You can still save this host now and troubleshoot later.", innerW)))
+
+				if m.view.hostsInitBusy {
+					formLines = append(formLines, warnTextStyle.Render(truncateWidth("Inspecting next onboarding step...", innerW)))
+				} else {
+					switch res.Kind {
+					case core.SSHTestOK:
+						if !compact {
+							formLines = append(formLines, okTextStyle.Render(truncateWidth("Host ready. Press Enter to save.", innerW)))
+						}
+					case core.SSHTestHostKey:
+						if insp := m.view.hostsKeyInsp; insp != nil {
+							switch insp.State {
+							case sshinit.HostKeyChanged:
+								formLines = append(formLines,
+									errorTextStyle.Bold(true).Render(truncateWidth("HOST KEY CHANGED - HARD STOP (no override)", innerW)),
+								)
+								for _, l := range wrapHostCardText(insp.Error, innerW) {
+									formLines = append(formLines, mutedTextStyle.Render(l))
+								}
+							case sshinit.HostKeyUnknown:
+								formLines = append(formLines,
+									warnTextStyle.Render(truncateWidth("Unknown host key. Verify fingerprint out-of-band:", innerW)),
+								)
+								maxShow := 2
+								if compact {
+									maxShow = 1
+								}
+								for idx, k := range insp.Keys {
+									if idx >= maxShow {
+										break
+									}
+									formLines = append(formLines,
+										lipgloss.NewStyle().Foreground(softWhite).Render(truncateWidth(fmt.Sprintf("  %s %s", k.KeyType, k.Fingerprint), innerW)),
+									)
+								}
+								if !compact {
+									formLines = append(formLines, mutedTextStyle.Render(truncateWidth("Will append to: "+insp.KnownHostsPath, innerW)))
+								}
+								actionHint = "[y] Trust key  [t] Retry  [Enter] Save  [Esc] Cancel"
+							case sshinit.HostKeyViaProxy:
+								formLines = append(formLines,
+									warnTextStyle.Render(truncateWidth("Host uses ProxyJump/ProxyCommand; verify via OpenSSH.", innerW)),
+								)
+								actionHint = "[o] Verify via OpenSSH  [t] Retry  [Enter] Save  [Esc] Cancel"
+							default:
+								if insp.Error != "" {
+									for _, l := range wrapHostCardText("Host key scan failed: "+insp.Error, innerW) {
+										formLines = append(formLines, mutedTextStyle.Render(l))
+									}
+								}
+							}
+						}
+					case core.SSHTestAuthFailed:
+						if lk := m.view.hostsLocalKeys; lk != nil {
+							if lk.HasAnyKey() {
+								keyDesc := "ssh-agent key"
+								if !lk.HasAgentKeys && lk.PubKeyPath != "" {
+									keyDesc = lk.PubKeyPath
+								}
+								formLines = append(formLines,
+									warnTextStyle.Render(truncateWidth("SSH key not yet authorized on remote host.", innerW)),
+									mutedTextStyle.Render(truncateWidth("Key: "+keyDesc+" (hands off to OpenSSH ssh-copy-id; zero password transit).", innerW)),
+								)
+								actionHint = "[c] Copy key (OpenSSH)  [t] Retry  [Enter] Save  [Esc] Cancel"
+							} else {
+								formLines = append(formLines,
+									warnTextStyle.Render(truncateWidth("No local SSH key found in ssh-agent or ~/.ssh/.", innerW)),
+									mutedTextStyle.Render(truncateWidth("Generate an ed25519 key via OpenSSH ssh-keygen first.", innerW)),
+								)
+								actionHint = "[k] Generate key (OpenSSH)  [t] Retry  [Enter] Save  [Esc] Cancel"
+							}
+						}
+					case core.SSHTestNoCrolendar:
+						if arch := m.view.hostsRemoteArch; arch != nil {
+							if arch.InstallCmd != "" {
+								formLines = append(formLines,
+									warnTextStyle.Render(truncateWidth(fmt.Sprintf("Remote %s/%s: install crolendar-core, then press [t] Retry:", arch.OS, arch.Arch), innerW)),
+								)
+								for _, l := range wrapHostCardText(arch.InstallCmd, innerW) {
+									formLines = append(formLines, lipgloss.NewStyle().Foreground(softWhite).Render(l))
+								}
+							} else if arch.Note != "" {
+								for _, l := range wrapHostCardText(arch.Note, innerW) {
+									formLines = append(formLines, mutedTextStyle.Render(l))
+								}
+							}
+						}
+					default:
+						if !compact {
+							formLines = append(formLines, mutedTextStyle.Render(truncateWidth("You can still save this host now and troubleshoot later.", innerW)))
+						}
+					}
 				}
 			}
 			if !compact {
 				formLines = append(formLines, "")
 			}
 			formLines = append(formLines,
-				mutedTextStyle.Render(truncateWidth("[Enter] Save  [t] Retry  [Esc] Cancel", innerW)),
+				mutedTextStyle.Render(truncateWidth(actionHint, innerW)),
 			)
 		}
 
@@ -364,4 +475,25 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 		Height(bodyHeight).
 		MaxHeight(bodyHeight).
 		Render(body)
+}
+
+func wrapHostCardText(s string, width int) []string {
+	s = core.SanitizeText(strings.TrimSpace(s))
+	if s == "" || width <= 0 {
+		return nil
+	}
+	var lines []string
+	for len(s) > 0 {
+		if len(s) <= width {
+			lines = append(lines, s)
+			break
+		}
+		cut := width
+		if sp := strings.LastIndexByte(s[:width], ' '); sp > width/3 {
+			cut = sp
+		}
+		lines = append(lines, strings.TrimSpace(s[:cut]))
+		s = strings.TrimSpace(s[cut:])
+	}
+	return lines
 }

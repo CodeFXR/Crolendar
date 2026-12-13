@@ -1,0 +1,772 @@
+package sshinit
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/CodeFXR/Crolendar/internal/core"
+)
+
+const (
+	defaultCommandTimeout = 6 * time.Second
+	maxOutputBytes        = 64 * 1024
+	defaultReleaseVersion = "0.1.0"
+)
+
+// CommandRunner executes a local command with bounded stdout/stderr for testability.
+type CommandRunner func(ctx context.Context, stdin []byte, name string, args ...string) (stdout, stderr []byte, exitCode int, err error)
+
+func defaultRunner(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, []byte, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = 2 * time.Second
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	} else {
+		cmd.Stdin = nil
+	}
+	var outBuf, errBuf cappedBuffer
+	outBuf.limit = maxOutputBytes
+	errBuf.limit = maxOutputBytes
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return outBuf.buf.Bytes(), errBuf.buf.Bytes(), exitCode, err
+}
+
+type cappedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	rem := b.limit - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+// ResolvedSSHConfig holds the read-only local resolution from `ssh -G -- <target>`.
+type ResolvedSSHConfig struct {
+	Target              string
+	HostName            string
+	Port                int
+	User                string
+	UserKnownHostsFiles []string
+	GlobalKnownHosts    []string
+	IdentityFiles       []string
+	HashKnownHosts      bool
+	ViaProxy            bool
+}
+
+// KnownHostsPattern returns the OpenSSH known_hosts host lookup key ("host" or "[host]:port").
+func (c ResolvedSSHConfig) KnownHostsPattern() string {
+	host := strings.TrimPrefix(strings.TrimSuffix(c.HostName, "]"), "[")
+	if c.Port != 0 && c.Port != 22 {
+		return fmt.Sprintf("[%s]:%d", host, c.Port)
+	}
+	return host
+}
+
+// PrimaryKnownHostsPath returns the user's primary writable known_hosts path.
+func (c ResolvedSSHConfig) PrimaryKnownHostsPath() (string, error) {
+	for _, p := range c.UserKnownHostsFiles {
+		exp, err := expandHomePath(p)
+		if err == nil && exp != "" && exp != "/dev/null" && !strings.EqualFold(exp, "none") {
+			return exp, nil
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", errors.New("cannot determine user home directory for known_hosts")
+	}
+	return filepath.Join(home, ".ssh", "known_hosts"), nil
+}
+
+// ResolveSSHConfig runs `ssh -G -- <target>` locally (zero network traffic) to resolve
+// aliases, HostName, Port, UserKnownHostsFile, IdentityFile, and ProxyJump/ProxyCommand.
+func ResolveSSHConfig(ctx context.Context, target string) (ResolvedSSHConfig, error) {
+	return resolveSSHConfigWithRunner(ctx, target, defaultRunner)
+}
+
+func resolveSSHConfigWithRunner(ctx context.Context, target string, run CommandRunner) (ResolvedSSHConfig, error) {
+	cleanTarget := strings.TrimSpace(target)
+	if err := core.ValidateSSHHost(cleanTarget); err != nil {
+		return ResolvedSSHConfig{}, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cctx, cancel := context.WithTimeout(ctx, defaultCommandTimeout)
+	defer cancel()
+
+	stdout, stderr, _, err := run(cctx, nil, "ssh", "-G", "--", cleanTarget)
+	if err != nil {
+		msg := core.SanitizeText(strings.TrimSpace(string(stderr)))
+		if msg == "" {
+			msg = core.SanitizeText(err.Error())
+		}
+		return ResolvedSSHConfig{}, fmt.Errorf("ssh -G failed: %s", msg)
+	}
+	return parseSSHConfigOutput(cleanTarget, string(stdout))
+}
+
+func parseSSHConfigOutput(target, output string) (ResolvedSSHConfig, error) {
+	cfg := ResolvedSSHConfig{
+		Target: target,
+		Port:   22,
+	}
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		key, val, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		val = strings.TrimSpace(val)
+		switch key {
+		case "hostname":
+			if val != "" {
+				cfg.HostName = val
+			}
+		case "port":
+			if p, err := strconv.Atoi(val); err == nil && p > 0 && p <= 65535 {
+				cfg.Port = p
+			}
+		case "user":
+			cfg.User = val
+		case "userknownhostsfile":
+			for _, f := range strings.Fields(val) {
+				if f != "" && !strings.EqualFold(f, "none") {
+					cfg.UserKnownHostsFiles = append(cfg.UserKnownHostsFiles, f)
+				}
+			}
+		case "globalknownhostsfile":
+			for _, f := range strings.Fields(val) {
+				if f != "" && !strings.EqualFold(f, "none") {
+					cfg.GlobalKnownHosts = append(cfg.GlobalKnownHosts, f)
+				}
+			}
+		case "identityfile":
+			if val != "" && !strings.EqualFold(val, "none") {
+				cfg.IdentityFiles = append(cfg.IdentityFiles, val)
+			}
+		case "hashknownhosts":
+			cfg.HashKnownHosts = strings.EqualFold(val, "yes")
+		case "proxyjump", "proxycommand":
+			if val != "" && !strings.EqualFold(val, "none") {
+				cfg.ViaProxy = true
+			}
+		}
+	}
+	if cfg.HostName == "" {
+		// Fall back to target host component if ssh -G omitted hostname.
+		h := target
+		if _, after, hasAt := strings.Cut(target, "@"); hasAt {
+			h = after
+		}
+		cfg.HostName = h
+	}
+	if err := validateResolvedHostName(cfg.HostName); err != nil {
+		return ResolvedSSHConfig{}, err
+	}
+	return cfg, nil
+}
+
+func validateResolvedHostName(host string) error {
+	h := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host), "]"), "[")
+	if h == "" || h[0] == '-' || h == "." || h == ".." {
+		return fmt.Errorf("invalid resolved ssh hostname %q", core.SanitizeText(host))
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-' || c == ':'
+		if !ok {
+			return fmt.Errorf("invalid character in resolved ssh hostname %q", core.SanitizeText(host))
+		}
+	}
+	return nil
+}
+
+// HostKeyState describes the result of inspecting known_hosts and scanning the remote host.
+type HostKeyState string
+
+const (
+	HostKeyUnknown     HostKeyState = "unknown"
+	HostKeyChanged     HostKeyState = "changed"
+	HostKeyViaProxy    HostKeyState = "via-proxy"
+	HostKeyUnreachable HostKeyState = "unreachable"
+)
+
+// ScannedKey is a single validated host public key + its SHA-256 fingerprint.
+type ScannedKey struct {
+	KeyType     string
+	Fingerprint string
+	Line        string // Exact validated known_hosts line ready to append
+}
+
+// HostKeyInspection is the sanitized result shown in the TUI/CLI before trusting a key.
+type HostKeyInspection struct {
+	Target          string
+	Resolved        ResolvedSSHConfig
+	State           HostKeyState
+	KnownHostsPath  string
+	ExistingInFiles []string
+	Keys            []ScannedKey
+	Error           string
+}
+
+var allowedKeyTypes = map[string]bool{
+	"ssh-ed25519":                        true,
+	"ecdsa-sha2-nistp256":                true,
+	"ecdsa-sha2-nistp384":                true,
+	"ecdsa-sha2-nistp521":                true,
+	"ssh-rsa":                            true,
+	"sk-ssh-ed25519@openssh.com":         true,
+	"sk-ecdsa-sha2-nistp256@openssh.com": true,
+}
+
+var hashedHostPatternRe = regexp.MustCompile(`^\|1\|[A-Za-z0-9+/=]+\|[A-Za-z0-9+/=]+$`)
+
+// InspectHostKey checks whether target already has an entry in known_hosts (indicating a
+// host-key change / mismatch, which MUST hard-stop with no override under TR-1) or is
+// genuinely unknown, in which case it scans the remote key and computes SHA-256 fingerprints.
+func InspectHostKey(ctx context.Context, target string) HostKeyInspection {
+	return inspectHostKeyWithRunner(ctx, target, defaultRunner)
+}
+
+func inspectHostKeyWithRunner(ctx context.Context, target string, run CommandRunner) HostKeyInspection {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg, err := resolveSSHConfigWithRunner(ctx, target, run)
+	if err != nil {
+		return HostKeyInspection{
+			Target: core.SanitizeText(strings.TrimSpace(target)),
+			State:  HostKeyUnreachable,
+			Error:  core.SanitizeText(err.Error()),
+		}
+	}
+	primaryPath, pathErr := cfg.PrimaryKnownHostsPath()
+	if pathErr != nil {
+		return HostKeyInspection{
+			Target:   cfg.Target,
+			Resolved: cfg,
+			State:    HostKeyUnreachable,
+			Error:    core.SanitizeText(pathErr.Error()),
+		}
+	}
+
+	// Step 1: Check ALL known_hosts files (user + global) for an existing entry.
+	// If ANY entry exists when ssh already returned host-key verification failure,
+	// this is a CHANGED/MISMATCHED host key: hard stop, never offer override (TR-1).
+	pattern := cfg.KnownHostsPattern()
+	checkFiles := make([]string, 0, len(cfg.UserKnownHostsFiles)+len(cfg.GlobalKnownHosts)+1)
+	seenFiles := make(map[string]struct{})
+	addCheckFile := func(raw string) {
+		exp, err := expandHomePath(raw)
+		if err != nil || exp == "" || exp == "/dev/null" {
+			return
+		}
+		if _, dup := seenFiles[exp]; dup {
+			return
+		}
+		seenFiles[exp] = struct{}{}
+		checkFiles = append(checkFiles, exp)
+	}
+	addCheckFile(primaryPath)
+	for _, f := range cfg.UserKnownHostsFiles {
+		addCheckFile(f)
+	}
+	for _, f := range cfg.GlobalKnownHosts {
+		addCheckFile(f)
+	}
+
+	var existingIn []string
+	for _, kf := range checkFiles {
+		if _, statErr := os.Stat(kf); statErr != nil {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, defaultCommandTimeout)
+		stdout, _, exitCode, _ := run(cctx, nil, "ssh-keygen", "-F", pattern, "-f", kf)
+		cancel()
+		if exitCode == 0 && strings.TrimSpace(string(stdout)) != "" {
+			existingIn = append(existingIn, kf)
+		}
+	}
+	if len(existingIn) > 0 {
+		return HostKeyInspection{
+			Target:          cfg.Target,
+			Resolved:        cfg,
+			State:           HostKeyChanged,
+			KnownHostsPath:  primaryPath,
+			ExistingInFiles: existingIn,
+			Error:           fmt.Sprintf("existing host key mismatch in %s (possible MITM or host reinstall; remove the old key manually after out-of-band verification)", existingIn[0]),
+		}
+	}
+
+	// Step 2: If host is reached via ProxyJump / ProxyCommand, direct ssh-keyscan
+	// from this workstation cannot reach it. Direct user to OpenSSH interactive verify.
+	if cfg.ViaProxy {
+		return HostKeyInspection{
+			Target:         cfg.Target,
+			Resolved:       cfg,
+			State:          HostKeyViaProxy,
+			KnownHostsPath: primaryPath,
+		}
+	}
+
+	// Step 3: Scan host key directly via ssh-keyscan and compute SHA-256 fingerprints.
+	scanHost := strings.TrimPrefix(strings.TrimSuffix(cfg.HostName, "]"), "[")
+	scanArgs := []string{"-T", "4", "-p", strconv.Itoa(cfg.Port), "-t", "ed25519,ecdsa,rsa"}
+	if cfg.HashKnownHosts {
+		scanArgs = append(scanArgs, "-H")
+	}
+	scanArgs = append(scanArgs, "--", scanHost)
+
+	cctx, cancel := context.WithTimeout(ctx, defaultCommandTimeout)
+	stdout, stderr, _, scanErr := run(cctx, nil, "ssh-keyscan", scanArgs...)
+	cancel()
+
+	rawLines := parseAndValidateKeyscanLines(string(stdout), pattern, cfg.HashKnownHosts)
+	if len(rawLines) == 0 {
+		errMsg := core.SanitizeText(strings.TrimSpace(string(stderr)))
+		if errMsg == "" && scanErr != nil {
+			errMsg = core.SanitizeText(scanErr.Error())
+		}
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("no SSH host key returned by %s:%d", scanHost, cfg.Port)
+		}
+		return HostKeyInspection{
+			Target:         cfg.Target,
+			Resolved:       cfg,
+			State:          HostKeyUnreachable,
+			KnownHostsPath: primaryPath,
+			Error:          errMsg,
+		}
+	}
+
+	// Compute SHA-256 fingerprint for each validated key via `ssh-keygen -E sha256 -lf -`.
+	keys := make([]ScannedKey, 0, len(rawLines))
+	for _, entry := range rawLines {
+		fctx, fcancel := context.WithTimeout(ctx, defaultCommandTimeout)
+		fpOut, _, fpExit, fpErr := run(fctx, []byte(entry.line+"\n"), "ssh-keygen", "-E", "sha256", "-lf", "-")
+		fcancel()
+		if fpErr != nil || fpExit != 0 {
+			continue
+		}
+		fp := extractSHA256Fingerprint(string(fpOut))
+		if fp == "" {
+			continue
+		}
+		keys = append(keys, ScannedKey{
+			KeyType:     entry.keyType,
+			Fingerprint: fp,
+			Line:        entry.line,
+		})
+	}
+	if len(keys) == 0 {
+		return HostKeyInspection{
+			Target:         cfg.Target,
+			Resolved:       cfg,
+			State:          HostKeyUnreachable,
+			KnownHostsPath: primaryPath,
+			Error:          "failed to compute SHA-256 fingerprint for scanned host key",
+		}
+	}
+
+	// Prefer ed25519 first if multiple key types were returned.
+	return HostKeyInspection{
+		Target:         cfg.Target,
+		Resolved:       cfg,
+		State:          HostKeyUnknown,
+		KnownHostsPath: primaryPath,
+		Keys:           prioritizeScannedKeys(keys),
+	}
+}
+
+type validatedKeyLine struct {
+	keyType string
+	line    string
+}
+
+func parseAndValidateKeyscanLines(output, expectedPattern string, hashed bool) []validatedKeyLine {
+	var out []validatedKeyLine
+	seenType := make(map[string]struct{})
+	for _, raw := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// Reject any control characters or markers (@cert-authority, @revoked).
+		if strings.HasPrefix(line, "@") || core.SanitizeText(line) != line {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 3 {
+			continue
+		}
+		hostField, keyType, b64Key := fields[0], fields[1], fields[2]
+		if !allowedKeyTypes[keyType] {
+			continue
+		}
+		if hashed {
+			if !hashedHostPatternRe.MatchString(hostField) {
+				continue
+			}
+		} else if hostField != expectedPattern {
+			continue
+		}
+		rawKey, err := base64.StdEncoding.DecodeString(b64Key)
+		if err != nil || len(rawKey) < 16 {
+			continue
+		}
+		if _, dup := seenType[keyType]; dup {
+			continue
+		}
+		seenType[keyType] = struct{}{}
+		out = append(out, validatedKeyLine{
+			keyType: keyType,
+			line:    hostField + " " + keyType + " " + b64Key,
+		})
+	}
+	return out
+}
+
+func extractSHA256Fingerprint(output string) string {
+	for _, field := range strings.Fields(output) {
+		if strings.HasPrefix(field, "SHA256:") && len(field) > len("SHA256:")+10 {
+			return core.SanitizeText(field)
+		}
+	}
+	return ""
+}
+
+func prioritizeScannedKeys(keys []ScannedKey) []ScannedKey {
+	rank := func(kt string) int {
+		switch kt {
+		case "ssh-ed25519":
+			return 0
+		case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
+			return 1
+		case "ssh-rsa":
+			return 2
+		default:
+			return 3
+		}
+	}
+	ordered := append([]ScannedKey(nil), keys...)
+	for i := 1; i < len(ordered); i++ {
+		for j := i; j > 0 && rank(ordered[j].KeyType) < rank(ordered[j-1].KeyType); j-- {
+			ordered[j], ordered[j-1] = ordered[j-1], ordered[j]
+		}
+	}
+	return ordered
+}
+
+// TrustHostKeys appends the scanned, strictly validated host-key lines from an Unknown
+// inspection into the user's known_hosts file with symlink refusal and atomic replacement.
+// Refuses to run unless inspection.State == HostKeyUnknown (never overrides Changed keys).
+func TrustHostKeys(inspection HostKeyInspection) error {
+	if inspection.State != HostKeyUnknown {
+		return fmt.Errorf("refusing to trust host key in state %q", inspection.State)
+	}
+	if inspection.KnownHostsPath == "" {
+		return errors.New("known_hosts path is empty")
+	}
+	if len(inspection.Keys) == 0 {
+		return errors.New("no validated host keys to write")
+	}
+	expectedPattern := inspection.Resolved.KnownHostsPattern()
+	lines := make([]string, 0, len(inspection.Keys))
+	for _, k := range inspection.Keys {
+		rechecked := parseAndValidateKeyscanLines(k.Line, expectedPattern, inspection.Resolved.HashKnownHosts)
+		if len(rechecked) != 1 {
+			return errors.New("refusing malformed host key line")
+		}
+		lines = append(lines, rechecked[0].line)
+	}
+	return appendKnownHostsAtomic(inspection.KnownHostsPath, lines)
+}
+
+// LocalKeyInfo reports whether the user has at least one SSH public key ready for ssh-copy-id.
+type LocalKeyInfo struct {
+	HasAgentKeys bool
+	PubKeyPath   string // First existing local .pub key (preferred ed25519)
+	DefaultPath  string // Recommended private key path if generating a new key (~/.ssh/id_ed25519)
+}
+
+// HasAnyKey reports whether either ssh-agent or a local .pub file is available.
+func (l LocalKeyInfo) HasAnyKey() bool {
+	return l.HasAgentKeys || l.PubKeyPath != ""
+}
+
+// InspectLocalKeys checks ssh-agent (`ssh-add -L`) and configured/default `~/.ssh/*.pub` files.
+func InspectLocalKeys(ctx context.Context, target string) LocalKeyInfo {
+	return inspectLocalKeysWithRunner(ctx, target, defaultRunner)
+}
+
+func inspectLocalKeysWithRunner(ctx context.Context, target string, run CommandRunner) LocalKeyInfo {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	home, _ := os.UserHomeDir()
+	info := LocalKeyInfo{}
+	if home != "" {
+		info.DefaultPath = filepath.Join(home, ".ssh", "id_ed25519")
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	stdout, _, exitCode, err := run(cctx, nil, "ssh-add", "-L")
+	cancel()
+	if err == nil && exitCode == 0 && strings.TrimSpace(string(stdout)) != "" {
+		info.HasAgentKeys = true
+	}
+
+	// Build prioritized list of candidate .pub files: ed25519 first, then ssh -G identityfiles.
+	candidates := []string{}
+	if home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".ssh", "id_ed25519.pub"),
+			filepath.Join(home, ".ssh", "id_ecdsa.pub"),
+			filepath.Join(home, ".ssh", "id_rsa.pub"),
+		)
+	}
+	if cfg, err := resolveSSHConfigWithRunner(ctx, target, run); err == nil {
+		for _, id := range cfg.IdentityFiles {
+			if exp, expErr := expandHomePath(id); expErr == nil && exp != "" {
+				if strings.HasSuffix(exp, ".pub") {
+					candidates = append(candidates, exp)
+				} else {
+					candidates = append(candidates, exp+".pub")
+				}
+			}
+		}
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			info.PubKeyPath = p
+			break
+		}
+	}
+	return info
+}
+
+// BuildCopyIDCmd constructs an *exec.Cmd for handing off directly to OpenSSH `ssh-copy-id`
+// on the user's real terminal (zero password transit through Crolendar).
+// Enforces StrictHostKeyChecking=yes so host-key verification remains fail-closed (TR-1).
+func BuildCopyIDCmd(target string, pubKeyPath string) (*exec.Cmd, error) {
+	cleanTarget := strings.TrimSpace(target)
+	if err := core.ValidateSSHHost(cleanTarget); err != nil {
+		return nil, err
+	}
+	args := []string{"-o", "StrictHostKeyChecking=yes"}
+	if cleanKey := strings.TrimSpace(pubKeyPath); cleanKey != "" {
+		if cleanKey[0] == '-' {
+			return nil, errors.New("invalid identity file path")
+		}
+		args = append(args, "-i", cleanKey)
+	}
+	args = append(args, "--", cleanTarget)
+	return exec.Command("ssh-copy-id", args...), nil
+}
+
+// BuildKeygenCmd constructs an *exec.Cmd for generating a new ed25519 SSH key directly in
+// the user's terminal via OpenSSH `ssh-keygen` (user enters passphrase directly to ssh-keygen).
+func BuildKeygenCmd(keyPath string) (*exec.Cmd, error) {
+	cleanPath := strings.TrimSpace(keyPath)
+	if cleanPath == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return nil, errors.New("cannot determine home directory for ssh-keygen")
+		}
+		cleanPath = filepath.Join(home, ".ssh", "id_ed25519")
+	}
+	if cleanPath[0] == '-' {
+		return nil, errors.New("invalid ssh key path")
+	}
+	if err := os.MkdirAll(filepath.Dir(cleanPath), 0o700); err != nil {
+		return nil, fmt.Errorf("cannot prepare ssh directory: %w", err)
+	}
+	return exec.Command("ssh-keygen", "-t", "ed25519", "-f", cleanPath), nil
+}
+
+// BuildInteractiveHostKeyCmd constructs an interactive `ssh` command strictly for
+// ProxyJump/ProxyCommand targets where direct ssh-keyscan cannot reach behind the bastion.
+// Uses StrictHostKeyChecking=ask (never no/accept-new) so OpenSSH shows the fingerprint.
+func BuildInteractiveHostKeyCmd(target string) (*exec.Cmd, error) {
+	cleanTarget := strings.TrimSpace(target)
+	if err := core.ValidateSSHHost(cleanTarget); err != nil {
+		return nil, err
+	}
+	return exec.Command(
+		"ssh",
+		"-o", "StrictHostKeyChecking=ask",
+		"-o", "ClearAllForwardings=yes",
+		"-o", "ForwardAgent=no",
+		"-o", "ForwardX11=no",
+		"-T",
+		"--",
+		cleanTarget,
+		"true",
+	), nil
+}
+
+// RemoteArchInfo holds the detected OS/architecture and exact install guidance when
+// crolendar-core is not yet present on the remote host (exit 127).
+type RemoteArchInfo struct {
+	OS         string // e.g. "linux", "darwin"
+	Arch       string // e.g. "amd64", "arm64"
+	Raw        string // sanitized `uname -sm`
+	InstallCmd string // SHA-256 verified install command (never curl|bash)
+	Note       string // human guidance if unsupported or detection failed
+}
+
+// DetectRemoteArch runs read-only `uname -sm` over the strict BatchMode=yes SSH path
+// and returns the exact architecture-matched install command for crolendar-core.
+func DetectRemoteArch(ctx context.Context, target, appVersion string) RemoteArchInfo {
+	return detectRemoteArchWithRunner(ctx, target, appVersion, defaultRunner)
+}
+
+func detectRemoteArchWithRunner(ctx context.Context, target, appVersion string, run CommandRunner) RemoteArchInfo {
+	cleanTarget := strings.TrimSpace(target)
+	if err := core.ValidateSSHHost(cleanTarget); err != nil {
+		return RemoteArchInfo{Note: core.SanitizeText(err.Error())}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cctx, cancel := context.WithTimeout(ctx, defaultCommandTimeout)
+	defer cancel()
+
+	args := []string{
+		"-o", "BatchMode=yes",
+		"-o", "StrictHostKeyChecking=yes",
+		"-o", "ConnectTimeout=4",
+		"-o", "ClearAllForwardings=yes",
+		"-o", "ForwardAgent=no",
+		"-o", "ForwardX11=no",
+		"-o", "RequestTTY=no",
+		"-T",
+		"-n",
+		"--",
+		cleanTarget,
+		"uname -sm",
+	}
+	stdout, stderr, exitCode, err := run(cctx, nil, "ssh", args...)
+	if err != nil || exitCode != 0 {
+		msg := core.SanitizeText(strings.TrimSpace(string(stderr)))
+		if msg == "" && err != nil {
+			msg = core.SanitizeText(err.Error())
+		}
+		return RemoteArchInfo{
+			Note: fmt.Sprintf("Could not detect remote architecture (%s). See https://crolendar.codefxr.com/docs/#install-and-verification", msg),
+		}
+	}
+	return FormatCoreInstallInfo(string(stdout), appVersion)
+}
+
+var semverRe = regexp.MustCompile(`^v?(\d+\.\d+\.\d+)$`)
+
+// normalizeReleaseVersion maps a binary version string to a clean X.Y.Z release tag
+// (falling back to defaultReleaseVersion on dev/untagged builds).
+func normalizeReleaseVersion(v string) string {
+	m := semverRe.FindStringSubmatch(strings.TrimSpace(v))
+	if len(m) == 2 {
+		return m[1]
+	}
+	return defaultReleaseVersion
+}
+
+// FormatCoreInstallInfo parses `uname -sm` output and builds the exact SHA-256 verified
+// `/usr/local/bin/crolendar-core` install command for linux/amd64 and linux/arm64.
+func FormatCoreInstallInfo(unameOutput, appVersion string) RemoteArchInfo {
+	clean := core.SanitizeText(strings.TrimSpace(unameOutput))
+	fields := strings.Fields(clean)
+	if len(fields) < 2 {
+		return RemoteArchInfo{
+			Raw:  clean,
+			Note: "Could not parse remote OS/architecture. See https://crolendar.codefxr.com/docs/#install-and-verification",
+		}
+	}
+	rawOS := strings.ToLower(fields[0])
+	rawArch := strings.ToLower(fields[1])
+
+	var normArch string
+	switch rawArch {
+	case "x86_64", "amd64":
+		normArch = "amd64"
+	case "aarch64", "arm64":
+		normArch = "arm64"
+	default:
+		normArch = rawArch
+	}
+
+	info := RemoteArchInfo{
+		OS:   rawOS,
+		Arch: normArch,
+		Raw:  clean,
+	}
+
+	if rawOS != "linux" || (normArch != "amd64" && normArch != "arm64") {
+		info.Note = fmt.Sprintf("Detected %s/%s: prebuilt crolendar-core binaries target Linux amd64/arm64. Build with Go: go install github.com/CodeFXR/Crolendar/cmd/crolendar-core@latest", rawOS, normArch)
+		return info
+	}
+
+	ver := normalizeReleaseVersion(appVersion)
+	tarball := fmt.Sprintf("crolendar-core_%s_linux_%s.tar.gz", ver, normArch)
+	baseURL := fmt.Sprintf("https://github.com/CodeFXR/Crolendar/releases/download/v%s", ver)
+	info.InstallCmd = fmt.Sprintf(
+		"curl -fsSLO %s/%s && curl -fsSLO %s/checksums.txt && grep -F %s checksums.txt | sha256sum -c - && tar -xzf %s crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core",
+		baseURL, tarball, baseURL, tarball, tarball,
+	)
+	return info
+}
+
+func expandHomePath(p string) (string, error) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", nil
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", errors.New("cannot resolve home directory")
+		}
+		if p == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, p[2:]), nil
+	}
+	return p, nil
+}

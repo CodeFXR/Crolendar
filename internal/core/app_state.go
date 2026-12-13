@@ -35,6 +35,7 @@ type AppState struct {
 	LocalJobsPath        string
 	ProposalsPath        string
 	ProposalStore        *ProposalStore
+	Version              string
 	historyEnricher      HistoryEnricher
 }
 
