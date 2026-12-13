@@ -127,9 +127,10 @@ a:hover {
 }
 
 .brand-mark {
-  width: var(--icon-lg);
-  height: var(--icon-lg);
+  width: var(--icon-brand);
+  height: var(--icon-brand);
   flex-shrink: 0;
+  border-radius: var(--radius-xs);
 }
 
 .brand-version {
