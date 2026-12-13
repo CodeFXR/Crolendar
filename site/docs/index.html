@@ -1,0 +1,487 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Reference Documentation: Crolendar</title>
+  <meta name="description" content="Complete Crolendar reference: Cosign and SHA-256 verification, CLI flags, TUI keybindings, Kubernetes RBAC, Export Bridge CLI, MCP security model, and troubleshooting." />
+  <link rel="canonical" href="https://crolendar.codefxr.com/docs/" />
+  <link rel="icon" type="image/svg+xml" href="../assets/mark.svg" />
+  <link rel="stylesheet" href="../styles/tokens.css" />
+  <link rel="stylesheet" href="../styles/site.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="../" aria-label="Crolendar home">
+        <svg class="brand-mark" viewBox="0 0 32 32" width="24" height="24" fill="none" aria-hidden="true">
+          <rect x="2" y="4" width="28" height="24" rx="5" stroke="currentColor" stroke-width="2" />
+          <line x1="2" y1="11" x2="30" y2="11" stroke="currentColor" stroke-width="2" />
+          <rect x="6" y="15" width="5" height="4" rx="1" fill="currentColor" opacity="0.45" />
+          <rect x="13.5" y="15" width="5" height="4" rx="1" fill="var(--action-primary)" />
+          <rect x="21" y="15" width="5" height="4" rx="1" fill="currentColor" opacity="0.45" />
+          <rect x="6" y="21" width="12.5" height="3.5" rx="1" fill="currentColor" opacity="0.7" />
+          <rect x="21" y="21" width="5" height="3.5" rx="1" fill="currentColor" opacity="0.35" />
+        </svg>
+        <span>Crolendar</span>
+        <span class="brand-version">v0.1.0</span>
+      </a>
+
+      <div class="header-actions">
+        <nav aria-label="Primary">
+          <ul class="nav-list">
+            <li><a class="nav-link" href="../">Overview</a></li>
+            <li><a class="nav-link" href="./" aria-current="page">Reference</a></li>
+            <li><a class="nav-link" href="../llms.txt">llms.txt</a></li>
+            <li><a class="nav-link" href="https://github.com/CodeFXR/Crolendar">GitHub</a></li>
+          </ul>
+        </nav>
+
+        <button class="btn btn-secondary btn-compact" type="button" data-theme-toggle aria-pressed="false" aria-label="Switch to light theme">
+          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <span data-theme-label>Light mode</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <div class="container docs-hero">
+      <p class="kicker">Documentation</p>
+      <h1 class="display-title">Reference Guide</h1>
+      <p class="lead">
+        Tarball and Cosign verification, CLI flags, TUI keybindings, Kubernetes RBAC, Export Bridge commands, MCP security model, and vulnerability reporting.
+      </p>
+    </div>
+
+    <div class="container docs-shell">
+    <aside class="docs-rail" aria-label="Documentation navigation">
+      <div class="docs-rail-head">
+        <p class="docs-rail-title">Reference Index</p>
+      </div>
+      <div class="filter-field">
+        <label class="filter-label" for="docs-filter">Filter sections</label>
+        <input id="docs-filter" class="text-input" type="search" placeholder="e.g. cosign, rbac, mcp, drift" autocomplete="off" />
+        <p id="docs-filter-status" class="sr-only" aria-live="polite"></p>
+      </div>
+      <ul class="docs-nav">
+        <li><a href="#install-and-verification">Install &amp; Verification</a></li>
+        <li><a href="#cli-flags">CLI Flags &amp; Usage</a></li>
+        <li><a href="#kubernetes-rbac">Kubernetes RBAC</a></li>
+        <li><a href="#controls">TUI Controls</a></li>
+        <li><a href="#export-bridge-cli">Export Bridge CLI</a></li>
+        <li><a href="#mcp-server-reference">MCP Server &amp; Security</a></li>
+        <li><a href="#troubleshooting">Troubleshooting</a></li>
+        <li><a href="#security-policy">Security Policy &amp; Limits</a></li>
+      </ul>
+    </aside>
+
+    <div class="docs-content">
+
+      <div id="docs-empty" class="empty-filter" hidden>
+        <h2 class="doc-h2">No matching sections</h2>
+        <p class="prose">No documentation section matched your filter term. Clear the filter to view all eight reference sections.</p>
+        <button id="docs-filter-reset" class="btn btn-primary" type="button">Reset filter</button>
+      </div>
+
+      <section id="install-and-verification" class="doc-section" data-doc-section data-keywords="install tarball cosign sigstore sha256 rpm deb apk arch pacman dpkg crolendar-core">
+        <h2 class="doc-h2">Install and Verification</h2>
+        <p class="prose">
+          Two static Linux (<code>amd64</code> and <code>arm64</code>) binaries are published on <a href="https://github.com/CodeFXR/Crolendar/releases">GitHub Releases</a>. Kubernetes clusters require nothing installed on cluster nodes.
+        </p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Binary</th>
+                <th scope="col">Install on</th>
+                <th scope="col">Contains</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>crolendar</code></td>
+                <td>Workstation (machine you look at)</td>
+                <td>TUI, <code>--dump</code>, SSH client, Kubernetes client, Export Bridge, and <code>crolendar mcp</code></td>
+              </tr>
+              <tr>
+                <td><code class="nowrap">crolendar-core</code></td>
+                <td>SSH remotes (machines you look into)</td>
+                <td>Host-local <code>--dump</code> probe only (cron, systemd, journald, jobs.json, proposals.json; zero TUI, MCP, or K8s)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 class="doc-h3">Workstation (crolendar): tarball, Cosign, and SHA-256</h3>
+        <div class="code-block">
+          <div class="code-head">
+            <span>bash (verified workstation install)</span>
+            <button class="code-copy" type="button" data-copy-target="doc-cmd-ws" data-copy-label="Copy">Copy</button>
+          </div>
+          <pre class="code-pre"><code id="doc-cmd-ws">VERSION=0.1.0
+ARCH=amd64    # amd64 or arm64
+
+curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar_${VERSION}_linux_${ARCH}.tar.gz"
+curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/checksums.txt"
+curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/checksums.txt.sigstore.json"
+
+# Optional cryptographic authenticity check (requires cosign):
+cosign verify-blob \
+  --bundle checksums.txt.sigstore.json \
+  --certificate-identity "https://github.com/CodeFXR/Crolendar/.github/workflows/release.yml@refs/tags/v${VERSION}" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  checksums.txt
+
+grep -F "crolendar_${VERSION}_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c -
+
+tar -xzf "crolendar_${VERSION}_linux_${ARCH}.tar.gz" crolendar
+install -m 0755 crolendar ~/.local/bin/crolendar
+crolendar --version</code></pre>
+        </div>
+
+        <p class="prose">
+          Distro packages are also published for <code>crolendar</code> (<code>.deb</code>, <code>.rpm</code>, <code>.apk</code>, and Arch <code>.pkg.tar.zst</code> via <code>sudo pacman -U</code>), or install via Go 1.26+ with <code>go install github.com/CodeFXR/Crolendar@v0.1.0</code>.
+        </p>
+
+        <h3 class="doc-h3">Remote SSH host (crolendar-core): tarball and distro packages</h3>
+        <div class="code-block">
+          <div class="code-head">
+            <span>bash (verified remote probe install)</span>
+            <button class="code-copy" type="button" data-copy-target="doc-cmd-core" data-copy-label="Copy">Copy</button>
+          </div>
+          <pre class="code-pre"><code id="doc-cmd-core">VERSION=0.1.0
+ARCH=amd64    # amd64 or arm64
+
+curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar-core_${VERSION}_linux_${ARCH}.tar.gz"
+curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/checksums.txt"
+curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/checksums.txt.sigstore.json"
+
+cosign verify-blob \
+  --bundle checksums.txt.sigstore.json \
+  --certificate-identity "https://github.com/CodeFXR/Crolendar/.github/workflows/release.yml@refs/tags/v${VERSION}" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  checksums.txt
+
+grep -F "crolendar-core_${VERSION}_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c -
+
+tar -xzf "crolendar-core_${VERSION}_linux_${ARCH}.tar.gz" crolendar-core
+sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core
+crolendar-core --version</code></pre>
+        </div>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span>bash (crolendar-core distro packages after verifying checksums.txt)</span>
+            <button class="code-copy" type="button" data-copy-target="doc-cmd-core-pkg" data-copy-label="Copy">Copy</button>
+          </div>
+          <pre class="code-pre"><code id="doc-cmd-core-pkg"># Debian / Ubuntu
+sudo dpkg -i "crolendar-core_${VERSION}_linux_${ARCH}.deb"
+
+# Fedora / RHEL
+sudo rpm -i "crolendar-core_${VERSION}_linux_${ARCH}.rpm"
+
+# Alpine
+sudo apk add --allow-untrusted "crolendar-core_${VERSION}_linux_${ARCH}.apk"</code></pre>
+        </div>
+      </section>
+
+      <section id="cli-flags" class="doc-section" data-doc-section data-keywords="cli flags dump demo ssh kube-context kubeconfig systemd crontab config jobs proposals">
+        <h2 class="doc-h2">CLI Usage and Flags</h2>
+        <div class="code-block">
+          <div class="code-head">
+            <span>bash (common invocations)</span>
+            <button class="code-copy" type="button" data-copy-target="doc-cmd-usage" data-copy-label="Copy">Copy</button>
+          </div>
+          <pre class="code-pre"><code id="doc-cmd-usage"># Open the TUI with local cron, systemd timers, own jobs, and configured hosts/cluster
+crolendar
+
+# Preview with built-in sample jobs (no system reads)
+crolendar --demo
+
+# Include remote SSH hosts (aliases, hostnames, or IPs; also manageable in Hosts view 6)
+crolendar --ssh prod-1 --ssh ops@192.168.1.50
+
+# Query a specific Kubernetes kubeconfig context
+crolendar --kube-context prod-cluster
+
+# Headless JSON snapshot of local schedules and journal run history
+crolendar --dump
+crolendar-core --dump</code></pre>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Flag</th>
+                <th scope="col">Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>--crontab &lt;path&gt;</code></td><td>Read a 5-field user crontab file instead of running <code>crontab -l</code></td></tr>
+              <tr><td><code>--systemd &lt;scope&gt;</code></td><td><code>auto</code>, <code>all</code>, <code>user</code>, <code>system</code>, or <code>off</code></td></tr>
+              <tr><td><code>--ssh &lt;host&gt;</code></td><td>Remote SSH target (alias, hostname, IPv4/IPv6, or <code>user@host</code>; repeatable or comma-separated)</td></tr>
+              <tr><td><code>--kube-context &lt;ctx&gt;</code></td><td>Kubeconfig context name, <code>auto</code>, or <code>off</code></td></tr>
+              <tr><td><code>--kubeconfig &lt;path&gt;</code></td><td>Kubeconfig file path (default: <code>$KUBECONFIG</code> or <code>~/.kube/config</code>)</td></tr>
+              <tr><td><code>--jobs &lt;path&gt;</code></td><td>Own-jobs JSON path (default: <code>$XDG_CONFIG_HOME/crolendar/jobs.json</code>)</td></tr>
+              <tr><td><code>--proposals &lt;path&gt;</code></td><td>Proposals JSON path (default: <code>$XDG_CONFIG_HOME/crolendar/proposals.json</code>)</td></tr>
+              <tr><td><code>--config &lt;path&gt;</code></td><td>Config JSON path (default: <code>$XDG_CONFIG_HOME/crolendar/config.json</code>)</td></tr>
+              <tr><td><code>--dump</code></td><td>Write host-local JSON schedule snapshot to stdout and exit (pass <code>--kube-context</code> to include Kubernetes)</td></tr>
+              <tr><td><code>--demo</code></td><td>Populate TUI or <code>--dump</code> with sample jobs</td></tr>
+              <tr><td><code>--version</code></td><td>Print binary version and exit</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="kubernetes-rbac" class="doc-section" data-doc-section data-keywords="kubernetes k8s rbac clusterrole batch cronjobs jobs readonly">
+        <h2 class="doc-h2">Least-Privilege Kubernetes RBAC</h2>
+        <p class="prose">
+          Crolendar only needs read-only <code>get</code> and <code>list</code> permissions on <code>batch/v1</code> <code>cronjobs</code> and <code>jobs</code>. It reads no pods or secrets and requires nothing installed on cluster nodes.
+        </p>
+        <div class="code-block">
+          <div class="code-head">
+            <span>yaml (ClusterRole)</span>
+            <button class="code-copy" type="button" data-copy-target="doc-cmd-rbac" data-copy-label="Copy">Copy</button>
+          </div>
+          <pre class="code-pre"><code id="doc-cmd-rbac">apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: crolendar-readonly
+rules:
+  - apiGroups: ["batch"]
+    resources: ["cronjobs", "jobs"]
+    verbs: ["get", "list"]</code></pre>
+        </div>
+      </section>
+
+      <section id="controls" class="doc-section" data-doc-section data-keywords="tui keyboard controls shortcuts views agenda month week day history hosts inbox alerts settings">
+        <h2 class="doc-h2">TUI Controls</h2>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Key</th>
+                <th scope="col">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>1</code> to <code>9</code></td><td>Switch view: Agenda, Month, Week, Day, History, Hosts, Inbox, Alerts, Settings</td></tr>
+              <tr><td><code>Tab</code></td><td>Toggle focus between sidebar and main view</td></tr>
+              <tr><td><code>h</code> / <code>j</code> / <code>k</code> / <code>l</code> or arrows</td><td>Navigate dates, hours, or list items</td></tr>
+              <tr><td><code>PgUp</code> / <code>PgDown</code></td><td>Previous or next month (or scroll Week and Day)</td></tr>
+              <tr><td><code>t</code></td><td>Jump to Today (or test selected SSH host in Hosts view)</td></tr>
+              <tr><td><code>f</code> / <code>F</code></td><td>Cycle source filter (<code>cron</code>, <code>systemd</code>, <code>crolendar</code>, <code>k8s</code>)</td></tr>
+              <tr><td><code>g</code> / <code>G</code></td><td>Cycle remote host or cluster filter (<code>0</code> resets source, host, and namespace filters)</td></tr>
+              <tr><td><code>s</code></td><td>Hide or show OS system default timers (persisted in <code>config.json</code>)</td></tr>
+              <tr><td><code>n</code> / <code>N</code></td><td>Cycle Kubernetes namespace filter</td></tr>
+              <tr><td><code>i</code></td><td>Open Job Inspector (schedule, timezone, recent runs)</td></tr>
+              <tr><td><code>r</code></td><td>Reload providers</td></tr>
+              <tr><td><code>?</code></td><td>Keyboard help overlay</td></tr>
+              <tr><td><code>q</code> / <code>Ctrl+c</code></td><td>Quit</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="export-bridge-cli" class="doc-section" data-doc-section data-keywords="export bridge propose show-proposal approve reject withdraw remove-export k8s_yaml systemd crontab drift hash">
+        <h2 class="doc-h2">Export Bridge CLI</h2>
+        <p class="prose">
+          Crolendar never runs jobs and never runs a background daemon. Approved proposals materialize into native scheduler artifacts owned by your local user:
+        </p>
+        <ul class="spec-list">
+          <li><strong><code>systemd</code>:</strong> user-scope units (<code>~/.config/systemd/user/crolendar-&lt;id&gt;.{service,timer}</code>) with <code>Persistent=false</code> so the first run is the next scheduled occurrence, never on enable.</li>
+          <li><strong><code>crontab</code>:</strong> a marker-delimited managed block in your user crontab, preserving all other bytes verbatim and keeping a one-time <code>crontab.backup</code> in your config directory.</li>
+          <li><strong><code>k8s_yaml</code>:</strong> writes a <code>batch/v1</code> <code>CronJob</code> YAML file to a human-confirmed local path. File export only; apply manually with <code>kubectl</code>.</li>
+        </ul>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span>bash (propose, review, approve, and manage lifecycle)</span>
+            <button class="code-copy" type="button" data-copy-target="doc-cmd-eb" data-copy-label="Copy">Copy</button>
+          </div>
+          <pre class="code-pre"><code id="doc-cmd-eb"># Create a pending proposal (or let an AI agent propose via crolendar mcp)
+crolendar propose --title "Nightly cleanup" --command "/usr/local/bin/cleanup.sh" --schedule "0 2 * * *" --target systemd
+
+# List proposals and inspect the full command, next runs, exact artifact, and content hash
+crolendar proposals
+crolendar show-proposal &lt;proposal-id&gt;
+
+# For k8s_yaml targets, bind the destination file path before reviewing the updated hash
+crolendar set-k8s-output &lt;proposal-id&gt; /path/to/nightly-cleanup.yaml
+crolendar show-proposal &lt;proposal-id&gt;
+
+# Approve and export bound to the reviewed SHA-256 content hash (or review in TUI Inbox 7)
+crolendar approve --hash &lt;content-hash&gt; &lt;proposal-id&gt;
+
+# Reject, withdraw, or cleanly remove exported artifacts (add --force-drift if hand-edited on disk)
+crolendar reject --reason "not needed" &lt;proposal-id&gt;
+crolendar withdraw &lt;proposal-id&gt;
+crolendar remove-export &lt;proposal-id&gt;</code></pre>
+        </div>
+
+        <h3 class="doc-h3">Proposal status vocabulary</h3>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">State + Drift</th>
+                <th scope="col">UI Status</th>
+                <th scope="col">Meaning</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>pending</code></td><td><code>waiting on you</code></td><td>Pending human review; zero system effect</td></tr>
+              <tr><td><code>exported</code> + <code>clean</code></td><td><code>done</code></td><td>Materialized and matches recorded SHA-256 hash</td></tr>
+              <tr><td><code>exported</code> + <code>drifted</code></td><td><code>drifted</code></td><td>Edited externally on disk (or 1 of 2 systemd units removed)</td></tr>
+              <tr><td><code>exported</code> + <code>missing</code></td><td><code>missing</code></td><td>Exported artifact or crontab block deleted externally</td></tr>
+              <tr><td><code>rejected</code></td><td><code>rejected</code></td><td>Rejected by human reviewer</td></tr>
+              <tr><td><code>export_failed</code></td><td><code>failed</code></td><td>Export failed with recorded step and error details</td></tr>
+              <tr><td><code>withdrawn</code></td><td><code>withdrawn</code></td><td>Withdrawn or cleanly removed via <code>remove-export</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="mcp-server-reference" class="doc-section" data-doc-section data-keywords="mcp model context protocol agent skill stdio propose_job list_sources list_jobs next_runs get_run_history">
+        <h2 class="doc-h2">MCP Server Reference</h2>
+        <p class="prose">
+          <code>crolendar mcp</code> runs a stdio-only Model Context Protocol server scoped strictly to your local user and configured sources (zero network ports). Agents can inspect schedules and submit pending proposals, but cannot approve, reject, export, or execute anything.
+        </p>
+
+        <h3 class="doc-h3">MCP security model</h3>
+        <ul class="spec-list">
+          <li><strong>Untrusted data:</strong> job titles, commands, labels, and warnings come from local files, remote SSH hosts, and Kubernetes objects. Treat all returned text as untrusted data, with provenance identified by each record's <code>source</code> field.</li>
+          <li><strong>No agent self-approval:</strong> <code>crolendar mcp</code> exposes zero approval, rejection, export, or execution tools. Every exported artifact requires explicit human review of the unmasked command, schedule, and exact generated file bound to its SHA-256 content hash.</li>
+          <li><strong>Credentials in commands:</strong> crontabs and scripts may contain inline tokens or passwords. Crolendar strips terminal control characters and bounds payload sizes, but does not redact command text. Audit history records hashes and metadata, never command text.</li>
+          <li><strong>Downstream retention:</strong> data returned to an AI agent host is subject to that host's context, logging, and retention policies.</li>
+        </ul>
+
+        <p class="prose">
+          Full agent restraint rules and tool schemas are published in <a href="../SKILL.md">/SKILL.md</a> and summarized in <a href="../llms.txt">/llms.txt</a>.
+        </p>
+      </section>
+
+      <section id="troubleshooting" class="doc-section" data-doc-section data-keywords="troubleshooting errors permissions w-2 hm-2 known_hosts ssh 127 journald rocky drift missing rbac">
+        <h2 class="doc-h2">Troubleshooting</h2>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Symptom</th>
+                <th scope="col">Cause</th>
+                <th scope="col">Fix</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Config dir permission refusal (<code>W-2</code>)</td>
+                <td>Symlink, world-writable, or foreign-group-writable config directory</td>
+                <td>Inspect ownership and mode, then run <code>chmod 700 ~/.config/crolendar &amp;&amp; chmod 600 ~/.config/crolendar/*.json</code></td>
+              </tr>
+              <tr>
+                <td><code>Updated in-memory only (fix config error first)</code></td>
+                <td><code>HM-2</code> write pause due to malformed or duplicate field in <code>config.json</code></td>
+                <td>Open Alerts (key <code>8</code>) for the exact config error, fix <code>config.json</code>, then press <code>r</code></td>
+              </tr>
+              <tr>
+                <td>SSH host-key error</td>
+                <td>Remote host key missing or changed in <code>~/.ssh/known_hosts</code></td>
+                <td>Verify the host fingerprint out-of-band, update <code>known_hosts</code>, then press <code>t</code> in Hosts (key <code>6</code>)</td>
+              </tr>
+              <tr>
+                <td>SSH exit <code>127</code></td>
+                <td>Neither <code>crolendar-core</code> nor <code>crolendar</code> found on remote non-interactive <code>PATH</code></td>
+                <td>Install <code>crolendar-core</code> into <code>/usr/local/bin</code> or <code>~/.local/bin</code> on the remote host</td>
+              </tr>
+              <tr>
+                <td>Proposal <code>missing</code> vs <code>drifted</code></td>
+                <td><code>missing</code> means deleted externally; <code>drifted</code> means hand-edited or partial systemd unit missing</td>
+                <td>Inspect with <code>crolendar show-proposal &lt;id&gt;</code>. Recover <code>missing</code> directly with <code>approve --hash</code> or <code>remove-export</code>; confirm <code>drifted</code> with <code>--force-drift</code></td>
+              </tr>
+              <tr>
+                <td>Non-split journald history</td>
+                <td>Hosts without per-UID <code>user-*.journal</code> (such as default Rocky Linux)</td>
+                <td>Crolendar automatically falls back to merged system journal queries (<code>USER_UNIT=&lt;unit&gt;</code>) with invocation deduplication</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="security-policy" class="doc-section" data-doc-section data-keywords="security policy vulnerability report disclosure supported versions platform limits macos windows">
+        <h2 class="doc-h2">Security Policy and Platform Limits</h2>
+        <p class="prose">
+          Security fixes are provided for the latest release line on <code>main</code> (<code>v0.1.x</code>). Older pre-releases and snapshots are not supported.
+        </p>
+
+        <div class="callout">
+          <svg class="callout-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+          </svg>
+          <p class="callout-body">
+            <strong>Reporting a vulnerability:</strong> Please report privately via <a href="https://github.com/CodeFXR/Crolendar/security/advisories/new">GitHub Private Vulnerability Reporting</a> or by emailing <code>CodeFXR@proton.me</code> with reproduction steps and the affected version or commit SHA. Reports are acknowledged on a best-effort basis, typically within 7 days.
+          </p>
+        </div>
+
+        <h3 class="doc-h3">Platform limits</h3>
+        <ul class="spec-list">
+          <li><strong>Full coverage:</strong> Linux (<code>amd64</code> and <code>arm64</code>) and Kubernetes <code>batch/v1</code>.</li>
+          <li><strong>macOS:</strong> legacy user <code>crontab</code> only (no <code>launchd</code>).</li>
+          <li><strong>Windows:</strong> no Windows Task Scheduler support.</li>
+        </ul>
+      </section>
+    </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <p class="footer-heading">Crolendar</p>
+          <p class="prose">
+            Open-source terminal scheduler calendar and Export Bridge written in Go. Licensed under AGPL-3.0.
+          </p>
+        </div>
+        <div>
+          <p class="footer-heading">Navigation</p>
+          <ul class="footer-links">
+            <li><a href="../">Overview</a></li>
+            <li><a href="#install-and-verification">Install &amp; Verification</a></li>
+            <li><a href="#export-bridge-cli">Export Bridge CLI</a></li>
+            <li><a href="#security-policy">Security Policy</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="footer-heading">Machine Readable</p>
+          <ul class="footer-links">
+            <li><a href="../llms.txt">llms.txt</a></li>
+            <li><a href="../SKILL.md">Agent SKILL.md</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="footer-heading">Project</p>
+          <ul class="footer-links">
+            <li><a href="https://github.com/CodeFXR/Crolendar">Source on GitHub</a></li>
+            <li><a href="https://github.com/CodeFXR/Crolendar/releases">Releases</a></li>
+            <li><a href="https://codefxr.com">CodeFXR Portfolio</a></li>
+          </ul>
+        </div>
+      </div>
+      <p class="footer-meta">Copyright 2026 CodeFXR. Crolendar is licensed under AGPL-3.0. Zero analytics, zero cookies, zero third-party trackers.</p>
+    </div>
+  </footer>
+
+  <div id="copy-live-region" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+  <script src="../scripts/site.js" defer></script>
+</body>
+</html>

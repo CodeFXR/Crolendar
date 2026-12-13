@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Crolendar: One calendar for every scheduled job</title>
+  <meta name="description" content="Terminal timeline for cron, systemd timers with journald history, Kubernetes CronJobs, and remote SSH hosts, with a human-approved Export Bridge and stdio MCP server." />
+  <link rel="canonical" href="https://crolendar.codefxr.com/" />
+  <link rel="icon" type="image/svg+xml" href="./assets/mark.svg" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Crolendar: One calendar for every scheduled job" />
+  <meta property="og:description" content="Read-only multi-host scheduler calendar for Linux and Kubernetes with human-approved native scheduler exports and stdio MCP." />
+  <meta property="og:url" content="https://crolendar.codefxr.com/" />
+  <meta property="og:image" content="https://crolendar.codefxr.com/assets/crolendar.png" />
+  <link rel="stylesheet" href="./styles/tokens.css" />
+  <link rel="stylesheet" href="./styles/site.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="./" aria-label="Crolendar home">
+        <svg class="brand-mark" viewBox="0 0 32 32" width="24" height="24" fill="none" aria-hidden="true">
+          <rect x="2" y="4" width="28" height="24" rx="5" stroke="currentColor" stroke-width="2" />
+          <line x1="2" y1="11" x2="30" y2="11" stroke="currentColor" stroke-width="2" />
+          <rect x="6" y="15" width="5" height="4" rx="1" fill="currentColor" opacity="0.45" />
+          <rect x="13.5" y="15" width="5" height="4" rx="1" fill="var(--action-primary)" />
+          <rect x="21" y="15" width="5" height="4" rx="1" fill="currentColor" opacity="0.45" />
+          <rect x="6" y="21" width="12.5" height="3.5" rx="1" fill="currentColor" opacity="0.7" />
+          <rect x="21" y="21" width="5" height="3.5" rx="1" fill="currentColor" opacity="0.35" />
+        </svg>
+        <span>Crolendar</span>
+        <span class="brand-version">v0.1.0</span>
+      </a>
+
+      <div class="header-actions">
+        <nav aria-label="Primary">
+          <ul class="nav-list">
+            <li><a class="nav-link" href="./" aria-current="page">Overview</a></li>
+            <li><a class="nav-link" href="#install">Install</a></li>
+            <li><a class="nav-link" href="#architecture">Security</a></li>
+            <li><a class="nav-link" href="./docs/">Reference</a></li>
+            <li><a class="nav-link" href="https://github.com/CodeFXR/Crolendar">GitHub</a></li>
+          </ul>
+        </nav>
+
+        <button class="btn btn-secondary btn-compact" type="button" data-theme-toggle aria-pressed="false" aria-label="Switch to light theme">
+          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <span data-theme-label>Light mode</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="section section-hero" aria-labelledby="hero-heading">
+      <div class="container hero-grid">
+        <div>
+          <p class="kicker">Linux &amp; Kubernetes Scheduler Timeline</p>
+          <h1 id="hero-heading" class="display-title">One calendar. Every scheduled job.</h1>
+          <p class="lead">
+            Inspect local crontab, systemd timers with journald history, Kubernetes CronJobs, and remote Linux hosts over SSH in one terminal timeline. Propose new jobs through a human-approved Export Bridge without a daemon or executor.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#install">Install v0.1.0</a>
+            <a class="btn btn-secondary" href="./docs/">Read Reference Docs</a>
+          </div>
+          <ul class="hero-facts" aria-label="Release facts">
+            <li>Go 1.26+ static</li>
+            <li>AGPL-3.0</li>
+            <li>Cosign signed</li>
+            <li>Zero telemetry</li>
+          </ul>
+        </div>
+
+        <figure class="terminal-frame">
+          <div class="terminal-bar">
+            <span class="terminal-title">crolendar -- Agenda view</span>
+            <span class="terminal-badge">cron / systemd / k8s / ssh</span>
+          </div>
+          <img
+            class="terminal-media"
+            src="./assets/crolendar-agenda.gif"
+            alt="Crolendar terminal Agenda view showing scheduled jobs from cron, systemd, and Kubernetes on one chronological timeline"
+            width="1200"
+            height="700"
+            decoding="async"
+          />
+        </figure>
+      </div>
+    </section>
+
+    <section id="install" class="section" aria-labelledby="install-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="kicker">Install</p>
+          <h2 id="install-heading" class="section-title">Two static Linux binaries. Zero runtime dependencies.</h2>
+          <p class="prose">
+            Install <code>crolendar</code> on your workstation. Optionally install <code>crolendar-core</code> on remote Linux hosts you inspect over SSH. Kubernetes clusters need nothing installed on cluster nodes.
+          </p>
+        </div>
+
+        <div class="workbench" data-tabs>
+          <div class="workbench-top">
+            <div class="tablist" role="tablist" aria-label="Installation method">
+              <button class="tab-btn" type="button" role="tab" id="tab-rpm" aria-selected="true" aria-controls="panel-rpm" tabindex="0">Fedora / RHEL</button>
+              <button class="tab-btn" type="button" role="tab" id="tab-deb" aria-selected="false" aria-controls="panel-deb" tabindex="-1">Ubuntu / Debian</button>
+              <button class="tab-btn" type="button" role="tab" id="tab-arch" aria-selected="false" aria-controls="panel-arch" tabindex="-1">Arch Linux</button>
+              <button class="tab-btn" type="button" role="tab" id="tab-go" aria-selected="false" aria-controls="panel-go" tabindex="-1">Go 1.26+</button>
+              <button class="tab-btn" type="button" role="tab" id="tab-remote" aria-selected="false" aria-controls="panel-remote" tabindex="-1">SSH Remote (crolendar-core)</button>
+            </div>
+          </div>
+
+          <div class="tab-panel" role="tabpanel" id="panel-rpm" aria-labelledby="tab-rpm">
+            <div class="code-block">
+              <div class="code-head">
+                <span>bash (amd64 or arm64 package from GitHub Releases)</span>
+                <button class="code-copy" type="button" data-copy-target="cmd-rpm" data-copy-label="Copy">Copy</button>
+              </div>
+              <pre class="code-pre"><code id="cmd-rpm">curl -fsSLO https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.rpm
+sudo dnf install ./crolendar_0.1.0_linux_amd64.rpm
+crolendar --demo</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" role="tabpanel" id="panel-deb" aria-labelledby="tab-deb" hidden>
+            <div class="code-block">
+              <div class="code-head">
+                <span>bash (Debian / Ubuntu package)</span>
+                <button class="code-copy" type="button" data-copy-target="cmd-deb" data-copy-label="Copy">Copy</button>
+              </div>
+              <pre class="code-pre"><code id="cmd-deb">curl -fsSLO https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.deb
+sudo dpkg -i ./crolendar_0.1.0_linux_amd64.deb
+crolendar --demo</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" role="tabpanel" id="panel-arch" aria-labelledby="tab-arch" hidden>
+            <div class="code-block">
+              <div class="code-head">
+                <span>bash (Arch package)</span>
+                <button class="code-copy" type="button" data-copy-target="cmd-arch" data-copy-label="Copy">Copy</button>
+              </div>
+              <pre class="code-pre"><code id="cmd-arch">curl -fsSLO https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.pkg.tar.zst
+sudo pacman -U ./crolendar_0.1.0_linux_amd64.pkg.tar.zst
+crolendar --demo</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" role="tabpanel" id="panel-go" aria-labelledby="tab-go" hidden>
+            <div class="code-block">
+              <div class="code-head">
+                <span>bash (build from source with Go 1.26+)</span>
+                <button class="code-copy" type="button" data-copy-target="cmd-go" data-copy-label="Copy">Copy</button>
+              </div>
+              <pre class="code-pre"><code id="cmd-go">go install github.com/CodeFXR/Crolendar@v0.1.0
+crolendar --version</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" role="tabpanel" id="panel-remote" aria-labelledby="tab-remote" hidden>
+            <div class="code-block">
+              <div class="code-head">
+                <span>bash (minimal host-local probe for SSH targets)</span>
+                <button class="code-copy" type="button" data-copy-target="cmd-remote" data-copy-label="Copy">Copy</button>
+              </div>
+              <pre class="code-pre"><code id="cmd-remote">curl -fsSLO https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_amd64.tar.gz
+tar -xzf crolendar-core_0.1.0_linux_amd64.tar.gz crolendar-core
+sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core
+crolendar-core --version</code></pre>
+            </div>
+          </div>
+
+          <p class="workbench-note">
+            Every release ships SHA-256 checksums and a Sigstore Cosign bundle. See <a href="./docs/#install-and-verification">Install and Verification</a> for exact tarball, checksum, and Cosign commands, or browse <a href="https://github.com/CodeFXR/Crolendar/releases">GitHub Releases</a>.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section id="walkthrough" class="section" aria-labelledby="walkthrough-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="kicker">Terminal Interface</p>
+          <h2 id="walkthrough-heading" class="section-title">Nine focused views, keyboard-driven.</h2>
+          <p class="prose">
+            Switch between Agenda, Month, Week, Day, History, Hosts, Inbox, Alerts, and Settings with keys <code>1</code> through <code>9</code>. Filter across source, remote host, Kubernetes namespace, and OS system defaults without leaving the keyboard.
+          </p>
+        </div>
+
+        <div class="showcase-layout" data-tabs>
+          <div class="showcase-tabs" role="tablist" aria-label="TUI view walkthrough">
+            <button class="showcase-tab" type="button" role="tab" id="view-tab-views" aria-selected="true" aria-controls="view-panel-views" tabindex="0">
+              <span class="showcase-tab-key">Keys 2, 3, 5</span>
+              <span class="showcase-tab-title">Month, Week, and Failure History</span>
+              <span class="showcase-tab-desc">Spot run collisions on the calendar, then jump to History with failures-only filtering backed by journald and Kubernetes Jobs.</span>
+            </button>
+
+            <button class="showcase-tab" type="button" role="tab" id="view-tab-inbox" aria-selected="false" aria-controls="view-panel-inbox" tabindex="-1">
+              <span class="showcase-tab-key">Key 7</span>
+              <span class="showcase-tab-title">Export Bridge Human Inbox</span>
+              <span class="showcase-tab-desc">Review unmasked commands, next 3 runs, and exact generated artifacts bound to a SHA-256 content hash before anything writes to disk.</span>
+            </button>
+
+            <button class="showcase-tab" type="button" role="tab" id="view-tab-agenda" aria-selected="false" aria-controls="view-panel-agenda" tabindex="-1">
+              <span class="showcase-tab-key">Key 1</span>
+              <span class="showcase-tab-title">Unified Agenda Timeline</span>
+              <span class="showcase-tab-desc">Evaluates cron CRON_TZ, systemd OnCalendar, and K8s schedules in each job timezone, projected into your viewer timezone.</span>
+            </button>
+          </div>
+
+          <div>
+            <div class="tab-panel" role="tabpanel" id="view-panel-views" aria-labelledby="view-tab-views">
+              <figure class="terminal-frame">
+                <div class="terminal-bar">
+                  <span class="terminal-title">Views 2-5: Month, Week, and History</span>
+                  <span class="terminal-badge">e: failures only / Enter: inspect</span>
+                </div>
+                <img
+                  class="terminal-media"
+                  src="./assets/crolendar-views.gif"
+                  alt="Month, Week, and History views highlighting failed job runs and the failures-only filter"
+                  width="1200"
+                  height="700"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </figure>
+              <p class="showcase-caption">
+                Missing exit signals report as <code>unknown</code> rather than <code>success</code>. Non-split journald hosts fall back to merged system journals with invocation deduplication.
+              </p>
+            </div>
+
+            <div class="tab-panel" role="tabpanel" id="view-panel-inbox" aria-labelledby="view-tab-inbox" hidden>
+              <figure class="terminal-frame">
+                <div class="terminal-bar">
+                  <span class="terminal-title">View 7: Export Bridge Inbox</span>
+                  <span class="terminal-badge">propose -> review -> approve --hash</span>
+                </div>
+                <img
+                  class="terminal-media"
+                  data-src="./assets/crolendar-inbox.gif"
+                  alt="Inbox view displaying pending job proposals and the human review screen with exact crontab artifact"
+                  width="1200"
+                  height="700"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </figure>
+              <p class="showcase-caption">
+                Approved proposals write native user systemd units (<code>Persistent=false</code>), marker-delimited user crontab blocks with a one-time backup, or local <code>k8s_yaml</code> files.
+              </p>
+            </div>
+
+            <div class="tab-panel" role="tabpanel" id="view-panel-agenda" aria-labelledby="view-tab-agenda" hidden>
+              <figure class="terminal-frame">
+                <div class="terminal-bar">
+                  <span class="terminal-title">View 1: Agenda</span>
+                  <span class="terminal-badge">i: inspector / s: system timers / f,g,n: filters</span>
+                </div>
+                <img
+                  class="terminal-media"
+                  data-src="./assets/crolendar-agenda.gif"
+                  alt="Agenda view combining local cron, systemd timers, and Kubernetes CronJobs on a single timeline"
+                  width="1200"
+                  height="700"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </figure>
+              <p class="showcase-caption">
+                Press <code>i</code> on any row to inspect the raw schedule expression, resolved timezone, command, and recent run outcomes.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture" class="section" aria-labelledby="arch-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="kicker">Architecture &amp; Trust Boundaries</p>
+          <h2 id="arch-heading" class="section-title">One core engine. Hard boundaries by design.</h2>
+          <p class="prose">
+            Every timeline read is read-only. Crolendar never stores credentials, never executes job commands, and never runs a background daemon.
+          </p>
+        </div>
+
+        <div class="arch-grid">
+          <div class="binary-pair">
+            <article class="binary-panel binary-panel-lead">
+              <h3 class="binary-name">crolendar</h3>
+              <p class="binary-role">Workstation binary (the machine you look at)</p>
+              <ul class="spec-list">
+                <li>Bubble Tea interactive TUI (views 1 to 9), CLI, and host-local <code>--dump</code>.</li>
+                <li>OpenSSH remote host aggregation (<code>BatchMode=yes</code>, strict <code>known_hosts</code>).</li>
+                <li>Read-only Kubernetes <code>batch/v1</code> <code>CronJobs</code> and <code>Jobs</code> via your kubeconfig.</li>
+                <li>Human-only Export Bridge (<code>propose</code>, <code>show-proposal</code>, <code>approve --hash</code>, <code>remove-export</code>).</li>
+                <li>Local stdio-only MCP server (<code>crolendar mcp</code>) and embedded skill installer.</li>
+              </ul>
+            </article>
+
+            <article class="binary-panel">
+              <h3 class="binary-name">crolendar-core</h3>
+              <p class="binary-role">Remote SSH probe (machines you look into)</p>
+              <ul class="spec-list">
+                <li>Compiles only <code>internal/core</code>: zero TUI, MCP, SSH client, or Kubernetes imports (enforced in CI).</li>
+                <li>Exposes strictly host-local <code>--dump</code> and <code>--version</code>.</li>
+                <li>Reads local cron, systemd timers, journald history, <code>jobs.json</code>, and <code>proposals.json</code>.</li>
+                <li>Never opens a kubeconfig and never recurses over SSH.</li>
+              </ul>
+            </article>
+          </div>
+
+          <ol class="invariant-ledger" aria-label="Security invariants">
+            <li class="invariant-row">
+              <span class="invariant-id">HM-1 / TR-1</span>
+              <p class="invariant-title">No stored credentials</p>
+              <p class="invariant-desc"><code>config.json</code> stores host targets and UI preferences only. OpenSSH (<code>~/.ssh/config</code>, <code>ssh-agent</code>, <code>known_hosts</code>) owns keys and fail-closed host-key verification.</p>
+            </li>
+            <li class="invariant-row">
+              <span class="invariant-id">dec-dump-scope</span>
+              <p class="invariant-title">Host-local remote dumps</p>
+              <p class="invariant-desc">Bare <code>--dump</code> and <code>crolendar-core --dump</code> stay strictly local to the invoked host and never fan out to SSH or open kubeconfig files.</p>
+            </li>
+            <li class="invariant-row">
+              <span class="invariant-id">EB-1</span>
+              <p class="invariant-title">Human-only hash-bound approval</p>
+              <p class="invariant-desc">Approval requires reviewing the unmasked command, schedule, next 3 runs, and generated artifact bound to its SHA-256 <code>content_hash</code>. Any post-review edit voids approval.</p>
+            </li>
+            <li class="invariant-row">
+              <span class="invariant-id">No executor</span>
+              <p class="invariant-title">Native schedulers run your jobs</p>
+              <p class="invariant-desc">Crolendar never runs a daemon or executes commands. Exported artifacts live in native systemd user units, user crontab blocks, or local Kubernetes YAML files.</p>
+            </li>
+            <li class="invariant-row">
+              <span class="invariant-id">G-1 / M-2</span>
+              <p class="invariant-title">Untrusted external text sanitization</p>
+              <p class="invariant-desc">External job titles, commands, labels, and warnings are stripped of terminal control sequences before rendering and marked as untrusted data over MCP.</p>
+            </li>
+            <li class="invariant-row">
+              <span class="invariant-id">W-2 / HM-2</span>
+              <p class="invariant-title">Symlink refusal and safe stores</p>
+              <p class="invariant-desc">Config and proposal writes enforce symlink refusal (<code>O_NOFOLLOW</code> / <code>os.Root</code>), atomic <code>0600</code> writes, strict duplicate-key JSON rejection, and paused writes on malformed config fields.</p>
+            </li>
+          </ol>
+        </div>
+      </div>
+    </section>
+
+    <section id="mcp" class="section" aria-labelledby="mcp-heading">
+      <div class="container mcp-split">
+        <div>
+          <p class="kicker">MCP Server &amp; Agent Skill</p>
+          <h2 id="mcp-heading" class="section-title">Agents inspect and propose. Humans approve.</h2>
+          <p class="prose">
+            <code>crolendar mcp</code> runs a local stdio-only Model Context Protocol server with no network listener. AI assistants can query active sources, upcoming runs, and run history, or create a <code>pending</code> proposal that has zero system effect until you approve it on the target machine.
+          </p>
+
+          <div class="code-block">
+            <div class="code-head">
+              <span>MCP client configuration (stdio)</span>
+              <button class="code-copy" type="button" data-copy-target="cmd-mcp" data-copy-label="Copy">Copy</button>
+            </div>
+            <pre class="code-pre"><code id="cmd-mcp">{
+  "mcpServers": {
+    "crolendar": {
+      "command": "crolendar",
+      "args": ["mcp"]
+    }
+  }
+}</code></pre>
+          </div>
+
+          <div class="callout">
+            <svg class="callout-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <path d="m9 12 2 2 4-4" />
+            </svg>
+            <p class="callout-body">
+              <strong>Machine-readable endpoints:</strong> Agent instructions and project context are served directly at <a href="./SKILL.md">/SKILL.md</a> and <a href="./llms.txt">/llms.txt</a>. On builds from <code>main</code>, run <code>crolendar skill install</code> to install the embedded skill locally.
+            </p>
+          </div>
+        </div>
+
+        <div>
+          <h3 class="doc-h3">Exact 7 MCP tools (zero approval surface)</h3>
+          <ul class="tool-index">
+            <li class="tool-row">
+              <div class="tool-meta">
+                <span class="tool-name">list_sources</span>
+                <span class="pill pill-ok">read-only</span>
+              </div>
+              <p class="tool-desc">Configured sources, health state, warnings, job counts, and history coverage.</p>
+            </li>
+            <li class="tool-row">
+              <div class="tool-meta">
+                <span class="tool-name">list_jobs</span>
+                <span class="pill pill-ok">read-only</span>
+              </div>
+              <p class="tool-desc">Bounded job list filtered by source tier, SSH host, cluster, namespace, or substring.</p>
+            </li>
+            <li class="tool-row">
+              <div class="tool-meta">
+                <span class="tool-name">next_runs</span>
+                <span class="pill pill-ok">read-only</span>
+              </div>
+              <p class="tool-desc">Upcoming chronological occurrences from the core engine. Suspended jobs emit zero runs.</p>
+            </li>
+            <li class="tool-row">
+              <div class="tool-meta">
+                <span class="tool-name">get_run_history</span>
+                <span class="pill pill-ok">read-only</span>
+              </div>
+              <p class="tool-desc">Recent run outcomes, timestamps, and durations where journald or K8s Jobs are available.</p>
+            </li>
+            <li class="tool-row">
+              <div class="tool-meta">
+                <span class="tool-name">propose_job</span>
+                <span class="pill pill-warn">pending only</span>
+              </div>
+              <p class="tool-desc">Creates a pending proposal (<code>waiting on you</code>) in <code>proposals.json</code> with zero system effect.</p>
+            </li>
+            <li class="tool-row">
+              <div class="tool-meta">
+                <span class="tool-name">list_proposals / get_proposal</span>
+                <span class="pill pill-ok">read-only</span>
+              </div>
+              <p class="tool-desc">Live drift-checked status and append-only audit history (hashes and metadata only, never command text).</p>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="coverage" class="section" aria-labelledby="coverage-heading">
+      <div class="container">
+        <div class="section-header">
+          <p class="kicker">Platform Coverage</p>
+          <h2 id="coverage-heading" class="section-title">Clear scope, stated plainly.</h2>
+          <p class="prose">
+            Crolendar targets Linux systems and Kubernetes clusters. Platform limits are documented upfront rather than hidden behind partial shims.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Platform / Target</th>
+                <th scope="col">Coverage</th>
+                <th scope="col">Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Linux (amd64, arm64)</td>
+                <td>Full</td>
+                <td>User crontab (<code>CRON_TZ</code>, Vixie semantics), systemd user/system timers, journald run history, SSH remotes, Export Bridge, and stdio MCP.</td>
+              </tr>
+              <tr>
+                <td>Kubernetes (batch/v1)</td>
+                <td>Read-only + local YAML export</td>
+                <td>Reads <code>CronJobs</code> and owned <code>Jobs</code> via kubeconfig with least-privilege RBAC. Never writes to the cluster API.</td>
+              </tr>
+              <tr>
+                <td>macOS</td>
+                <td>Partial</td>
+                <td>Legacy user <code>crontab</code> only. No <code>launchd</code> support.</td>
+              </tr>
+              <tr>
+                <td>Windows</td>
+                <td>Not supported</td>
+                <td>No Windows Task Scheduler provider. Published release binaries target Linux <code>amd64</code> and <code>arm64</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <p class="footer-heading">Crolendar</p>
+          <p class="prose">
+            Open-source terminal scheduler calendar and Export Bridge written in Go. Licensed under AGPL-3.0.
+          </p>
+        </div>
+        <div>
+          <p class="footer-heading">Documentation</p>
+          <ul class="footer-links">
+            <li><a href="./docs/">Reference Documentation</a></li>
+            <li><a href="./docs/#install-and-verification">Install &amp; Verification</a></li>
+            <li><a href="./docs/#export-bridge-cli">Export Bridge CLI</a></li>
+            <li><a href="./docs/#security-policy">Security Policy</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="footer-heading">Machine Readable</p>
+          <ul class="footer-links">
+            <li><a href="./llms.txt">llms.txt</a></li>
+            <li><a href="./SKILL.md">Agent SKILL.md</a></li>
+            <li><a href="./docs/#mcp-server-reference">MCP Security Model</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="footer-heading">Project</p>
+          <ul class="footer-links">
+            <li><a href="https://github.com/CodeFXR/Crolendar">Source on GitHub</a></li>
+            <li><a href="https://github.com/CodeFXR/Crolendar/releases">Releases &amp; Checksums</a></li>
+            <li><a href="https://github.com/CodeFXR/Crolendar/security/advisories/new">Report a Vulnerability</a></li>
+            <li><a href="https://codefxr.com">CodeFXR Portfolio</a></li>
+          </ul>
+        </div>
+      </div>
+      <p class="footer-meta">Copyright 2026 CodeFXR. Crolendar is licensed under AGPL-3.0. Zero analytics, zero cookies, zero third-party trackers.</p>
+    </div>
+  </footer>
+
+  <div id="copy-live-region" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+  <script src="./scripts/site.js" defer></script>
+</body>
+</html>

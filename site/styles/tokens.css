@@ -1,0 +1,157 @@
+/* Crolendar design tokens — generated from site/tokens.json (single source of truth) */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --surface-page: #11141C;
+  --surface-card: #171B26;
+  --surface-raised: #202636;
+  --surface-code: #0D1017;
+  --surface-accent-tint: rgba(157, 133, 255, 0.12);
+  --surface-ok-tint: rgba(74, 222, 159, 0.12);
+  --surface-warn-tint: rgba(245, 183, 79, 0.12);
+
+  /* Text */
+  --text-primary: #E6EAF2;
+  --text-secondary: #A6B0C3;
+  --text-tertiary: #8893A8;
+  --text-link: #A994FF;
+  --text-link-hover: #B7A6FF;
+  --text-on-action: #11141C;
+  --text-on-code: #E6EAF2;
+  --text-code-muted: #A6B0C3;
+
+  /* Actions */
+  --action-primary: #9D85FF;
+  --action-primary-hover: #B7A6FF;
+  --action-primary-active: #876CF8;
+  --action-secondary-bg: #171B26;
+  --action-secondary-hover: #202636;
+  --action-secondary-active: #262D3D;
+  --action-disabled-bg: #171B26;
+  --action-disabled-text: #6A7690;
+  --focus-ring: #A994FF;
+
+  /* Borders */
+  --border-subtle: #262D3D;
+  --border-default: #363F54;
+  --border-strong: #6A7690;
+  --border-code: #262D3D;
+
+  /* Semantic status */
+  --status-ok: #4ADE9F;
+  --status-warn: #F5B74F;
+  --status-error: #FA8080;
+
+  /* Elevation (restrained, never pure opaque black) */
+  --shadow-frame: 0 18px 42px -18px rgba(5, 8, 16, 0.65);
+  --shadow-raised: 0 8px 20px -12px rgba(5, 8, 16, 0.5);
+
+  /* Typography */
+  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.375rem;
+  --text-2xl: 1.75rem;
+  --text-3xl: clamp(2.125rem, 4vw, 2.75rem);
+  --text-display: clamp(2.5rem, 5.2vw, 3.85rem);
+
+  --leading-display: 1.06;
+  --leading-heading: 1.2;
+  --leading-body: 1.62;
+  --leading-code: 1.55;
+
+  --tracking-tight: -0.03em;
+  --tracking-heading: -0.02em;
+  --tracking-label: 0.06em;
+
+  /* Spacing scale (outer > inner rhythm) */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-10: 2.5rem;
+  --space-12: 3rem;
+  --space-16: 4rem;
+  --space-20: 5.5rem;
+
+  /* Radii (varied by component size) */
+  --radius-xs: 0.25rem;
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+
+  /* Sizing */
+  --container-max: 74rem;
+  --measure-display: 18ch;
+  --measure-body: 64ch;
+  --measure-narrow: 46ch;
+  --control-min-h: 2.75rem;
+  --control-sm-h: 2.25rem;
+  --icon-sm: 1rem;
+  --icon-md: 1.25rem;
+  --icon-lg: 1.5rem;
+  --media-max-block: 60vh;
+  --ring-width: 0.125rem;
+  --ring-offset: 0.125rem;
+  --header-height: 4rem;
+
+  /* Motion */
+  --duration-instant: 0.01ms;
+  --duration-fast: 120ms;
+  --duration-normal: 180ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --surface-page: #F6F6F2;
+  --surface-card: #EFEFE9;
+  --surface-raised: #E6E6DE;
+  --surface-code: #141821;
+  --surface-accent-tint: rgba(79, 53, 224, 0.08);
+  --surface-ok-tint: rgba(14, 107, 71, 0.09);
+  --surface-warn-tint: rgba(138, 82, 0, 0.09);
+
+  --text-primary: #14171F;
+  --text-secondary: #474E5D;
+  --text-tertiary: #5A6273;
+  --text-link: #462ED1;
+  --text-link-hover: #321DA6;
+  --text-on-action: #F6F6F2;
+  --text-on-code: #E6EAF2;
+  --text-code-muted: #A6B0C3;
+
+  --action-primary: #4F35E0;
+  --action-primary-hover: #3E26C4;
+  --action-primary-active: #321DA6;
+  --action-secondary-bg: #EFEFE9;
+  --action-secondary-hover: #E6E6DE;
+  --action-secondary-active: #DCDCD4;
+  --action-disabled-bg: #EFEFE9;
+  --action-disabled-text: #5A6273;
+  --focus-ring: #4F35E0;
+
+  --border-subtle: #DCDCD4;
+  --border-default: #C2C4CC;
+  --border-strong: #5A6273;
+  --border-code: #262D3D;
+
+  --status-ok: #0E6B47;
+  --status-warn: #8A5200;
+  --status-error: #B42318;
+
+  --shadow-frame: 0 18px 40px -22px rgba(20, 23, 31, 0.28);
+  --shadow-raised: 0 8px 18px -12px rgba(20, 23, 31, 0.16);
+}

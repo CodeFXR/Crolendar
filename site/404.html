@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Page not found: Crolendar</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/mark.svg" />
+  <link rel="stylesheet" href="/styles/tokens.css" />
+  <link rel="stylesheet" href="/styles/site.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="/" aria-label="Crolendar home">
+        <svg class="brand-mark" viewBox="0 0 32 32" width="24" height="24" fill="none" aria-hidden="true">
+          <rect x="2" y="4" width="28" height="24" rx="5" stroke="currentColor" stroke-width="2" />
+          <line x1="2" y1="11" x2="30" y2="11" stroke="currentColor" stroke-width="2" />
+          <rect x="13.5" y="15" width="5" height="4" rx="1" fill="var(--action-primary)" />
+        </svg>
+        <span>Crolendar</span>
+      </a>
+      <div class="header-actions">
+        <nav aria-label="Primary">
+          <ul class="nav-list">
+            <li><a class="nav-link" href="/">Overview</a></li>
+            <li><a class="nav-link" href="/docs/">Reference</a></li>
+          </ul>
+        </nav>
+        <button class="btn btn-secondary btn-compact" type="button" data-theme-toggle aria-pressed="false" aria-label="Switch to light theme">
+          <span data-theme-label>Light mode</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="container not-found">
+    <p class="kicker">HTTP 404</p>
+    <h1 class="display-title">Route not found.</h1>
+    <p class="lead">The requested page does not exist on crolendar.codefxr.com. Use the links below to return to the showcase or open the reference documentation.</p>
+    <div class="hero-actions">
+      <a class="btn btn-primary" href="/">Go to Overview</a>
+      <a class="btn btn-secondary" href="/docs/">Open Reference Docs</a>
+    </div>
+  </main>
+
+  <script src="/scripts/site.js" defer></script>
+</body>
+</html>
