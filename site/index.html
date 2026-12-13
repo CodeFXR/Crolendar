@@ -196,7 +196,6 @@
               <button class="tab-btn" type="button" role="tab" id="tab-rpm" aria-selected="true" aria-controls="panel-rpm" tabindex="0">Fedora / RHEL</button>
               <button class="tab-btn" type="button" role="tab" id="tab-deb" aria-selected="false" aria-controls="panel-deb" tabindex="-1">Ubuntu / Debian</button>
               <button class="tab-btn" type="button" role="tab" id="tab-arch" aria-selected="false" aria-controls="panel-arch" tabindex="-1">Arch Linux</button>
-              <button class="tab-btn" type="button" role="tab" id="tab-go" aria-selected="false" aria-controls="panel-go" tabindex="-1">Go 1.26+</button>
               <button class="tab-btn" type="button" role="tab" id="tab-remote" aria-selected="false" aria-controls="panel-remote" tabindex="-1">SSH Remote (crolendar-core)</button>
             </div>
           </div>
@@ -246,19 +245,6 @@ crolendar --demo</code></pre>
               <pre class="code-pre"><code id="cmd-arch">curl -fsSLO https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.pkg.tar.zst
 sudo pacman -U ./crolendar_0.1.0_linux_amd64.pkg.tar.zst
 crolendar --demo</code></pre>
-            </div>
-          </div>
-
-          <div class="tab-panel" role="tabpanel" id="panel-go" aria-labelledby="tab-go" hidden>
-            <div class="code-block">
-              <div class="code-head">
-                <span>bash (build from source with Go 1.26+; renames Crolendar to lowercase crolendar)</span>
-                <button class="code-copy" type="button" data-copy-target="cmd-go" data-copy-label="Copy">Copy</button>
-              </div>
-              <pre class="code-pre"><code id="cmd-go">go install github.com/CodeFXR/Crolendar@v0.1.0
-BIN_DIR="${GOBIN:-$(go env GOPATH)/bin}"
-mv "${BIN_DIR}/Crolendar" "${BIN_DIR}/crolendar"
-crolendar --version</code></pre>
             </div>
           </div>
 

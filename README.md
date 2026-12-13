@@ -49,7 +49,6 @@ Download packages directly from **[crolendar.codefxr.com](https://crolendar.code
 sudo dnf install ./crolendar_0.1.0_linux_amd64.rpm          # Fedora / RHEL
 sudo dpkg -i ./crolendar_0.1.0_linux_amd64.deb              # Ubuntu / Debian
 sudo pacman -U ./crolendar_0.1.0_linux_amd64.pkg.tar.zst    # Arch
-go install github.com/CodeFXR/Crolendar@v0.1.0 && mv "${GOBIN:-$(go env GOPATH)/bin}/Crolendar" "${GOBIN:-$(go env GOPATH)/bin}/crolendar" # Go 1.26+
 ```
 
 Headless SSH server (`crolendar-core`, Linux `amd64`/`arm64`, SHA-256 verified):

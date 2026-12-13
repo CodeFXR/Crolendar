@@ -40,14 +40,7 @@ install -m 0755 crolendar ~/.local/bin/crolendar
 crolendar --version
 ```
 
-Linux packages are also published for `crolendar` (`.deb`, `.rpm`, `.apk`, and Arch `.pkg.tar.zst` via `sudo pacman -U "crolendar_${VERSION}_linux_${ARCH}.pkg.tar.zst"`). To build from Go 1.26+, note that Go names the installed binary `Crolendar` from the module path — rename it to lowercase on Linux:
-
-```bash
-go install github.com/CodeFXR/Crolendar@v0.1.0
-BIN_DIR="${GOBIN:-$(go env GOPATH)/bin}"
-mv "${BIN_DIR}/Crolendar" "${BIN_DIR}/crolendar"
-crolendar --version
-```
+Linux packages are also published for `crolendar` (`.deb`, `.rpm`, `.apk`, and Arch `.pkg.tar.zst` via `sudo pacman -U "crolendar_${VERSION}_linux_${ARCH}.pkg.tar.zst"`).
 
 ### Remote SSH host (`crolendar-core`) — headless one-liner, tarball, packages, and verification
 

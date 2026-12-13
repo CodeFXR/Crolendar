@@ -140,19 +140,8 @@ crolendar --version</code></pre>
         </div>
 
         <p class="prose">
-          Distro packages are also published for <code>crolendar</code> (<code>.deb</code>, <code>.rpm</code>, <code>.apk</code>, and Arch <code>.pkg.tar.zst</code> via <code>sudo pacman -U</code>). If installing via Go 1.26+, Go names the output binary <code>Crolendar</code> from the module path; rename it to lowercase on Linux:
+          Distro packages are also published for <code>crolendar</code> (<code>.deb</code>, <code>.rpm</code>, <code>.apk</code>, and Arch <code>.pkg.tar.zst</code> via <code>sudo pacman -U</code>).
         </p>
-
-        <div class="code-block">
-          <div class="code-head">
-            <span>bash (Go 1.26+ install and lowercase rename)</span>
-            <button class="code-copy" type="button" data-copy-target="doc-cmd-go" data-copy-label="Copy">Copy</button>
-          </div>
-          <pre class="code-pre"><code id="doc-cmd-go">go install github.com/CodeFXR/Crolendar@v0.1.0
-BIN_DIR="${GOBIN:-$(go env GOPATH)/bin}"
-mv "${BIN_DIR}/Crolendar" "${BIN_DIR}/crolendar"
-crolendar --version</code></pre>
-        </div>
 
         <h3 class="doc-h3">Remote SSH host (crolendar-core): headless one-liner, tarball, and packages</h3>
         <div class="code-block">
