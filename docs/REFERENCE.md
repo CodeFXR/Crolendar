@@ -40,11 +40,24 @@ install -m 0755 crolendar ~/.local/bin/crolendar
 crolendar --version
 ```
 
-Linux packages are also published for `crolendar` (`.deb`, `.rpm`, `.apk`, and Arch `.pkg.tar.zst` via `sudo pacman -U "crolendar_${VERSION}_linux_${ARCH}.pkg.tar.zst"`), or build from Go with `go install github.com/CodeFXR/Crolendar@v${VERSION}`.
+Linux packages are also published for `crolendar` (`.deb`, `.rpm`, `.apk`, and Arch `.pkg.tar.zst` via `sudo pacman -U "crolendar_${VERSION}_linux_${ARCH}.pkg.tar.zst"`). To build from Go 1.26+, note that Go names the installed binary `Crolendar` from the module path — rename it to lowercase on Linux:
 
-### Remote SSH host (`crolendar-core`) — tarball, packages, and verification
+```bash
+go install github.com/CodeFXR/Crolendar@v0.1.0
+BIN_DIR="${GOBIN:-$(go env GOPATH)/bin}"
+mv "${BIN_DIR}/Crolendar" "${BIN_DIR}/crolendar"
+crolendar --version
+```
 
-Install via tarball:
+### Remote SSH host (`crolendar-core`) — headless one-liner, tarball, packages, and verification
+
+Quick SHA-256 verified one-liner for headless Linux servers (auto-detects `amd64` / `arm64`, installs to `/usr/local/bin/crolendar-core`):
+
+```bash
+ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/checksums.txt" && grep -F "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core && rm -f "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" checksums.txt crolendar-core
+```
+
+Or install step-by-step with Cosign verification:
 
 ```bash
 VERSION=0.1.0
