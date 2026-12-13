@@ -18,7 +18,7 @@ cp site/styles/site.css "$OUT_DIR/styles/site.css"
 cp site/scripts/site.js "$OUT_DIR/scripts/site.js"
 cp site/assets/favicon-32.png "$OUT_DIR/assets/favicon-32.png"
 cp site/assets/apple-touch-icon.png "$OUT_DIR/assets/apple-touch-icon.png"
-cp site/assets/logo-64.png "$OUT_DIR/assets/logo-64.png"
+cp site/assets/logo-96.png "$OUT_DIR/assets/logo-96.png"
 cp site/assets/axl-logo.png "$OUT_DIR/assets/axl-logo.png"
 
 # Bundle tracked repository assets and machine-readable sources without duplication in Git

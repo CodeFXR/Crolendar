@@ -1189,9 +1189,10 @@ code:not(.code-pre code) {
   margin: 0 0 var(--space-2);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
+  font-weight: 700;
   letter-spacing: var(--tracking-label);
   text-transform: uppercase;
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
 .footer-links {
