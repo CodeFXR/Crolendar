@@ -12,37 +12,97 @@
   </p>
 
   <p>
-    <a href="https://crolendar.codefxr.com">Website &amp; Showcase</a> &middot;
-    <a href="https://crolendar.codefxr.com/docs/">Documentation</a> &middot;
-    <a href="https://github.com/CodeFXR/Crolendar/releases">Releases</a> &middot;
-    <a href="https://crolendar.codefxr.com/docs/#security-policy">Security</a>
+    <a href="https://crolendar.codefxr.com">Website</a> &middot;
+    <a href="#install">Install</a> &middot;
+    <a href="#usage">Usage</a> &middot;
+    <a href="#export-bridge">Export Bridge</a> &middot;
+    <a href="#mcp-server">MCP</a> &middot;
+    <a href="https://crolendar.codefxr.com/docs/">Docs</a>
   </p>
 </div>
 
 ---
 
-Crolendar puts scheduled jobs from `cron`, `systemd` timers (with `journald` run history), Kubernetes `batch/v1` `CronJobs`, and remote Linux hosts over SSH onto one terminal timeline, with a human-approved Export Bridge (`propose -> approve -> create`) and a local stdio MCP server (`crolendar mcp`). Crolendar never executes jobs and never runs a background daemon.
+Crolendar puts scheduled jobs from `cron`, `systemd`, Kubernetes, and remote SSH hosts onto one terminal timeline, with a human-approved Export Bridge (`propose -> approve -> create`). See interactive demos and full docs at **[crolendar.codefxr.com](https://crolendar.codefxr.com)**.
 
-*Coverage: Linux (`amd64`/`arm64`) and Kubernetes. macOS supports legacy user `crontab` only; no Windows Task Scheduler.*
+- **Cron & systemd** — local crontab (`CRON_TZ`) and timers with `journald` run history.
+- **SSH remotes** — read-only via `crolendar-core --dump` over OpenSSH (`BatchMode=yes`, strict `known_hosts`).
+- **Kubernetes** — read-only `batch/v1` `CronJobs` and `Jobs` via kubeconfig (nothing installed on cluster nodes).
+- **Export Bridge** — human-approved native `systemd` timers, `crontab` blocks, or local `k8s_yaml`. No daemon or executor.
+- **MCP server** — stdio-only read tools plus pending-only `propose_job` (`crolendar mcp`).
 
-## Quick Start
+*Coverage: Linux (`amd64`/`arm64`) and Kubernetes. macOS: legacy `crontab` only. Windows: unsupported.*
 
-Download prebuilt Linux packages (`.rpm`, `.deb`, `.pkg.tar.zst`, `.apk`, `.tar.gz`) directly from **[crolendar.codefxr.com](https://crolendar.codefxr.com)** or [GitHub Releases](https://github.com/CodeFXR/Crolendar/releases), or build with Go 1.26+:
+---
+
+<a id="install"></a>
+## Install
+
+Download packages directly from **[crolendar.codefxr.com](https://crolendar.codefxr.com)** or [Releases](https://github.com/CodeFXR/Crolendar/releases):
+
+| Binary | Install on | Role |
+|---|---|---|
+| **`crolendar`** | Workstation | TUI, `--dump`, Kubernetes, Export Bridge, `crolendar mcp` |
+| **`crolendar-core`** | SSH remotes *(optional)* | Host-local read-only `--dump` probe only |
 
 ```bash
-go install github.com/CodeFXR/Crolendar@v0.1.0
-crolendar --demo   # preview with sample data
-crolendar          # inspect your schedules
+sudo dnf install ./crolendar_0.1.0_linux_amd64.rpm          # Fedora / RHEL
+sudo dpkg -i ./crolendar_0.1.0_linux_amd64.deb              # Ubuntu / Debian
+sudo pacman -U ./crolendar_0.1.0_linux_amd64.pkg.tar.zst    # Arch
+go install github.com/CodeFXR/Crolendar@v0.1.0              # Go 1.26+
 ```
 
-## Documentation
+Tarball installs, SHA-256 checksums, and Cosign verification: [crolendar.codefxr.com/docs/#install-and-verification](https://crolendar.codefxr.com/docs/#install-and-verification).
 
-Interactive demos, direct package downloads, Cosign and SHA-256 verification, CLI flags, TUI keybindings, Kubernetes RBAC, Export Bridge workflows, MCP server setup, and troubleshooting live on the website:
+---
 
-- **Showcase & Downloads:** [https://crolendar.codefxr.com](https://crolendar.codefxr.com)
-- **Full Reference & Troubleshooting:** [https://crolendar.codefxr.com/docs/](https://crolendar.codefxr.com/docs/)
-- **AI Agent Endpoints:** [llms.txt](https://crolendar.codefxr.com/llms.txt) &middot; [SKILL.md](https://crolendar.codefxr.com/SKILL.md)
-- **Security Policy:** [https://crolendar.codefxr.com/docs/#security-policy](https://crolendar.codefxr.com/docs/#security-policy)
+<a id="usage"></a>
+## Usage
+
+```bash
+crolendar                                     # launch TUI
+crolendar --demo                              # preview with sample data
+crolendar --ssh prod-1 --ssh ops@192.168.1.50 # include remote SSH hosts
+crolendar --kube-context prod-cluster         # query a Kubernetes context
+crolendar --dump                              # host-local JSON snapshot
+```
+
+Full flags, TUI keybindings (`1`–`9`, `?`), and least-privilege Kubernetes RBAC: [crolendar.codefxr.com/docs/](https://crolendar.codefxr.com/docs/).
+
+---
+
+<a id="export-bridge"></a>
+## Export Bridge
+
+Proposals require human review of the unmasked command and exact artifact bound to its SHA-256 hash before writing native scheduler files.
+
+```bash
+crolendar propose --title "Nightly cleanup" --command "/usr/local/bin/cleanup.sh" --schedule "0 2 * * *" --target systemd
+crolendar show-proposal <proposal-id>
+crolendar approve --hash <content-hash> <proposal-id>
+```
+
+Full lifecycle (`k8s_yaml`, `reject`, `withdraw`, `remove-export`): [crolendar.codefxr.com/docs/#export-bridge-cli](https://crolendar.codefxr.com/docs/#export-bridge-cli).
+
+---
+
+<a id="mcp-server"></a>
+## MCP Server
+
+`crolendar mcp` exposes 7 stdio-only tools (read-only inspection + pending-only `propose_job`, zero approval or execution surface):
+
+```json
+{
+  "mcpServers": {
+    "crolendar": {
+      "command": "crolendar",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Tool list, security model, and agent files: [MCP Reference](https://crolendar.codefxr.com/docs/#mcp-server-reference) &middot; [SKILL.md](https://crolendar.codefxr.com/SKILL.md) &middot; [llms.txt](https://crolendar.codefxr.com/llms.txt).
 
 ---
 
