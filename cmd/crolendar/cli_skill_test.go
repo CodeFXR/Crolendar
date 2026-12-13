@@ -10,7 +10,7 @@ import (
 )
 
 func TestEmbeddedSkillMatchesRepoFile(t *testing.T) {
-	diskBytes, err := os.ReadFile(filepath.Join("skills", "crolendar", "SKILL.md"))
+	diskBytes, err := os.ReadFile(filepath.Join("..", "..", "skills", "crolendar", "SKILL.md"))
 	if err != nil {
 		t.Fatalf("read repo skills/crolendar/SKILL.md: %v", err)
 	}

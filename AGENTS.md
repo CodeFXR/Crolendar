@@ -8,17 +8,17 @@ Instructions for coding agents working *on* this repository. (For agents *using*
 - **Format:** `gofmt -l .` must produce no output.
 - **Build both binaries:**
   ```bash
-  go build ./...
+  go build ./cmd/crolendar
   CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/crolendar-core
   ```
-  Verify `crolendar-core` stays free of `charmbracelet`, `bubbletea`, `lipgloss`, `bubbles`, `modelcontextprotocol`, and `k8s.io` (`go version -m` is checked in CI).
+  Verify `crolendar-core` stays free of `charmbracelet`, `bubbletea`, `lipgloss`, `bubbles`, `modelcontextprotocol`, `k8s.io`, and `internal/sshinit` (`go version -m` and `go list` are checked in CI).
 - **Vet across platforms:**
   ```bash
   go vet ./...
   GOOS=windows go vet ./...
   GOOS=darwin go vet ./...
   ```
-- **Test suite:** `go test -count=1 -race ./...` (must pass across all 6 packages).
+- **Test suite:** `go test -count=1 -race ./...` (must pass across all packages).
 - **Vulnerability scan:** `go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...` (enforced in CI).
 - **Zero-emoji policy:** CI rejects emoji codepoints (`U+1F300..U+1FAFF`, `U+2600..U+27BF`) across all `.go` and `.md` files (except grapheme tests in `internal/tui/ui_test.go`).
 - **Releases:** `.goreleaser.yaml` and `.github/workflows/release.yml` are maintainer-side only. Never create or push tags/releases without explicit user go-ahead.
@@ -26,14 +26,15 @@ Instructions for coding agents working *on* this repository. (For agents *using*
 ## Architecture in Brief
 
 - **One core, many clients:** `internal/core` owns `JobSpec`, schedule parsing/evaluation, config/proposal/own-job stores, local providers, journald history, SSH transport, and the Export Bridge. Clients are thin layers over `core`:
+  - `cmd/crolendar` — workstation CLI entrypoint (`main.go`, `cli_host.go`, `cli_proposals.go`, `cli_skill.go`)
   - `internal/tui` — Bubble Tea interactive terminal UI
-  - `main.go`, `cli_proposals.go`, `cli_skill.go` — CLI subcommands and `--dump`
+  - `internal/sshinit` — OpenSSH guided onboarding helpers (`crolendar host init` and TUI Hosts setup; never imported by `crolendar-core`)
   - `internal/mcp` — stdio-only MCP server (7 tools)
   - `internal/k8s` — read-only Kubernetes `batch/v1` `CronJobs`/`Jobs` adapter
   - `cmd/crolendar-core` — minimal host-local remote probe (`internal/core` only)
 - **Single occurrence engine:** `JobSpec` is declarative data evaluated exclusively by `internal/core/schedule.go`. Decision B evaluates occurrences in the job's timezone and projects them into the viewer's timezone.
 - **Isolated providers:** All sources (`cron`, `systemd`, `crolendar`, `ssh:<host>`, `k8s:<ctx>`) run behind `core.ProviderLoader` with hard per-provider deadlines (`5s`), panic recovery, and last-known retention (`TR-4`) on transient failure.
-- **Embedded skill single source of truth:** `skills/crolendar/SKILL.md` is embedded via `//go:embed` in `cli_skill.go`. Never duplicate it as a Go string literal.
+- **Embedded skill single source of truth:** `skills/crolendar/SKILL.md` is embedded via `//go:embed` in `skills/embed.go` and consumed by `cmd/crolendar/cli_skill.go`. Never duplicate it as a Go string literal.
 
 ## Hard Guardrails — Do Not Cross, Do Not "Improve" Away
 

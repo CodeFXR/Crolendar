@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
-	_ "embed"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -16,10 +15,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
+	"github.com/CodeFXR/Crolendar/skills"
 )
 
-//go:embed skills/crolendar/SKILL.md
-var embeddedSkillMD []byte
+var embeddedSkillMD = skills.CrolendarSkillMD
 
 const (
 	skillDirName      = "crolendar"

@@ -747,7 +747,7 @@ func FormatCoreInstallInfo(unameOutput, appVersion string) RemoteArchInfo {
 	tarball := fmt.Sprintf("crolendar-core_%s_linux_%s.tar.gz", ver, normArch)
 	baseURL := fmt.Sprintf("https://github.com/CodeFXR/Crolendar/releases/download/v%s", ver)
 	info.InstallCmd = fmt.Sprintf(
-		"curl -fsSLO %s/%s && curl -fsSLO %s/checksums.txt && grep -F %s checksums.txt | sha256sum -c - && tar -xzf %s crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core",
+		`(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && curl -fsSLO %s/%s && curl -fsSLO %s/checksums.txt && grep -F %s checksums.txt | sha256sum -c - && tar -xzf %s crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)`,
 		baseURL, tarball, baseURL, tarball, tarball,
 	)
 	return info

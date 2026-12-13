@@ -8,7 +8,7 @@ before:
 
 builds:
   - id: crolendar
-    main: .
+    main: ./cmd/crolendar
     binary: crolendar
     env:
       - CGO_ENABLED=0

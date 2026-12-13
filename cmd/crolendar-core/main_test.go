@@ -118,7 +118,7 @@ func TestCrolendarCoreDumpByteIdenticalWithJournalAndTransportDrills(t *testing.
 		pkg string
 	}{
 		{coreBin, "."},
-		{fullBin, "../.."},
+		{fullBin, "../crolendar"},
 	} {
 		cmd := exec.Command("go", "build", "-trimpath", "-o", target.out, target.pkg)
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")

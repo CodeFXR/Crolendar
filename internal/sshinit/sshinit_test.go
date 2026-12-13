@@ -215,7 +215,8 @@ func TestFormatCoreInstallInfo(t *testing.T) {
 	if amd.OS != "linux" || amd.Arch != "amd64" {
 		t.Fatalf("expected linux/amd64, got %+v", amd)
 	}
-	if !strings.Contains(amd.InstallCmd, "crolendar-core_0.1.0_linux_amd64.tar.gz") ||
+	if !strings.Contains(amd.InstallCmd, "mktemp -d") ||
+		!strings.Contains(amd.InstallCmd, "crolendar-core_0.1.0_linux_amd64.tar.gz") ||
 		!strings.Contains(amd.InstallCmd, "sha256sum -c -") ||
 		!strings.Contains(amd.InstallCmd, "/usr/local/bin/crolendar-core") {
 		t.Fatalf("unexpected install cmd: %q", amd.InstallCmd)

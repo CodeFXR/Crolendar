@@ -474,7 +474,7 @@ func TestMCPLiveStdioDumpEquivalenceM1NoWriteAndM8StdoutClean(t *testing.T) {
 
 	// Build crolendar binary into tmpDir.
 	binPath := filepath.Join(tmpDir, "crolendar-mcp-test")
-	buildCmd := exec.Command("go", "build", "-o", binPath, "../..")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/crolendar")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build failed: %v\n%s", err, string(out))
 	}

@@ -45,12 +45,16 @@ jobs:
 
       - name: Cross-compile Linux binaries and verify core-only boundary
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /dev/null .
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/crolendar
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/crolendar-core ./cmd/crolendar-core
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-core
           if go version -m /tmp/crolendar-core | grep -iE 'charmbracelet|bubbletea|lipgloss|bubbles|modelcontextprotocol|k8s\.io'; then
             echo "crolendar-core binary must not depend on TUI, MCP, or Kubernetes modules"
+            exit 1
+          fi
+          if go list -f '{{.Deps}}' ./cmd/crolendar-core | grep -E 'internal/(sshinit|tui|mcp|k8s)'; then
+            echo "crolendar-core binary must not import sshinit, tui, mcp, or k8s packages"
             exit 1
           fi
           rm -f /tmp/crolendar-core
