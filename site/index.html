@@ -25,7 +25,6 @@
       <a class="brand-link" href="./" aria-label="Crolendar home">
         <img class="brand-mark" src="./assets/logo-64.png" alt="" width="28" height="28" decoding="async" />
         <span>Crolendar</span>
-        <span class="brand-version">v0.1.0</span>
       </a>
 
       <div class="header-actions">
@@ -60,12 +59,105 @@
             Inspect local crontab, systemd timers with journald history, Kubernetes CronJobs, and remote Linux hosts over SSH in one terminal timeline. Propose new jobs through a human-approved Export Bridge without a daemon or executor.
           </p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="#install">Install v0.1.0</a>
+            <div class="download-menu" data-download-menu>
+              <button
+                class="btn btn-primary download-trigger"
+                type="button"
+                data-download-trigger
+                aria-haspopup="true"
+                aria-expanded="false"
+                aria-controls="hero-download-popover"
+              >
+                <span>Download v0.1.0</span>
+                <svg class="download-chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+
+              <div id="hero-download-popover" class="download-popover" data-download-popover hidden>
+                <div class="download-popover-head">
+                  <span class="download-popover-title">Linux v0.1.0 packages</span>
+                  <div class="arch-switch" role="group" aria-label="CPU architecture">
+                    <button class="arch-btn" type="button" data-arch="amd64" aria-pressed="true">amd64</button>
+                    <button class="arch-btn" type="button" data-arch="arm64" aria-pressed="false">arm64</button>
+                  </div>
+                </div>
+
+                <p class="download-group-label">Workstation (crolendar)</p>
+                <ul class="download-list">
+                  <li>
+                    <a class="download-item" data-asset-template="crolendar_0.1.0_linux_{arch}.rpm" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.rpm" download>
+                      <span>Fedora / RHEL</span>
+                      <span class="download-ext">.rpm</span>
+                    </a>
+                  </li>
+                  <li>
+                    <a class="download-item" data-asset-template="crolendar_0.1.0_linux_{arch}.deb" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.deb" download>
+                      <span>Ubuntu / Debian</span>
+                      <span class="download-ext">.deb</span>
+                    </a>
+                  </li>
+                  <li>
+                    <a class="download-item" data-asset-template="crolendar_0.1.0_linux_{arch}.pkg.tar.zst" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.pkg.tar.zst" download>
+                      <span>Arch Linux</span>
+                      <span class="download-ext">.pkg.tar.zst</span>
+                    </a>
+                  </li>
+                  <li>
+                    <a class="download-item" data-asset-template="crolendar_0.1.0_linux_{arch}.apk" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.apk" download>
+                      <span>Alpine Linux</span>
+                      <span class="download-ext">.apk</span>
+                    </a>
+                  </li>
+                  <li>
+                    <a class="download-item" data-asset-template="crolendar_0.1.0_linux_{arch}.tar.gz" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.tar.gz" download>
+                      <span>Static Binary Tarball</span>
+                      <span class="download-ext">.tar.gz</span>
+                    </a>
+                  </li>
+                </ul>
+
+                <p class="download-group-label">SSH Remote Probe (crolendar-core)</p>
+                <ul class="download-list">
+                  <li>
+                    <a class="download-item" data-asset-template="crolendar-core_0.1.0_linux_{arch}.rpm" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_amd64.rpm" download>
+                      <span>Fedora / RHEL (core)</span>
+                      <span class="download-ext">.rpm</span>
+                    </a>
+                  </li>
+                  <li>
+                    <a class="download-item" data-asset-template="crolendar-core_0.1.0_linux_{arch}.deb" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_amd64.deb" download>
+                      <span>Ubuntu / Debian (core)</span>
+                      <span class="download-ext">.deb</span>
+                    </a>
+                  </li>
+                  <li>
+                    <a class="download-item" data-asset-template="crolendar-core_0.1.0_linux_{arch}.apk" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_amd64.apk" download>
+                      <span>Alpine Linux (core)</span>
+                      <span class="download-ext">.apk</span>
+                    </a>
+                  </li>
+                  <li>
+                    <a class="download-item" data-asset-template="crolendar-core_0.1.0_linux_{arch}.tar.gz" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_amd64.tar.gz" download>
+                      <span>Static Tarball (core)</span>
+                      <span class="download-ext">.tar.gz</span>
+                    </a>
+                  </li>
+                </ul>
+
+                <div class="download-foot">
+                  <a href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/checksums.txt" download>checksums.txt</a>
+                  <a href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/checksums.txt.sigstore.json" download>Cosign bundle</a>
+                  <a href="./docs/#install-and-verification">Verify steps</a>
+                </div>
+              </div>
+            </div>
+
             <a class="btn btn-secondary" href="./docs/">Read Reference Docs</a>
           </div>
           <ul class="hero-facts" aria-label="Release facts">
             <li>Go 1.26+ static</li>
-            <li>AGPL-3.0</li>
+            <li>Linux amd64 / arm64</li>
             <li>Cosign signed</li>
             <li>Zero telemetry</li>
           </ul>
@@ -110,9 +202,13 @@
           </div>
 
           <div class="tab-panel" role="tabpanel" id="panel-rpm" aria-labelledby="tab-rpm">
+            <div class="direct-downloads">
+              <a class="btn btn-primary btn-compact" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.rpm" download>Download .rpm (amd64)</a>
+              <a class="btn btn-secondary btn-compact" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_arm64.rpm" download>Download .rpm (arm64)</a>
+            </div>
             <div class="code-block">
               <div class="code-head">
-                <span>bash (amd64 or arm64 package from GitHub Releases)</span>
+                <span>bash (Fedora / RHEL install)</span>
                 <button class="code-copy" type="button" data-copy-target="cmd-rpm" data-copy-label="Copy">Copy</button>
               </div>
               <pre class="code-pre"><code id="cmd-rpm">curl -fsSLO https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.rpm
@@ -122,6 +218,10 @@ crolendar --demo</code></pre>
           </div>
 
           <div class="tab-panel" role="tabpanel" id="panel-deb" aria-labelledby="tab-deb" hidden>
+            <div class="direct-downloads">
+              <a class="btn btn-primary btn-compact" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.deb" download>Download .deb (amd64)</a>
+              <a class="btn btn-secondary btn-compact" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_arm64.deb" download>Download .deb (arm64)</a>
+            </div>
             <div class="code-block">
               <div class="code-head">
                 <span>bash (Debian / Ubuntu package)</span>
@@ -134,6 +234,10 @@ crolendar --demo</code></pre>
           </div>
 
           <div class="tab-panel" role="tabpanel" id="panel-arch" aria-labelledby="tab-arch" hidden>
+            <div class="direct-downloads">
+              <a class="btn btn-primary btn-compact" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_amd64.pkg.tar.zst" download>Download .pkg.tar.zst (amd64)</a>
+              <a class="btn btn-secondary btn-compact" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar_0.1.0_linux_arm64.pkg.tar.zst" download>Download .pkg.tar.zst (arm64)</a>
+            </div>
             <div class="code-block">
               <div class="code-head">
                 <span>bash (Arch package)</span>
@@ -157,6 +261,12 @@ crolendar --version</code></pre>
           </div>
 
           <div class="tab-panel" role="tabpanel" id="panel-remote" aria-labelledby="tab-remote" hidden>
+            <div class="direct-downloads">
+              <a class="btn btn-primary btn-compact" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_amd64.tar.gz" download>Download tarball (amd64)</a>
+              <a class="btn btn-secondary btn-compact" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_arm64.tar.gz" download>Download tarball (arm64)</a>
+              <a class="btn btn-secondary btn-compact" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_amd64.deb" download>.deb (amd64)</a>
+              <a class="btn btn-secondary btn-compact" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_amd64.rpm" download>.rpm (amd64)</a>
+            </div>
             <div class="code-block">
               <div class="code-head">
                 <span>bash (minimal host-local probe for SSH targets)</span>
@@ -483,9 +593,12 @@ crolendar-core --version</code></pre>
     <div class="container">
       <div class="footer-grid">
         <div>
-          <p class="footer-heading">Crolendar</p>
+          <a class="footer-brand" href="./" aria-label="Crolendar home">
+            <img class="brand-mark" src="./assets/logo-64.png" alt="" width="28" height="28" loading="lazy" decoding="async" />
+            <span>Crolendar</span>
+          </a>
           <p class="prose">
-            Open-source terminal scheduler calendar and Export Bridge written in Go. Licensed under AGPL-3.0.
+            Terminal scheduler calendar and Export Bridge written in Go.
           </p>
         </div>
         <div>
@@ -511,11 +624,16 @@ crolendar-core --version</code></pre>
             <li><a href="https://github.com/CodeFXR/Crolendar">Source on GitHub</a></li>
             <li><a href="https://github.com/CodeFXR/Crolendar/releases">Releases &amp; Checksums</a></li>
             <li><a href="https://github.com/CodeFXR/Crolendar/security/advisories/new">Report a Vulnerability</a></li>
-            <li><a href="https://codefxr.com">CodeFXR Portfolio</a></li>
+            <li><a href="https://codefxr.com">CodeFXR</a></li>
           </ul>
         </div>
       </div>
-      <p class="footer-meta">Copyright 2026 CodeFXR. Crolendar is licensed under AGPL-3.0. Zero analytics, zero cookies, zero third-party trackers.</p>
+      <div class="footer-meta">
+        <a class="footer-company-link" href="https://codefxr.com" aria-label="CodeFXR">
+          <img class="axl-mark" src="./assets/axl-logo.png" alt="AxL the raccoon, CodeFXR company logo" width="32" height="25" loading="lazy" decoding="async" />
+          <span>&copy; 2026 CodeFXR. All rights reserved.</span>
+        </a>
+      </div>
     </div>
   </footer>
 

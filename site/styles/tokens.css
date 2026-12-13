@@ -102,6 +102,10 @@
   --icon-md: 1.25rem;
   --icon-lg: 1.5rem;
   --icon-brand: 1.75rem;
+  --axl-w: 2rem;
+  --axl-h: 1.5625rem;
+  --popover-w: 22rem;
+  --popover-max-h: 70vh;
   --media-max-block: 60vh;
   --ring-width: 0.125rem;
   --ring-offset: 0.125rem;

@@ -173,8 +173,98 @@
     }
   }
 
+  function initDownloadMenus() {
+    var base = "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/";
+    var menus = document.querySelectorAll("[data-download-menu]");
+    menus.forEach(function (menu) {
+      var trigger = menu.querySelector("[data-download-trigger]");
+      var popover = menu.querySelector("[data-download-popover]");
+      if (!trigger || !popover) return;
+
+      var archButtons = Array.prototype.slice.call(
+        popover.querySelectorAll("[data-arch]")
+      );
+      var links = Array.prototype.slice.call(
+        popover.querySelectorAll("a[data-asset-template]")
+      );
+
+      function setArch(arch) {
+        archButtons.forEach(function (btn) {
+          btn.setAttribute("aria-pressed", String(btn.getAttribute("data-arch") === arch));
+        });
+        links.forEach(function (a) {
+          var tpl = a.getAttribute("data-asset-template");
+          var file = tpl.replace("{arch}", arch);
+          a.setAttribute("href", base + file);
+          a.setAttribute("download", file);
+        });
+      }
+
+      function setOpen(open, restoreFocus) {
+        trigger.setAttribute("aria-expanded", String(open));
+        popover.hidden = !open;
+        if (open) {
+          if (links.length) links[0].focus();
+        } else if (restoreFocus) {
+          trigger.focus();
+        }
+      }
+
+      setArch("amd64");
+
+      trigger.addEventListener("click", function () {
+        var isOpen = trigger.getAttribute("aria-expanded") === "true";
+        setOpen(!isOpen, false);
+      });
+
+      trigger.addEventListener("keydown", function (event) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setOpen(true, false);
+        }
+      });
+
+      archButtons.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          setArch(btn.getAttribute("data-arch"));
+        });
+      });
+
+      popover.addEventListener("keydown", function (event) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          setOpen(false, true);
+          return;
+        }
+        var idx = links.indexOf(document.activeElement);
+        if (idx === -1) return;
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          links[(idx + 1) % links.length].focus();
+        } else if (event.key === "ArrowUp") {
+          event.preventDefault();
+          links[(idx - 1 + links.length) % links.length].focus();
+        } else if (event.key === "Home") {
+          event.preventDefault();
+          links[0].focus();
+        } else if (event.key === "End") {
+          event.preventDefault();
+          links[links.length - 1].focus();
+        }
+      });
+
+      document.addEventListener("click", function (event) {
+        if (popover.hidden) return;
+        if (!menu.contains(event.target)) {
+          setOpen(false, false);
+        }
+      });
+    });
+  }
+
   initTheme();
   initTablists();
   initCopyButtons();
   initDocsFilter();
+  initDownloadMenus();
 })();
