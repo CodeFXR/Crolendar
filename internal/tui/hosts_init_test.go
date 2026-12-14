@@ -180,3 +180,57 @@ func TestHostsGuidedOnboardingHostKeyChangedBlocksTrust(t *testing.T) {
 		t.Fatalf("pressing 'y' on HostKeyChanged must be ignored (cmd=%v trustCalled=%v)", cmd != nil, trustCalled)
 	}
 }
+
+func TestHostsReloadClearsStaleLastTestError(t *testing.T) {
+	app := core.NewAppState(nil, nil)
+	if _, err := app.UpsertConfigHost("rocky", "Rocky"); err != nil {
+		t.Fatal(err)
+	}
+	m := NewModel(context.Background(), app)
+	m.view.width = 120
+	m.view.height = 40
+	m.view.ready = true
+	m.view.state = viewHosts
+	m.view.focusGrid = true
+
+	// Simulate failed probe before crolendar-core was installed on rocky.
+	m2, _ := m.Update(hostTestMsg{
+		gen:    m.view.hostTestGen,
+		target: "rocky",
+		res: core.SSHTestResult{
+			Target:  "rocky",
+			Kind:    core.SSHTestNoCrolendar,
+			Summary: "no-crolendar: remote host rocky: crolendar binary not found on remote host",
+		},
+	})
+	m = m2.(Model)
+	before := renderHostsView(m, 95, 34)
+	if !strings.Contains(before, "crolendar binary not found") {
+		t.Fatalf("expected failed test summary before reload, got:\n%s", before)
+	}
+
+	// Simulate pressing 'r' reload after installing crolendar-core remotely.
+	m2, _ = m.Update(providersLoadedMsg{
+		gen: m.view.loadGen,
+		result: core.ProviderLoadResult{
+			Jobs: []core.JobSpec{
+				{ID: "j1", Title: "dnf-makecache.timer", Source: "ssh:rocky", Schedule: core.Schedule{Kind: core.ScheduleCron, CronExpr: "0 * * * *"}},
+				{ID: "j2", Title: "logrotate.timer", Source: "ssh:rocky", Schedule: core.Schedule{Kind: core.ScheduleCron, CronExpr: "0 0 * * *"}},
+			},
+			Statuses: []core.ProviderStatus{
+				{Name: "ssh:rocky", Err: nil},
+			},
+		},
+	})
+	m = m2.(Model)
+	after := renderHostsView(m, 95, 34)
+	if strings.Contains(after, "crolendar binary not found") || strings.Contains(after, "no-crolendar") {
+		t.Fatalf("expected reload to clear stale no-crolendar error, got:\n%s", after)
+	}
+	if !strings.Contains(after, "ok (2 jobs)") {
+		t.Fatalf("expected live ok (2 jobs) status after reload, got:\n%s", after)
+	}
+	if m.view.hostsError != "" {
+		t.Fatalf("expected hostsError cleared after complete reload, got %q", m.view.hostsError)
+	}
+}

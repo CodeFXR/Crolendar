@@ -608,6 +608,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.view.loadingRemote = false
 		}
 		m.app.ApplyReload(msg.result)
+		// Clear stale manual host-test snapshots for any SSH host whose live
+		// provider status just refreshed, so a clean reload immediately replaces
+		// prior failure text (e.g. after installing crolendar-core remotely).
+		if len(m.view.hostLastResults) > 0 {
+			for _, st := range msg.result.Statuses {
+				if target, ok := strings.CutPrefix(st.Name, "ssh:"); ok {
+					delete(m.view.hostLastResults, target)
+				}
+			}
+		}
+		if !msg.partial {
+			m.view.hostsError = ""
+		}
 		m.view.dataGen++
 		m.reconcileSourceFilter()
 
@@ -1615,6 +1628,7 @@ func (m Model) handleHostsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.view.hostsError = core.SanitizeText(err.Error())
 			return m, nil
 		}
+		delete(m.view.hostLastResults, r.Target)
 		if removed {
 			m.view.dataGen++
 			m.reconcileSourceFilter()
