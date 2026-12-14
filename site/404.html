@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -16,30 +16,54 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand-link" href="/" aria-label="Crolendar home">
-        <img class="brand-mark" src="/assets/logo-96.png" alt="" width="40" height="40" decoding="async" />
+        <img class="brand-mark" src="/assets/logo-white-96.png" alt="" width="40" height="40" decoding="async" />
         <span>Crolendar</span>
       </a>
-      <div class="header-actions">
-        <nav aria-label="Primary">
-          <ul class="nav-list">
-            <li><a class="nav-link" href="/">Overview</a></li>
-            <li><a class="nav-link" href="/docs/">Reference</a></li>
-          </ul>
-        </nav>
-        <button class="btn btn-secondary btn-compact" type="button" data-theme-toggle aria-pressed="false" aria-label="Switch to light theme">
-          <span data-theme-label>Light mode</span>
+      <div class="header-controls">
+        <a class="icon-btn header-github" href="https://github.com/CodeFXR/Crolendar" aria-label="Crolendar on GitHub">
+          <svg class="icon-github" viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+          </svg>
+        </a>
+        <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-controls="mobile-menu" aria-label="Open navigation menu">
+          <span class="menu-line" aria-hidden="true"></span>
+          <span class="menu-line" aria-hidden="true"></span>
         </button>
       </div>
     </div>
   </header>
+
+  <div id="mobile-menu" class="mobile-menu" role="dialog" aria-modal="true" aria-label="Navigation menu" hidden>
+    <div class="container mobile-menu-head">
+      <a class="brand-link" href="/" aria-label="Crolendar home">
+        <img class="brand-mark" src="/assets/logo-white-96.png" alt="" width="40" height="40" decoding="async" />
+        <span>Crolendar</span>
+      </a>
+      <button class="icon-btn" type="button" data-menu-close aria-label="Close navigation menu">
+        <svg class="icon-close" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M6 6l12 12M18 6L6 18" />
+        </svg>
+      </button>
+    </div>
+    <nav class="container mobile-menu-nav" aria-label="Mobile navigation">
+      <a class="mobile-menu-link" href="/">Overview</a>
+      <a class="mobile-menu-link" href="/docs/">Reference Docs</a>
+      <a class="mobile-menu-link mobile-menu-github" href="https://github.com/CodeFXR/Crolendar">
+        <svg class="icon-github" viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
+          <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+        </svg>
+        <span>GitHub</span>
+      </a>
+    </nav>
+  </div>
 
   <main id="main" class="container not-found">
     <p class="kicker">HTTP 404</p>
     <h1 class="display-title">Route not found.</h1>
     <p class="lead">The requested page does not exist on crolendar.codefxr.com. Use the links below to return to the showcase or open the reference documentation.</p>
     <div class="hero-actions">
-      <a class="btn btn-primary" href="/">Go to Overview</a>
-      <a class="btn btn-secondary" href="/docs/">Open Reference Docs</a>
+      <a class="btn btn-primary btn-pill" href="/">Go to Overview</a>
+      <a class="btn btn-secondary btn-pill" href="/docs/">Open Reference Docs</a>
     </div>
   </main>
 

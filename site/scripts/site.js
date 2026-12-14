@@ -1,51 +1,89 @@
 (function () {
   "use strict";
 
-  var STORAGE_KEY = "crolendar-theme";
-  var root = document.documentElement;
+  function initScrollHeader() {
+    var header = document.querySelector("[data-scroll-header]");
+    if (!header) return;
+    var sentinel = document.querySelector("[data-header-sentinel]");
 
-  function applyTheme(theme) {
-    root.setAttribute("data-theme", theme);
-    var toggle = document.querySelector("[data-theme-toggle]");
-    if (toggle) {
-      var isLight = theme === "light";
-      toggle.setAttribute("aria-pressed", String(isLight));
-      toggle.setAttribute(
-        "aria-label",
-        isLight ? "Switch to dark theme" : "Switch to light theme"
-      );
-      var label = toggle.querySelector("[data-theme-label]");
-      if (label) {
-        label.textContent = isLight ? "Dark mode" : "Light mode";
+    function setVisible(visible) {
+      header.setAttribute("data-visible", visible ? "true" : "false");
+      if (visible) {
+        header.removeAttribute("inert");
+      } else {
+        header.setAttribute("inert", "");
       }
+    }
+
+    if (sentinel && "IntersectionObserver" in window) {
+      var observer = new IntersectionObserver(
+        function (entries) {
+          entries.forEach(function (entry) {
+            setVisible(!entry.isIntersecting);
+          });
+        },
+        { threshold: 0.05 }
+      );
+      observer.observe(sentinel);
+    } else {
+      function onScroll() {
+        setVisible(window.scrollY > 120);
+      }
+      onScroll();
+      window.addEventListener("scroll", onScroll, { passive: true });
     }
   }
 
-  function initTheme() {
-    var saved = null;
-    try {
-      saved = localStorage.getItem(STORAGE_KEY);
-    } catch (_) {
-      saved = null;
-    }
-    if (saved === "light" || saved === "dark") {
-      applyTheme(saved);
-    } else {
-      applyTheme(root.getAttribute("data-theme") === "light" ? "light" : "dark");
+  function initMobileMenu() {
+    var toggle = document.querySelector("[data-menu-toggle]");
+    var overlay = document.getElementById("mobile-menu");
+    if (!toggle || !overlay) return;
+
+    var closeBtn = overlay.querySelector("[data-menu-close]");
+    var links = Array.prototype.slice.call(overlay.querySelectorAll("a"));
+
+    function setOpen(open, restoreFocus) {
+      toggle.setAttribute("aria-expanded", String(open));
+      toggle.setAttribute(
+        "aria-label",
+        open ? "Close navigation menu" : "Open navigation menu"
+      );
+      overlay.hidden = !open;
+      document.body.classList.toggle("menu-open", open);
+      if (open) {
+        if (closeBtn) {
+          closeBtn.focus();
+        } else if (links.length) {
+          links[0].focus();
+        }
+      } else if (restoreFocus) {
+        toggle.focus();
+      }
     }
 
-    var toggle = document.querySelector("[data-theme-toggle]");
-    if (toggle) {
-      toggle.addEventListener("click", function () {
-        var next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
-        applyTheme(next);
-        try {
-          localStorage.setItem(STORAGE_KEY, next);
-        } catch (_) {
-          /* ignore storage restrictions */
-        }
+    toggle.addEventListener("click", function () {
+      var isOpen = toggle.getAttribute("aria-expanded") === "true";
+      setOpen(!isOpen, false);
+    });
+
+    if (closeBtn) {
+      closeBtn.addEventListener("click", function () {
+        setOpen(false, true);
       });
     }
+
+    links.forEach(function (link) {
+      link.addEventListener("click", function () {
+        setOpen(false, false);
+      });
+    });
+
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && !overlay.hidden) {
+        event.preventDefault();
+        setOpen(false, true);
+      }
+    });
   }
 
   function initTablists() {
@@ -262,7 +300,8 @@
     });
   }
 
-  initTheme();
+  initScrollHeader();
+  initMobileMenu();
   initTablists();
   initCopyButtons();
   initDocsFilter();

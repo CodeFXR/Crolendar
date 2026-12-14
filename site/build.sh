@@ -19,7 +19,11 @@ cp site/scripts/site.js "$OUT_DIR/scripts/site.js"
 cp site/assets/favicon-32.png "$OUT_DIR/assets/favicon-32.png"
 cp site/assets/apple-touch-icon.png "$OUT_DIR/assets/apple-touch-icon.png"
 cp site/assets/logo-96.png "$OUT_DIR/assets/logo-96.png"
+cp site/assets/logo-white-96.png "$OUT_DIR/assets/logo-white-96.png"
 cp site/assets/axl-logo.png "$OUT_DIR/assets/axl-logo.png"
+cp site/assets/crolendar-agenda-poster.png "$OUT_DIR/assets/crolendar-agenda-poster.png"
+cp site/assets/crolendar-views-poster.png "$OUT_DIR/assets/crolendar-views-poster.png"
+cp site/assets/crolendar-inbox-poster.png "$OUT_DIR/assets/crolendar-inbox-poster.png"
 
 # Bundle tracked repository assets and machine-readable sources without duplication in Git
 cp docs/assets/crolendar-agenda.gif "$OUT_DIR/assets/crolendar-agenda.gif"

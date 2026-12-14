@@ -1,14 +1,14 @@
-/* Crolendar design tokens: single source of truth from site/tokens.json */
+/* Crolendar design tokens: dark-only single source of truth from site/tokens.json */
 
-:root,
-[data-theme="dark"] {
+:root {
   color-scheme: dark;
 
-  /* Surfaces (dark-first, cool slate-navy, zero purple) */
+  /* Surfaces (dark-only cool slate-navy, zero purple) */
   --surface-page: #0B0F17;
   --surface-card: #111824;
   --surface-raised: #192334;
   --surface-code: #070A10;
+  --surface-header-glass: rgba(11, 15, 23, 0.88);
   --surface-accent-tint: rgba(77, 163, 255, 0.12);
   --surface-ok-tint: rgba(74, 222, 159, 0.12);
   --surface-warn-tint: rgba(245, 183, 79, 0.12);
@@ -108,6 +108,9 @@
   --icon-md: 1.25rem;
   --icon-lg: 1.5rem;
   --icon-brand: 2.5rem;
+  --menu-line-w: 1.375rem;
+  --menu-line-h: 0.125rem;
+  --menu-line-gap: 0.375rem;
   --axl-w: 2rem;
   --axl-h: 1.5625rem;
   --popover-w: 22rem;
@@ -117,54 +120,11 @@
   --ring-width: 0.125rem;
   --ring-offset: 0.125rem;
   --header-height: 4rem;
+  --header-blur: 0.75rem;
 
   /* Motion */
   --duration-instant: 0.01ms;
   --duration-fast: 120ms;
-  --duration-normal: 180ms;
+  --duration-normal: 200ms;
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-
-[data-theme="light"] {
-  color-scheme: light;
-
-  --surface-page: #F6F8FB;
-  --surface-card: #ECF0F5;
-  --surface-raised: #E1E7F0;
-  --surface-code: #0F1724;
-  --surface-accent-tint: rgba(15, 92, 214, 0.08);
-  --surface-ok-tint: rgba(14, 107, 71, 0.09);
-  --surface-warn-tint: rgba(138, 82, 0, 0.09);
-
-  --text-primary: #0F1724;
-  --text-secondary: #415066;
-  --text-tertiary: #52627A;
-  --text-link: #0D56C9;
-  --text-link-hover: #083C91;
-  --text-on-action: #F6F8FB;
-  --text-on-code: #EBF1F8;
-  --text-code-muted: #9FB0C7;
-  --accent-on-stage: #6BB5FF;
-
-  --action-primary: #0F5CD6;
-  --action-primary-hover: #0B4BB3;
-  --action-primary-active: #083C91;
-  --action-secondary-bg: #ECF0F5;
-  --action-secondary-hover: #E1E7F0;
-  --action-secondary-active: #D6DFEB;
-  --action-disabled-bg: #ECF0F5;
-  --action-disabled-text: #52627A;
-  --focus-ring: #0F5CD6;
-
-  --border-subtle: #D6DFEB;
-  --border-default: #B8C6D9;
-  --border-strong: #52627A;
-  --border-code: #1F2B3E;
-
-  --status-ok: #0E6B47;
-  --status-warn: #8A5200;
-  --status-error: #B42318;
-
-  --shadow-frame: 0 20px 42px -22px rgba(15, 23, 36, 0.28);
-  --shadow-raised: 0 8px 18px -12px rgba(15, 23, 36, 0.16);
 }
