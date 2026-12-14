@@ -1296,7 +1296,11 @@ code:not(.code-pre code) {
   }
 
   .binary-pair {
-    grid-template-columns: 7fr 5fr;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .binary-panel-lead {
+    grid-column: 1 / -1;
   }
 
   .invariant-row {

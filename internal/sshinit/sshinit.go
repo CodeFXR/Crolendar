@@ -645,11 +645,12 @@ func BuildInteractiveHostKeyCmd(target string) (*exec.Cmd, error) {
 // RemoteArchInfo holds the detected OS/architecture and exact install guidance when
 // crolendar-core is not yet present on the remote host (exit 127).
 type RemoteArchInfo struct {
-	OS         string // e.g. "linux", "darwin"
-	Arch       string // e.g. "amd64", "arm64"
-	Raw        string // sanitized `uname -sm`
-	InstallCmd string // SHA-256 verified install command (never curl|bash)
-	Note       string // human guidance if unsupported or detection failed
+	OS              string // e.g. "linux", "darwin"
+	Arch            string // e.g. "amd64", "arm64"
+	Raw             string // sanitized `uname -sm`
+	InstallCmd      string // SHA-256 verified crolendar-core install command (never curl|bash)
+	InboxInstallCmd string // Optional SHA-256 verified crolendar-inbox install command for propose/approve subjects
+	Note            string // human guidance if unsupported or detection failed
 }
 
 // DetectRemoteArch runs read-only `uname -sm` over the strict BatchMode=yes SSH path
@@ -745,10 +746,15 @@ func FormatCoreInstallInfo(unameOutput, appVersion string) RemoteArchInfo {
 
 	ver := normalizeReleaseVersion(appVersion)
 	tarball := fmt.Sprintf("crolendar-core_%s_linux_%s.tar.gz", ver, normArch)
+	inboxTarball := fmt.Sprintf("crolendar-inbox_%s_linux_%s.tar.gz", ver, normArch)
 	baseURL := fmt.Sprintf("https://github.com/CodeFXR/Crolendar/releases/download/v%s", ver)
 	info.InstallCmd = fmt.Sprintf(
 		`(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && curl -fsSLO %s/%s && curl -fsSLO %s/checksums.txt && grep -F %s checksums.txt | sha256sum -c - && tar -xzf %s crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)`,
 		baseURL, tarball, baseURL, tarball, tarball,
+	)
+	info.InboxInstallCmd = fmt.Sprintf(
+		`(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && curl -fsSLO %s/%s && curl -fsSLO %s/checksums.txt && grep -F %s checksums.txt | sha256sum -c - && tar -xzf %s crolendar-inbox && sudo install -m 0755 crolendar-inbox /usr/local/bin/crolendar-inbox)`,
+		baseURL, inboxTarball, baseURL, inboxTarball, inboxTarball,
 	)
 	return info
 }

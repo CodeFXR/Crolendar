@@ -178,6 +178,7 @@ type ViewState struct {
 	inboxScroll          int
 	inboxWorking         bool
 	inboxPreview         *core.ProposalPreview
+	inboxRemoteSelected  *remoteProposalRow
 	inboxK8sPath         string
 	inboxDraftTitle      string
 	inboxDraftCmd        string
@@ -1883,6 +1884,11 @@ func (m Model) renderFooter() string {
 				{label: "withdraw", key: "w"},
 				{label: "remove", key: "d"},
 				{label: "k8s path", key: "o"},
+				{label: "scroll", key: "j/k"},
+				{label: "back", key: "Esc"},
+			}
+		} else if m.view.inboxState == inboxModeRemoteDetail {
+			hints = []footerHint{
 				{label: "scroll", key: "j/k"},
 				{label: "back", key: "Esc"},
 			}

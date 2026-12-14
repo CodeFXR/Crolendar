@@ -184,9 +184,9 @@
       <div class="container">
         <div class="section-header">
           <p class="kicker">Install</p>
-          <h2 id="install-heading" class="section-title">Two static Linux binaries. Zero runtime dependencies.</h2>
+          <h2 id="install-heading" class="section-title">Static Linux binaries. Zero runtime dependencies.</h2>
           <p class="prose">
-            Install <code>crolendar</code> on your workstation. Optionally install <code>crolendar-core</code> on remote Linux hosts you inspect over SSH. Kubernetes clusters need nothing installed on cluster nodes.
+            Install <code>crolendar</code> on your workstation. Optionally install <code>crolendar-core</code> on remote Linux hosts you inspect over SSH, and add <code>crolendar-inbox</code> (available from <code>main</code> / next release) on remote hosts where you propose and approve jobs locally. Kubernetes clusters need nothing installed on cluster nodes.
           </p>
         </div>
 
@@ -292,7 +292,7 @@ crolendar --demo</code></pre>
             <button class="showcase-tab" type="button" role="tab" id="view-tab-inbox" aria-selected="false" aria-controls="view-panel-inbox" tabindex="-1">
               <span class="showcase-tab-key">Key 7</span>
               <span class="showcase-tab-title">Export Bridge Human Inbox</span>
-              <span class="showcase-tab-desc">Review unmasked commands, next 3 runs, and exact generated artifacts bound to a SHA-256 content hash before anything writes to disk.</span>
+              <span class="showcase-tab-desc">Review unmasked commands, next 3 runs, and exact generated artifacts bound to a SHA-256 content hash locally, and see remote pending counts pulled on reload.</span>
             </button>
 
             <button class="showcase-tab" type="button" role="tab" id="view-tab-agenda" aria-selected="false" aria-controls="view-panel-agenda" tabindex="-1">
@@ -400,8 +400,19 @@ crolendar --demo</code></pre>
               <ul class="spec-list">
                 <li>Compiles only <code>internal/core</code>: zero TUI, MCP, SSH client, or Kubernetes imports (enforced in CI).</li>
                 <li>Exposes strictly host-local <code>--dump</code> and <code>--version</code>.</li>
-                <li>Reads local cron, systemd timers, journald history, <code>jobs.json</code>, and <code>proposals.json</code>.</li>
-                <li>Never opens a kubeconfig and never recurses over SSH.</li>
+                <li>Reads local cron, systemd timers, journald history, <code>jobs.json</code>, and a bounded read-only proposal summary (no command text, no content hash).</li>
+                <li>Never writes to disk, never opens a kubeconfig, and never recurses over SSH.</li>
+              </ul>
+            </article>
+
+            <article class="binary-panel">
+              <h3 class="binary-name">crolendar-inbox</h3>
+              <p class="binary-role">Subject approval CLI (machines where jobs are approved locally; from <code>main</code> / next release)</p>
+              <ul class="spec-list">
+                <li>Compiles only <code>internal/core</code> and <code>internal/proposalcli</code>: zero TUI, MCP, SSH client, or Kubernetes imports (enforced in CI).</li>
+                <li>Runs the human Export Bridge lifecycle locally (<code>propose</code>, <code>proposals</code>, <code>show-proposal</code>, <code>set-k8s-output</code>, <code>approve --hash</code>, <code>reject</code>, <code>withdraw</code>, <code>remove-export</code>).</li>
+                <li>Reuses the core <code>proposals.json</code> store discipline (symlink refusal, atomic <code>0600</code> writes) and native exporters.</li>
+                <li>Workstation Inbox (7) pulls remote pending summaries on reload; approval stays strictly local on the subject host (no daemon).</li>
               </ul>
             </article>
           </div>

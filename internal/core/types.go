@@ -120,6 +120,7 @@ type ProviderResult struct {
 	Warnings     []string
 	SkippedCount int
 	History      *HistorySummary
+	Proposals    *DumpProposalsSummary
 }
 
 // JobProvider defines the single read-only adapter contract for all job sources

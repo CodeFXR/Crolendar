@@ -39,6 +39,22 @@ builds:
       - amd64
       - arm64
 
+  - id: crolendar-inbox
+    main: ./cmd/crolendar-inbox
+    binary: crolendar-inbox
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
 archives:
   - id: crolendar
     ids:
@@ -56,6 +72,16 @@ archives:
     formats:
       - tar.gz
     name_template: "crolendar-core_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+  - id: crolendar-inbox
+    ids:
+      - crolendar-inbox
+    formats:
+      - tar.gz
+    name_template: "crolendar-inbox_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - LICENSE
       - README.md
@@ -100,6 +126,26 @@ nfpms:
     contents:
       - src: LICENSE
         dst: /usr/share/licenses/crolendar-core/LICENSE
+
+  - id: crolendar-inbox-packages
+    ids:
+      - crolendar-inbox
+    package_name: crolendar-inbox
+    vendor: CodeFXR
+    homepage: https://github.com/CodeFXR/Crolendar
+    maintainer: CodeFXR <CodeFXR@proton.me>
+    description: Host-local Export Bridge CLI for Crolendar proposals and approvals (no TUI, no MCP, no Kubernetes, no SSH)
+    license: AGPL-3.0-only
+    formats:
+      - deb
+      - rpm
+      - apk
+      - archlinux
+    bindir: /usr/bin
+    file_name_template: "{{ .PackageName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    contents:
+      - src: LICENSE
+        dst: /usr/share/licenses/crolendar-inbox/LICENSE
 
 checksum:
   name_template: checksums.txt

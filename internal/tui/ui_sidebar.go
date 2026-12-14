@@ -62,10 +62,7 @@ func renderSidebar(m Model, bodyHeight int) string {
 		key        string
 		badgeStyle *lipgloss.Style
 	}
-	inboxName := "Inbox"
-	if pending := m.pendingProposalCount(); pending > 0 {
-		inboxName = fmt.Sprintf("Inbox(%d)", pending)
-	}
+	inboxName := m.inboxSidebarLabel()
 	alertsName := "Alerts"
 	var alertsBadgeStyle *lipgloss.Style
 	if alertCnt, sev := m.activeAlertSummary(); alertCnt > 0 {

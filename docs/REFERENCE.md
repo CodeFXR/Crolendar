@@ -11,8 +11,9 @@ Two static Linux (`amd64` and `arm64`) binaries are published on the [Releases](
 
 | Binary | Where to install | Contains |
 |---|---|---|
-| **`crolendar`** | Machine you look **at** (workstation) | TUI + `--dump` + Kubernetes + Export Bridge + `crolendar mcp` |
-| **`crolendar-core`** | Machines you look **into** (SSH remotes) | Host-local `--dump` probe only (`cron`, `systemd`, `journald`, `jobs.json`, `proposals.json`; no TUI, no MCP, no Kubernetes) |
+| **`crolendar`** | Machine you look **at** (workstation) | TUI + `--dump` + SSH client + Kubernetes + Export Bridge + `crolendar mcp` |
+| **`crolendar-core`** | Machines you look **into** (SSH remotes, monitor-only) | Strictly read-only host-local `--dump` probe (`cron`, `systemd`, `journald`, `jobs.json`, read-only `proposals.json` summary; no TUI, no MCP, no Kubernetes, no write/export path) |
+| **`crolendar-inbox`** *(from `main` / next release)* | Subject servers where jobs are proposed & approved locally | Host-local Export Bridge CLI only (`propose`, `proposals`, `show-proposal`, `set-k8s-output`, `approve --hash`, `reject`, `withdraw`, `remove-export`, `--version`; no TUI, no MCP, no Kubernetes client, no SSH) |
 
 Kubernetes clusters need nothing installed on cluster nodes.
 
@@ -197,6 +198,16 @@ Crolendar never runs jobs and never runs a background daemon. Approved proposals
 - **`k8s_yaml`** — writes a `batch/v1` `CronJob` YAML file to a human-confirmed local path (**file export only**; Crolendar never writes to the Kubernetes API — apply manually with `kubectl`).
 
 Every export requires explicit human review of the unmasked command, schedule, next 3 runs, and exact generated artifact, bound to its SHA-256 content hash. Any mutation after review voids approval.
+
+### Subject-side approvals (`crolendar-inbox`) and remote Inbox pull model
+
+*(Available on builds from `main` and upcoming releases.)*
+
+On remote Linux servers where jobs are proposed and approved locally, install `crolendar-inbox` alongside read-only `crolendar-core`:
+
+- **Pull on reload (no daemon):** `crolendar-core --dump` includes a bounded, read-only summary of pending, drifted, missing, or failed proposals (`id`, `title`, `target`, `schedule`, `ui_status`, `drift`, `created_at` — never raw command text or `content_hash`). Your workstation's Inbox (`7`) shows a read-only **Waiting on you (remote)** section updated when you reload (`r`). Older `crolendar-core` binaries without summary support display as `unknown`, never `0`.
+- **Local approval on the subject (`EB-1`):** Selecting a remote item in workstation Inbox (`7`) displays the exact commands to run on that host (`ssh <host>`, `crolendar-inbox show-proposal <id>`, `crolendar-inbox approve --hash <hash-from-show-proposal> <id>`). The workstation never approves remotely.
+- **Same-user store scope:** Both `crolendar-core` and `crolendar-inbox` operate on the invoking user's `$XDG_CONFIG_HOME/crolendar/proposals.json` (`~/.config/crolendar/proposals.json`). Run both as the same SSH user; Crolendar does not use setuid, sudo, or cross-user store access.
 
 ```bash
 # Create a pending proposal (or let an AI agent propose via `crolendar mcp`)

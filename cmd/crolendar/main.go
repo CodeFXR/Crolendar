@@ -139,7 +139,9 @@ func run() (exitCode int) {
 				return 1
 			}
 		}
-		if err := core.RunDump(appCtx, providers, *demo, os.Stdout); err != nil {
+		if err := core.RunDumpWithOptions(appCtx, providers, *demo, core.DumpOptions{
+			ProposalsPath: strings.TrimSpace(*proposalsPath),
+		}, os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "crolendar dump error: %v\n", err)
 			return 1
 		}

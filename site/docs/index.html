@@ -106,8 +106,13 @@
               </tr>
               <tr>
                 <td><code class="nowrap">crolendar-core</code></td>
-                <td>SSH remotes (machines you look into)</td>
-                <td>Host-local <code>--dump</code> probe only (cron, systemd, journald, jobs.json, proposals.json; zero TUI, MCP, or K8s)</td>
+                <td>SSH remotes (monitor-only)</td>
+                <td>Strictly read-only host-local <code>--dump</code> probe (cron, systemd, journald, jobs.json, read-only proposal summary; zero TUI, MCP, K8s, or write path)</td>
+              </tr>
+              <tr>
+                <td><code class="nowrap">crolendar-inbox</code></td>
+                <td>SSH subjects with local approvals (from <code>main</code> / next release)</td>
+                <td>Host-local Export Bridge CLI only (<code>propose</code>, <code>show-proposal</code>, <code>approve --hash</code>, <code>reject</code>, <code>withdraw</code>, <code>remove-export</code>; zero TUI, MCP, K8s client, or SSH)</td>
               </tr>
             </tbody>
           </table>
@@ -356,6 +361,16 @@ crolendar reject --reason "not needed" &lt;proposal-id&gt;
 crolendar withdraw &lt;proposal-id&gt;
 crolendar remove-export &lt;proposal-id&gt;</code></pre>
         </div>
+
+        <h3 class="doc-h3">Subject-side approvals (crolendar-inbox) and remote pull model</h3>
+        <p class="prose">
+          Available on builds from <code>main</code> and upcoming releases. Servers that only need schedule visibility keep strictly read-only <code>crolendar-core</code>. Servers where jobs are proposed and approved locally add <code>crolendar-inbox</code>.
+        </p>
+        <ul class="spec-list">
+          <li><strong>Pull on reload (no daemon):</strong> <code>crolendar-core --dump</code> carries a bounded, read-only summary of pending, drifted, missing, and failed proposals (<code>id</code>, <code>title</code>, <code>target</code>, <code>schedule</code>, <code>ui_status</code>, <code>drift</code>, <code>created_at</code>; never command text or <code>content_hash</code>). Workstation Inbox (key <code>7</code>) displays a read-only remote section updated when you reload (key <code>r</code>). Older <code>crolendar-core</code> builds display as <code>unknown</code>, never zero.</li>
+          <li><strong>Local approval on the subject:</strong> Selecting a remote item in workstation Inbox shows the commands to run directly on that host (<code>ssh &lt;host&gt;</code>, <code>crolendar-inbox show-proposal &lt;id&gt;</code>, <code>crolendar-inbox approve --hash &lt;hash-from-show-proposal&gt; &lt;id&gt;</code>). The workstation cannot approve remotely.</li>
+          <li><strong>Same-user store scope:</strong> Both <code>crolendar-core</code> and <code>crolendar-inbox</code> read and write the invoking user's <code>~/.config/crolendar/proposals.json</code>. Run both as the same SSH user; Crolendar never performs cross-user or setuid store access.</li>
+        </ul>
 
         <h3 class="doc-h3">Proposal status vocabulary</h3>
         <div class="table-wrap">

@@ -248,7 +248,7 @@ func TestSSHTransportTR5SchemaSkewAndMalformedDumpRejected(t *testing.T) {
 		{"schema_2", `{"schema_version":2,"jobs":[]}`},
 		{"missing_jobs", `{"schema_version":1}`},
 		{"null_jobs", `{"schema_version":1,"jobs":null}`},
-		{"unknown_field", `{"schema_version":1,"jobs":[],"extra":true}`},
+		{"unknown_job_field", `{"schema_version":1,"jobs":[{"schema_version":1,"id":"a","source":"cron","title":"t","schedule":{"kind":"none"},"extra":true}]}`},
 		{"trailing_garbage", `{"schema_version":1,"jobs":[]} {}`},
 		{"dup_key", `{"schema_version":1,"schema_version":2,"jobs":[]}`},
 		{"dup_key_case_folded", `{"schema_version":999,"Schema_Version":1,"jobs":[]}`},
@@ -275,6 +275,21 @@ func TestSSHTransportTR5SchemaSkewAndMalformedDumpRejected(t *testing.T) {
 	}
 	if _, err := missingBin.ListJobs(context.Background()); err == nil || !strings.Contains(err.Error(), "crolendar binary not found") {
 		t.Fatalf("expected clear missing-binary diagnostic, got: %v", err)
+	}
+
+	// IN-3 forward compatibility: unknown top-level envelope fields from newer probes
+	// are ignored rather than failing the decode, while missing proposals summary maps
+	// to ProposalsSummaryUnknown (never 0).
+	fwd, _ := NewSSHProvider("future-box")
+	fwd.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+		return []byte(`{"schema_version":1,"jobs":[],"future_envelope_field":{"v":2}}`), false, "", 0, nil
+	}
+	res, err := fwd.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("IN-3 expected unknown top-level envelope field to be ignored, got err=%v", err)
+	}
+	if res.Proposals == nil || res.Proposals.State != ProposalsSummaryUnknown {
+		t.Fatalf("IN-3 expected ProposalsSummaryUnknown when proposals field is omitted, got %#v", res.Proposals)
 	}
 }
 

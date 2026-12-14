@@ -19,7 +19,7 @@ Crolendar reads scheduled jobs and run history from `cron`, `systemd` timers (`j
 
 Even if you have shell access and can see a `proposal_id` or `content_hash`:
 
-1. **Never run human-only approval or export commands:** never execute `crolendar approve`, `crolendar reject`, `crolendar withdraw`, `crolendar remove-export`, or `crolendar set-k8s-output` (`EB-1`).
+1. **Never run human-only approval or export commands:** never execute `crolendar approve`, `crolendar reject`, `crolendar withdraw`, `crolendar remove-export`, `crolendar set-k8s-output`, `crolendar host init`, or any `crolendar-inbox` approval/mutation command (`EB-1`).
 2. **Never edit Crolendar stores or native schedulers directly** to bypass approval: never modify `config.json`, `jobs.json`, `proposals.json`, user crontabs (`crontab -e` / `crontab -`), or `~/.config/systemd/user/` unit files on the user's behalf.
 3. **Never apply exported Kubernetes YAML** (`kubectl apply -f ...`) unless the human explicitly directs that separate cluster action.
 4. **Never weaken transport or file security:** never disable OpenSSH host-key checking (`StrictHostKeyChecking=no`), bypass `known_hosts`, or override `0700`/`0600` config directory guards.
@@ -40,7 +40,8 @@ Even if you have shell access and can see a `proposal_id` or `content_hash`:
 | Binary | Install Where | Role |
 |---|---|---|
 | `crolendar` | Workstation ("machine you look *at*") | Interactive TUI, `--dump`, SSH client, Kubernetes client, Export Bridge, `crolendar mcp` |
-| `crolendar-core` | Remote SSH hosts ("machines you look *into*") | Host-local `--dump` and `--version` probe only (no TUI, no MCP, no Kubernetes, no SSH client) |
+| `crolendar-core` | Remote SSH hosts ("machines you look *into*", monitor-only) | Strictly read-only host-local `--dump` and `--version` probe (emits bounded command-free, hash-free proposal summaries; no TUI, no MCP, no Kubernetes, no SSH client, no write path) |
+| `crolendar-inbox` | Subject SSH servers with local Export Bridge approvals | Host-local human Export Bridge CLI only (`propose`, `proposals`, `show-proposal`, `set-k8s-output`, `approve --hash`, `reject`, `withdraw`, `remove-export`, `--version`; no TUI, no MCP, no Kubernetes client, no SSH) |
 
 Source tiers (`SourceKind`): **`local`** (`cron`, `systemd`, `crolendar`), **`host`** (`ssh:<target>`), **`cluster`** (`k8s:<context>`).
 
@@ -98,6 +99,7 @@ When handing off a proposal or recovery step to the user, explain the exact comm
 | Human-Only Command | When to Tell the Human |
 |---|---|
 | `crolendar host init [--label <name>] <target>` | Human-only: guided SSH host onboarding via OpenSSH (`known_hosts` fingerprint verification, `ssh-copy-id` handover, `crolendar-core` arch guidance, and saving to `config.json`) |
+| `crolendar-inbox show-proposal <id>` / `crolendar-inbox approve --hash <sha256> <id>` | Human-only on a remote subject server: inspect the unmasked command/artifact and approve locally (`crolendar-core` and `crolendar-inbox` must run as the same user) |
 | `crolendar set-k8s-output <id> <path>` | Human-only: bind local YAML destination for a `k8s_yaml` proposal (recomputes `content_hash`) |
 | `crolendar approve --hash <sha256> [--k8s-output] [--force-drift] <id>` | Human-only: approve and materialize after reviewing `show-proposal <id>` (re-exporting a `missing` artifact does not require `--force-drift`; `drifted` requires `--force-drift`) |
 | `crolendar reject [--reason <text>] <id>` | Human-only: reject a pending proposal |

@@ -27,6 +27,7 @@ type ProviderStatus struct {
 	Warnings     []string
 	Err          error
 	History      *HistorySummary
+	Proposals    *DumpProposalsSummary
 }
 
 // ProviderLoadResult holds aggregated JobSpecs, per-provider status, and local
@@ -44,6 +45,7 @@ type singleProviderOutcome struct {
 	skippedCount int
 	err          error
 	history      *HistorySummary
+	proposals    *DumpProposalsSummary
 }
 
 type providerSlot struct {
@@ -368,6 +370,7 @@ func assembleProviderOutcomes(outcomes []singleProviderOutcome) ProviderLoadResu
 			SkippedCount: out.skippedCount,
 			Warnings:     warnings,
 			History:      out.history,
+			Proposals:    CloneDumpProposalsSummary(out.proposals),
 		})
 	}
 	return res
@@ -472,6 +475,7 @@ func loadSingleProviderSafe(ctx context.Context, s *providerSlot, idx int, nameC
 	out.warnings = res.Warnings
 	out.skippedCount = res.SkippedCount
 	out.history = res.History
+	out.proposals = res.Proposals
 	out.err = err
 	return out
 }

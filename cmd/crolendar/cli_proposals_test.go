@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -144,7 +143,7 @@ func TestSoakFinding1_CLIMissingExportAllThreeExporters(t *testing.T) {
 				"--schedule", "15 * * * *",
 				"--target", tc.target,
 			}, tc.extraPropose...)
-			code, out, errOut := captureStdoutStderr(t, func() int { return runProposeCLI(proposeArgs) })
+			code, out, errOut := captureStdoutStderr(t, func() int { return runProposalSubcommand("propose", proposeArgs) })
 			if code != 0 {
 				t.Fatalf("propose failed rc=%d out=%q err=%q", code, out, errOut)
 			}
@@ -156,7 +155,7 @@ func TestSoakFinding1_CLIMissingExportAllThreeExporters(t *testing.T) {
 
 			// Initial approve/export via CLI.
 			code, out, errOut = captureStdoutStderr(t, func() int {
-				return runApproveCLI(context.Background(), []string{"--proposals", propPath, "--hash", prop.ContentHash, prop.ID})
+				return runProposalSubcommand("approve", []string{"--proposals", propPath, "--hash", prop.ContentHash, prop.ID})
 			})
 			if code != 0 {
 				t.Fatalf("initial approve failed rc=%d out=%q err=%q", code, out, errOut)
@@ -166,14 +165,14 @@ func TestSoakFinding1_CLIMissingExportAllThreeExporters(t *testing.T) {
 			tc.deleteArtifact(t, prop.ID)
 
 			code, listOut, errOut := captureStdoutStderr(t, func() int {
-				return runProposalsList(context.Background(), []string{"--proposals", propPath})
+				return runProposalSubcommand("proposals", []string{"--proposals", propPath})
 			})
 			if code != 0 || !strings.Contains(listOut, "[missing]") {
 				t.Fatalf("expected [missing] in `crolendar proposals` for %s, rc=%d out=%q err=%q", tc.name, code, listOut, errOut)
 			}
 
 			code, showOut, errOut := captureStdoutStderr(t, func() int {
-				return runShowProposalCLI([]string{"--proposals", propPath, prop.ID})
+				return runProposalSubcommand("show-proposal", []string{"--proposals", propPath, prop.ID})
 			})
 			if code != 0 || !strings.Contains(showOut, "Status:   missing") || !strings.Contains(showOut, "MISSING:  "+tc.expectedDetail) {
 				t.Fatalf("expected Status: missing and MISSING detail %q in `show-proposal` for %s, rc=%d out=%q err=%q", tc.expectedDetail, tc.name, code, showOut, errOut)
@@ -181,7 +180,7 @@ func TestSoakFinding1_CLIMissingExportAllThreeExporters(t *testing.T) {
 
 			// Re-export WITHOUT --force-drift must succeed!
 			code, reOut, errOut := captureStdoutStderr(t, func() int {
-				return runApproveCLI(context.Background(), []string{"--proposals", propPath, "--hash", prop.ContentHash, prop.ID})
+				return runProposalSubcommand("approve", []string{"--proposals", propPath, "--hash", prop.ContentHash, prop.ID})
 			})
 			if code != 0 || !strings.Contains(reOut, "status: done") {
 				t.Fatalf("SF-2 expected CLI re-export without --force-drift to succeed for %s, rc=%d out=%q err=%q", tc.name, code, reOut, errOut)
@@ -190,7 +189,7 @@ func TestSoakFinding1_CLIMissingExportAllThreeExporters(t *testing.T) {
 			// Delete again -> remove-export WITHOUT --force-drift must succeed and report already gone!
 			tc.deleteArtifact(t, prop.ID)
 			code, rmOut, errOut := captureStdoutStderr(t, func() int {
-				return runRemoveExportCLI(context.Background(), []string{"--proposals", propPath, prop.ID})
+				return runProposalSubcommand("remove-export", []string{"--proposals", propPath, prop.ID})
 			})
 			if code != 0 {
 				t.Fatalf("SF-2 expected CLI remove-export without --force-drift to succeed for %s, rc=%d out=%q err=%q", tc.name, code, rmOut, errOut)

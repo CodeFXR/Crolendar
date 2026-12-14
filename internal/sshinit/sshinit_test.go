@@ -221,6 +221,12 @@ func TestFormatCoreInstallInfo(t *testing.T) {
 		!strings.Contains(amd.InstallCmd, "/usr/local/bin/crolendar-core") {
 		t.Fatalf("unexpected install cmd: %q", amd.InstallCmd)
 	}
+	if !strings.Contains(amd.InboxInstallCmd, "mktemp -d") ||
+		!strings.Contains(amd.InboxInstallCmd, "crolendar-inbox_0.1.0_linux_amd64.tar.gz") ||
+		!strings.Contains(amd.InboxInstallCmd, "sha256sum -c -") ||
+		!strings.Contains(amd.InboxInstallCmd, "/usr/local/bin/crolendar-inbox") {
+		t.Fatalf("unexpected inbox install cmd: %q", amd.InboxInstallCmd)
+	}
 	if strings.Contains(amd.InstallCmd, "| bash") || strings.Contains(amd.InstallCmd, "| sh ") || strings.HasSuffix(amd.InstallCmd, "| sh") {
 		t.Fatalf("must never emit curl|bash: %q", amd.InstallCmd)
 	}

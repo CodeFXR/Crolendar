@@ -43,7 +43,8 @@ Download packages directly from **[crolendar.codefxr.com](https://crolendar.code
 | Binary | Install on | Role |
 |---|---|---|
 | **`crolendar`** | Workstation | TUI, `--dump`, Kubernetes, Export Bridge, `crolendar mcp` |
-| **`crolendar-core`** | SSH remotes *(optional)* | Host-local read-only `--dump` probe only |
+| **`crolendar-core`** | SSH remotes *(optional)* | Host-local read-only `--dump` probe only (jobs + bounded proposal summary) |
+| **`crolendar-inbox`** | Subject servers *(optional, from `main` / next release)* | Local Export Bridge CLI only (`propose`, `show-proposal`, `approve --hash`, `remove-export`); no TUI, MCP, SSH, or K8s |
 
 ```bash
 sudo dnf install ./crolendar_0.1.0_linux_amd64.rpm          # Fedora / RHEL
@@ -87,7 +88,7 @@ crolendar show-proposal <proposal-id>
 crolendar approve --hash <content-hash> <proposal-id>
 ```
 
-Full lifecycle (`k8s_yaml`, `reject`, `withdraw`, `remove-export`): [crolendar.codefxr.com/docs/#export-bridge-cli](https://crolendar.codefxr.com/docs/#export-bridge-cli).
+Full lifecycle (`k8s_yaml`, `reject`, `withdraw`, `remove-export`) and remote subject approval with `crolendar-inbox` (pulled into workstation Inbox `7` on reload, no daemon): [crolendar.codefxr.com/docs/#export-bridge-cli](https://crolendar.codefxr.com/docs/#export-bridge-cli).
 
 ---
 

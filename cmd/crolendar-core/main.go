@@ -23,6 +23,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	crontabPath := fs.String("crontab", "", "Read user-format crontab file path (5 fields, read-only; focuses on cron unless --systemd is also set)")
 	systemdScope := fs.String("systemd", "", "systemd timers scope: auto, all, user, system, or off (default: auto when --crontab is unset)")
 	jobsPath := fs.String("jobs", "", "Path to Crolendar own-jobs JSON file (default: $XDG_CONFIG_HOME/crolendar/jobs.json)")
+	proposalsPath := fs.String("proposals", "", "Path to Crolendar proposals JSON file for read-only summary (default: $XDG_CONFIG_HOME/crolendar/proposals.json)")
 	showVersion := fs.Bool("version", false, "Print version and exit")
 
 	if err := fs.Parse(args); err != nil {
@@ -67,7 +68,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	if err := core.RunDump(ctx, providers, *demo, stdout); err != nil {
+	if err := core.RunDumpWithOptions(ctx, providers, *demo, core.DumpOptions{
+		ProposalsPath: strings.TrimSpace(*proposalsPath),
+	}, stdout); err != nil {
 		fmt.Fprintf(stderr, "crolendar-core dump error: %v\n", err)
 		return 1
 	}

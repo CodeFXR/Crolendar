@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,7 +23,28 @@ const (
 	inboxModeNewSchedule  = 5
 	inboxModeNewTarget    = 6
 	inboxModeConfirmDrift = 7 // explicit drift confirmation before overwrite/remove (EB-9)
+	inboxModeRemoteDetail = 8 // read-only remote waiting-on-you instructions (IN-6)
 )
+
+type remoteProposalRow struct {
+	Host        string
+	HostDisplay string
+	Item        core.DumpProposalItem
+}
+
+type remoteHostInboxNotice struct {
+	Host     string
+	Severity alertSeverity
+	Text     string
+}
+
+type remoteInboxSnapshot struct {
+	HasRemoteHosts    bool
+	Rows              []remoteProposalRow
+	Notices           []remoteHostInboxNotice
+	RemotePending     int
+	HasUnknownOrError bool
+}
 
 type proposalsLoadedMsg struct {
 	proposals []core.Proposal
@@ -186,7 +208,7 @@ func appendWrappedStyled(dst *[]string, s string, style lipgloss.Style, maxWidth
 	}
 }
 
-func (m Model) pendingProposalCount() int {
+func (m Model) localPendingProposalCount() int {
 	n := 0
 	for _, p := range m.view.proposals {
 		if p.State == core.ProposalPending {
@@ -194,6 +216,119 @@ func (m Model) pendingProposalCount() int {
 		}
 	}
 	return n
+}
+
+func (m Model) remoteInbox() remoteInboxSnapshot {
+	var snap remoteInboxSnapshot
+	hostSet := make(map[string]struct{})
+	for _, h := range m.app.ConfigHosts {
+		hostSet[h.Target] = struct{}{}
+	}
+	for _, eh := range m.app.EphemeralSSHHosts {
+		hostSet[eh] = struct{}{}
+	}
+	statusByHost := make(map[string]core.ProviderStatus)
+	for _, st := range m.app.ProviderStatuses {
+		if host, ok := strings.CutPrefix(st.Name, "ssh:"); ok {
+			hostSet[host] = struct{}{}
+			statusByHost[host] = st
+		}
+	}
+	if len(hostSet) == 0 {
+		return snap
+	}
+	snap.HasRemoteHosts = true
+
+	hosts := make([]string, 0, len(hostSet))
+	for h := range hostSet {
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+
+	for _, host := range hosts {
+		disp := core.SanitizeText(m.formatSourceDisplay("ssh:" + host))
+		if disp == "" {
+			disp = core.SanitizeText(host)
+		}
+		st, hasSt := statusByHost[host]
+		if !hasSt {
+			snap.HasUnknownOrError = true
+			snap.Notices = append(snap.Notices, remoteHostInboxNotice{
+				Host:     host,
+				Severity: alertWarn,
+				Text:     fmt.Sprintf("%s: remote inbox unknown (pending reload)", disp),
+			})
+			continue
+		}
+		if st.Err != nil {
+			snap.HasUnknownOrError = true
+			snap.Notices = append(snap.Notices, remoteHostInboxNotice{
+				Host:     host,
+				Severity: alertWarn,
+				Text:     fmt.Sprintf("%s: remote inbox unknown (host probe failed)", disp),
+			})
+			continue
+		}
+		sum := st.Proposals
+		if sum == nil || sum.State == core.ProposalsSummaryUnknown {
+			snap.HasUnknownOrError = true
+			snap.Notices = append(snap.Notices, remoteHostInboxNotice{
+				Host:     host,
+				Severity: alertWarn,
+				Text:     fmt.Sprintf("%s: remote inbox unknown (upgrade crolendar-core on host)", disp),
+			})
+			continue
+		}
+		if sum.State == core.ProposalsSummaryError {
+			snap.HasUnknownOrError = true
+			errMsg := core.SanitizeText(sum.Error)
+			if errMsg == "" {
+				errMsg = "unreadable proposals.json"
+			}
+			snap.Notices = append(snap.Notices, remoteHostInboxNotice{
+				Host:     host,
+				Severity: alertError,
+				Text:     fmt.Sprintf("%s: proposals.json error (%s)", disp, errMsg),
+			})
+			continue
+		}
+		snap.RemotePending += sum.PendingCount
+		if sum.Truncated {
+			snap.Notices = append(snap.Notices, remoteHostInboxNotice{
+				Host:     host,
+				Severity: alertWarn,
+				Text:     fmt.Sprintf("%s: showing first %d of %d pending (truncated)", disp, len(sum.Items), sum.PendingCount),
+			})
+		}
+		for _, it := range sum.Items {
+			snap.Rows = append(snap.Rows, remoteProposalRow{
+				Host:        host,
+				HostDisplay: disp,
+				Item:        it,
+			})
+		}
+	}
+	return snap
+}
+
+func (m Model) pendingProposalCount() int {
+	return m.localPendingProposalCount() + m.remoteInbox().RemotePending
+}
+
+func (m Model) inboxSidebarLabel() string {
+	localPending := m.localPendingProposalCount()
+	remote := m.remoteInbox()
+	total := localPending + remote.RemotePending
+	switch {
+	case total > 0 && remote.HasUnknownOrError:
+		return fmt.Sprintf("Inbox(%d+?)", total)
+	case total > 0:
+		return fmt.Sprintf("Inbox(%d)", total)
+	case remote.HasUnknownOrError:
+		return "Inbox(?)"
+	default:
+		return "Inbox"
+	}
 }
 
 func (m *Model) openProposalReview(idx int) {
@@ -217,23 +352,36 @@ func (m *Model) openProposalReview(idx int) {
 }
 
 func (m Model) handleInboxListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	remote := m.remoteInbox()
+	totalItems := len(m.view.proposals) + len(remote.Rows)
 	switch msg.String() {
 	case "up", "k":
-		if len(m.view.proposals) > 0 {
-			m.view.inboxCursor = (m.view.inboxCursor - 1 + len(m.view.proposals)) % len(m.view.proposals)
+		if totalItems > 0 {
+			m.view.inboxCursor = (m.view.inboxCursor - 1 + totalItems) % totalItems
 			m.view.inboxError = ""
 			m.view.inboxNotice = ""
 		}
 	case "down", "j":
-		if len(m.view.proposals) > 0 {
-			m.view.inboxCursor = (m.view.inboxCursor + 1) % len(m.view.proposals)
+		if totalItems > 0 {
+			m.view.inboxCursor = (m.view.inboxCursor + 1) % totalItems
 			m.view.inboxError = ""
 			m.view.inboxNotice = ""
 		}
 	case "enter":
-		if len(m.view.proposals) > 0 {
+		if totalItems == 0 {
+			return m, nil
+		}
+		idx := core.ClampInt(m.view.inboxCursor, 0, totalItems-1)
+		if idx < len(m.view.proposals) {
 			m.view.inboxK8sPath = ""
-			m.openProposalReview(m.view.inboxCursor)
+			m.view.inboxRemoteSelected = nil
+			m.openProposalReview(idx)
+		} else {
+			row := remote.Rows[idx-len(m.view.proposals)]
+			m.view.inboxRemoteSelected = &row
+			m.view.inboxScroll = 0
+			m.view.inboxError = ""
+			m.view.inboxState = inboxModeRemoteDetail
 		}
 	case "n":
 		if m.app.ProposalStore == nil {
@@ -251,9 +399,18 @@ func (m Model) handleInboxListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.view.input.SetValue("")
 		return m, m.view.input.Focus()
 	case "r":
+		var cmds []tea.Cmd
 		if m.app.ProposalStore != nil {
-			m.view.inboxNotice = "Refreshing proposals..."
-			return m, loadProposalsCmd(m.appCtx, m.app.ProposalStore, m.exportOpts)
+			cmds = append(cmds, loadProposalsCmd(m.appCtx, m.app.ProposalStore, m.exportOpts))
+		}
+		if m.app.ProviderLoader != nil && len(m.app.Providers) > 0 && !m.view.loading {
+			m.view.loadGen++
+			m.view.loading = true
+			cmds = append(cmds, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen))
+		}
+		if len(cmds) > 0 {
+			m.view.inboxNotice = "Refreshing local and remote inbox..."
+			return m, tea.Batch(cmds...)
 		}
 	}
 	return m, nil
@@ -362,6 +519,32 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.sanitizeLiveInput()
 		m.view.inboxError = ""
 		return m, cmd
+	}
+
+	// Read-only remote proposal detail screen (IN-6: zero approve/reject/withdraw/remove actions).
+	if m.view.inboxState == inboxModeRemoteDetail {
+		switch msg.String() {
+		case "esc", "q":
+			m.view.inboxState = inboxModeList
+			m.view.inboxRemoteSelected = nil
+			m.view.inboxScroll = 0
+			m.view.inboxError = ""
+			return m, nil
+		case "up", "k":
+			if m.view.inboxScroll > 0 {
+				m.view.inboxScroll--
+			}
+		case "down", "j":
+			m.view.inboxScroll++
+		case "pgup":
+			m.view.inboxScroll -= 8
+			if m.view.inboxScroll < 0 {
+				m.view.inboxScroll = 0
+			}
+		case "pgdown":
+			m.view.inboxScroll += 8
+		}
+		return m, nil
 	}
 
 	// Explicit drift confirmation modal (EB-9).
@@ -612,6 +795,52 @@ func renderInboxView(m Model, width, height int) string {
 		)
 		return strings.Join(lines, "\n")
 
+	case inboxModeRemoteDetail:
+		sel := m.view.inboxRemoteSelected
+		if sel == nil {
+			lines = append(lines, errorTextStyle.Render("Remote proposal no longer selected. Press Esc to return."))
+			return strings.Join(lines, "\n")
+		}
+		host := core.SanitizeText(sel.Host)
+		it := sel.Item
+		var detailLines []string
+		appendWrappedStyled(&detailLines, "REMOTE PROPOSAL (READ-ONLY — APPROVE ON SUBJECT HOST)", warnTextStyle.Bold(true), innerW)
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Host:     %s (%s)", core.SanitizeText(sel.HostDisplay), host), innerW)
+		appendWrappedPlain(&detailLines, fmt.Sprintf("ID:       %s   Status: %s   Target: %s", core.SanitizeText(it.ID), core.SanitizeText(it.UIStatus), core.SanitizeText(string(it.Target))), innerW)
+		if it.Drift != core.DriftNone && it.Drift != core.DriftClean {
+			appendWrappedStyled(&detailLines, fmt.Sprintf("Drift:    %s", core.SanitizeText(string(it.Drift))), warnTextStyle, innerW)
+		}
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Age:      %s", formatProposalAge(it.CreatedAt, time.Now())), innerW)
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Title:    %s", core.SanitizeText(it.Title)), innerW)
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Schedule: %s", core.SanitizeText(it.Schedule)), innerW)
+		detailLines = append(detailLines, "")
+		appendWrappedPlain(&detailLines, "Command text and SHA-256 content hash are intentionally omitted from remote --dump summaries (IN-1, IN-2).", innerW)
+		appendWrappedPlain(&detailLines, "Review the unmasked artifact and approve directly on the subject host:", innerW)
+		detailLines = append(detailLines, "")
+		appendWrappedStyled(&detailLines, "  ssh "+host, lipgloss.NewStyle().Foreground(softWhite).Bold(true), innerW)
+		appendWrappedStyled(&detailLines, "  crolendar-inbox show-proposal "+core.SanitizeText(it.ID), lipgloss.NewStyle().Foreground(softWhite).Bold(true), innerW)
+		appendWrappedStyled(&detailLines, "  crolendar-inbox approve --hash <hash-from-show-proposal> "+core.SanitizeText(it.ID), lipgloss.NewStyle().Foreground(softWhite).Bold(true), innerW)
+		detailLines = append(detailLines, "")
+		appendWrappedStyled(&detailLines, "Updated when you reload (press [r]); Crolendar runs no daemon.", mutedTextStyle, innerW)
+
+		availRows := height - len(lines) - 2
+		if availRows < 3 {
+			availRows = 3
+		}
+		maxScroll := len(detailLines) - availRows
+		if maxScroll < 0 {
+			maxScroll = 0
+		}
+		scroll := core.ClampInt(m.view.inboxScroll, 0, maxScroll)
+		end := scroll + availRows
+		if end > len(detailLines) {
+			end = len(detailLines)
+		}
+		for _, dl := range detailLines[scroll:end] {
+			lines = append(lines, dl)
+		}
+		return strings.Join(lines, "\n")
+
 	case inboxModeReview:
 		if m.view.inboxPreview == nil {
 			lines = append(lines, errorTextStyle.Render("Unable to render proposal preview. Press Esc to return."))
@@ -700,7 +929,13 @@ func renderInboxView(m Model, width, height int) string {
 	}
 
 	// Default: Inbox list view (inboxModeList).
-	if len(m.view.proposals) == 0 {
+	remote := m.remoteInbox()
+	if remote.HasRemoteHosts {
+		lines = append(lines, mutedTextStyle.Render(truncateWidth("Remote inbox is updated when you reload (press [r]); Crolendar runs no daemon.", innerW)))
+	}
+
+	totalItems := len(m.view.proposals) + len(remote.Rows)
+	if totalItems == 0 && len(remote.Notices) == 0 {
 		lines = append(lines,
 			"",
 			mutedTextStyle.Render("No job proposals yet."),
@@ -709,34 +944,83 @@ func renderInboxView(m Model, width, height int) string {
 		return strings.Join(lines, "\n")
 	}
 
+	var listLines []string
+	cursor := 0
+	if totalItems > 0 {
+		cursor = core.ClampInt(m.view.inboxCursor, 0, totalItems-1)
+	}
+	cursorLineIdx := 0
+	now := time.Now()
+
+	if len(m.view.proposals) > 0 {
+		if remote.HasRemoteHosts {
+			listLines = append(listLines, lipgloss.NewStyle().Bold(true).Foreground(softWhite).Render("LOCAL PROPOSALS"))
+		}
+		for i, p := range m.view.proposals {
+			drift := m.view.proposalDrifts[p.ID]
+			status := core.UIStatusLabel(p.State, drift)
+			age := formatProposalAge(p.CreatedAt, now)
+			prefix := "  "
+			rowStyle := lipgloss.NewStyle().Foreground(softWhite)
+			if i == cursor {
+				prefix = "> "
+				rowStyle = lipgloss.NewStyle().Foreground(white).Bold(true)
+				cursorLineIdx = len(listLines)
+			}
+			row := fmt.Sprintf("%s[%-14s] %-8s %-14s %-7s %s",
+				prefix, status, string(p.Target), truncateWidth(p.Proposer, 14), age, core.SanitizeText(p.Job.Title))
+			listLines = append(listLines, rowStyle.Render(truncateWidth(row, innerW)))
+		}
+	}
+
+	if len(remote.Rows) > 0 || len(remote.Notices) > 0 {
+		if len(listLines) > 0 {
+			listLines = append(listLines, "")
+		}
+		listLines = append(listLines, lipgloss.NewStyle().Bold(true).Foreground(purple).Render("WAITING ON YOU (REMOTE — read-only)"))
+		for _, n := range remote.Notices {
+			st := warnTextStyle
+			if n.Severity == alertError {
+				st = errorTextStyle
+			}
+			listLines = append(listLines, st.Render(truncateWidth("  ! "+n.Text, innerW)))
+		}
+		for rIdx, rr := range remote.Rows {
+			globalIdx := len(m.view.proposals) + rIdx
+			age := formatProposalAge(rr.Item.CreatedAt, now)
+			prefix := "  "
+			rowStyle := lipgloss.NewStyle().Foreground(softWhite)
+			if globalIdx == cursor {
+				prefix = "> "
+				rowStyle = lipgloss.NewStyle().Foreground(white).Bold(true)
+				cursorLineIdx = len(listLines)
+			}
+			row := fmt.Sprintf("%s[%-12s] [%-14s] %-8s %-7s %s",
+				prefix,
+				truncateWidth(rr.HostDisplay, 12),
+				truncateWidth(rr.Item.UIStatus, 14),
+				string(rr.Item.Target),
+				age,
+				core.SanitizeText(rr.Item.Title),
+			)
+			listLines = append(listLines, rowStyle.Render(truncateWidth(row, innerW)))
+		}
+	}
+
 	availRows := height - len(lines) - 1
 	if availRows < 1 {
 		availRows = 1
 	}
-	cursor := core.ClampInt(m.view.inboxCursor, 0, len(m.view.proposals)-1)
 	start := 0
-	if cursor >= availRows {
-		start = cursor - availRows + 1
+	if cursorLineIdx >= availRows {
+		start = cursorLineIdx - availRows + 1
 	}
 	end := start + availRows
-	if end > len(m.view.proposals) {
-		end = len(m.view.proposals)
+	if end > len(listLines) {
+		end = len(listLines)
 	}
-	now := time.Now()
 	for i := start; i < end; i++ {
-		p := m.view.proposals[i]
-		drift := m.view.proposalDrifts[p.ID]
-		status := core.UIStatusLabel(p.State, drift)
-		age := formatProposalAge(p.CreatedAt, now)
-		prefix := "  "
-		rowStyle := lipgloss.NewStyle().Foreground(softWhite)
-		if i == cursor {
-			prefix = "> "
-			rowStyle = lipgloss.NewStyle().Foreground(white).Bold(true)
-		}
-		row := fmt.Sprintf("%s[%-14s] %-8s %-14s %-7s %s",
-			prefix, status, string(p.Target), truncateWidth(p.Proposer, 14), age, core.SanitizeText(p.Job.Title))
-		lines = append(lines, rowStyle.Render(truncateWidth(row, innerW)))
+		lines = append(lines, listLines[i])
 	}
 	return strings.Join(lines, "\n")
 }

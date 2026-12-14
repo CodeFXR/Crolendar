@@ -43,21 +43,27 @@ jobs:
       - name: Run race-enabled test suite
         run: go test -count=1 -race -v ./...
 
-      - name: Cross-compile Linux binaries and verify core-only boundary
+      - name: Cross-compile Linux binaries and verify core/inbox import boundaries
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/crolendar
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/crolendar-core ./cmd/crolendar-core
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-core
-          if go version -m /tmp/crolendar-core | grep -iE 'charmbracelet|bubbletea|lipgloss|bubbles|modelcontextprotocol|k8s\.io'; then
-            echo "crolendar-core binary must not depend on TUI, MCP, or Kubernetes modules"
-            exit 1
-          fi
-          if go list -f '{{.Deps}}' ./cmd/crolendar-core | grep -E 'internal/(sshinit|tui|mcp|k8s)'; then
-            echo "crolendar-core binary must not import sshinit, tui, mcp, or k8s packages"
-            exit 1
-          fi
-          rm -f /tmp/crolendar-core
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/crolendar-inbox ./cmd/crolendar-inbox
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-inbox
+          for bin in /tmp/crolendar-core /tmp/crolendar-inbox; do
+            if go version -m "$bin" | grep -iE 'charmbracelet|bubbletea|lipgloss|bubbles|modelcontextprotocol|k8s\.io'; then
+              echo "$bin binary must not depend on TUI, MCP, or Kubernetes modules"
+              exit 1
+            fi
+          done
+          for pkg in ./cmd/crolendar-core ./cmd/crolendar-inbox; do
+            if go list -f '{{.Deps}}' "$pkg" | grep -E 'internal/(sshinit|tui|mcp|k8s)'; then
+              echo "$pkg must not import sshinit, tui, mcp, or k8s packages"
+              exit 1
+            fi
+          done
+          rm -f /tmp/crolendar-core /tmp/crolendar-inbox
 
       - name: Check zero-emoji policy
         run: |

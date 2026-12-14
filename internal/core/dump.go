@@ -40,13 +40,14 @@ type DumpProviderStatus struct {
 // DumpEnvelope is the versioned stdout wire format produced by `crolendar --dump`
 // and consumed by remote transports (SSH).
 type DumpEnvelope struct {
-	SchemaVersion int                  `json:"schema_version"`
-	HostTimeZone  string               `json:"host_timezone,omitempty"`
-	GeneratedAt   time.Time            `json:"generated_at"`
-	Jobs          []JobSpec            `json:"jobs"`
-	Statuses      []DumpProviderStatus `json:"statuses,omitempty"`
-	History       *HistorySummary      `json:"history,omitempty"`
-	Warnings      []string             `json:"warnings,omitempty"`
+	SchemaVersion int                   `json:"schema_version"`
+	HostTimeZone  string                `json:"host_timezone,omitempty"`
+	GeneratedAt   time.Time             `json:"generated_at"`
+	Jobs          []JobSpec             `json:"jobs"`
+	Statuses      []DumpProviderStatus  `json:"statuses,omitempty"`
+	History       *HistorySummary       `json:"history,omitempty"`
+	Proposals     *DumpProposalsSummary `json:"proposals,omitempty"`
+	Warnings      []string              `json:"warnings,omitempty"`
 }
 
 // DetectLocalTimeZone resolves the current host's IANA timezone name so remote
@@ -210,6 +211,9 @@ func EncodeDumpEnvelope(env DumpEnvelope) ([]byte, error) {
 	if err := validateHistorySummary(env.History); err != nil {
 		return nil, fmt.Errorf("invalid dump history summary: %w", err)
 	}
+	if err := sanitizeAndValidateDumpProposalsSummary(env.Proposals); err != nil {
+		return nil, fmt.Errorf("invalid dump proposals summary: %w", err)
+	}
 	for i := range env.Statuses {
 		if err := validateHistorySummary(env.Statuses[i].History); err != nil {
 			return nil, fmt.Errorf("invalid dump status[%d] history summary: %w", i, err)
@@ -226,8 +230,9 @@ func EncodeDumpEnvelope(env DumpEnvelope) ([]byte, error) {
 }
 
 // DecodeDumpEnvelope strictly validates and decodes a remote `crolendar --dump` payload.
-// Rejects oversized payloads, duplicate keys, unknown fields, trailing data, mismatched
-// schema versions (TR-5), invalid timezones, and invalid JobSpecs.
+// Rejects oversized payloads, duplicate keys, trailing data, mismatched schema versions
+// (TR-5), invalid timezones, and invalid JobSpecs. Unknown top-level envelope fields
+// from newer probes are ignored for forward compatibility (IN-3).
 func DecodeDumpEnvelope(data []byte) (DumpEnvelope, error) {
 	if len(data) > maxDumpJSONBytes {
 		return DumpEnvelope{}, fmt.Errorf("remote dump output exceeds %d-byte limit", maxDumpJSONBytes)
@@ -241,7 +246,6 @@ func DecodeDumpEnvelope(data []byte) (DumpEnvelope, error) {
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
 	var env DumpEnvelope
 	if err := dec.Decode(&env); err != nil {
 		return DumpEnvelope{}, fmt.Errorf("invalid remote dump JSON: %w", err)
@@ -277,6 +281,9 @@ func DecodeDumpEnvelope(data []byte) (DumpEnvelope, error) {
 	if err := validateHistorySummary(env.History); err != nil {
 		return DumpEnvelope{}, fmt.Errorf("invalid remote history summary: %w", err)
 	}
+	if err := sanitizeAndValidateDumpProposalsSummary(env.Proposals); err != nil {
+		return DumpEnvelope{}, fmt.Errorf("invalid remote proposals summary: %w", err)
+	}
 	for i := range env.Statuses {
 		if err := validateHistorySummary(env.Statuses[i].History); err != nil {
 			return DumpEnvelope{}, fmt.Errorf("invalid remote status[%d] history summary: %w", i, err)
@@ -297,9 +304,22 @@ func DecodeDumpEnvelope(data []byte) (DumpEnvelope, error) {
 	return env, nil
 }
 
+// DumpOptions configures optional read-only inputs for RunDumpWithOptions.
+type DumpOptions struct {
+	ProposalsPath string
+	ExportOpts    ExportOptions
+}
+
 // RunDump executes local providers headlessly (or uses DemoJobs when demo is true)
 // and writes a single versioned DumpEnvelope JSON line to w.
 func RunDump(ctx context.Context, providers []JobProvider, demo bool, w io.Writer) error {
+	return RunDumpWithOptions(ctx, providers, demo, DumpOptions{}, w)
+}
+
+// RunDumpWithOptions executes local providers headlessly, attaches a strictly
+// read-only bounded summary of local proposals.json (IN-1..IN-8), and writes a
+// single versioned DumpEnvelope JSON line to w.
+func RunDumpWithOptions(ctx context.Context, providers []JobProvider, demo bool, opts DumpOptions, w io.Writer) error {
 	var res ProviderLoadResult
 	if demo {
 		jobs := DemoJobs()
@@ -316,6 +336,9 @@ func RunDump(ctx context.Context, providers []JobProvider, demo bool, w io.Write
 	env, err := BuildDumpEnvelope(res, DetectLocalTimeZone(), time.Now())
 	if err != nil {
 		return err
+	}
+	if !demo {
+		env.Proposals = ReadProposalsSummary(ctx, opts.ProposalsPath, opts.ExportOpts)
 	}
 	blob, err := EncodeDumpEnvelope(env)
 	if err != nil {

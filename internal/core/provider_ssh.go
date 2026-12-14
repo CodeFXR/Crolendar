@@ -260,11 +260,18 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		jobs = append(jobs, job)
 	}
 
+	proposalsSummary := CloneDumpProposalsSummary(env.Proposals)
+	if proposalsSummary == nil {
+		// IN-3: older crolendar-core without proposals summary field -> unknown, never 0.
+		proposalsSummary = &DumpProposalsSummary{State: ProposalsSummaryUnknown}
+	}
+
 	return ProviderResult{
 		Jobs:         jobs,
 		Warnings:     warnings,
 		SkippedCount: skippedTotal,
 		History:      env.History,
+		Proposals:    proposalsSummary,
 	}, nil
 }
 

@@ -181,7 +181,10 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 		arch := deps.remoteArchDetector(ctx, target, deps.version)
 		fmt.Fprintf(deps.stdout, "SSH auth succeeded, but crolendar-core is not installed on %s.\n", target)
 		if arch.InstallCmd != "" {
-			fmt.Fprintf(deps.stdout, "Detected %s/%s. Run this on the remote server:\n\n  %s\n\n", arch.OS, arch.Arch, arch.InstallCmd)
+			fmt.Fprintf(deps.stdout, "Detected %s/%s. Run this on the remote server for read-only monitoring (crolendar-core):\n\n  %s\n\n", arch.OS, arch.Arch, arch.InstallCmd)
+			if arch.InboxInstallCmd != "" {
+				fmt.Fprintf(deps.stdout, "Optional: if you also propose/approve jobs locally on this server (crolendar-inbox):\n\n  %s\n\n", arch.InboxInstallCmd)
+			}
 		} else if arch.Note != "" {
 			fmt.Fprintf(deps.stdout, "%s\n", arch.Note)
 		}

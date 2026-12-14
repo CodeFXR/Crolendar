@@ -6,12 +6,13 @@ Instructions for coding agents working *on* this repository. (For agents *using*
 
 - **Go toolchain:** Go `1.26.x` (see `go.mod`).
 - **Format:** `gofmt -l .` must produce no output.
-- **Build both binaries:**
+- **Build all three binaries:**
   ```bash
   go build ./cmd/crolendar
   CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/crolendar-core
+  CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/crolendar-inbox
   ```
-  Verify `crolendar-core` stays free of `charmbracelet`, `bubbletea`, `lipgloss`, `bubbles`, `modelcontextprotocol`, `k8s.io`, and `internal/sshinit` (`go version -m` and `go list` are checked in CI).
+  Verify both `crolendar-core` and `crolendar-inbox` stay free of `charmbracelet`, `bubbletea`, `lipgloss`, `bubbles`, `modelcontextprotocol`, `k8s.io`, and `internal/sshinit` (`go version -m` and `go list` are checked in CI).
 - **Vet across platforms:**
   ```bash
   go vet ./...
@@ -27,11 +28,13 @@ Instructions for coding agents working *on* this repository. (For agents *using*
 
 - **One core, many clients:** `internal/core` owns `JobSpec`, schedule parsing/evaluation, config/proposal/own-job stores, local providers, journald history, SSH transport, and the Export Bridge. Clients are thin layers over `core`:
   - `cmd/crolendar` — workstation CLI entrypoint (`main.go`, `cli_host.go`, `cli_proposals.go`, `cli_skill.go`)
+  - `cmd/crolendar-core` — strictly read-only host-local remote probe (`internal/core` only)
+  - `cmd/crolendar-inbox` — host-local Export Bridge CLI (`internal/core` + `internal/proposalcli` only)
+  - `internal/proposalcli` — shared Export Bridge CLI dispatch consumed by both `cmd/crolendar` and `cmd/crolendar-inbox`
   - `internal/tui` — Bubble Tea interactive terminal UI
-  - `internal/sshinit` — OpenSSH guided onboarding helpers (`crolendar host init` and TUI Hosts setup; never imported by `crolendar-core`)
+  - `internal/sshinit` — OpenSSH guided onboarding helpers (`crolendar host init` and TUI Hosts setup; never imported by `crolendar-core` or `crolendar-inbox`)
   - `internal/mcp` — stdio-only MCP server (7 tools)
   - `internal/k8s` — read-only Kubernetes `batch/v1` `CronJobs`/`Jobs` adapter
-  - `cmd/crolendar-core` — minimal host-local remote probe (`internal/core` only)
 - **Single occurrence engine:** `JobSpec` is declarative data evaluated exclusively by `internal/core/schedule.go`. Decision B evaluates occurrences in the job's timezone and projects them into the viewer's timezone.
 - **Isolated providers:** All sources (`cron`, `systemd`, `crolendar`, `ssh:<host>`, `k8s:<ctx>`) run behind `core.ProviderLoader` with hard per-provider deadlines (`5s`), panic recovery, and last-known retention (`TR-4`) on transient failure.
 - **Embedded skill single source of truth:** `skills/crolendar/SKILL.md` is embedded via `//go:embed` in `skills/embed.go` and consumed by `cmd/crolendar/cli_skill.go`. Never duplicate it as a Go string literal.
