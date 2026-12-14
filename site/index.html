@@ -260,7 +260,7 @@ crolendar --demo</code></pre>
                 <span>bash (headless Linux server one-liner: auto amd64/arm64, SHA-256 verified)</span>
                 <button class="code-copy" type="button" data-copy-target="cmd-remote" data-copy-label="Copy">Copy</button>
               </div>
-              <pre class="code-pre"><code id="cmd-remote">ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') &amp;&amp; curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_${ARCH}.tar.gz" &amp;&amp; curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/checksums.txt" &amp;&amp; grep -F "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - &amp;&amp; tar -xzf "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" crolendar-core &amp;&amp; sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core &amp;&amp; rm -f "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" checksums.txt crolendar-core</code></pre>
+              <pre class="code-pre"><code id="cmd-remote">(d=$(mktemp -d) &amp;&amp; trap 'rm -rf "$d"' EXIT &amp;&amp; cd "$d" &amp;&amp; ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') &amp;&amp; curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_${ARCH}.tar.gz" &amp;&amp; curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/checksums.txt" &amp;&amp; grep -F "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - &amp;&amp; tar -xzf "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" crolendar-core &amp;&amp; sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)</code></pre>
             </div>
           </div>
 

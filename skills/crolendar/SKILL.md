@@ -97,6 +97,7 @@ When handing off a proposal or recovery step to the user, explain the exact comm
 
 | Human-Only Command | When to Tell the Human |
 |---|---|
+| `crolendar host init [--label <name>] <target>` | Human-only: guided SSH host onboarding via OpenSSH (`known_hosts` fingerprint verification, `ssh-copy-id` handover, `crolendar-core` arch guidance, and saving to `config.json`) |
 | `crolendar set-k8s-output <id> <path>` | Human-only: bind local YAML destination for a `k8s_yaml` proposal (recomputes `content_hash`) |
 | `crolendar approve --hash <sha256> [--k8s-output] [--force-drift] <id>` | Human-only: approve and materialize after reviewing `show-proposal <id>` (re-exporting a `missing` artifact does not require `--force-drift`; `drifted` requires `--force-drift`) |
 | `crolendar reject [--reason <text>] <id>` | Human-only: reject a pending proposal |
@@ -109,7 +110,7 @@ Exported artifacts: `systemd` writes user units (`~/.config/systemd/user/crolend
 
 ## Explaining TUI Navigation and Config to Humans
 
-- **TUI views (`1`–`9`):** `1` Agenda, `2` Month, `3` Week, `4` Day, `5` History (`e` failures-only, `Enter`/`i` inspect), `6` Hosts (`a` add alias/hostname/IPv4/IPv6/`user@host`, `e` relabel, `t` test, `d` remove), `7` Inbox (human proposal review/approval), `8` Alerts (full wrapped errors/warnings/suspended notices; `d` clear one, `c` clear all; resolved issues prune on clean reload while outage-affected hosts preserve dismissals), `9` Settings (Tool Controls `Hide system defaults` + collapsed `Host -> Scheduler -> Job` color tree; `c` group/job color, `x` clear; precedence `per-job > host|sched > host > default`).
+- **TUI views (`1`–`9`):** `1` Agenda, `2` Month, `3` Week, `4` Day, `5` History (`e` failures-only, `Enter`/`i` inspect), `6` Hosts (`a` add + guided SSH onboarding, `i` guided setup on existing host, `e` relabel, `t` test, `d` remove), `7` Inbox (human proposal review/approval), `8` Alerts (full wrapped errors/warnings/suspended notices; `d` clear one, `c` clear all; resolved issues prune on clean reload while outage-affected hosts preserve dismissals), `9` Settings (Tool Controls `Hide system defaults` + collapsed `Host -> Scheduler -> Job` color tree; `c` group/job color, `x` clear; precedence `per-job > host|sched > host > default`).
 - **Composable filters:** `f`/`F` source, `g`/`G` host/cluster, `n`/`N` k8s namespace, `s` hide/show OS system defaults, `0` reset, `i` Job Inspector, `r` reload, `?` help.
 - **Schedule & timezone rules:** 5-field Vixie cron uses OR when both DOM and DOW are restricted; `CRON_TZ` shifts schedule evaluation (`TZ` does not). Decision B evaluates in job timezone and displays in viewer timezone; DST gaps are skipped and fall-back folds take the earlier instant.
 - **Config files (`$XDG_CONFIG_HOME/crolendar/`, human-managed):** `config.json` (schema v2: `overrides`, `group_overrides`, `dismissed_alerts`, `hosts`, `kube_context`, `hide_system_defaults`; secret-free per `HM-1`), `jobs.json`, `proposals.json`. On malformed/duplicate config fields, `HM-2` pauses disk writes until the human repairs `config.json`.

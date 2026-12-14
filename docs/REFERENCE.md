@@ -47,7 +47,7 @@ Linux packages are also published for `crolendar` (`.deb`, `.rpm`, `.apk`, and A
 Quick SHA-256 verified one-liner for headless Linux servers (auto-detects `amd64` / `arm64`, installs to `/usr/local/bin/crolendar-core`):
 
 ```bash
-ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/checksums.txt" && grep -F "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core && rm -f "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" checksums.txt crolendar-core
+(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/checksums.txt" && grep -F "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)
 ```
 
 Or install step-by-step with Cosign verification:
@@ -126,6 +126,28 @@ crolendar-core --dump
 
 ---
 
+<a id="ssh-host-onboarding"></a>
+## SSH Host Onboarding (`crolendar host init` & TUI Hosts `6`)
+
+*(Available on builds from `main` and upcoming releases.)*
+
+Onboard any `~/.ssh/config` alias, hostname, IPv4/IPv6 address, or `user@host` without storing credentials in Crolendar:
+
+```bash
+# Guided CLI onboarding
+crolendar host init ops@192.168.1.50
+crolendar host init --label prod-db prod-1
+```
+
+Or open the TUI, press `6` (Hosts), and press `a` (Add Host) or `i` (Setup on an existing host). Both paths share the same 4-step workflow:
+
+1. **Silent strict probe:** Runs `BatchMode=yes` with `StrictHostKeyChecking=yes`. If the host already works, save immediately with zero prompts.
+2. **Host-key check:** Unknown hosts display the scanned SHA-256 fingerprint and require explicit confirmation before appending atomically (`0600`, symlink-refusing) to `~/.ssh/known_hosts`. Changed host keys hard-stop with no override (`TR-1`). `ProxyJump`/`ProxyCommand` targets route through interactive OpenSSH verification (`StrictHostKeyChecking=ask`).
+3. **OpenSSH key handover:** If key authentication is not yet set up, Crolendar hands your terminal directly to OpenSSH `ssh-copy-id -o StrictHostKeyChecking=yes` (or `ssh-keygen -t ed25519` if no local key exists). Passwords, passphrases, and 2FA go straight to OpenSSH and never transit Crolendar.
+4. **Probe & `crolendar-core` check:** Re-tests on the strict production path. If `crolendar-core` is missing (exit `127`), Crolendar detects the remote OS/architecture (`uname -sm`) and prints the exact SHA-256 verified `/usr/local/bin/crolendar-core` install command to run on that server; press `t` to retry once installed.
+
+---
+
 <a id="kubernetes-rbac"></a>
 ## Least-Privilege Kubernetes RBAC
 
@@ -158,7 +180,7 @@ rules:
 | `g` / `G` | Cycle remote host / cluster filter (`0` resets source, host & namespace filters) |
 | `s` | Hide / show OS system default timers (persisted in `config.json`) |
 | `n` / `N` | Cycle Kubernetes namespace filter |
-| `i` | Open Job Inspector (schedule, timezone, recent runs) |
+| `i` | Open Job Inspector (or run guided SSH host setup on selected host in Hosts view `6`) |
 | `r` | Reload providers |
 | `?` | Keyboard help overlay |
 | `q` / `Ctrl+c` | Quit |

@@ -65,6 +65,7 @@
       <ul class="docs-nav">
         <li><a href="#install-and-verification">Install &amp; Verification</a></li>
         <li><a href="#cli-flags">CLI Flags &amp; Usage</a></li>
+        <li><a href="#ssh-host-onboarding">SSH Host Onboarding</a></li>
         <li><a href="#kubernetes-rbac">Kubernetes RBAC</a></li>
         <li><a href="#controls">TUI Controls</a></li>
         <li><a href="#export-bridge-cli">Export Bridge CLI</a></li>
@@ -78,7 +79,7 @@
 
       <div id="docs-empty" class="empty-filter" hidden>
         <h2 class="doc-h2">No matching sections</h2>
-        <p class="prose">No documentation section matched your filter term. Clear the filter to view all eight reference sections.</p>
+        <p class="prose">No documentation section matched your filter term. Clear the filter to view all nine reference sections.</p>
         <button id="docs-filter-reset" class="btn btn-primary" type="button">Reset filter</button>
       </div>
 
@@ -149,7 +150,7 @@ crolendar --version</code></pre>
             <span>bash (headless server one-liner: auto amd64/arm64, SHA-256 verified)</span>
             <button class="code-copy" type="button" data-copy-target="doc-cmd-core-one" data-copy-label="Copy">Copy</button>
           </div>
-          <pre class="code-pre"><code id="doc-cmd-core-one">ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') &amp;&amp; curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_${ARCH}.tar.gz" &amp;&amp; curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/checksums.txt" &amp;&amp; grep -F "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - &amp;&amp; tar -xzf "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" crolendar-core &amp;&amp; sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core &amp;&amp; rm -f "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" checksums.txt crolendar-core</code></pre>
+          <pre class="code-pre"><code id="doc-cmd-core-one">(d=$(mktemp -d) &amp;&amp; trap 'rm -rf "$d"' EXIT &amp;&amp; cd "$d" &amp;&amp; ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') &amp;&amp; curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_${ARCH}.tar.gz" &amp;&amp; curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/checksums.txt" &amp;&amp; grep -F "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - &amp;&amp; tar -xzf "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" crolendar-core &amp;&amp; sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)</code></pre>
         </div>
         <div class="code-block">
           <div class="code-head">
@@ -241,6 +242,35 @@ crolendar-core --dump</code></pre>
         </div>
       </section>
 
+      <section id="ssh-host-onboarding" class="doc-section" data-doc-section data-keywords="ssh host init onboarding setup known_hosts fingerprint ssh-copy-id ssh-keygen proxyjump crolendar-core">
+        <h2 class="doc-h2">SSH Host Onboarding</h2>
+        <p class="prose">
+          Available on builds from <code>main</code> and upcoming releases. Onboard any <code>~/.ssh/config</code> alias, hostname, IPv4/IPv6 address, or <code>user@host</code> without storing credentials in Crolendar.
+        </p>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span>bash (guided CLI host onboarding)</span>
+            <button class="code-copy" type="button" data-copy-target="doc-cmd-host-init" data-copy-label="Copy">Copy</button>
+          </div>
+          <pre class="code-pre"><code id="doc-cmd-host-init"># Onboard a remote host via OpenSSH and save it to config.json
+crolendar host init ops@192.168.1.50
+
+# Onboard an ~/.ssh/config alias with a custom TUI label
+crolendar host init --label prod-db prod-1</code></pre>
+        </div>
+
+        <p class="prose">
+          Inside the TUI, open Hosts (key <code>6</code>) and press <code>a</code> to add a new host or <code>i</code> to run guided setup on an existing host. Both CLI and TUI share the same four-step workflow:
+        </p>
+        <ul class="spec-list">
+          <li><strong>1. Silent strict probe:</strong> Tests with <code>BatchMode=yes</code> and <code>StrictHostKeyChecking=yes</code>. If the host already answers, save immediately with zero prompts.</li>
+          <li><strong>2. Host-key check:</strong> Unknown hosts display the scanned SHA-256 fingerprint and require explicit confirmation before appending atomically (<code>0600</code>, symlink-refusing) to <code>~/.ssh/known_hosts</code>. Changed host keys hard-stop with no override. <code>ProxyJump</code>/<code>ProxyCommand</code> hosts route to interactive OpenSSH verification (<code>StrictHostKeyChecking=ask</code>).</li>
+          <li><strong>3. OpenSSH key handover:</strong> If key auth is not yet authorized, Crolendar hands your terminal directly to OpenSSH <code>ssh-copy-id -o StrictHostKeyChecking=yes</code> (or <code>ssh-keygen -t ed25519</code> if no local key exists). Passwords, passphrases, and 2FA go straight to OpenSSH and never transit Crolendar.</li>
+          <li><strong>4. Probe and <code>crolendar-core</code> check:</strong> Re-tests on the strict production path. If <code>crolendar-core</code> is missing (exit <code>127</code>), Crolendar detects the remote architecture (<code>uname -sm</code>) and shows the exact SHA-256 verified <code>/usr/local/bin/crolendar-core</code> install command for that server; press <code>t</code> to retry once installed.</li>
+        </ul>
+      </section>
+
       <section id="kubernetes-rbac" class="doc-section" data-doc-section data-keywords="kubernetes k8s rbac clusterrole batch cronjobs jobs readonly">
         <h2 class="doc-h2">Least-Privilege Kubernetes RBAC</h2>
         <p class="prose">
@@ -282,7 +312,7 @@ rules:
               <tr><td><code>g</code> / <code>G</code></td><td>Cycle remote host or cluster filter (<code>0</code> resets source, host, and namespace filters)</td></tr>
               <tr><td><code>s</code></td><td>Hide or show OS system default timers (persisted in <code>config.json</code>)</td></tr>
               <tr><td><code>n</code> / <code>N</code></td><td>Cycle Kubernetes namespace filter</td></tr>
-              <tr><td><code>i</code></td><td>Open Job Inspector (schedule, timezone, recent runs)</td></tr>
+              <tr><td><code>i</code></td><td>Open Job Inspector (or run guided SSH host setup on selected host in Hosts view <code>6</code>)</td></tr>
               <tr><td><code>r</code></td><td>Reload providers</td></tr>
               <tr><td><code>?</code></td><td>Keyboard help overlay</td></tr>
               <tr><td><code>q</code> / <code>Ctrl+c</code></td><td>Quit</td></tr>
