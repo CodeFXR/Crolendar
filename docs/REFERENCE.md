@@ -7,20 +7,20 @@ Detailed installation verification, CLI flags, TUI controls, Kubernetes RBAC, Ex
 <a id="install-and-verification"></a>
 ## Install and Verification
 
-Two static Linux (`amd64` and `arm64`) binaries are published on the [Releases](https://github.com/CodeFXR/Crolendar/releases) page:
+Three static Linux (`amd64` and `arm64`) binaries are published on the [Releases](https://github.com/CodeFXR/Crolendar/releases) page:
 
 | Binary | Where to install | Contains |
 |---|---|---|
 | **`crolendar`** | Machine you look **at** (workstation) | TUI + `--dump` + SSH client + Kubernetes + Export Bridge + `crolendar mcp` |
 | **`crolendar-core`** | Machines you look **into** (SSH remotes, monitor-only) | Strictly read-only host-local `--dump` probe (`cron`, `systemd`, `journald`, `jobs.json`, read-only `proposals.json` summary; no TUI, no MCP, no Kubernetes, no write/export path) |
-| **`crolendar-inbox`** *(from `main` / next release)* | Subject servers where jobs are proposed & approved locally | Host-local Export Bridge CLI only (`propose`, `proposals`, `show-proposal`, `set-k8s-output`, `approve --hash`, `reject`, `withdraw`, `remove-export`, `--version`; no TUI, no MCP, no Kubernetes client, no SSH) |
+| **`crolendar-inbox`** | Subject servers where jobs are proposed & approved locally | Host-local Export Bridge CLI only (`propose`, `proposals`, `show-proposal`, `set-k8s-output`, `approve --hash`, `reject`, `withdraw`, `remove-export`, `--version`; no TUI, no MCP, no Kubernetes client, no SSH) |
 
 Kubernetes clusters need nothing installed on cluster nodes.
 
-### Workstation (`crolendar`) — tarball + verification
+### Workstation (`crolendar`) — tarball, packages, Go install, and verification
 
 ```bash
-VERSION=0.1.0
+VERSION=0.2.0
 ARCH=amd64    # amd64 or arm64
 
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar_${VERSION}_linux_${ARCH}.tar.gz"
@@ -41,20 +41,30 @@ install -m 0755 crolendar ~/.local/bin/crolendar
 crolendar --version
 ```
 
-Linux packages are also published for `crolendar` (`.deb`, `.rpm`, `.apk`, and Arch `.pkg.tar.zst` via `sudo pacman -U "crolendar_${VERSION}_linux_${ARCH}.pkg.tar.zst"`).
-
-### Remote SSH host (`crolendar-core`) — headless one-liner, tarball, packages, and verification
-
-Quick SHA-256 verified one-liner for headless Linux servers (auto-detects `amd64` / `arm64`, installs to `/usr/local/bin/crolendar-core`):
+Linux packages are also published for `crolendar` (`.deb`, `.rpm`, `.apk`, and Arch `.pkg.tar.zst` via `sudo pacman -U "crolendar_${VERSION}_linux_${ARCH}.pkg.tar.zst"`), or build from source with Go 1.26+:
 
 ```bash
-(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/crolendar-core_0.1.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/checksums.txt" && grep -F "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-core_0.1.0_linux_${ARCH}.tar.gz" crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)
+go install github.com/CodeFXR/Crolendar/cmd/crolendar@v0.2.0
+```
+
+### Remote SSH host (`crolendar-core` and optional `crolendar-inbox`) — headless one-liners, tarballs, and packages
+
+Quick SHA-256 verified one-liner for monitor-only headless Linux servers (auto-detects `amd64` / `arm64`, installs to `/usr/local/bin/crolendar-core`):
+
+```bash
+(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-core_0.2.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/checksums.txt" && grep -F "crolendar-core_0.2.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-core_0.2.0_linux_${ARCH}.tar.gz" crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)
+```
+
+Optional SHA-256 verified one-liner for subject servers that also propose and approve jobs locally (`/usr/local/bin/crolendar-inbox`):
+
+```bash
+(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-inbox_0.2.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/checksums.txt" && grep -F "crolendar-inbox_0.2.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-inbox_0.2.0_linux_${ARCH}.tar.gz" crolendar-inbox && sudo install -m 0755 crolendar-inbox /usr/local/bin/crolendar-inbox)
 ```
 
 Or install step-by-step with Cosign verification:
 
 ```bash
-VERSION=0.1.0
+VERSION=0.2.0
 ARCH=amd64    # amd64 or arm64
 
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar-core_${VERSION}_linux_${ARCH}.tar.gz"
@@ -75,7 +85,7 @@ sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core
 crolendar-core --version
 ```
 
-Or install the Linux package directly (`.deb`, `.rpm`, or `.apk` from Releases, after verifying `checksums.txt` with `grep -F "<package>" checksums.txt | sha256sum -c -`):
+Or install the Linux package directly (`.deb`, `.rpm`, `.apk`, or Arch `.pkg.tar.zst` from Releases for `crolendar-core` or `crolendar-inbox`, after verifying `checksums.txt` with `grep -F "<package>" checksums.txt | sha256sum -c -`):
 
 ```bash
 # Debian / Ubuntu
@@ -83,6 +93,9 @@ sudo dpkg -i "crolendar-core_${VERSION}_linux_${ARCH}.deb"
 
 # Fedora / RHEL
 sudo rpm -i "crolendar-core_${VERSION}_linux_${ARCH}.rpm"
+
+# Arch Linux
+sudo pacman -U "crolendar-core_${VERSION}_linux_${ARCH}.pkg.tar.zst"
 
 # Alpine
 sudo apk add --allow-untrusted "crolendar-core_${VERSION}_linux_${ARCH}.apk"
@@ -129,8 +142,6 @@ crolendar-core --dump
 
 <a id="ssh-host-onboarding"></a>
 ## SSH Host Onboarding (`crolendar host init` & TUI Hosts `6`)
-
-*(Available on builds from `main` and upcoming releases.)*
 
 Onboard any `~/.ssh/config` alias, hostname, IPv4/IPv6 address, or `user@host` without storing credentials in Crolendar:
 
@@ -200,8 +211,6 @@ Crolendar never runs jobs and never runs a background daemon. Approved proposals
 Every export requires explicit human review of the unmasked command, schedule, next 3 runs, and exact generated artifact, bound to its SHA-256 content hash. Any mutation after review voids approval.
 
 ### Subject-side approvals (`crolendar-inbox`) and remote Inbox pull model
-
-*(Available on builds from `main` and upcoming releases.)*
 
 On remote Linux servers where jobs are proposed and approved locally, install `crolendar-inbox` alongside read-only `crolendar-core`:
 

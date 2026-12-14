@@ -232,8 +232,8 @@ func TestFormatCoreInstallInfo(t *testing.T) {
 	}
 
 	arm := FormatCoreInstallInfo("Linux aarch64", "dev+abc1234")
-	if arm.Arch != "arm64" || !strings.Contains(arm.InstallCmd, "crolendar-core_0.1.0_linux_arm64.tar.gz") {
-		t.Fatalf("expected arm64 fallback version 0.1.0, got %+v", arm)
+	if arm.Arch != "arm64" || !strings.Contains(arm.InstallCmd, "crolendar-core_0.2.0_linux_arm64.tar.gz") {
+		t.Fatalf("expected arm64 fallback version 0.2.0, got %+v", arm)
 	}
 
 	mac := FormatCoreInstallInfo("Darwin arm64", "0.1.0")

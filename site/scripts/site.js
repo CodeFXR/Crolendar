@@ -174,7 +174,7 @@
   }
 
   function initDownloadMenus() {
-    var base = "https://github.com/CodeFXR/Crolendar/releases/download/v0.1.0/";
+    var base = "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/";
     var menus = document.querySelectorAll("[data-download-menu]");
     menus.forEach(function (menu) {
       var trigger = menu.querySelector("[data-download-trigger]");

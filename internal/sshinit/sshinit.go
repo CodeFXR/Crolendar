@@ -20,7 +20,7 @@ import (
 const (
 	defaultCommandTimeout = 6 * time.Second
 	maxOutputBytes        = 64 * 1024
-	defaultReleaseVersion = "0.1.0"
+	defaultReleaseVersion = "0.2.0"
 )
 
 // CommandRunner executes a local command with bounded stdout/stderr for testability.
