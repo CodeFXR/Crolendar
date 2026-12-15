@@ -1867,7 +1867,34 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
 .arch-binaries-slab {
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: var(--space-4);
+}
+
+.arch-binaries-slab .section-icon-wrap {
+  margin-bottom: 0;
+}
+
+.bin-link {
+  stroke-dasharray: 4 4;
+  animation: mh-flow var(--duration-pulse) linear infinite;
+}
+
+.bin-mod {
+  fill: var(--surface-card);
+  animation: mh-node-glow var(--duration-pulse) ease-in-out infinite;
+}
+
+.bin-mod-1 {
+  fill: var(--surface-accent-tint);
+}
+
+.bin-mod-2 {
+  animation-delay: calc(var(--duration-pulse) / 3);
+}
+
+.bin-mod-3 {
+  animation-delay: calc(var(--duration-pulse) * 2 / 3);
 }
 
 .section-title-sm {

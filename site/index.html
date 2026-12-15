@@ -426,48 +426,52 @@
       </div>
 
       <div class="slab slab-card arch-binaries-slab">
-        <p class="kicker">Three focused binaries</p>
-        <h2 id="arch-heading" class="section-title-sm">Install only the surface each host needs.</h2>
+        <div class="section-icon-wrap" aria-hidden="true">
+          <svg class="section-icon binaries-icon" viewBox="0 0 48 48" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path class="bin-link" d="M14 18V27" />
+            <path class="bin-link" d="M34 18V27" />
+            <rect class="bin-mod bin-mod-1" x="7" y="7" width="34" height="11" rx="2.5" />
+            <path d="M12 12.5H16M20 12.5H28" />
+            <rect class="bin-mod bin-mod-2" x="7" y="27" width="14" height="14" rx="2.5" />
+            <circle cx="14" cy="34" r="2.25" />
+            <rect class="bin-mod bin-mod-3" x="27" y="27" width="14" height="14" rx="2.5" />
+            <path d="M31.2 34L33.2 36L36.8 32.2" />
+          </svg>
+        </div>
+
+        <h2 id="arch-heading" class="section-title-sm">Install only what each host needs.</h2>
         <p class="prose">
-          Import boundaries are enforced in CI so remote probes and subject approval clients never pull in TUI, MCP, SSH, or Kubernetes dependencies.
+          Three separate tools keep your servers lightweight. Remote machines only carry the tiny binary for their job, never the full desktop app.
         </p>
 
         <ol class="binary-ledger">
           <li class="binary-item">
             <div class="binary-head">
               <span class="binary-code">crolendar</span>
-              <span class="binary-tag">Workstation</span>
             </div>
             <p class="binary-desc">
-              Bubble Tea TUI (views 1 to 9), OpenSSH remote aggregation, read-only Kubernetes client, Export Bridge, <code>crolendar host init</code>, <code>crolendar skill install</code>, and local stdio <code>crolendar mcp</code>.
+              The full terminal calendar for your workstation. Connects to remote SSH servers, views Kubernetes CronJobs, and lets AI tools propose jobs safely.
             </p>
           </li>
 
           <li class="binary-item">
             <div class="binary-head">
               <span class="binary-code">crolendar-core</span>
-              <span class="binary-tag">SSH probe</span>
             </div>
             <p class="binary-desc">
-              Strictly read-only host-local <code>--dump</code> and <code>--version</code>. Reads local cron, systemd, journald, and bounded proposal summaries with zero disk writes and zero remote recursion.
+              A tiny read-only helper for remote Linux servers. It reports local schedules and run history back to your workstation without writing anything to disk.
             </p>
           </li>
 
           <li class="binary-item">
             <div class="binary-head">
               <span class="binary-code">crolendar-inbox</span>
-              <span class="binary-tag">Subject CLI</span>
             </div>
             <p class="binary-desc">
-              Host-local Export Bridge CLI only (<code>propose</code>, <code>show-proposal</code>, <code>approve --hash</code>, <code>reject</code>, <code>withdraw</code>, <code>remove-export</code>) sharing core store discipline and native exporters.
+              A small command-line tool for approving jobs directly on a server. Inspect proposed jobs and turn them into native timers or crontabs locally.
             </p>
           </li>
         </ol>
-
-        <p class="inline-links">
-          <a href="./docs/#security-policy">Read full security guarantees</a>
-          <a href="./docs/#ssh-host-onboarding">SSH host onboarding guide</a>
-        </p>
       </div>
     </section>
 
