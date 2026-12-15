@@ -1499,10 +1499,33 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
 }
 
 .story-split {
+  position: relative;
+  overflow: hidden;
   display: grid;
   grid-template-columns: 1fr;
   gap: var(--space-8);
   align-items: center;
+}
+
+.story-split::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image: radial-gradient(
+    circle,
+    var(--overview-dot-color) var(--overview-dot-radius),
+    transparent var(--overview-dot-radius)
+  );
+  background-size: var(--overview-dot-step) var(--overview-dot-step);
+  -webkit-mask-image: var(--overview-dot-mask-mobile);
+  mask-image: var(--overview-dot-mask-mobile);
+}
+
+.story-split > * {
+  position: relative;
+  z-index: 1;
 }
 
 .story-split > *,
@@ -2122,6 +2145,11 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
   .story-split {
     grid-template-columns: 5fr 7fr;
     gap: var(--space-10);
+  }
+
+  .story-split::before {
+    -webkit-mask-image: var(--overview-dot-mask-desktop);
+    mask-image: var(--overview-dot-mask-desktop);
   }
 
   .story-stepper {
