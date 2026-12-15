@@ -1822,11 +1822,28 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
   padding: var(--space-5);
 }
 
+.arch-inbox-wallpaper {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  -webkit-mask-image: var(--inbox-wall-mask);
+  mask-image: var(--inbox-wall-mask);
+}
+
+.arch-inbox-wallpaper-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  opacity: 0.9;
+}
+
 .arch-inbox-slab::before {
   content: "";
   position: absolute;
   inset: 0;
-  z-index: 0;
+  z-index: 1;
   pointer-events: none;
   background-image: radial-gradient(
     circle,
@@ -1834,11 +1851,13 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
     transparent var(--overview-dot-radius)
   );
   background-size: var(--overview-dot-step) var(--overview-dot-step);
+  -webkit-mask-image: var(--inbox-dot-mask);
+  mask-image: var(--inbox-dot-mask);
 }
 
 .arch-inbox-slab .terminal-frame {
   position: relative;
-  z-index: 1;
+  z-index: 2;
   width: 100%;
   max-width: var(--hero-terminal-max);
   margin: 0;
