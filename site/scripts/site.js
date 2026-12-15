@@ -300,8 +300,171 @@
     });
   }
 
+  function initConstellation() {
+    var canvas = document.querySelector("[data-constellation]");
+    if (!canvas) return;
+    var ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    var host = canvas.parentElement;
+    if (!host) return;
+
+    var styles = window.getComputedStyle(document.documentElement);
+    var dotRGB = styles.getPropertyValue("--constellation-rgb").trim();
+    var hoverRGB = styles.getPropertyValue("--constellation-hover-rgb").trim();
+    if (!dotRGB) return;
+
+    var reducedMotion =
+      window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    var width = 0;
+    var height = 0;
+    var dpr = 1;
+    var nodes = [];
+    var pointer = { x: -9999, y: -9999, radius: 150 };
+    var maxDist = 140;
+    var rafId = null;
+    var inView = true;
+
+    function seedNodes() {
+      var area = width * height;
+      var count = Math.max(24, Math.min(Math.floor(area / 9500), 75));
+      nodes = [];
+      for (var i = 0; i < count; i++) {
+        nodes.push({
+          x: Math.random() * width,
+          y: Math.random() * height,
+          vx: (Math.random() - 0.5) * 0.55,
+          vy: (Math.random() - 0.5) * 0.55,
+          r: Math.random() * 1.6 + 1.4,
+          alpha: Math.random() * 0.35 + 0.45
+        });
+      }
+    }
+
+    function resize() {
+      var rect = host.getBoundingClientRect();
+      width = Math.max(1, Math.floor(rect.width));
+      height = Math.max(1, Math.floor(rect.height));
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      seedNodes();
+      drawFrame(false);
+    }
+
+    function drawFrame(advance) {
+      ctx.clearRect(0, 0, width, height);
+
+      for (var i = 0; i < nodes.length; i++) {
+        var a = nodes[i];
+        for (var j = i + 1; j < nodes.length; j++) {
+          var b = nodes[j];
+          var dx = a.x - b.x;
+          var dy = a.y - b.y;
+          var dist = Math.sqrt(dx * dx + dy * dy);
+          if (dist < maxDist) {
+            var lineAlpha = 0.42 * (1 - dist / maxDist);
+            ctx.beginPath();
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(b.x, b.y);
+            ctx.strokeStyle = "rgba(" + dotRGB + ", " + lineAlpha.toFixed(3) + ")";
+            ctx.lineWidth = 1.1;
+            ctx.stroke();
+          }
+        }
+
+        if (hoverRGB) {
+          var pdx = a.x - pointer.x;
+          var pdy = a.y - pointer.y;
+          var pdist = Math.sqrt(pdx * pdx + pdy * pdy);
+          if (pdist > 1 && pdist < pointer.radius) {
+            var pAlpha = 0.65 * (1 - pdist / pointer.radius);
+            ctx.beginPath();
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(pointer.x, pointer.y);
+            ctx.strokeStyle = "rgba(" + hoverRGB + ", " + pAlpha.toFixed(3) + ")";
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+            if (advance) {
+              var push = (pointer.radius - pdist) / pointer.radius;
+              a.x += (pdx / pdist) * push * 1.1;
+              a.y += (pdy / pdist) * push * 1.1;
+            }
+          }
+        }
+      }
+
+      for (var k = 0; k < nodes.length; k++) {
+        var n = nodes[k];
+        if (advance) {
+          n.x += n.vx;
+          n.y += n.vy;
+          if (n.x < 10 || n.x > width - 10) {
+            n.vx *= -1;
+            n.x = Math.max(10, Math.min(width - 10, n.x));
+          }
+          if (n.y < 10 || n.y > height - 10) {
+            n.vy *= -1;
+            n.y = Math.max(10, Math.min(height - 10, n.y));
+          }
+        }
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(" + dotRGB + ", " + n.alpha.toFixed(3) + ")";
+        ctx.fill();
+      }
+    }
+
+    function loop() {
+      if (!inView || document.hidden) {
+        rafId = null;
+        return;
+      }
+      drawFrame(true);
+      rafId = window.requestAnimationFrame(loop);
+    }
+
+    function start() {
+      if (reducedMotion || rafId !== null || !inView || document.hidden) return;
+      rafId = window.requestAnimationFrame(loop);
+    }
+
+    host.addEventListener("mousemove", function (event) {
+      var rect = host.getBoundingClientRect();
+      pointer.x = event.clientX - rect.left;
+      pointer.y = event.clientY - rect.top;
+    });
+
+    host.addEventListener("mouseleave", function () {
+      pointer.x = -9999;
+      pointer.y = -9999;
+    });
+
+    window.addEventListener("resize", resize);
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) start();
+    });
+
+    if ("IntersectionObserver" in window) {
+      var obs = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          inView = entry.isIntersecting;
+          if (inView) start();
+        });
+      });
+      obs.observe(host);
+    }
+
+    resize();
+    start();
+  }
+
   initScrollHeader();
   initMobileMenu();
+  initConstellation();
   initTablists();
   initCopyButtons();
   initDocsFilter();
