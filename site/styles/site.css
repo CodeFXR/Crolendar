@@ -1686,7 +1686,10 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
 
 .workflow-wallpaper {
   position: absolute;
-  inset: 0;
+  left: 0;
+  right: 0;
+  top: 44%;
+  bottom: 0;
   z-index: 0;
   pointer-events: none;
   -webkit-mask-image: var(--workflow-wall-mask-mobile);
@@ -1697,8 +1700,8 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  object-position: right center;
-  opacity: 0.85;
+  object-position: left center;
+  opacity: 1;
 }
 
 .workflow-content {
@@ -2188,8 +2191,17 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
   }
 
   .workflow-wallpaper {
+    top: 0;
+    left: 42%;
+    right: 0;
+    bottom: 0;
     -webkit-mask-image: var(--workflow-wall-mask-desktop);
     mask-image: var(--workflow-wall-mask-desktop);
+  }
+
+  .workflow-wallpaper-img {
+    object-fit: contain;
+    object-position: left center;
   }
 
   .workflow-content {

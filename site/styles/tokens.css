@@ -15,8 +15,8 @@
   --overview-dot-color: rgba(107, 181, 255, 0.36);
   --overview-dot-mask-mobile: linear-gradient(to bottom, transparent 0%, transparent 42%, #000 78%, #000 100%);
   --overview-dot-mask-desktop: linear-gradient(to right, transparent 0%, transparent 26%, #000 70%, #000 100%);
-  --workflow-wall-mask-mobile: linear-gradient(to bottom, transparent 0%, transparent 52%, #000 88%, #000 100%);
-  --workflow-wall-mask-desktop: linear-gradient(to right, transparent 0%, transparent 36%, #000 68%, #000 100%);
+  --workflow-wall-mask-mobile: linear-gradient(to bottom, transparent 0%, #000 32%, #000 100%);
+  --workflow-wall-mask-desktop: linear-gradient(to right, transparent 0%, #000 28%, #000 100%);
   --surface-ok-tint: rgba(74, 222, 159, 0.12);
   --surface-warn-tint: rgba(245, 183, 79, 0.12);
 
