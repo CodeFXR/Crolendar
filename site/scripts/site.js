@@ -462,9 +462,120 @@
     start();
   }
 
+  function initWorkflowDeck() {
+    var deck = document.querySelector("[data-workflow-deck]");
+    if (!deck) return;
+    var cards = Array.prototype.slice.call(
+      deck.querySelectorAll("[data-deck-card]")
+    );
+    if (cards.length < 2) return;
+
+    var reducedMotion =
+      window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    var order = cards.slice();
+    var paused = false;
+    var inView = true;
+    var stepping = false;
+    var timer = null;
+
+    function syncSlots() {
+      order.forEach(function (card, idx) {
+        card.setAttribute("data-slot", String(idx));
+        card.removeAttribute("data-leaving");
+      });
+    }
+
+    function advance() {
+      if (stepping) return;
+      var front = order[0];
+      if (reducedMotion) {
+        order.push(order.shift());
+        syncSlots();
+        return;
+      }
+      stepping = true;
+      front.setAttribute("data-leaving", "true");
+      window.setTimeout(function () {
+        order.push(order.shift());
+        syncSlots();
+        stepping = false;
+      }, 280);
+    }
+
+    function startTimer() {
+      if (reducedMotion || timer !== null || paused || !inView || document.hidden) {
+        return;
+      }
+      timer = window.setInterval(advance, 2800);
+    }
+
+    function stopTimer() {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    }
+
+    cards.forEach(function (card) {
+      card.addEventListener("click", function () {
+        stopTimer();
+        advance();
+        startTimer();
+      });
+    });
+
+    deck.addEventListener("mouseenter", function () {
+      paused = true;
+      stopTimer();
+    });
+
+    deck.addEventListener("mouseleave", function () {
+      paused = false;
+      startTimer();
+    });
+
+    deck.addEventListener("focusin", function () {
+      paused = true;
+      stopTimer();
+    });
+
+    deck.addEventListener("focusout", function () {
+      paused = false;
+      startTimer();
+    });
+
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        stopTimer();
+      } else {
+        startTimer();
+      }
+    });
+
+    if ("IntersectionObserver" in window) {
+      var obs = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          inView = entry.isIntersecting;
+          if (inView) {
+            startTimer();
+          } else {
+            stopTimer();
+          }
+        });
+      });
+      obs.observe(deck);
+    }
+
+    syncSlots();
+    startTimer();
+  }
+
   initScrollHeader();
   initMobileMenu();
   initConstellation();
+  initWorkflowDeck();
   initTablists();
   initCopyButtons();
   initDocsFilter();

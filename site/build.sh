@@ -25,6 +25,7 @@ cp site/assets/axl-logo.png "$OUT_DIR/assets/axl-logo.png"
 cp site/assets/crolendar-agenda-poster.png "$OUT_DIR/assets/crolendar-agenda-poster.png"
 cp site/assets/crolendar-views-poster.png "$OUT_DIR/assets/crolendar-views-poster.png"
 cp site/assets/crolendar-inbox-poster.png "$OUT_DIR/assets/crolendar-inbox-poster.png"
+cp site/assets/crolendar-wallpaper-bp.webp "$OUT_DIR/assets/crolendar-wallpaper-bp.webp"
 
 # Bundle tracked repository assets and machine-readable sources without duplication in Git
 cp docs/assets/crolendar-agenda.gif "$OUT_DIR/assets/crolendar-agenda.gif"

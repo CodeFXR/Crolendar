@@ -329,159 +329,61 @@
     </section>
 
     <section id="workflow" class="slab slab-stage terminal-story" aria-labelledby="workflow-heading">
-      <div class="story-header">
-        <p class="kicker">Export Bridge workflow</p>
-        <h2 id="workflow-heading" class="section-title">Propose anywhere. Approve only on the host.</h2>
-        <p class="statement-lead">
-          <strong>An agent or script can propose a scheduled job, but nothing writes to disk until you review the unmasked artifact.</strong>
-          Workstation Inbox pulls bounded remote summaries on reload without ever transmitting raw commands or content hashes.
-        </p>
+      <div class="workflow-wallpaper" aria-hidden="true">
+        <img
+          class="workflow-wallpaper-img"
+          src="./assets/crolendar-wallpaper-bp.webp"
+          alt=""
+          width="1344"
+          height="756"
+          loading="lazy"
+          decoding="async"
+        />
       </div>
 
-      <div class="story-stepper" data-tabs>
-        <div class="step-list" role="tablist" aria-label="Export Bridge steps">
-          <button class="step-btn" type="button" role="tab" id="step-tab-1" aria-selected="true" aria-controls="step-panel-1" tabindex="0">
-            <span class="step-num">01</span>
-            <span class="step-meta">
-              <span class="step-title">Propose a job</span>
-              <span class="step-desc">CLI or stdio MCP creates a pending entry with zero system effect.</span>
-            </span>
-          </button>
-
-          <button class="step-btn" type="button" role="tab" id="step-tab-2" aria-selected="false" aria-controls="step-panel-2" tabindex="-1">
-            <span class="step-num">02</span>
-            <span class="step-meta">
-              <span class="step-title">Pull status on reload</span>
-              <span class="step-desc">Workstation Inbox shows pending counts over read-only SSH dump.</span>
-            </span>
-          </button>
-
-          <button class="step-btn" type="button" role="tab" id="step-tab-3" aria-selected="false" aria-controls="step-panel-3" tabindex="-1">
-            <span class="step-num">03</span>
-            <span class="step-meta">
-              <span class="step-title">Inspect unmasked on the subject</span>
-              <span class="step-desc">Read the exact command, next 3 runs, unit file, and SHA-256 hash.</span>
-            </span>
-          </button>
-
-          <button class="step-btn" type="button" role="tab" id="step-tab-4" aria-selected="false" aria-controls="step-panel-4" tabindex="-1">
-            <span class="step-num">04</span>
-            <span class="step-meta">
-              <span class="step-title">Approve bound to the hash</span>
-              <span class="step-desc">Any edit after review invalidates the hash and blocks export.</span>
-            </span>
-          </button>
-
-          <button class="step-btn" type="button" role="tab" id="step-tab-5" aria-selected="false" aria-controls="step-panel-5" tabindex="-1">
-            <span class="step-num">05</span>
-            <span class="step-meta">
-              <span class="step-title">Native scheduler runs it</span>
-              <span class="step-desc">Reload clears the badge and journald run history appears on the timeline.</span>
-            </span>
-          </button>
+      <div class="workflow-content">
+        <div class="section-icon-wrap" aria-hidden="true">
+          <svg class="section-icon bridge-icon" viewBox="0 0 48 48" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <rect class="eb-doc" x="5" y="13" width="12" height="22" rx="2.5" />
+            <path d="M8.5 19H13.5M8.5 24H12.5" />
+            <path class="eb-flow" d="M17 24H29" />
+            <path d="M25.5 20.5L29 24L25.5 27.5" />
+            <path class="eb-shield" d="M36 12L43 15V23.5C43 29.2 39.8 33.4 36 35.5C32.2 33.4 29 29.2 29 23.5V15L36 12Z" />
+            <path class="eb-check" d="M33 23.5L35.2 25.8L39.2 21.5" />
+          </svg>
         </div>
 
-        <div class="step-stage">
-          <div class="tab-panel" role="tabpanel" id="step-panel-1" aria-labelledby="step-tab-1">
-            <div class="code-block">
-              <div class="code-head">
-                <span>Step 01: propose on subject host (or via crolendar mcp propose_job)</span>
-                <button class="code-copy" type="button" data-copy-target="story-cmd-1" data-copy-label="Copy">Copy</button>
-              </div>
-              <pre class="code-pre"><code id="story-cmd-1">$ crolendar-inbox propose \
-    --title "Nightly DB verify" \
-    --command "/usr/local/bin/verify-backup.sh" \
-    --schedule "0 3 * * *" \
-    --target systemd
+        <h2 id="workflow-heading" class="section-title">Propose anywhere. Approve only on the host.</h2>
+        <p class="statement-lead">
+          <strong>An agent or script can propose a scheduled job, but nothing writes to disk until you approve it on the host.</strong>
+          Workstation Inbox pulls bounded status on reload without transmitting commands or hashes.
+        </p>
 
-Created pending proposal p-580bc2d1b5c1 (status: waiting on you)
-Review with: crolendar-inbox show-proposal p-580bc2d1b5c1</code></pre>
-            </div>
-          </div>
+        <div class="deck-stage" data-workflow-deck aria-label="Export Bridge steps">
+          <button class="deck-card" type="button" data-deck-card data-slot="0">
+            <span class="deck-title">Propose a job</span>
+            <span class="deck-desc">CLI or stdio MCP creates a pending entry with zero system effect.</span>
+          </button>
 
-          <div class="tab-panel" role="tabpanel" id="step-panel-2" aria-labelledby="step-tab-2" hidden>
-            <div class="code-block">
-              <div class="code-head">
-                <span>Step 02: read-only SSH probe pulls bounded summary (no command, no hash)</span>
-                <button class="code-copy" type="button" data-copy-target="story-cmd-2" data-copy-label="Copy">Copy</button>
-              </div>
-              <pre class="code-pre"><code id="story-cmd-2"># Pulled when you reload (r) on your workstation; no daemon runs
-{
-  "proposals": {
-    "state": "ok",
-    "pending_count": 1,
-    "items": [
-      {
-        "id": "p-580bc2d1b5c1",
-        "title": "Nightly DB verify",
-        "target": "systemd",
-        "schedule": "0 3 * * *",
-        "ui_status": "waiting on you"
-      }
-    ]
-  }
-}</code></pre>
-            </div>
-          </div>
+          <button class="deck-card" type="button" data-deck-card data-slot="1">
+            <span class="deck-title">Pull status on reload</span>
+            <span class="deck-desc">Workstation Inbox shows pending counts over read-only SSH.</span>
+          </button>
 
-          <div class="tab-panel" role="tabpanel" id="step-panel-3" aria-labelledby="step-tab-3" hidden>
-            <div class="code-block">
-              <div class="code-head">
-                <span>Step 03: review full command and generated artifact locally on the host</span>
-                <button class="code-copy" type="button" data-copy-target="story-cmd-3" data-copy-label="Copy">Copy</button>
-              </div>
-              <pre class="code-pre"><code id="story-cmd-3">$ ssh prod-1
-$ crolendar-inbox show-proposal p-580bc2d1b5c1
+          <button class="deck-card" type="button" data-deck-card data-slot="2">
+            <span class="deck-title">Inspect unmasked on the subject</span>
+            <span class="deck-desc">Review the exact command, next runs, unit file, and SHA-256 hash.</span>
+          </button>
 
-ID:       p-580bc2d1b5c1
-Status:   waiting on you
-Target:   systemd
-Hash:     68a6a6a69c58072ade460f79446bab9f0e9dc7f06d9dd25b98103706557d2c8f
-Title:    Nightly DB verify
-Command:  /usr/local/bin/verify-backup.sh
-Schedule: Cron 0 3 * * * (machine local time)
-Next 3 runs:
-  - 2026-12-14T03:00:00Z
-  - 2026-12-15T03:00:00Z
-  - 2026-12-16T03:00:00Z
-Note:     First run is the next scheduled occurrence (Persistent=false).</code></pre>
-            </div>
-          </div>
+          <button class="deck-card" type="button" data-deck-card data-slot="3">
+            <span class="deck-title">Approve bound to the hash</span>
+            <span class="deck-desc">Any edit after review invalidates the hash and blocks export.</span>
+          </button>
 
-          <div class="tab-panel" role="tabpanel" id="step-panel-4" aria-labelledby="step-tab-4" hidden>
-            <div class="code-block">
-              <div class="code-head">
-                <span>Step 04: approve with the exact reviewed SHA-256 content hash</span>
-                <button class="code-copy" type="button" data-copy-target="story-cmd-4" data-copy-label="Copy">Copy</button>
-              </div>
-              <pre class="code-pre"><code id="story-cmd-4">$ crolendar-inbox approve \
-    --hash 68a6a6a69c58072ade460f79446bab9f0e9dc7f06d9dd25b98103706557d2c8f \
-    p-580bc2d1b5c1
-
-Exported p-580bc2d1b5c1 (status: done, target: systemd,
-  artifacts: crolendar-p-580bc2d1b5c1.service, crolendar-p-580bc2d1b5c1.timer)</code></pre>
-            </div>
-          </div>
-
-          <div class="tab-panel" role="tabpanel" id="step-panel-5" aria-labelledby="step-tab-5" hidden>
-            <div class="code-block">
-              <div class="code-head">
-                <span>Step 05: next workstation reload clears the badge and shows journald history</span>
-                <button class="code-copy" type="button" data-copy-target="story-cmd-5" data-copy-label="Copy">Copy</button>
-              </div>
-              <pre class="code-pre"><code id="story-cmd-5"># Workstation timeline under ssh:prod-1 after native systemd timer fires
-{
-  "id": "user:crolendar-p-580bc2d1b5c1.timer",
-  "source": "systemd",
-  "last_run": {
-    "duration": 11599000,
-    "outcome": "success"
-  }
-}
-# Remove cleanly at any time:
-$ crolendar-inbox remove-export p-580bc2d1b5c1</code></pre>
-            </div>
-          </div>
+          <button class="deck-card" type="button" data-deck-card data-slot="4">
+            <span class="deck-title">Native scheduler runs it</span>
+            <span class="deck-desc">Reload clears the badge and run history appears on the timeline.</span>
+          </button>
         </div>
       </div>
     </section>

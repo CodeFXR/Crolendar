@@ -1678,93 +1678,128 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
   }
 }
 
-/* Numbered terminal story */
-.story-header {
-  margin-bottom: var(--space-6);
+/* Card 4: Export Bridge angled stacked carousel + left-to-right fading wallpaper */
+.terminal-story {
+  position: relative;
+  overflow: hidden;
 }
 
-.story-stepper {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: var(--space-6);
-  align-items: start;
+.workflow-wallpaper {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  -webkit-mask-image: var(--workflow-wall-mask-mobile);
+  mask-image: var(--workflow-wall-mask-mobile);
 }
 
-.step-list {
-  min-width: 0;
+.workflow-wallpaper-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: right center;
+  opacity: 0.85;
+}
+
+.workflow-content {
+  position: relative;
+  z-index: 2;
+  max-width: var(--measure-body);
+}
+
+.eb-doc {
+  fill: var(--surface-card);
+}
+
+.eb-flow {
+  stroke-dasharray: 4 4;
+  animation: mh-flow var(--duration-pulse) linear infinite;
+}
+
+.eb-shield {
+  fill: var(--surface-accent-tint);
+  animation: mh-node-glow var(--duration-pulse) ease-in-out infinite;
+}
+
+.deck-stage {
+  position: relative;
+  width: 100%;
+  max-width: var(--deck-card-max);
+  height: var(--deck-height);
+  margin-top: var(--space-10);
+  transform: rotate(var(--deck-tilt));
+  transform-origin: left center;
+}
+
+.deck-card {
+  position: absolute;
+  left: 0;
+  bottom: var(--space-2);
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-}
-
-.step-btn {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: var(--space-3);
-  align-items: start;
-  width: 100%;
-  min-width: 0;
   text-align: left;
-  padding: var(--space-4);
+  padding: var(--space-5) var(--space-6);
   border-radius: var(--radius-lg);
-  border: 1px solid var(--border-code);
-  background-color: transparent;
+  border: 1px solid var(--border-default);
+  background-color: var(--surface-card);
   color: var(--text-on-code);
   font-family: var(--font-sans);
+  box-shadow: var(--shadow-frame);
   cursor: pointer;
-  transition: background-color var(--duration-fast) var(--ease-out),
+  transition: transform var(--duration-deck) var(--ease-out),
+    opacity var(--duration-deck) var(--ease-out),
     border-color var(--duration-fast) var(--ease-out);
 }
 
-.step-btn:hover {
-  background-color: var(--surface-accent-tint);
-  border-color: var(--border-strong);
+.deck-card[data-slot="0"] {
+  z-index: 5;
+  opacity: 1;
+  border-color: var(--accent-on-stage);
+  transform: translate3d(0, 0, 0) scale(1);
 }
 
-.step-btn[aria-selected="true"] {
-  background-color: var(--surface-accent-tint);
-  border-color: var(--action-primary);
+.deck-card[data-slot="1"] {
+  z-index: 4;
+  opacity: 0.84;
+  transform: translate3d(var(--deck-step-x), calc(var(--deck-step-y) * -1), 0) scale(0.96);
 }
 
-.step-num {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
+.deck-card[data-slot="2"] {
+  z-index: 3;
+  opacity: 0.66;
+  transform: translate3d(calc(var(--deck-step-x) * 2), calc(var(--deck-step-y) * -2), 0) scale(0.92);
+}
+
+.deck-card[data-slot="3"] {
+  z-index: 2;
+  opacity: 0.46;
+  transform: translate3d(calc(var(--deck-step-x) * 3), calc(var(--deck-step-y) * -3), 0) scale(0.88);
+}
+
+.deck-card[data-slot="4"] {
+  z-index: 1;
+  opacity: 0.28;
+  transform: translate3d(calc(var(--deck-step-x) * 4), calc(var(--deck-step-y) * -4), 0) scale(0.84);
+}
+
+.deck-card[data-leaving="true"] {
+  z-index: 6;
+  opacity: 0;
+  transform: translate3d(var(--deck-leave-x), var(--deck-leave-y), 0) scale(1.03);
+}
+
+.deck-title {
+  font-size: var(--text-lg);
   font-weight: 700;
-  color: var(--text-link);
-  padding-top: var(--space-1);
-}
-
-.slab-stage .step-num {
-  color: var(--action-primary);
-}
-
-.step-meta {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-}
-
-.step-title {
-  font-size: var(--text-base);
-  font-weight: 650;
+  letter-spacing: var(--tracking-heading);
   color: var(--text-on-code);
 }
 
-.step-desc {
+.deck-desc {
   font-size: var(--text-sm);
   color: var(--text-code-muted);
-  overflow-wrap: break-word;
-}
-
-.step-stage {
-  min-width: 0;
-  max-width: 100%;
-}
-
-.step-stage .code-block {
-  margin: 0;
-  max-width: 100%;
 }
 
 /* Paired slabs (Boundaries + Three Binaries) */
@@ -2152,10 +2187,17 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
     mask-image: var(--overview-dot-mask-desktop);
   }
 
-  .story-stepper {
-    grid-template-columns: 5fr 7fr;
-    gap: var(--space-8);
-    align-items: start;
+  .workflow-wallpaper {
+    -webkit-mask-image: var(--workflow-wall-mask-desktop);
+    mask-image: var(--workflow-wall-mask-desktop);
+  }
+
+  .workflow-content {
+    max-width: 50%;
+  }
+
+  .deck-stage {
+    --deck-step-x: var(--deck-step-x-lg);
   }
 
   .slab-pair {
