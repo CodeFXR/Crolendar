@@ -1975,13 +1975,32 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
 
 .feature-cell {
   display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.feature-icon-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: var(--feature-icon-box);
+  height: var(--feature-icon-box);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface-accent-tint);
+  color: var(--text-link);
+}
+
+.feature-icon {
+  width: var(--feature-icon-size);
+  height: var(--feature-icon-size);
 }
 
 .feature-lead {
   font-size: var(--text-base);
-  font-weight: 650;
+  font-weight: 600;
   color: var(--text-primary);
 }
 

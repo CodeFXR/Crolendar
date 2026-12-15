@@ -74,7 +74,7 @@
   </div>
 
   <main id="main" class="shell slab-stack">
-    <section class="slab-hero-grid" data-header-sentinel aria-labelledby="hero-heading">
+    <section id="install" class="slab-hero-grid" data-header-sentinel aria-labelledby="hero-heading">
       <div class="slab slab-card hero-lockup">
         <div class="hero-copy">
           <div class="hero-brand">
@@ -477,277 +477,90 @@
 
     <section id="capabilities" class="slab slab-card" aria-labelledby="cap-heading">
       <div class="story-header">
-        <p class="kicker">Design properties</p>
         <h2 id="cap-heading" class="section-title">Built to stay out of the way.</h2>
       </div>
 
       <ul class="feature-grid">
         <li class="feature-cell">
+          <span class="feature-icon-box" aria-hidden="true">
+            <svg class="feature-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+          </span>
           <span class="feature-lead">Read-only by construction</span>
-          <span class="feature-clause">Timeline views and <code>crolendar-core --dump</code> never create or mutate files on disk.</span>
         </li>
         <li class="feature-cell">
+          <span class="feature-icon-box" aria-hidden="true">
+            <svg class="feature-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12.41 6.75 13 2l-2.43 2.92" />
+              <path d="M18.57 12.91 21 10h-5.34" />
+              <path d="m8 8-5 6h9l-1 8 5-6" />
+              <path d="m2 2 20 20" />
+            </svg>
+          </span>
           <span class="feature-lead">No daemon or executor</span>
-          <span class="feature-clause">Crolendar never runs background loops or executes your job commands.</span>
         </li>
         <li class="feature-cell">
+          <span class="feature-icon-box" aria-hidden="true">
+            <svg class="feature-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="8" cy="15" r="4" />
+              <path d="m10.85 12.15 8.15-8.15" />
+              <path d="m16 7 2 2" />
+              <path d="m2 2 20 20" />
+            </svg>
+          </span>
           <span class="feature-lead">No stored credentials</span>
-          <span class="feature-clause"><code>config.json</code> holds targets and UI state only; OpenSSH owns keys and host trust.</span>
         </li>
         <li class="feature-cell">
+          <span class="feature-icon-box" aria-hidden="true">
+            <svg class="feature-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="7" rx="2" />
+              <rect x="3" y="13" width="18" height="7" rx="2" />
+              <path d="M7 7.5h.01M7 16.5h.01" />
+            </svg>
+          </span>
           <span class="feature-lead">Host-local dumps</span>
-          <span class="feature-clause">Remote probes never fan out over SSH and never touch kubeconfig files.</span>
         </li>
         <li class="feature-cell">
+          <span class="feature-icon-box" aria-hidden="true">
+            <svg class="feature-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" />
+              <rect x="9.5" y="11" width="5" height="4" rx="1" />
+              <path d="M10.5 11V9.5a1.5 1.5 0 0 1 3 0V11" />
+            </svg>
+          </span>
           <span class="feature-lead">Symlink-refusing stores</span>
-          <span class="feature-clause">Config and proposal writes enforce <code>O_NOFOLLOW</code>, atomic <code>0600</code> writes, and strict JSON checks.</span>
         </li>
         <li class="feature-cell">
+          <span class="feature-icon-box" aria-hidden="true">
+            <svg class="feature-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="5" width="20" height="14" rx="2.5" />
+              <path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M8 15.5h8" />
+            </svg>
+          </span>
           <span class="feature-lead">Keyboard-first TUI</span>
-          <span class="feature-clause">Nine focused views on keys <code>1</code> through <code>9</code> with source, host, and namespace filters.</span>
         </li>
         <li class="feature-cell">
+          <span class="feature-icon-box" aria-hidden="true">
+            <svg class="feature-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="16" rx="2.5" />
+              <path d="m7 9 3 3-3 3" />
+              <path d="M13 15h4" />
+            </svg>
+          </span>
           <span class="feature-lead">Agent skill &amp; stdio MCP</span>
-          <span class="feature-clause">7 local stdio tools (read-only + pending-only propose) and built-in <code>crolendar skill install</code>.</span>
         </li>
         <li class="feature-cell">
+          <span class="feature-icon-box" aria-hidden="true">
+            <svg class="feature-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2.5 14.9 4l3.2.4 1.1 3 2.2 2.4-.7 3.1.7 3.1-2.2 2.4-1.1 3-3.2.4L12 21.5 9.1 20l-3.2-.4-1.1-3-2.2-2.4.7-3.1-.7-3.1 2.2-2.4 1.1-3L9.1 4 12 2.5Z" />
+              <path d="m9 12.2 2 2 4-4.2" />
+            </svg>
+          </span>
           <span class="feature-lead">Signed static releases</span>
-          <span class="feature-clause">Linux <code>amd64</code>/<code>arm64</code> packages and tarballs with SHA-256 checksums and Cosign bundles.</span>
         </li>
       </ul>
-
-      <div class="scope-strip" aria-label="Platform coverage">
-        <span class="scope-label">Platform scope</span>
-        <ul class="scope-list">
-          <li><strong>Linux (amd64, arm64):</strong> Full coverage</li>
-          <li><strong>Kubernetes (batch/v1):</strong> Read-only + local YAML export</li>
-          <li><strong>macOS:</strong> Legacy crontab only (no launchd)</li>
-          <li><strong>Windows:</strong> Not supported</li>
-        </ul>
-      </div>
-    </section>
-
-    <section id="install" class="slab slab-raised closing-slab" aria-labelledby="install-heading">
-      <div class="closing-top">
-        <div>
-          <p class="credibility-line">Built by CodeFXR. Open source, audited in the open, zero telemetry.</p>
-          <h2 id="install-heading" class="section-title">Install Crolendar v0.2.0.</h2>
-          <p class="prose">
-            Install <code>crolendar</code> on your workstation. Add <code>crolendar-core</code> on remote SSH hosts you monitor, and <code>crolendar-inbox</code> on subjects where you approve jobs locally.
-          </p>
-        </div>
-
-        <div class="hero-actions">
-          <div class="download-menu" data-download-menu>
-            <button
-              class="btn btn-primary btn-pill download-trigger"
-              type="button"
-              data-download-trigger
-              aria-haspopup="true"
-              aria-expanded="false"
-              aria-controls="closing-download-popover"
-            >
-              <span>Download v0.2.0</span>
-              <svg class="download-chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m6 9 6 6 6-6" />
-              </svg>
-            </button>
-
-            <div id="closing-download-popover" class="download-popover download-popover-end" data-download-popover hidden>
-              <div class="download-popover-head">
-                <span class="download-popover-title">Linux v0.2.0 packages</span>
-                <div class="arch-switch" role="group" aria-label="CPU architecture">
-                  <button class="arch-btn" type="button" data-arch="amd64" aria-pressed="true">amd64</button>
-                  <button class="arch-btn" type="button" data-arch="arm64" aria-pressed="false">arm64</button>
-                </div>
-              </div>
-
-              <p class="download-group-label">Workstation (crolendar)</p>
-              <ul class="download-list">
-                <li>
-                  <a class="download-item" data-asset-template="crolendar_0.2.0_linux_{arch}.rpm" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar_0.2.0_linux_amd64.rpm" download>
-                    <span>Fedora / RHEL</span>
-                    <span class="download-ext">.rpm</span>
-                  </a>
-                </li>
-                <li>
-                  <a class="download-item" data-asset-template="crolendar_0.2.0_linux_{arch}.deb" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar_0.2.0_linux_amd64.deb" download>
-                    <span>Ubuntu / Debian</span>
-                    <span class="download-ext">.deb</span>
-                  </a>
-                </li>
-                <li>
-                  <a class="download-item" data-asset-template="crolendar_0.2.0_linux_{arch}.pkg.tar.zst" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar_0.2.0_linux_amd64.pkg.tar.zst" download>
-                    <span>Arch Linux</span>
-                    <span class="download-ext">.pkg.tar.zst</span>
-                  </a>
-                </li>
-                <li>
-                  <a class="download-item" data-asset-template="crolendar_0.2.0_linux_{arch}.apk" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar_0.2.0_linux_amd64.apk" download>
-                    <span>Alpine Linux</span>
-                    <span class="download-ext">.apk</span>
-                  </a>
-                </li>
-                <li>
-                  <a class="download-item" data-asset-template="crolendar_0.2.0_linux_{arch}.tar.gz" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar_0.2.0_linux_amd64.tar.gz" download>
-                    <span>Static Binary Tarball</span>
-                    <span class="download-ext">.tar.gz</span>
-                  </a>
-                </li>
-              </ul>
-
-              <p class="download-group-label">SSH Remote Probe (crolendar-core)</p>
-              <ul class="download-list">
-                <li>
-                  <a class="download-item" data-asset-template="crolendar-core_0.2.0_linux_{arch}.rpm" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-core_0.2.0_linux_amd64.rpm" download>
-                    <span>Fedora / RHEL (core)</span>
-                    <span class="download-ext">.rpm</span>
-                  </a>
-                </li>
-                <li>
-                  <a class="download-item" data-asset-template="crolendar-core_0.2.0_linux_{arch}.deb" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-core_0.2.0_linux_amd64.deb" download>
-                    <span>Ubuntu / Debian (core)</span>
-                    <span class="download-ext">.deb</span>
-                  </a>
-                </li>
-                <li>
-                  <a class="download-item" data-asset-template="crolendar-core_0.2.0_linux_{arch}.pkg.tar.zst" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-core_0.2.0_linux_amd64.pkg.tar.zst" download>
-                    <span>Arch Linux (core)</span>
-                    <span class="download-ext">.pkg.tar.zst</span>
-                  </a>
-                </li>
-                <li>
-                  <a class="download-item" data-asset-template="crolendar-core_0.2.0_linux_{arch}.apk" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-core_0.2.0_linux_amd64.apk" download>
-                    <span>Alpine Linux (core)</span>
-                    <span class="download-ext">.apk</span>
-                  </a>
-                </li>
-                <li>
-                  <a class="download-item" data-asset-template="crolendar-core_0.2.0_linux_{arch}.tar.gz" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-core_0.2.0_linux_amd64.tar.gz" download>
-                    <span>Static Tarball (core)</span>
-                    <span class="download-ext">.tar.gz</span>
-                  </a>
-                </li>
-              </ul>
-
-              <p class="download-group-label">Subject Approval CLI (crolendar-inbox)</p>
-              <ul class="download-list">
-                <li>
-                  <a class="download-item" data-asset-template="crolendar-inbox_0.2.0_linux_{arch}.rpm" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-inbox_0.2.0_linux_amd64.rpm" download>
-                    <span>Fedora / RHEL (inbox)</span>
-                    <span class="download-ext">.rpm</span>
-                  </a>
-                </li>
-                <li>
-                  <a class="download-item" data-asset-template="crolendar-inbox_0.2.0_linux_{arch}.deb" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-inbox_0.2.0_linux_amd64.deb" download>
-                    <span>Ubuntu / Debian (inbox)</span>
-                    <span class="download-ext">.deb</span>
-                  </a>
-                </li>
-                <li>
-                  <a class="download-item" data-asset-template="crolendar-inbox_0.2.0_linux_{arch}.pkg.tar.zst" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-inbox_0.2.0_linux_amd64.pkg.tar.zst" download>
-                    <span>Arch Linux (inbox)</span>
-                    <span class="download-ext">.pkg.tar.zst</span>
-                  </a>
-                </li>
-                <li>
-                  <a class="download-item" data-asset-template="crolendar-inbox_0.2.0_linux_{arch}.apk" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-inbox_0.2.0_linux_amd64.apk" download>
-                    <span>Alpine Linux (inbox)</span>
-                    <span class="download-ext">.apk</span>
-                  </a>
-                </li>
-                <li>
-                  <a class="download-item" data-asset-template="crolendar-inbox_0.2.0_linux_{arch}.tar.gz" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-inbox_0.2.0_linux_amd64.tar.gz" download>
-                    <span>Static Tarball (inbox)</span>
-                    <span class="download-ext">.tar.gz</span>
-                  </a>
-                </li>
-              </ul>
-
-              <div class="download-foot">
-                <a href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/checksums.txt" download>checksums.txt</a>
-                <a href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/checksums.txt.sigstore.json" download>Cosign bundle</a>
-                <a href="./docs/#install-and-verification">Verify steps</a>
-              </div>
-            </div>
-          </div>
-
-          <a class="btn btn-secondary btn-pill" href="./docs/#install-and-verification">Verify Checksums</a>
-        </div>
-      </div>
-
-      <div class="workbench" data-tabs>
-        <div class="workbench-top">
-          <div class="tablist" role="tablist" aria-label="Installation method">
-            <button class="tab-btn" type="button" role="tab" id="tab-rpm" aria-selected="true" aria-controls="panel-rpm" tabindex="0">Fedora / RHEL</button>
-            <button class="tab-btn" type="button" role="tab" id="tab-deb" aria-selected="false" aria-controls="panel-deb" tabindex="-1">Ubuntu / Debian</button>
-            <button class="tab-btn" type="button" role="tab" id="tab-arch" aria-selected="false" aria-controls="panel-arch" tabindex="-1">Arch Linux</button>
-            <button class="tab-btn" type="button" role="tab" id="tab-go" aria-selected="false" aria-controls="panel-go" tabindex="-1">Go Install</button>
-            <button class="tab-btn" type="button" role="tab" id="tab-remote" aria-selected="false" aria-controls="panel-remote" tabindex="-1">SSH Remote (core / inbox)</button>
-          </div>
-        </div>
-
-        <div class="tab-panel" role="tabpanel" id="panel-rpm" aria-labelledby="tab-rpm">
-          <div class="code-block">
-            <div class="code-head">
-              <span>bash (Fedora / RHEL install)</span>
-              <button class="code-copy" type="button" data-copy-target="cmd-rpm" data-copy-label="Copy">Copy</button>
-            </div>
-            <pre class="code-pre"><code id="cmd-rpm">curl -fsSLO https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar_0.2.0_linux_amd64.rpm
-sudo dnf install ./crolendar_0.2.0_linux_amd64.rpm
-crolendar --demo</code></pre>
-          </div>
-        </div>
-
-        <div class="tab-panel" role="tabpanel" id="panel-deb" aria-labelledby="tab-deb" hidden>
-          <div class="code-block">
-            <div class="code-head">
-              <span>bash (Debian / Ubuntu package)</span>
-              <button class="code-copy" type="button" data-copy-target="cmd-deb" data-copy-label="Copy">Copy</button>
-            </div>
-            <pre class="code-pre"><code id="cmd-deb">curl -fsSLO https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar_0.2.0_linux_amd64.deb
-sudo dpkg -i ./crolendar_0.2.0_linux_amd64.deb
-crolendar --demo</code></pre>
-          </div>
-        </div>
-
-        <div class="tab-panel" role="tabpanel" id="panel-arch" aria-labelledby="tab-arch" hidden>
-          <div class="code-block">
-            <div class="code-head">
-              <span>bash (Arch package)</span>
-              <button class="code-copy" type="button" data-copy-target="cmd-arch" data-copy-label="Copy">Copy</button>
-            </div>
-            <pre class="code-pre"><code id="cmd-arch">curl -fsSLO https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar_0.2.0_linux_amd64.pkg.tar.zst
-sudo pacman -U ./crolendar_0.2.0_linux_amd64.pkg.tar.zst
-crolendar --demo</code></pre>
-          </div>
-        </div>
-
-        <div class="tab-panel" role="tabpanel" id="panel-go" aria-labelledby="tab-go" hidden>
-          <div class="code-block">
-            <div class="code-head">
-              <span>bash (build from source with Go 1.26+)</span>
-              <button class="code-copy" type="button" data-copy-target="cmd-go" data-copy-label="Copy">Copy</button>
-            </div>
-            <pre class="code-pre"><code id="cmd-go">go install github.com/CodeFXR/Crolendar/cmd/crolendar@v0.2.0
-crolendar --version</code></pre>
-          </div>
-        </div>
-
-        <div class="tab-panel" role="tabpanel" id="panel-remote" aria-labelledby="tab-remote" hidden>
-          <div class="code-block">
-            <div class="code-head">
-              <span>bash (headless Linux server one-liner: crolendar-core, auto amd64/arm64, SHA-256 verified)</span>
-              <button class="code-copy" type="button" data-copy-target="cmd-remote" data-copy-label="Copy">Copy</button>
-            </div>
-            <pre class="code-pre"><code id="cmd-remote">(d=$(mktemp -d) &amp;&amp; trap 'rm -rf "$d"' EXIT &amp;&amp; cd "$d" &amp;&amp; ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') &amp;&amp; curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-core_0.2.0_linux_${ARCH}.tar.gz" &amp;&amp; curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/checksums.txt" &amp;&amp; grep -F "crolendar-core_0.2.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - &amp;&amp; tar -xzf "crolendar-core_0.2.0_linux_${ARCH}.tar.gz" crolendar-core &amp;&amp; sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)</code></pre>
-          </div>
-        </div>
-
-        <p class="workbench-note">
-          Upgrading from v0.1.0? Upgrade workstation <code>crolendar</code> before remote <code>crolendar-core</code>. Full Cosign steps and <code>crolendar-inbox</code> one-liner: <a href="./docs/#install-and-verification">Install and Verification</a>.
-        </p>
-      </div>
     </section>
   </main>
 
