@@ -1813,7 +1813,38 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
   align-items: stretch;
 }
 
-.arch-inbox-slab,
+.arch-inbox-slab {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-5);
+}
+
+.arch-inbox-slab::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image: radial-gradient(
+    circle,
+    var(--overview-dot-color) var(--overview-dot-radius),
+    transparent var(--overview-dot-radius)
+  );
+  background-size: var(--overview-dot-step) var(--overview-dot-step);
+}
+
+.arch-inbox-slab .terminal-frame {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: var(--hero-terminal-max);
+  margin: 0;
+  border-color: var(--border-default);
+}
+
 .arch-binaries-slab {
   display: flex;
   flex-direction: column;
@@ -2107,7 +2138,8 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
     padding: var(--space-10);
   }
 
-  .hero-stage {
+  .hero-stage,
+  .arch-inbox-slab {
     padding: var(--space-5);
   }
 
@@ -2171,7 +2203,8 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
     padding: var(--space-12);
   }
 
-  .hero-stage {
+  .hero-stage,
+  .arch-inbox-slab {
     padding: var(--space-10) var(--space-8);
   }
 

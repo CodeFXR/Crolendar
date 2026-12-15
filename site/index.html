@@ -390,17 +390,13 @@
 
     <section id="architecture" class="slab-pair" aria-labelledby="arch-heading">
       <div class="slab slab-card arch-inbox-slab">
-        <p class="kicker">Human boundary</p>
-        <h2 id="arch-heading" class="section-title">Nothing phones home. Nothing runs in the background.</h2>
-        <p class="statement-lead">
-          <strong>Crolendar has no daemon, no scheduler loop, and no network listener.</strong>
-          Native systemd user timers, marker-delimited crontabs, or local Kubernetes YAML files run your jobs. AI agents connect over local stdio MCP (<code>crolendar mcp</code>) with read-only tools plus pending-only <code>propose_job</code>.
-        </p>
-
         <figure class="terminal-frame">
-          <div class="terminal-bar">
-            <span class="terminal-title">View 7: Export Bridge Inbox</span>
-            <span class="terminal-badge">propose -> review -> approve --hash</span>
+          <div class="terminal-bar terminal-bar-window">
+            <div class="win-controls" aria-hidden="true">
+              <span class="win-dot win-dot-close"></span>
+              <span class="win-dot win-dot-min"></span>
+              <span class="win-dot win-dot-max"></span>
+            </div>
           </div>
           <picture>
             <source srcset="./assets/crolendar-inbox-poster.png" media="(prefers-reduced-motion: reduce)" />
@@ -415,17 +411,11 @@
             />
           </picture>
         </figure>
-
-        <p class="inline-links">
-          <a href="./docs/#mcp-server-reference">7 MCP tools &amp; security model</a>
-          <a href="./SKILL.md">Agent SKILL.md</a>
-          <a href="./llms.txt">llms.txt</a>
-        </p>
       </div>
 
       <div class="slab slab-card arch-binaries-slab">
         <p class="kicker">Three focused binaries</p>
-        <h2 class="section-title-sm">Install only the surface each host needs.</h2>
+        <h2 id="arch-heading" class="section-title-sm">Install only the surface each host needs.</h2>
         <p class="prose">
           Import boundaries are enforced in CI so remote probes and subject approval clients never pull in TUI, MCP, SSH, or Kubernetes dependencies.
         </p>
