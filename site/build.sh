@@ -4,7 +4,7 @@ set -eu
 OUT_DIR="${1:-_site}"
 
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR/assets" "$OUT_DIR/docs" "$OUT_DIR/styles" "$OUT_DIR/scripts"
+mkdir -p "$OUT_DIR/assets" "$OUT_DIR/docs" "$OUT_DIR/download" "$OUT_DIR/styles" "$OUT_DIR/scripts"
 
 cp site/index.html "$OUT_DIR/index.html"
 cp site/404.html "$OUT_DIR/404.html"
@@ -13,6 +13,7 @@ cp site/favicon.ico "$OUT_DIR/favicon.ico"
 cp site/robots.txt "$OUT_DIR/robots.txt"
 cp site/sitemap.xml "$OUT_DIR/sitemap.xml"
 cp site/docs/index.html "$OUT_DIR/docs/index.html"
+cp site/download/index.html "$OUT_DIR/download/index.html"
 cp site/styles/tokens.css "$OUT_DIR/styles/tokens.css"
 cp site/styles/site.css "$OUT_DIR/styles/site.css"
 cp site/scripts/site.js "$OUT_DIR/scripts/site.js"
@@ -27,6 +28,11 @@ cp site/assets/crolendar-views-poster.png "$OUT_DIR/assets/crolendar-views-poste
 cp site/assets/crolendar-inbox-poster.png "$OUT_DIR/assets/crolendar-inbox-poster.png"
 cp site/assets/crolendar-wallpaper-bp.webp "$OUT_DIR/assets/crolendar-wallpaper-bp.webp"
 cp site/assets/crolendar-colors.webp "$OUT_DIR/assets/crolendar-colors.webp"
+cp site/assets/distro-fedora.svg "$OUT_DIR/assets/distro-fedora.svg"
+cp site/assets/distro-debian.svg "$OUT_DIR/assets/distro-debian.svg"
+cp site/assets/distro-arch.svg "$OUT_DIR/assets/distro-arch.svg"
+cp site/assets/distro-alpine.svg "$OUT_DIR/assets/distro-alpine.svg"
+cp site/assets/distro-linux.svg "$OUT_DIR/assets/distro-linux.svg"
 
 # Bundle tracked repository assets and machine-readable sources without duplication in Git
 cp docs/assets/crolendar-agenda.gif "$OUT_DIR/assets/crolendar-agenda.gif"
