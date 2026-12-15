@@ -262,34 +262,57 @@
 
     <section id="overview" class="slab slab-card story-split" aria-labelledby="overview-heading">
       <div class="story-copy">
-        <p class="kicker">Multi-host visibility</p>
-        <h2 id="overview-heading" class="section-title">See every job on every machine in one place.</h2>
+        <div class="section-icon-wrap" aria-hidden="true">
+          <svg class="section-icon multihost-icon" viewBox="0 0 48 48" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path class="mh-link mh-link-1" d="M24 21V11" />
+            <path class="mh-link mh-link-2" d="M21 26L11 33" />
+            <path class="mh-link mh-link-3" d="M27 26L37 33" />
+            <circle class="mh-pulse" cx="24" cy="24" r="6" />
+            <rect class="mh-hub" x="19" y="19" width="10" height="10" rx="2.5" />
+            <rect class="mh-node mh-node-1" x="19" y="4" width="10" height="7" rx="2" />
+            <rect class="mh-node mh-node-2" x="4" y="32" width="10" height="7" rx="2" />
+            <rect class="mh-node mh-node-3" x="34" y="32" width="10" height="7" rx="2" />
+          </svg>
+        </div>
+
+        <h2 id="overview-heading" class="section-title">See every machine in one place.</h2>
         <p class="statement-lead">
-          <strong>Local schedules, remote Linux hosts, and Kubernetes clusters project onto one calendar.</strong>
-          Every schedule evaluates in its own timezone, from Vixie <code>CRON_TZ</code> to systemd <code>OnCalendar</code> and cluster CronJobs, with failures surfaced from journald and Kubernetes Jobs.
+          <strong>Local jobs, remote Linux servers, and Kubernetes clusters share one calendar.</strong>
+          Every job stays in its own timezone, and failed runs surface automatically so nothing breaks quietly.
         </p>
 
         <div class="pillar-pair">
           <div class="pillar">
             <h3 class="pillar-title">SSH remotes without stored keys</h3>
             <p class="pillar-desc">
-              Onboard hosts with <code>crolendar host init</code> or Hosts view (<code>6</code>). OpenSSH owns authentication and strict <code>known_hosts</code> checks; remotes run read-only <code>crolendar-core --dump</code>.
+              Add any remote Linux server in seconds. Your existing SSH keys and host checks handle access, and remote reads stay strictly read-only.
             </p>
+            <div class="cmd-chip">
+              <pre class="cmd-chip-pre"><span class="cmd-prompt" aria-hidden="true">$ </span><code id="cmd-host-init">crolendar host init prod-1</code></pre>
+              <button class="code-copy" type="button" data-copy-target="cmd-host-init" data-copy-label="Copy">Copy</button>
+            </div>
           </div>
           <div class="pillar">
             <h3 class="pillar-title">Kubernetes with zero cluster footprint</h3>
             <p class="pillar-desc">
-              Reads <code>batch/v1</code> <code>CronJobs</code> and owned <code>Jobs</code> straight through your kubeconfig with read-only RBAC. Nothing is installed on cluster nodes.
+              Connect through your existing kubeconfig to view cluster CronJobs and recent runs with read-only access. Nothing gets installed on your nodes.
             </p>
+            <div class="cmd-chip">
+              <pre class="cmd-chip-pre"><span class="cmd-prompt" aria-hidden="true">$ </span><code id="cmd-kube-ctx">crolendar --kube-context prod</code></pre>
+              <button class="code-copy" type="button" data-copy-target="cmd-kube-ctx" data-copy-label="Copy">Copy</button>
+            </div>
           </div>
         </div>
       </div>
 
       <div class="story-media">
         <figure class="terminal-frame">
-          <div class="terminal-bar">
-            <span class="terminal-title">Views 2-5: Month, Week, and History</span>
-            <span class="terminal-badge">e: failures only / Enter: inspect</span>
+          <div class="terminal-bar terminal-bar-window">
+            <div class="win-controls" aria-hidden="true">
+              <span class="win-dot win-dot-close"></span>
+              <span class="win-dot win-dot-min"></span>
+              <span class="win-dot win-dot-max"></span>
+            </div>
           </div>
           <picture>
             <source srcset="./assets/crolendar-views-poster.png" media="(prefers-reduced-motion: reduce)" />

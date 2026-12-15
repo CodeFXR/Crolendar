@@ -869,7 +869,7 @@ body.menu-open {
   color: var(--status-ok);
 }
 
-code:not(.code-pre code) {
+code:not(.code-pre code):not(.cmd-chip-pre code) {
   font-family: var(--font-mono);
   font-size: 0.9em;
   background-color: var(--surface-raised);
@@ -1520,8 +1520,15 @@ code:not(.code-pre code) {
   border-top: 1px solid var(--border-subtle);
 }
 
+.pillar {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
 .pillar-title {
-  margin: 0 0 var(--space-2);
+  margin: 0;
   font-size: var(--text-base);
   font-weight: 650;
   color: var(--text-primary);
@@ -1532,6 +1539,111 @@ code:not(.code-pre code) {
   font-size: var(--text-sm);
   color: var(--text-secondary);
   max-width: var(--measure-narrow);
+}
+
+/* Compact single-command container */
+.cmd-chip {
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-top: auto;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-code);
+  background-color: var(--surface-code);
+}
+
+.cmd-chip-pre {
+  min-width: 0;
+  margin: 0;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--leading-code);
+  color: var(--text-on-code);
+}
+
+.cmd-prompt {
+  color: var(--text-link);
+  user-select: none;
+}
+
+/* Animated section icon (multi-host hub) */
+.section-icon-wrap {
+  margin-bottom: var(--space-4);
+  color: var(--text-link);
+}
+
+.section-icon {
+  width: var(--icon-section);
+  height: var(--icon-section);
+  overflow: visible;
+}
+
+.mh-hub {
+  fill: var(--surface-accent-tint);
+}
+
+.mh-node {
+  fill: var(--surface-card);
+  animation: mh-node-glow var(--duration-pulse) ease-in-out infinite;
+}
+
+.mh-node-2 {
+  animation-delay: calc(var(--duration-pulse) / 3);
+}
+
+.mh-node-3 {
+  animation-delay: calc(var(--duration-pulse) * 2 / 3);
+}
+
+.mh-link {
+  stroke-dasharray: 4 4;
+  animation: mh-flow var(--duration-pulse) linear infinite;
+}
+
+.mh-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: 0;
+  animation: mh-ripple var(--duration-pulse) ease-out infinite;
+}
+
+@keyframes mh-flow {
+  from {
+    stroke-dashoffset: 16;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes mh-ripple {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.65;
+  }
+  70% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+@keyframes mh-node-glow {
+  0%,
+  100% {
+    stroke-opacity: 0.55;
+  }
+  50% {
+    stroke-opacity: 1;
+  }
 }
 
 /* Numbered terminal story */
@@ -1927,10 +2039,6 @@ code:not(.code-pre code) {
 
   .hero-stage {
     padding: var(--space-5);
-  }
-
-  .pillar-pair {
-    grid-template-columns: 1fr 1fr;
   }
 
   .feature-grid {

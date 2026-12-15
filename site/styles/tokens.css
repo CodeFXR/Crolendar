@@ -11,7 +11,7 @@
   --surface-header-glass: rgba(11, 15, 23, 0.88);
   --surface-accent-tint: rgba(77, 163, 255, 0.12);
   --constellation-rgb: 77, 163, 255;
-  --constellation-hover-rgb: 74, 222, 159;
+  --constellation-hover-rgb: 168, 85, 247;
   --surface-ok-tint: rgba(74, 222, 159, 0.12);
   --surface-warn-tint: rgba(245, 183, 79, 0.12);
 
@@ -111,6 +111,7 @@
   --icon-sm: 1rem;
   --icon-md: 1.25rem;
   --icon-lg: 1.5rem;
+  --icon-section: 3rem;
   --icon-brand: 2.5rem;
   --hero-brand-size: 4rem;
   --hero-brand-text: clamp(1.75rem, 2.4vw, 2.25rem);
@@ -139,5 +140,6 @@
   --duration-instant: 0.01ms;
   --duration-fast: 120ms;
   --duration-normal: 200ms;
+  --duration-pulse: 2800ms;
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
