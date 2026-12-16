@@ -38,7 +38,7 @@ Crolendar puts scheduled jobs from `cron`, `systemd`, Kubernetes, and remote SSH
 <a id="install"></a>
 ## Install
 
-Download packages directly from **[crolendar.codefxr.com](https://crolendar.codefxr.com)** or [Releases](https://github.com/CodeFXR/Crolendar/releases):
+Download packages directly from **[crolendar.codefxr.com/download](https://crolendar.codefxr.com/download/)** or [Releases](https://github.com/CodeFXR/Crolendar/releases):
 
 | Binary | Install on | Role |
 |---|---|---|
