@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Download Crolendar v0.2.0</title>
-  <meta name="description" content="Download Crolendar v0.2.0 Linux packages (.rpm, .deb, .pkg.tar.zst, .apk, .tar.gz) for workstation, SSH remote probe (crolendar-core), and subject approval CLI (crolendar-inbox)." />
+  <title>Download Crolendar</title>
+  <meta name="description" content="Download Crolendar Linux packages (.rpm, .deb, .pkg.tar.zst, .apk, .tar.gz) for workstation, SSH remote probe (crolendar-core), and subject approval CLI (crolendar-inbox)." />
   <link rel="canonical" href="https://crolendar.codefxr.com/download/" />
   <link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png" />
   <link rel="icon" href="../favicon.ico" />
   <link rel="apple-touch-icon" sizes="180x180" href="../assets/apple-touch-icon.png" />
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="Download Crolendar v0.2.0" />
+  <meta property="og:title" content="Download Crolendar" />
   <meta property="og:description" content="Direct Linux amd64 and arm64 packages for crolendar, crolendar-core, and crolendar-inbox with SHA-256 checksums and Cosign bundles." />
   <meta property="og:url" content="https://crolendar.codefxr.com/download/" />
   <meta property="og:image" content="https://crolendar.codefxr.com/assets/crolendar.png" />
@@ -20,39 +20,41 @@
   <link rel="stylesheet" href="../styles/tokens.css" />
   <link rel="stylesheet" href="../styles/site.css" />
 </head>
-<body>
+<body class="page-download">
   <a class="skip-link" href="#main">Skip to main content</a>
 
-  <header class="site-header">
-    <div class="header-inner">
-      <a class="brand-link" href="../" aria-label="Crolendar home">
-        <img class="brand-mark" src="../assets/logo-white-96.png" alt="" width="40" height="40" decoding="async" />
-        <span>Crolendar</span>
-      </a>
+  <div class="shell dl-header-shell">
+    <header class="site-header site-header-blend">
+      <div class="header-inner">
+        <a class="brand-link" href="../" aria-label="Crolendar home">
+          <img class="brand-mark" src="../assets/logo-96.png" alt="" width="40" height="40" decoding="async" />
+          <span>Crolendar</span>
+        </a>
 
-      <div class="header-controls">
-        <div class="header-nav-desktop">
-          <a class="header-link" href="../docs/">Docs</a>
-          <a class="icon-btn" href="https://github.com/CodeFXR/Crolendar" aria-label="Crolendar on GitHub">
-            <svg class="icon-github" viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
-              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
-            </svg>
-          </a>
-          <a class="btn btn-primary btn-pill header-download" href="./" aria-current="page">Download</a>
+        <div class="header-controls">
+          <div class="header-nav-desktop">
+            <a class="header-link" href="../docs/">Docs</a>
+            <a class="icon-btn" href="https://github.com/CodeFXR/Crolendar" aria-label="Crolendar on GitHub">
+              <svg class="icon-github" viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
+                <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+              </svg>
+            </a>
+            <a class="btn btn-primary btn-pill header-download" href="./" aria-current="page">Download</a>
+          </div>
+
+          <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-controls="mobile-menu" aria-label="Open navigation menu">
+            <span class="menu-line" aria-hidden="true"></span>
+            <span class="menu-line" aria-hidden="true"></span>
+          </button>
         </div>
-
-        <button class="menu-toggle" type="button" data-menu-toggle aria-expanded="false" aria-controls="mobile-menu" aria-label="Open navigation menu">
-          <span class="menu-line" aria-hidden="true"></span>
-          <span class="menu-line" aria-hidden="true"></span>
-        </button>
       </div>
-    </div>
-  </header>
+    </header>
+  </div>
 
   <div id="mobile-menu" class="mobile-menu" role="dialog" aria-modal="true" aria-label="Navigation menu" hidden>
     <div class="mobile-menu-head">
       <a class="brand-link" href="../" aria-label="Crolendar home">
-        <img class="brand-mark" src="../assets/logo-white-96.png" alt="" width="40" height="40" decoding="async" />
+        <img class="brand-mark" src="../assets/logo-96.png" alt="" width="40" height="40" decoding="async" />
         <span>Crolendar</span>
       </a>
       <button class="icon-btn" type="button" data-menu-close aria-label="Close navigation menu">
@@ -76,14 +78,13 @@
   <main id="main" class="shell slab-stack">
     <section class="slab slab-card dl-hero" aria-labelledby="dl-heading">
       <div class="dl-hero-inner">
-        <p class="kicker">Release v0.2.0</p>
         <h1 id="dl-heading" class="display-title">Download Crolendar</h1>
         <p class="dl-lead">
           Static Linux builds for amd64 and arm64. Pick the binary for each machine, and check the documentation for install commands and verification steps.
         </p>
         <div class="dl-hero-actions">
           <a class="btn btn-secondary btn-pill" href="../docs/#install-and-verification">Install &amp; Verify Docs</a>
-          <a class="btn btn-secondary btn-pill" href="https://github.com/CodeFXR/Crolendar/releases/tag/v0.2.0">GitHub Release</a>
+          <a class="btn btn-secondary btn-pill" href="https://github.com/CodeFXR/Crolendar/releases/latest">GitHub Release</a>
         </div>
       </div>
     </section>
@@ -428,12 +429,12 @@
       <div>
         <h2 id="dl-verify-heading" class="section-title-sm">Checksums &amp; Signatures</h2>
         <p class="prose">
-          Every v0.2.0 archive and package is covered by SHA-256 checksums and a keyless Cosign Sigstore bundle. Install commands and verification workflows live in the documentation.
+          Every archive and package is covered by SHA-256 checksums and a keyless Cosign Sigstore bundle. Install commands and verification workflows live in the documentation.
         </p>
       </div>
       <div class="dl-verify-actions">
-        <a class="btn btn-secondary btn-pill" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/checksums.txt" download>checksums.txt</a>
-        <a class="btn btn-secondary btn-pill" href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/checksums.txt.sigstore.json" download>Cosign bundle</a>
+        <a class="btn btn-secondary btn-pill" href="https://github.com/CodeFXR/Crolendar/releases/latest/download/checksums.txt" download>checksums.txt</a>
+        <a class="btn btn-secondary btn-pill" href="https://github.com/CodeFXR/Crolendar/releases/latest/download/checksums.txt.sigstore.json" download>Cosign bundle</a>
         <a class="btn btn-primary btn-pill" href="../docs/#install-and-verification">Install Guide</a>
       </div>
     </section>
