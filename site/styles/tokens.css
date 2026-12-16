@@ -18,7 +18,8 @@
   --inbox-wall-mask: linear-gradient(to bottom, #000 0%, #000 30%, transparent 84%);
   --inbox-dot-mask: linear-gradient(to bottom, transparent 0%, transparent 24%, #000 68%, #000 100%);
   --dl-wall-mask-mobile: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.35) 45%, #000 100%);
-  --dl-wall-mask-desktop: linear-gradient(to right, transparent 0%, #000 22%, #000 100%);
+  --dl-wall-mask-desktop-x: linear-gradient(to left, transparent 0%, #000 14%, #000 62%, transparent 100%);
+  --dl-wall-mask-desktop-y: linear-gradient(to bottom, transparent 0%, #000 20%, #000 80%, transparent 100%);
   --surface-ok-tint: rgba(74, 222, 159, 0.12);
   --surface-warn-tint: rgba(245, 183, 79, 0.12);
 

@@ -2586,17 +2586,19 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
 
   .dl-hero-wallpaper {
     top: 0;
-    left: 40%;
-    right: var(--space-6);
+    left: 34%;
+    right: 0;
     bottom: 0;
-    -webkit-mask-image: var(--dl-wall-mask-desktop);
-    mask-image: var(--dl-wall-mask-desktop);
+    -webkit-mask-image: var(--dl-wall-mask-desktop-x), var(--dl-wall-mask-desktop-y);
+    -webkit-mask-composite: source-in;
+    mask-image: var(--dl-wall-mask-desktop-x), var(--dl-wall-mask-desktop-y);
+    mask-composite: intersect;
   }
 
   .dl-hero-wallpaper-img {
     object-fit: contain;
     object-position: right center;
-    opacity: 0.96;
+    opacity: 0.92;
   }
 
   .dl-label-slab {
