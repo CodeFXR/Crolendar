@@ -28,6 +28,7 @@ cp site/assets/crolendar-views-poster.png "$OUT_DIR/assets/crolendar-views-poste
 cp site/assets/crolendar-inbox-poster.png "$OUT_DIR/assets/crolendar-inbox-poster.png"
 cp site/assets/crolendar-wallpaper-bp.webp "$OUT_DIR/assets/crolendar-wallpaper-bp.webp"
 cp site/assets/crolendar-colors.webp "$OUT_DIR/assets/crolendar-colors.webp"
+cp site/assets/crolendar-wallpaper-2.webp "$OUT_DIR/assets/crolendar-wallpaper-2.webp"
 cp site/assets/distro-fedora.svg "$OUT_DIR/assets/distro-fedora.svg"
 cp site/assets/distro-debian.svg "$OUT_DIR/assets/distro-debian.svg"
 cp site/assets/distro-arch.svg "$OUT_DIR/assets/distro-arch.svg"

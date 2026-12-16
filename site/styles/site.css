@@ -2106,12 +2106,36 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
 
 /* Dedicated Download page */
 .dl-hero {
+  position: relative;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
 }
 
+.dl-hero-wallpaper {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 28%;
+  bottom: 0;
+  z-index: 0;
+  pointer-events: none;
+  -webkit-mask-image: var(--dl-wall-mask-mobile);
+  mask-image: var(--dl-wall-mask-mobile);
+}
+
+.dl-hero-wallpaper-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: right center;
+  opacity: 0.42;
+}
+
 .dl-hero-inner {
+  position: relative;
+  z-index: 2;
   max-width: var(--measure-body);
 }
 
@@ -2554,6 +2578,25 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
 
   .dl-row {
     grid-template-columns: var(--dl-label-col) 1fr;
+  }
+
+  .dl-hero-inner {
+    max-width: var(--measure-narrow);
+  }
+
+  .dl-hero-wallpaper {
+    top: 0;
+    left: 40%;
+    right: var(--space-6);
+    bottom: 0;
+    -webkit-mask-image: var(--dl-wall-mask-desktop);
+    mask-image: var(--dl-wall-mask-desktop);
+  }
+
+  .dl-hero-wallpaper-img {
+    object-fit: contain;
+    object-position: right center;
+    opacity: 0.96;
   }
 
   .dl-label-slab {

@@ -17,6 +17,8 @@
   --workflow-wall-mask-desktop: linear-gradient(to right, transparent 0%, #000 28%, #000 100%);
   --inbox-wall-mask: linear-gradient(to bottom, #000 0%, #000 30%, transparent 84%);
   --inbox-dot-mask: linear-gradient(to bottom, transparent 0%, transparent 24%, #000 68%, #000 100%);
+  --dl-wall-mask-mobile: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.35) 45%, #000 100%);
+  --dl-wall-mask-desktop: linear-gradient(to right, transparent 0%, #000 22%, #000 100%);
   --surface-ok-tint: rgba(74, 222, 159, 0.12);
   --surface-warn-tint: rgba(245, 183, 79, 0.12);
 
