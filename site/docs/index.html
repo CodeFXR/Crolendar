@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Reference Documentation: Crolendar</title>
+  <title>Documentation Hub: Crolendar</title>
   <meta name="description" content="Complete Crolendar reference: Cosign and SHA-256 verification, CLI flags, TUI keybindings, Kubernetes RBAC, Export Bridge CLI, MCP security model, and troubleshooting." />
   <link rel="canonical" href="https://crolendar.codefxr.com/docs/" />
   <link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png" />
@@ -21,7 +21,7 @@
   <header class="site-header">
     <div class="header-inner">
       <a class="brand-link" href="../" aria-label="Crolendar home">
-        <img class="brand-mark" src="../assets/logo-white-96.png" alt="" width="40" height="40" decoding="async" />
+        <img class="brand-mark" src="../assets/logo-96.png" alt="" width="40" height="40" decoding="async" />
         <span>Crolendar</span>
       </a>
 
@@ -44,10 +44,10 @@
     </div>
   </header>
 
-  <div id="mobile-menu" class="mobile-menu" role="dialog" aria-modal="true" aria-label="Navigation menu" hidden>
+  <div id="mobile-menu" class="mobile-menu" role="dialog" aria-modal="true" aria-label="Navigation menu" data-open="false" inert>
     <div class="mobile-menu-head">
       <a class="brand-link" href="../" aria-label="Crolendar home">
-        <img class="brand-mark" src="../assets/logo-white-96.png" alt="" width="40" height="40" decoding="async" />
+        <img class="brand-mark" src="../assets/logo-96.png" alt="" width="40" height="40" decoding="async" />
         <span>Crolendar</span>
       </a>
       <button class="icon-btn" type="button" data-menu-close aria-label="Close navigation menu">
@@ -70,37 +70,145 @@
 
   <main id="main">
     <div class="container docs-hero">
-      <p class="kicker">Documentation</p>
-      <h1 class="display-title">Reference Guide</h1>
+      <h1 class="display-title">Documentation Hub</h1>
       <p class="lead">
-        Tarball and Cosign verification, CLI flags, TUI keybindings, Kubernetes RBAC, Export Bridge commands, MCP security model, and vulnerability reporting.
+        Install and Cosign verification, CLI flags, SSH host onboarding, Kubernetes RBAC, TUI controls, Export Bridge commands, and MCP security model.
       </p>
     </div>
 
     <div class="container docs-shell">
     <aside class="docs-rail" aria-label="Documentation navigation">
-      <div class="docs-rail-head">
-        <p class="docs-rail-title">Reference Index</p>
-      </div>
       <div class="filter-field">
-        <label class="filter-label" for="docs-filter">Filter sections</label>
-        <input id="docs-filter" class="text-input" type="search" placeholder="e.g. cosign, rbac, mcp, drift" autocomplete="off" />
+        <label class="sr-only" for="docs-filter">Search documentation</label>
+        <div class="search-wrap">
+          <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          <input id="docs-filter" class="text-input search-input" type="search" placeholder="Search" autocomplete="off" />
+        </div>
         <p id="docs-filter-status" class="sr-only" aria-live="polite"></p>
       </div>
-      <ul class="docs-nav">
-        <li><a href="#install-and-verification">Install &amp; Verification</a></li>
-        <li><a href="#cli-flags">CLI Flags &amp; Usage</a></li>
-        <li><a href="#ssh-host-onboarding">SSH Host Onboarding</a></li>
-        <li><a href="#kubernetes-rbac">Kubernetes RBAC</a></li>
-        <li><a href="#controls">TUI Controls</a></li>
-        <li><a href="#export-bridge-cli">Export Bridge CLI</a></li>
-        <li><a href="#mcp-server-reference">MCP Server &amp; Security</a></li>
-        <li><a href="#troubleshooting">Troubleshooting</a></li>
-        <li><a href="#security-policy">Security Policy &amp; Limits</a></li>
+      <ul class="docs-nav" data-docs-nav>
+        <li class="docs-nav-item" data-nav-section="install-and-verification" data-expanded="true">
+          <a class="docs-nav-title" href="#install-and-verification" data-doc-link="install-and-verification" aria-current="page">
+            <span>Install &amp; Verification</span>
+            <svg class="docs-nav-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+          </a>
+          <div class="docs-subnav-wrap">
+            <ul class="docs-subnav">
+              <li><a href="#install-binaries" data-doc-sublink="install-and-verification">Binaries overview</a></li>
+              <li><a href="#install-workstation" data-doc-sublink="install-and-verification">Workstation (crolendar)</a></li>
+              <li><a href="#install-remote" data-doc-sublink="install-and-verification">Remote SSH host</a></li>
+            </ul>
+          </div>
+        </li>
+
+        <li class="docs-nav-item" data-nav-section="cli-flags" data-expanded="false">
+          <a class="docs-nav-title" href="#cli-flags" data-doc-link="cli-flags">
+            <span>CLI Flags &amp; Usage</span>
+            <svg class="docs-nav-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+          </a>
+          <div class="docs-subnav-wrap">
+            <ul class="docs-subnav">
+              <li><a href="#cli-common" data-doc-sublink="cli-flags">Common invocations</a></li>
+              <li><a href="#cli-flags-table" data-doc-sublink="cli-flags">Flags reference</a></li>
+            </ul>
+          </div>
+        </li>
+
+        <li class="docs-nav-item" data-nav-section="ssh-host-onboarding" data-expanded="false">
+          <a class="docs-nav-title" href="#ssh-host-onboarding" data-doc-link="ssh-host-onboarding">
+            <span>SSH Host Onboarding</span>
+            <svg class="docs-nav-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+          </a>
+          <div class="docs-subnav-wrap">
+            <ul class="docs-subnav">
+              <li><a href="#ssh-cli" data-doc-sublink="ssh-host-onboarding">Guided CLI setup</a></li>
+              <li><a href="#ssh-workflow" data-doc-sublink="ssh-host-onboarding">Four-step workflow</a></li>
+            </ul>
+          </div>
+        </li>
+
+        <li class="docs-nav-item" data-nav-section="kubernetes-rbac" data-expanded="false">
+          <a class="docs-nav-title" href="#kubernetes-rbac" data-doc-link="kubernetes-rbac">
+            <span>Kubernetes RBAC</span>
+            <svg class="docs-nav-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+          </a>
+          <div class="docs-subnav-wrap">
+            <ul class="docs-subnav">
+              <li><a href="#k8s-clusterrole" data-doc-sublink="kubernetes-rbac">ClusterRole manifest</a></li>
+            </ul>
+          </div>
+        </li>
+
+        <li class="docs-nav-item" data-nav-section="controls" data-expanded="false">
+          <a class="docs-nav-title" href="#controls" data-doc-link="controls">
+            <span>TUI Controls</span>
+            <svg class="docs-nav-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+          </a>
+          <div class="docs-subnav-wrap">
+            <ul class="docs-subnav">
+              <li><a href="#tui-shortcuts" data-doc-sublink="controls">Keyboard shortcuts</a></li>
+            </ul>
+          </div>
+        </li>
+
+        <li class="docs-nav-item" data-nav-section="export-bridge-cli" data-expanded="false">
+          <a class="docs-nav-title" href="#export-bridge-cli" data-doc-link="export-bridge-cli">
+            <span>Export Bridge CLI</span>
+            <svg class="docs-nav-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+          </a>
+          <div class="docs-subnav-wrap">
+            <ul class="docs-subnav">
+              <li><a href="#eb-targets" data-doc-sublink="export-bridge-cli">Native targets</a></li>
+              <li><a href="#eb-lifecycle" data-doc-sublink="export-bridge-cli">Lifecycle commands</a></li>
+              <li><a href="#eb-inbox" data-doc-sublink="export-bridge-cli">Subject-side approvals</a></li>
+              <li><a href="#eb-status" data-doc-sublink="export-bridge-cli">Proposal status vocabulary</a></li>
+            </ul>
+          </div>
+        </li>
+
+        <li class="docs-nav-item" data-nav-section="mcp-server-reference" data-expanded="false">
+          <a class="docs-nav-title" href="#mcp-server-reference" data-doc-link="mcp-server-reference">
+            <span>MCP Server &amp; Security</span>
+            <svg class="docs-nav-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+          </a>
+          <div class="docs-subnav-wrap">
+            <ul class="docs-subnav">
+              <li><a href="#mcp-security" data-doc-sublink="mcp-server-reference">MCP security model</a></li>
+            </ul>
+          </div>
+        </li>
+
+        <li class="docs-nav-item" data-nav-section="troubleshooting" data-expanded="false">
+          <a class="docs-nav-title" href="#troubleshooting" data-doc-link="troubleshooting">
+            <span>Troubleshooting</span>
+            <svg class="docs-nav-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+          </a>
+          <div class="docs-subnav-wrap">
+            <ul class="docs-subnav">
+              <li><a href="#troubleshoot-table" data-doc-sublink="troubleshooting">Common issues &amp; fixes</a></li>
+            </ul>
+          </div>
+        </li>
+
+        <li class="docs-nav-item" data-nav-section="security-policy" data-expanded="false">
+          <a class="docs-nav-title" href="#security-policy" data-doc-link="security-policy">
+            <span>Security Policy &amp; Limits</span>
+            <svg class="docs-nav-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
+          </a>
+          <div class="docs-subnav-wrap">
+            <ul class="docs-subnav">
+              <li><a href="#security-reporting" data-doc-sublink="security-policy">Vulnerability reporting</a></li>
+              <li><a href="#security-limits" data-doc-sublink="security-policy">Platform limits</a></li>
+            </ul>
+          </div>
+        </li>
       </ul>
     </aside>
 
-    <div class="docs-content">
+    <div class="docs-content" data-docs-content>
 
       <div id="docs-empty" class="empty-filter" hidden>
         <h2 class="doc-h2">No matching sections</h2>
@@ -114,7 +222,7 @@
           Three static Linux (<code>amd64</code> and <code>arm64</code>) binaries are published on <a href="https://github.com/CodeFXR/Crolendar/releases">GitHub Releases</a>. Kubernetes clusters require nothing installed on cluster nodes.
         </p>
 
-        <div class="table-wrap">
+        <div id="install-binaries" class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
@@ -143,7 +251,7 @@
           </table>
         </div>
 
-        <h3 class="doc-h3">Workstation (crolendar): tarball, Cosign, and SHA-256</h3>
+        <h3 id="install-workstation" class="doc-h3">Workstation (crolendar): tarball, Cosign, and SHA-256</h3>
         <div class="code-block">
           <div class="code-head">
             <span>bash (verified workstation install)</span>
@@ -174,7 +282,7 @@ crolendar --version</code></pre>
           Distro packages are also published for <code>crolendar</code> (<code>.deb</code>, <code>.rpm</code>, <code>.apk</code>, and Arch <code>.pkg.tar.zst</code> via <code>sudo pacman -U</code>), or install with Go 1.26+: <code>go install github.com/CodeFXR/Crolendar/cmd/crolendar@v0.2.0</code>.
         </p>
 
-        <h3 class="doc-h3">Remote SSH host (crolendar-core and optional crolendar-inbox)</h3>
+        <h3 id="install-remote" class="doc-h3">Remote SSH host (crolendar-core and optional crolendar-inbox)</h3>
         <div class="code-block">
           <div class="code-head">
             <span>bash (headless server one-liner: crolendar-core, auto amd64/arm64, SHA-256 verified)</span>
@@ -233,9 +341,9 @@ sudo apk add --allow-untrusted "crolendar-core_${VERSION}_linux_${ARCH}.apk"</co
         </div>
       </section>
 
-      <section id="cli-flags" class="doc-section" data-doc-section data-keywords="cli flags dump demo ssh kube-context kubeconfig systemd crontab config jobs proposals">
+      <section id="cli-flags" class="doc-section" data-doc-section data-keywords="cli flags dump demo ssh kube-context kubeconfig systemd crontab config jobs proposals" hidden>
         <h2 class="doc-h2">CLI Usage and Flags</h2>
-        <div class="code-block">
+        <div id="cli-common" class="code-block">
           <div class="code-head">
             <span>bash (common invocations)</span>
             <button class="code-copy" type="button" data-copy-target="doc-cmd-usage" data-copy-label="Copy">Copy</button>
@@ -257,7 +365,7 @@ crolendar --dump
 crolendar-core --dump</code></pre>
         </div>
 
-        <div class="table-wrap">
+        <div id="cli-flags-table" class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
@@ -282,13 +390,13 @@ crolendar-core --dump</code></pre>
         </div>
       </section>
 
-      <section id="ssh-host-onboarding" class="doc-section" data-doc-section data-keywords="ssh host init onboarding setup known_hosts fingerprint ssh-copy-id ssh-keygen proxyjump crolendar-core">
+      <section id="ssh-host-onboarding" class="doc-section" data-doc-section data-keywords="ssh host init onboarding setup known_hosts fingerprint ssh-copy-id ssh-keygen proxyjump crolendar-core" hidden>
         <h2 class="doc-h2">SSH Host Onboarding</h2>
         <p class="prose">
           Onboard any <code>~/.ssh/config</code> alias, hostname, IPv4/IPv6 address, or <code>user@host</code> without storing credentials in Crolendar.
         </p>
 
-        <div class="code-block">
+        <div id="ssh-cli" class="code-block">
           <div class="code-head">
             <span>bash (guided CLI host onboarding)</span>
             <button class="code-copy" type="button" data-copy-target="doc-cmd-host-init" data-copy-label="Copy">Copy</button>
@@ -300,7 +408,7 @@ crolendar host init ops@192.168.1.50
 crolendar host init --label prod-db prod-1</code></pre>
         </div>
 
-        <p class="prose">
+        <p id="ssh-workflow" class="prose">
           Inside the TUI, open Hosts (key <code>6</code>) and press <code>a</code> to add a new host or <code>i</code> to run guided setup on an existing host. Both CLI and TUI share the same four-step workflow:
         </p>
         <ul class="spec-list">
@@ -311,12 +419,12 @@ crolendar host init --label prod-db prod-1</code></pre>
         </ul>
       </section>
 
-      <section id="kubernetes-rbac" class="doc-section" data-doc-section data-keywords="kubernetes k8s rbac clusterrole batch cronjobs jobs readonly">
+      <section id="kubernetes-rbac" class="doc-section" data-doc-section data-keywords="kubernetes k8s rbac clusterrole batch cronjobs jobs readonly" hidden>
         <h2 class="doc-h2">Least-Privilege Kubernetes RBAC</h2>
         <p class="prose">
           Crolendar only needs read-only <code>get</code> and <code>list</code> permissions on <code>batch/v1</code> <code>cronjobs</code> and <code>jobs</code>. It reads no pods or secrets and requires nothing installed on cluster nodes.
         </p>
-        <div class="code-block">
+        <div id="k8s-clusterrole" class="code-block">
           <div class="code-head">
             <span>yaml (ClusterRole)</span>
             <button class="code-copy" type="button" data-copy-target="doc-cmd-rbac" data-copy-label="Copy">Copy</button>
@@ -332,9 +440,9 @@ rules:
         </div>
       </section>
 
-      <section id="controls" class="doc-section" data-doc-section data-keywords="tui keyboard controls shortcuts views agenda month week day history hosts inbox alerts settings">
+      <section id="controls" class="doc-section" data-doc-section data-keywords="tui keyboard controls shortcuts views agenda month week day history hosts inbox alerts settings" hidden>
         <h2 class="doc-h2">TUI Controls</h2>
-        <div class="table-wrap">
+        <div id="tui-shortcuts" class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
@@ -361,9 +469,9 @@ rules:
         </div>
       </section>
 
-      <section id="export-bridge-cli" class="doc-section" data-doc-section data-keywords="export bridge propose show-proposal approve reject withdraw remove-export k8s_yaml systemd crontab drift hash">
+      <section id="export-bridge-cli" class="doc-section" data-doc-section data-keywords="export bridge propose show-proposal approve reject withdraw remove-export k8s_yaml systemd crontab drift hash" hidden>
         <h2 class="doc-h2">Export Bridge CLI</h2>
-        <p class="prose">
+        <p id="eb-targets" class="prose">
           Crolendar never runs jobs and never runs a background daemon. Approved proposals materialize into native scheduler artifacts owned by your local user:
         </p>
         <ul class="spec-list">
@@ -372,7 +480,7 @@ rules:
           <li><strong><code>k8s_yaml</code>:</strong> writes a <code>batch/v1</code> <code>CronJob</code> YAML file to a human-confirmed local path. File export only; apply manually with <code>kubectl</code>.</li>
         </ul>
 
-        <div class="code-block">
+        <div id="eb-lifecycle" class="code-block">
           <div class="code-head">
             <span>bash (propose, review, approve, and manage lifecycle)</span>
             <button class="code-copy" type="button" data-copy-target="doc-cmd-eb" data-copy-label="Copy">Copy</button>
@@ -397,7 +505,7 @@ crolendar withdraw &lt;proposal-id&gt;
 crolendar remove-export &lt;proposal-id&gt;</code></pre>
         </div>
 
-        <h3 class="doc-h3">Subject-side approvals (crolendar-inbox) and remote pull model</h3>
+        <h3 id="eb-inbox" class="doc-h3">Subject-side approvals (crolendar-inbox) and remote pull model</h3>
         <p class="prose">
           Servers that only need schedule visibility keep strictly read-only <code>crolendar-core</code>. Servers where jobs are proposed and approved locally add <code>crolendar-inbox</code>.
         </p>
@@ -407,7 +515,7 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
           <li><strong>Same-user store scope:</strong> Both <code>crolendar-core</code> and <code>crolendar-inbox</code> read and write the invoking user's <code>~/.config/crolendar/proposals.json</code>. Run both as the same SSH user; Crolendar never performs cross-user or setuid store access.</li>
         </ul>
 
-        <h3 class="doc-h3">Proposal status vocabulary</h3>
+        <h3 id="eb-status" class="doc-h3">Proposal status vocabulary</h3>
         <div class="table-wrap">
           <table class="data-table">
             <thead>
@@ -430,13 +538,13 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
         </div>
       </section>
 
-      <section id="mcp-server-reference" class="doc-section" data-doc-section data-keywords="mcp model context protocol agent skill stdio propose_job list_sources list_jobs next_runs get_run_history">
+      <section id="mcp-server-reference" class="doc-section" data-doc-section data-keywords="mcp model context protocol agent skill stdio propose_job list_sources list_jobs next_runs get_run_history" hidden>
         <h2 class="doc-h2">MCP Server Reference</h2>
         <p class="prose">
           <code>crolendar mcp</code> runs a stdio-only Model Context Protocol server scoped strictly to your local user and configured sources (zero network ports). Agents can inspect schedules and submit pending proposals, but cannot approve, reject, export, or execute anything.
         </p>
 
-        <h3 class="doc-h3">MCP security model</h3>
+        <h3 id="mcp-security" class="doc-h3">MCP security model</h3>
         <ul class="spec-list">
           <li><strong>Untrusted data:</strong> job titles, commands, labels, and warnings come from local files, remote SSH hosts, and Kubernetes objects. Treat all returned text as untrusted data, with provenance identified by each record's <code>source</code> field.</li>
           <li><strong>No agent self-approval:</strong> <code>crolendar mcp</code> exposes zero approval, rejection, export, or execution tools. Every exported artifact requires explicit human review of the unmasked command, schedule, and exact generated file bound to its SHA-256 content hash.</li>
@@ -449,9 +557,9 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
         </p>
       </section>
 
-      <section id="troubleshooting" class="doc-section" data-doc-section data-keywords="troubleshooting errors permissions w-2 hm-2 known_hosts ssh 127 journald rocky drift missing rbac">
+      <section id="troubleshooting" class="doc-section" data-doc-section data-keywords="troubleshooting errors permissions w-2 hm-2 known_hosts ssh 127 journald rocky drift missing rbac" hidden>
         <h2 class="doc-h2">Troubleshooting</h2>
-        <div class="table-wrap">
+        <div id="troubleshoot-table" class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
@@ -496,13 +604,13 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
         </div>
       </section>
 
-      <section id="security-policy" class="doc-section" data-doc-section data-keywords="security policy vulnerability report disclosure supported versions platform limits macos windows">
+      <section id="security-policy" class="doc-section" data-doc-section data-keywords="security policy vulnerability report disclosure supported versions platform limits macos windows" hidden>
         <h2 class="doc-h2">Security Policy and Platform Limits</h2>
         <p class="prose">
-          Security fixes are provided for the latest release line on <code>main</code> (<code>v0.1.x</code>). Older pre-releases and snapshots are not supported.
+          Security fixes are provided for the latest release line on <code>main</code>. Older pre-releases and snapshots are not supported.
         </p>
 
-        <div class="callout">
+        <div id="security-reporting" class="callout">
           <svg class="callout-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
             <path d="M7 11V7a5 5 0 0 1 10 0v4" />
@@ -512,13 +620,18 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
           </p>
         </div>
 
-        <h3 class="doc-h3">Platform limits</h3>
+        <h3 id="security-limits" class="doc-h3">Platform limits</h3>
         <ul class="spec-list">
           <li><strong>Full coverage:</strong> Linux (<code>amd64</code> and <code>arm64</code>) and Kubernetes <code>batch/v1</code>.</li>
           <li><strong>macOS:</strong> legacy user <code>crontab</code> only (no <code>launchd</code>).</li>
           <li><strong>Windows:</strong> no Windows Task Scheduler support.</li>
         </ul>
       </section>
+
+      <nav id="docs-pager" class="docs-pager" aria-label="Documentation pagination">
+        <button id="docs-prev" class="btn btn-secondary docs-pager-btn" type="button" hidden></button>
+        <button id="docs-next" class="btn btn-secondary docs-pager-btn docs-pager-next" type="button" hidden></button>
+      </nav>
     </div>
     </div>
   </main>
