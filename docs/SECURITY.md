@@ -6,8 +6,8 @@ Security fixes are provided for the latest release line on `main`.
 
 | Version | Supported |
 |---|---|
-| `v0.1.x` (latest) | Yes |
-| Older pre-releases / snapshots | No |
+| `v0.2.x` (latest) | Yes |
+| Older releases / pre-releases / snapshots | No |
 
 ## Reporting a Vulnerability
 
@@ -25,6 +25,7 @@ Include a clear description of the issue, reproduction steps or proof-of-concept
 
 ## Scope Notes
 
-- Crolendar `v0.1` is strictly read-only: it does not modify crontabs, systemd units, Kubernetes resources, or remote hosts, and it never executes scheduled job commands.
-- `crolendar` and `crolendar-core` run under the invoking user's OS, SSH (`known_hosts` / `ssh-agent`), and kubeconfig permissions; standard Kubernetes kubeconfig `exec` / `auth-provider` plugins run as the invoking user (surfaced as a warning in source diagnostics).
-- `crolendar mcp` is a local-trust stdio bridge for your own agent host, not a multi-tenant network service.
+- All timeline inspection (TUI, `--dump`, `crolendar-core`, and MCP read tools) is strictly read-only. Crolendar never executes scheduled jobs and never runs a background daemon.
+- The Export Bridge (`crolendar` and host-local `crolendar-inbox`) writes native scheduler artifacts (user-scope `systemd` units with `Persistent=false`, marker-delimited user `crontab` blocks, or local `batch/v1` `CronJob` YAML files) only after explicit human review of the unmasked command and artifact bound to its SHA-256 `content_hash` on the target host.
+- `crolendar`, `crolendar-core`, and `crolendar-inbox` run under the invoking user's OS, OpenSSH (`known_hosts` / `ssh-agent`), and kubeconfig permissions; standard Kubernetes kubeconfig `exec` / `auth-provider` plugins run as the invoking user (surfaced as a warning in source diagnostics).
+- `crolendar mcp` is a local-trust stdio bridge for your own agent host, not a multi-tenant network service. It exposes read-only tools plus pending-only `propose_job`, with zero approval, export, or execution surface.

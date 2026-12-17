@@ -7,6 +7,8 @@ Detailed installation verification, CLI flags, TUI controls, Kubernetes RBAC, Ex
 <a id="install-and-verification"></a>
 ## Install and Verification
 
+> **Upgrading?** Update the workstation (`crolendar`) first, then `crolendar-core` on your remotes. An older workstation can't read a newer core's output, so upgrading a remote first breaks that host's view until the workstation catches up.
+
 Three static Linux (`amd64` and `arm64`) binaries are published on the [Releases](https://github.com/CodeFXR/Crolendar/releases) page:
 
 | Binary | Where to install | Contains |
