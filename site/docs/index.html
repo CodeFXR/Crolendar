@@ -216,8 +216,18 @@
         <button id="docs-filter-reset" class="btn btn-primary" type="button">Reset filter</button>
       </div>
 
-      <section id="install-and-verification" class="doc-section" data-doc-section data-keywords="install tarball cosign sigstore sha256 rpm deb apk arch pacman dpkg crolendar-core">
+      <section id="install-and-verification" class="doc-section" data-doc-section data-keywords="install upgrade upgrading tarball cosign sigstore sha256 rpm deb apk arch pacman dpkg crolendar-core">
         <h2 class="doc-h2">Install and Verification</h2>
+        <div id="upgrade-order" class="callout">
+          <svg class="callout-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10" />
+            <path d="M12 16v-4" />
+            <path d="M12 8h.01" />
+          </svg>
+          <p class="callout-body">
+            <strong>Upgrading?</strong> Update the workstation (<code>crolendar</code>) first, then <code>crolendar-core</code> on your remotes. An older workstation can't read a newer core's output, so upgrading a remote first breaks that host's view until the workstation catches up.
+          </p>
+        </div>
         <p class="prose">
           Three static Linux (<code>amd64</code> and <code>arm64</code>) binaries are published on <a href="https://github.com/CodeFXR/Crolendar/releases">GitHub Releases</a>. Kubernetes clusters require nothing installed on cluster nodes.
         </p>

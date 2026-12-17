@@ -2316,6 +2316,22 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
   gap: var(--space-3);
 }
 
+.slab.dl-upgrade-note {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-6);
+  border-color: var(--border-default);
+}
+
+.slab.dl-upgrade-note .callout-icon {
+  margin-top: 0;
+}
+
+.slab.dl-upgrade-note .callout-body {
+  max-width: none;
+}
+
 .dl-row {
   display: grid;
   grid-template-columns: 1fr;
