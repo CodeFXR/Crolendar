@@ -81,7 +81,7 @@ Full flags, TUI keybindings (`1`–`9`, `?`), and least-privilege Kubernetes RBA
 <a id="export-bridge"></a>
 ## Export Bridge
 
-Proposals require human review of the unmasked command and exact artifact bound to its SHA-256 hash before writing native scheduler files.
+Proposals require review of the unmasked command and exact artifact bound to its SHA-256 hash before writing native scheduler files. CLI `approve`, `remove-export`, and `set-k8s-output` require an interactive terminal (TTY) and explicit `yes` confirmation (a local friction guard, not cryptographic human proof; MCP exposes zero approval tools).
 
 ```bash
 crolendar propose --title "Nightly cleanup" --command "/usr/local/bin/cleanup.sh" --schedule "0 2 * * *" --target systemd

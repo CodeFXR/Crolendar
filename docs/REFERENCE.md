@@ -155,9 +155,9 @@ crolendar host init --label prod-db prod-1
 
 Or open the TUI, press `6` (Hosts), and press `a` (Add Host) or `i` (Setup on an existing host). Both paths share the same 4-step workflow:
 
-1. **Silent strict probe:** Runs `BatchMode=yes` with `StrictHostKeyChecking=yes`. If the host already works, save immediately with zero prompts.
-2. **Host-key check:** Unknown hosts display the scanned SHA-256 fingerprint and require explicit confirmation before appending atomically (`0600`, symlink-refusing) to `~/.ssh/known_hosts`. Changed host keys hard-stop with no override (`TR-1`). `ProxyJump`/`ProxyCommand` targets route through interactive OpenSSH verification (`StrictHostKeyChecking=ask`).
-3. **OpenSSH key handover:** If key authentication is not yet set up, Crolendar hands your terminal directly to OpenSSH `ssh-copy-id -o StrictHostKeyChecking=yes` (or `ssh-keygen -t ed25519` if no local key exists). Passwords, passphrases, and 2FA go straight to OpenSSH and never transit Crolendar.
+1. **Silent strict probe:** Runs `BatchMode=yes`, `StrictHostKeyChecking=yes`, and `UpdateHostKeys=no`. If the host already works, save immediately with zero prompts. Because `UpdateHostKeys=no` is enforced on every OpenSSH command, remote host-key rotation requires explicit re-onboarding or manual `known_hosts` update.
+2. **Host-key check:** Unknown hosts display **all** scanned SHA-256 fingerprints and require explicit confirmation before appending atomically (`0600`, lock-serialized, symlink-refusing, foreign-group-refusing) to `~/.ssh/known_hosts`. Changed host keys hard-stop with no override (`TR-1`). `ProxyJump`/`ProxyCommand` targets route through interactive OpenSSH verification (`StrictHostKeyChecking=ask`, `UpdateHostKeys=no`).
+3. **OpenSSH key handover:** If key authentication is not yet set up, Crolendar hands your terminal directly to OpenSSH `ssh-copy-id -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no` (or `ssh-keygen -t ed25519` if no local key exists, with `SSH_ASKPASS*` stripped). Passwords, passphrases, and 2FA go straight to OpenSSH and never transit Crolendar.
 4. **Probe & `crolendar-core` check:** Re-tests on the strict production path. If `crolendar-core` is missing (exit `127`), Crolendar detects the remote OS/architecture (`uname -sm`) and prints the exact SHA-256 verified `/usr/local/bin/crolendar-core` install command to run on that server; press `t` to retry once installed.
 
 ---
@@ -210,7 +210,7 @@ Crolendar never runs jobs and never runs a background daemon. Approved proposals
 - **`crontab`** — a marker-delimited managed block in your user crontab, preserving all other bytes verbatim and keeping a one-time `crontab.backup` in your config directory.
 - **`k8s_yaml`** — writes a `batch/v1` `CronJob` YAML file to a human-confirmed local path (**file export only**; Crolendar never writes to the Kubernetes API — apply manually with `kubectl`).
 
-Every export requires explicit human review of the unmasked command, schedule, next 3 runs, and exact generated artifact, bound to its SHA-256 content hash. Any mutation after review voids approval.
+Every export requires explicit review of the unmasked command, schedule, next 3 runs, and exact generated artifact, bound to its SHA-256 content hash (including the proposal ID). Any mutation after review voids approval. On the CLI (`crolendar` and `crolendar-inbox`), `approve --hash`, `remove-export`, and `set-k8s-output` require an interactive terminal (TTY) and typing `yes` (no CLI bypass flag exists). Note honestly: TTY confirmation is a local friction guard, not cryptographic proof of human presence (any same-user process with shell access could allocate a PTY or edit your crontab directly; the enforced boundary is that `crolendar mcp` cannot approve or export).
 
 ### Subject-side approvals (`crolendar-inbox`) and remote Inbox pull model
 

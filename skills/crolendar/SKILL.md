@@ -98,13 +98,13 @@ When handing off a proposal or recovery step to the user, explain the exact comm
 
 | Human-Only Command | When to Tell the Human |
 |---|---|
-| `crolendar host init [--label <name>] <target>` | Human-only: guided SSH host onboarding via OpenSSH (`known_hosts` fingerprint verification, `ssh-copy-id` handover, `crolendar-core` arch guidance, and saving to `config.json`) |
-| `crolendar-inbox show-proposal <id>` / `crolendar-inbox approve --hash <sha256> <id>` | Human-only on a remote subject server: inspect the unmasked command/artifact and approve locally (`crolendar-core` and `crolendar-inbox` must run as the same user) |
-| `crolendar set-k8s-output <id> <path>` | Human-only: bind local YAML destination for a `k8s_yaml` proposal (recomputes `content_hash`) |
-| `crolendar approve --hash <sha256> [--k8s-output] [--force-drift] <id>` | Human-only: approve and materialize after reviewing `show-proposal <id>` (re-exporting a `missing` artifact does not require `--force-drift`; `drifted` requires `--force-drift`) |
+| `crolendar host init [--label <name>] <target>` | Human-only: guided SSH host onboarding via OpenSSH (`known_hosts` all-fingerprint verification, `UpdateHostKeys=no`, `ssh-copy-id` handover, `crolendar-core` arch guidance, and saving to `config.json`) |
+| `crolendar-inbox show-proposal <id>` / `crolendar-inbox approve --hash <sha256> <id>` | Human-only on a remote subject server: inspect the unmasked command/artifact and approve locally with interactive TTY confirmation (`crolendar-core` and `crolendar-inbox` must run as the same user) |
+| `crolendar set-k8s-output <id> <path>` | Human-only (TTY confirmation required): bind local YAML destination for a `k8s_yaml` proposal (recomputes `content_hash`) |
+| `crolendar approve --hash <sha256> [--k8s-output] [--force-drift] <id>` | Human-only (TTY confirmation required): approve and materialize after reviewing `show-proposal <id>` (re-exporting a `missing` artifact does not require `--force-drift`; `drifted` requires `--force-drift`) |
 | `crolendar reject [--reason <text>] <id>` | Human-only: reject a pending proposal |
 | `crolendar withdraw <id>` | Human-only: withdraw a proposal |
-| `crolendar remove-export [--force-drift] <id>` | Human-only: remove exported systemd units, managed crontab block (preserving foreign bytes), or YAML file (`missing` cleans up without `--force-drift`) |
+| `crolendar remove-export [--force-drift] <id>` | Human-only (TTY confirmation required): remove exported systemd units, managed crontab block (preserving foreign bytes), or YAML file (`missing` cleans up without `--force-drift`) |
 
 Exported artifacts: `systemd` writes user units (`~/.config/systemd/user/crolendar-<id>.{service,timer}`, `Persistent=false`, never runs on enable); `crontab` writes a marker-delimited block and keeps a one-time `crontab.backup`; `k8s_yaml` writes a local manifest only (human applies with `kubectl apply -f`).
 
