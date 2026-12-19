@@ -17,6 +17,7 @@ const (
 	systemdUnitPrefix         = "crolendar-"
 	systemdManagedMarkerStart = "# Managed by Crolendar (proposal:"
 	maxSystemdUnitBytes       = 256 * 1024
+	defaultSystemdCmdTimeout  = 10 * time.Second
 )
 
 // SystemdExportRunner abstracts `systemctl --user ...` for deterministic testing
@@ -26,6 +27,11 @@ type SystemdExportRunner func(ctx context.Context, args ...string) (stderr strin
 func defaultSystemdExportRunner(ctx context.Context, args ...string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultSystemdCmdTimeout)
+		defer cancel()
 	}
 	cmd := exec.CommandContext(ctx, "systemctl", args...)
 	cmd.Env = subprocessEnvWithCLocale()

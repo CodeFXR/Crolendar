@@ -11,12 +11,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
 	crontabStartMarkerPrefix = "# >>> crolendar:"
 	crontabEndMarkerPrefix   = "# <<< crolendar:"
+	defaultCrontabCmdTimeout = 5 * time.Second
 )
 
 // CrontabExportIO abstracts reading and atomically installing the current user's
@@ -31,6 +33,11 @@ func defaultCrontabExportIO() CrontabExportIO {
 		Read: func(ctx context.Context) (string, bool, error) {
 			if ctx == nil {
 				ctx = context.Background()
+			}
+			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, defaultCrontabCmdTimeout)
+				defer cancel()
 			}
 			cmd := exec.CommandContext(ctx, "crontab", "-l")
 			cmd.Env = subprocessEnvWithCLocale()
@@ -58,6 +65,11 @@ func defaultCrontabExportIO() CrontabExportIO {
 			if ctx == nil {
 				ctx = context.Background()
 			}
+			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, defaultCrontabCmdTimeout)
+				defer cancel()
+			}
 			cmd := exec.CommandContext(ctx, "crontab", tempFilePath)
 			cmd.Env = subprocessEnvWithCLocale()
 			cmd.Stdin = nil
@@ -71,6 +83,35 @@ func defaultCrontabExportIO() CrontabExportIO {
 			return nil
 		},
 	}
+}
+
+// WithCachedCrontabRead returns a copy of opts whose CrontabIO.Read caches the
+// first `crontab -l` snapshot for the lifetime of a batch drift check (P1, L8).
+func WithCachedCrontabRead(opts ExportOptions) ExportOptions {
+	base := opts.CrontabIO
+	if base.Read == nil {
+		def := defaultCrontabExportIO()
+		base.Read = def.Read
+		if base.Install == nil {
+			base.Install = def.Install
+		}
+	}
+	var (
+		once   sync.Once
+		raw    string
+		exists bool
+		err    error
+	)
+	opts.CrontabIO = CrontabExportIO{
+		Read: func(ctx context.Context) (string, bool, error) {
+			once.Do(func() {
+				raw, exists, err = base.Read(ctx)
+			})
+			return raw, exists, err
+		},
+		Install: base.Install,
+	}
+	return opts
 }
 
 func crontabMarkers(proposalID string) (startMarker, endMarker string) {

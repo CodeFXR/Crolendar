@@ -415,8 +415,11 @@ func isSuppressedWarningSummary(s string) bool {
 	return err == nil && n > 0
 }
 
-// SanitizeAndCapWarnings sanitizes terminal escapes from warnings and enforces
-// the per-provider warning cap with a deterministic suppressed-count summary.
+const maxProviderWarningBytes = 512
+
+// SanitizeAndCapWarnings sanitizes terminal escapes from warnings, caps each
+// warning's byte length (W1), and enforces the per-provider warning count cap
+// with a deterministic suppressed-count summary.
 func SanitizeAndCapWarnings(raw []string) []string {
 	return sanitizeAndCapWarnings(raw)
 }
@@ -429,7 +432,7 @@ func sanitizeAndCapWarnings(raw []string) []string {
 	if len(raw) == limit+1 && isSuppressedWarningSummary(raw[limit]) {
 		out := make([]string, 0, len(raw))
 		for _, w := range raw {
-			if clean := sanitizeText(w); clean != "" {
+			if clean := truncateUTF8Bytes(sanitizeText(w), maxProviderWarningBytes); clean != "" {
 				out = append(out, clean)
 			}
 		}
@@ -438,7 +441,7 @@ func sanitizeAndCapWarnings(raw []string) []string {
 	out := make([]string, 0, min(len(raw), limit)+1)
 	suppressed := 0
 	for _, w := range raw {
-		clean := sanitizeText(w)
+		clean := truncateUTF8Bytes(sanitizeText(w), maxProviderWarningBytes)
 		if clean == "" {
 			continue
 		}

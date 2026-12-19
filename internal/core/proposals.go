@@ -562,49 +562,69 @@ func appendAudit(p *Proposal, ev ProposalAuditEvent) {
 	}
 }
 
-// List returns all proposals (sorted newest-first) and any non-fatal store warnings.
-func (s *ProposalStore) List() ([]Proposal, []string, error) {
-	var out []Proposal
-	var warns []string
-	err := s.withLock(func() error {
-		ps, w, loadErr := s.loadLocked()
-		warns = w
-		if loadErr != nil {
-			return loadErr
+func checkProposalCaps(ps []Proposal, proposer string) error {
+	if len(ps) >= MaxTotalProposals {
+		return fmt.Errorf("proposal store reached maximum capacity (%d proposals; EB-14)", MaxTotalProposals)
+	}
+	pendingTotal := 0
+	pendingByProposer := 0
+	for _, existing := range ps {
+		if existing.State == ProposalPending {
+			pendingTotal++
+			if existing.Proposer == proposer {
+				pendingByProposer++
+			}
 		}
-		out = make([]Proposal, len(ps))
-		copy(out, ps)
-		return nil
-	})
+	}
+	if pendingTotal >= MaxPendingProposalsTotal {
+		return fmt.Errorf("pending proposal inbox cap reached (%d total; EB-14)", MaxPendingProposalsTotal)
+	}
+	if pendingByProposer >= MaxPendingProposalsPerProposer {
+		return fmt.Errorf("pending proposal cap reached for proposer %q (%d; EB-14)", proposer, MaxPendingProposalsPerProposer)
+	}
+	return nil
+}
+
+// List returns all proposals (sorted newest-first) and any non-fatal store warnings.
+// Read-only: avoids creating directories or lock files when proposals.json does not exist (L2).
+func (s *ProposalStore) List() ([]Proposal, []string, error) {
+	if s == nil {
+		return nil, nil, errors.New("proposal store is nil")
+	}
+	s.mu.Lock()
+	ps, warns, err := s.loadLocked()
+	s.mu.Unlock()
 	if err != nil {
 		return nil, warns, err
 	}
+	out := make([]Proposal, len(ps))
+	copy(out, ps)
 	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
 	return out, warns, nil
 }
 
-// Get returns a single proposal by ID.
+// Get returns a single proposal by ID without creating directories or lock files (L2).
 func (s *ProposalStore) Get(id string) (Proposal, error) {
+	if s == nil {
+		return Proposal{}, errors.New("proposal store is nil")
+	}
 	if err := validateProposalID(id); err != nil {
 		return Proposal{}, err
 	}
-	var found Proposal
-	err := s.withLock(func() error {
-		ps, _, loadErr := s.loadLocked()
-		if loadErr != nil {
-			return loadErr
+	s.mu.Lock()
+	ps, _, err := s.loadLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return Proposal{}, err
+	}
+	for _, p := range ps {
+		if p.ID == id {
+			return p, nil
 		}
-		for _, p := range ps {
-			if p.ID == id {
-				found = p
-				return nil
-			}
-		}
-		return fmt.Errorf("proposal %q not found", id)
-	})
-	return found, err
+	}
+	return Proposal{}, fmt.Errorf("proposal %q not found", id)
 }
 
 // Propose validates a new job proposal (including 91-day schedule fidelity for
@@ -634,6 +654,20 @@ func (s *ProposalStore) Propose(in ProposeInput) (Proposal, error) {
 	}
 	if len(proposer) > maxProposalActorBytes {
 		proposer = TruncateUTF8Bytes(proposer, maxProposalActorBytes)
+	}
+
+	// Fast cap pre-check BEFORE expensive schedule/91-day equivalence rendering (P1).
+	// Authoritative check still runs under the exclusive file lock before saving.
+	if s != nil {
+		s.mu.Lock()
+		prePS, _, preErr := s.loadLocked()
+		s.mu.Unlock()
+		if preErr != nil {
+			return Proposal{}, preErr
+		}
+		if capErr := checkProposalCaps(prePS, proposer); capErr != nil {
+			return Proposal{}, capErr
+		}
 	}
 
 	reason := strings.TrimSpace(in.Reason)
@@ -796,24 +830,8 @@ func (s *ProposalStore) Propose(in ProposeInput) (Proposal, error) {
 		if loadErr != nil {
 			return loadErr
 		}
-		if len(ps) >= MaxTotalProposals {
-			return fmt.Errorf("proposal store reached maximum capacity (%d proposals; EB-14)", MaxTotalProposals)
-		}
-		pendingTotal := 0
-		pendingByProposer := 0
-		for _, existing := range ps {
-			if existing.State == ProposalPending {
-				pendingTotal++
-				if existing.Proposer == proposer {
-					pendingByProposer++
-				}
-			}
-		}
-		if pendingTotal >= MaxPendingProposalsTotal {
-			return fmt.Errorf("pending proposal inbox cap reached (%d total; EB-14)", MaxPendingProposalsTotal)
-		}
-		if pendingByProposer >= MaxPendingProposalsPerProposer {
-			return fmt.Errorf("pending proposal cap reached for proposer %q (%d; EB-14)", proposer, MaxPendingProposalsPerProposer)
+		if capErr := checkProposalCaps(ps, proposer); capErr != nil {
+			return capErr
 		}
 		ps = append(ps, prop)
 		return s.saveLocked(ps)

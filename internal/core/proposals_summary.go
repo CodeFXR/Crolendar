@@ -91,6 +91,12 @@ func ReadProposalsSummary(ctx context.Context, proposalsPath string, opts Export
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	cachedOpts := WithCachedCrontabRead(opts)
 
 	// Sort newest-first deterministically before capping.
 	sort.SliceStable(ps, func(i, j int) bool {
@@ -103,14 +109,16 @@ func ReadProposalsSummary(ctx context.Context, proposalsPath string, opts Export
 	pendingItems := make([]DumpProposalItem, 0, min(len(ps), MaxDumpProposalSummaries))
 	otherActionable := make([]DumpProposalItem, 0)
 	pendingTotal := 0
+	timedOut := false
 
 	for _, p := range ps {
 		if ctx.Err() != nil {
+			timedOut = true
 			break
 		}
 		var drift DriftState
 		if p.State == ProposalExported {
-			drift, _ = CheckDrift(ctx, p, opts)
+			drift, _ = CheckDrift(ctx, p, cachedOpts)
 		}
 		uiStatus := UIStatusLabel(p.State, drift)
 
@@ -150,6 +158,17 @@ func ReadProposalsSummary(ctx context.Context, proposalsPath string, opts Export
 	if len(combined) > MaxDumpProposalSummaries {
 		combined = combined[:MaxDumpProposalSummaries]
 		truncated = true
+	}
+
+	if timedOut {
+		return &DumpProposalsSummary{
+			State:        ProposalsSummaryError,
+			PendingCount: pendingTotal,
+			TotalCount:   len(ps),
+			Truncated:    true,
+			Error:        truncateUTF8Bytes(SanitizeText("proposal summary canceled or timed out before checking all proposals"), maxDumpProposalErrBytes),
+			Items:        combined,
+		}
 	}
 
 	return &DumpProposalsSummary{

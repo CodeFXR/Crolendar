@@ -301,17 +301,23 @@ func wrapAlertText(text string, maxWidth int) []string {
 				lines = append(lines, cur)
 				cur = ""
 			}
-			// Hard-wrap long single tokens (e.g. file paths/URLs) without losing text.
-			rem := w
-			for ansi.StringWidth(rem) > maxWidth {
-				chunk := ansi.Truncate(rem, maxWidth, "")
-				if chunk == "" {
-					break
+			// Hard-wrap long single tokens (e.g. file paths/URLs) in linear O(N) time (W1).
+			var chunk strings.Builder
+			chunkW := 0
+			for _, r := range w {
+				rw := ansi.StringWidth(string(r))
+				if rw < 0 {
+					rw = 0
 				}
-				lines = append(lines, chunk)
-				rem = strings.TrimPrefix(rem, chunk)
+				if chunkW > 0 && chunkW+rw > maxWidth {
+					lines = append(lines, chunk.String())
+					chunk.Reset()
+					chunkW = 0
+				}
+				chunk.WriteRune(r)
+				chunkW += rw
 			}
-			cur = rem
+			cur = chunk.String()
 			continue
 		}
 		if cur == "" {
@@ -425,14 +431,20 @@ func renderAlertsView(m Model, availWidth, bodyHeight int) string {
 		availLines = 1
 	}
 
-	cards := make([][]string, len(alerts))
-	for i := range alerts {
-		cards[i] = renderCard(i, i == cursor)
+	// Lazily render only visible alert cards around the cursor (W1).
+	cards := make(map[int][]string, 16)
+	getCard := func(idx int) []string {
+		if c, ok := cards[idx]; ok {
+			return c
+		}
+		c := renderCard(idx, idx == cursor)
+		cards[idx] = c
+		return c
 	}
 
 	startIdx := cursor
 	endIdx := cursor + 1
-	used := len(cards[cursor])
+	used := len(getCard(cursor))
 	markerLines := func(s, e int) int {
 		n := 0
 		if s > 0 {
@@ -444,7 +456,7 @@ func renderAlertsView(m Model, availWidth, bodyHeight int) string {
 		return n
 	}
 	for startIdx > 0 {
-		nextUsed := used + len(cards[startIdx-1])
+		nextUsed := used + len(getCard(startIdx-1))
 		if nextUsed+markerLines(startIdx-1, endIdx) > availLines {
 			break
 		}
@@ -452,7 +464,7 @@ func renderAlertsView(m Model, availWidth, bodyHeight int) string {
 		used = nextUsed
 	}
 	for endIdx < len(alerts) {
-		nextUsed := used + len(cards[endIdx])
+		nextUsed := used + len(getCard(endIdx))
 		if nextUsed+markerLines(startIdx, endIdx+1) > availLines {
 			break
 		}
@@ -468,7 +480,7 @@ func renderAlertsView(m Model, availWidth, bodyHeight int) string {
 		visible = append(visible, mutedTextStyle.PaddingLeft(2).Render("▲ more alerts above"))
 	}
 	for i := startIdx; i < endIdx; i++ {
-		visible = append(visible, cards[i]...)
+		visible = append(visible, getCard(i)...)
 	}
 	if endIdx < len(alerts) {
 		visible = append(visible, mutedTextStyle.PaddingLeft(2).Render("▼ more alerts below"))

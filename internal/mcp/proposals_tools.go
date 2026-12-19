@@ -14,6 +14,7 @@ import (
 const (
 	defaultListProposalsLimit = 50
 	maxListProposalsLimit     = 200
+	mcpProposalToolTimeout    = 5 * time.Second
 )
 
 // registerProposalTools registers ONLY agent-safe proposal submission (pending
@@ -159,6 +160,17 @@ func (s *Server) ensureProposalStore() (*core.ProposalStore, error) {
 }
 
 func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest, in ProposeJobInput) (*mcp.CallToolResult, ProposeJobOutput, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, mcpProposalToolTimeout)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, ProposeJobOutput{}, err
+	}
 	store, err := s.ensureProposalStore()
 	if err != nil {
 		return nil, ProposeJobOutput{}, fmt.Errorf("proposals store unavailable: %w", err)
@@ -216,29 +228,60 @@ func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest,
 	return nil, out, nil
 }
 
-func summarizeProposal(ctx context.Context, p core.Proposal) ProposalSummaryItem {
-	drift, _ := core.CheckDrift(ctx, p, core.ExportOptions{})
+func summarizeProposalWithOpts(ctx context.Context, p core.Proposal, opts core.ExportOptions) ProposalSummaryItem {
+	drift, _ := core.CheckDrift(ctx, p, opts)
 	item := ProposalSummaryItem{
-		ProposalID:  p.ID,
+		ProposalID:  core.SanitizeText(p.ID),
 		Title:       core.SanitizeText(p.Job.Title),
-		State:       string(p.State),
-		UIStatus:    core.UIStatusLabel(p.State, drift),
-		Drift:       string(drift),
-		Target:      string(p.Target),
+		State:       core.SanitizeText(string(p.State)),
+		UIStatus:    core.SanitizeText(core.UIStatusLabel(p.State, drift)),
+		Drift:       core.SanitizeText(string(drift)),
+		Target:      core.SanitizeText(string(p.Target)),
 		Proposer:    core.SanitizeText(p.Proposer),
 		Reason:      core.SanitizeText(p.Reason),
 		CreatedAt:   p.CreatedAt.UTC().Format(time.RFC3339),
-		ContentHash: p.ContentHash,
+		ContentHash: core.SanitizeText(p.ContentHash),
 	}
 	if p.Export != nil {
-		item.ArtifactIDs = append([]string(nil), p.Export.ArtifactIDs...)
+		if len(p.Export.ArtifactIDs) > 0 {
+			item.ArtifactIDs = make([]string, 0, len(p.Export.ArtifactIDs))
+			for _, id := range p.Export.ArtifactIDs {
+				item.ArtifactIDs = append(item.ArtifactIDs, core.SanitizeText(id))
+			}
+		}
 		item.FailedStep = core.SanitizeText(p.Export.FailedStep)
 		item.FailureError = core.SanitizeText(p.Export.FailureError)
 	}
 	return item
 }
 
+func sanitizeAuditHistory(hist []core.ProposalAuditEvent) []core.ProposalAuditEvent {
+	if len(hist) == 0 {
+		return nil
+	}
+	out := make([]core.ProposalAuditEvent, len(hist))
+	for i, ev := range hist {
+		out[i] = core.ProposalAuditEvent{
+			Timestamp:    ev.Timestamp,
+			Action:       core.SanitizeText(ev.Action),
+			Actor:        core.SanitizeText(ev.Actor),
+			ContentHash:  core.SanitizeText(ev.ContentHash),
+			ArtifactHash: core.SanitizeText(ev.ArtifactHash),
+			Detail:       core.SanitizeText(ev.Detail),
+		}
+	}
+	return out
+}
+
 func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolRequest, in ListProposalsInput) (*mcp.CallToolResult, ListProposalsOutput, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, mcpProposalToolTimeout)
+		defer cancel()
+	}
 	store, err := s.ensureProposalStore()
 	if err != nil {
 		return nil, ListProposalsOutput{}, fmt.Errorf("proposals store unavailable: %w", err)
@@ -256,18 +299,29 @@ func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolReque
 	if err != nil {
 		return nil, ListProposalsOutput{}, err
 	}
-	matched := make([]ProposalSummaryItem, 0, len(all))
+
+	// P1: Filter and apply limit BEFORE running drift subprocesses, and read
+	// user crontab at most once per list_proposals call.
+	selected := make([]core.Proposal, 0, min(len(all), limit))
+	total := 0
 	for _, p := range all {
 		if stateFilter != "" && string(p.State) != stateFilter {
 			continue
 		}
-		matched = append(matched, summarizeProposal(ctx, p))
+		total++
+		if len(selected) < limit {
+			selected = append(selected, p)
+		}
 	}
-	total := len(matched)
-	truncated := false
-	if len(matched) > limit {
-		matched = matched[:limit]
-		truncated = true
+	truncated := total > len(selected)
+
+	cachedOpts := core.WithCachedCrontabRead(core.ExportOptions{})
+	matched := make([]ProposalSummaryItem, 0, len(selected))
+	for _, p := range selected {
+		if err := ctx.Err(); err != nil {
+			return nil, ListProposalsOutput{}, fmt.Errorf("list_proposals timed out: %w", err)
+		}
+		matched = append(matched, summarizeProposalWithOpts(ctx, p, cachedOpts))
 	}
 	out := ListProposalsOutput{
 		SchemaVersion: core.CurrentJobSpecSchemaVersion,
@@ -280,6 +334,14 @@ func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolReque
 }
 
 func (s *Server) handleGetProposal(ctx context.Context, req *mcp.CallToolRequest, in GetProposalInput) (*mcp.CallToolResult, GetProposalOutput, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, mcpProposalToolTimeout)
+		defer cancel()
+	}
 	store, err := s.ensureProposalStore()
 	if err != nil {
 		return nil, GetProposalOutput{}, fmt.Errorf("proposals store unavailable: %w", err)
@@ -296,10 +358,10 @@ func (s *Server) handleGetProposal(ctx context.Context, req *mcp.CallToolRequest
 	}
 	out := GetProposalOutput{
 		SchemaVersion: core.CurrentJobSpecSchemaVersion,
-		Proposal:      summarizeProposal(ctx, prop),
+		Proposal:      summarizeProposalWithOpts(ctx, prop, core.ExportOptions{}),
 		HumanSchedule: core.HumanScheduleSummary(prop.Job),
 		NextRuns:      runStrs,
-		History:       prop.History,
+		History:       sanitizeAuditHistory(prop.History),
 	}
 	return nil, out, nil
 }

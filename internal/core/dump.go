@@ -113,10 +113,16 @@ func BuildDumpEnvelope(res ProviderLoadResult, hostTZ string, now time.Time) (Du
 		validHostTZ = ""
 	}
 
-	jobs := make([]JobSpec, 0, len(res.Jobs))
+	jobs := make([]JobSpec, 0, min(len(res.Jobs), maxDumpJobs))
+	omittedTotal := 0
+	omittedBySource := make(map[string]int)
 	for _, j := range res.Jobs {
 		if len(jobs) >= maxDumpJobs {
-			break
+			omittedTotal++
+			if j.Source != "" {
+				omittedBySource[j.Source]++
+			}
+			continue
 		}
 		if j.SchemaVersion == 0 {
 			j.SchemaVersion = CurrentJobSpecSchemaVersion
@@ -151,11 +157,21 @@ func BuildDumpEnvelope(res ProviderLoadResult, hostTZ string, now time.Time) (Du
 			hCopy := *st.History
 			stHist = &hCopy
 		}
+		count := st.Count
+		skipped := st.SkippedCount
+		if om := omittedBySource[st.Name]; om > 0 {
+			if om >= count {
+				count = 0
+			} else {
+				count -= om
+			}
+			skipped += om
+		}
 		statuses = append(statuses, DumpProviderStatus{
 			Name:         truncateUTF8Bytes(SanitizeText(st.Name), maxJobKeyBytes),
 			Kind:         st.Kind,
-			Count:        st.Count,
-			SkippedCount: st.SkippedCount,
+			Count:        count,
+			SkippedCount: skipped,
 			Warnings:     sanitizeAndCapWarnings(st.Warnings),
 			Error:        errMsg,
 			History:      stHist,
@@ -174,6 +190,11 @@ func BuildDumpEnvelope(res ProviderLoadResult, hostTZ string, now time.Time) (Du
 		histPtr = &hCopy
 	}
 
+	var envWarnings []string
+	if omittedTotal > 0 {
+		envWarnings = append(envWarnings, fmt.Sprintf("dump truncated at %d jobs (%d omitted)", maxDumpJobs, omittedTotal))
+	}
+
 	return DumpEnvelope{
 		SchemaVersion: CurrentDumpSchemaVersion,
 		HostTimeZone:  validHostTZ,
@@ -181,6 +202,7 @@ func BuildDumpEnvelope(res ProviderLoadResult, hostTZ string, now time.Time) (Du
 		Jobs:          jobs,
 		Statuses:      statuses,
 		History:       histPtr,
+		Warnings:      envWarnings,
 	}, nil
 }
 

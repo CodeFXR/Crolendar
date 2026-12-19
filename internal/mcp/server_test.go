@@ -776,4 +776,18 @@ func TestMCPStep7ProposeAndStatusReadbackEB1(t *testing.T) {
 	if len(listedMissing.Proposals) != 1 || listedMissing.Proposals[0].UIStatus != "missing" || listedMissing.Proposals[0].Drift != "missing" {
 		t.Fatalf("SOAK-FINDING-1: expected exported/missing in list_proposals, got %+v", listedMissing.Proposals)
 	}
+
+	// P1: Verify limit truncation and total count work cleanly before drift checks.
+	for i := 0; i < 3; i++ {
+		_ = callToolJSON[ProposeJobOutput](t, session, "propose_job", map[string]any{
+			"title":    fmt.Sprintf("Extra pending %d", i),
+			"command":  "/usr/bin/true",
+			"schedule": "0 4 * * *",
+			"target":   "systemd",
+		})
+	}
+	limited := callToolJSON[ListProposalsOutput](t, session, "list_proposals", map[string]any{"state": "pending", "limit": 1})
+	if len(limited.Proposals) != 1 || limited.TotalMatched != 3 || !limited.Truncated {
+		t.Fatalf("P1 expected 1 returned out of 3 pending with Truncated=true, got %+v", limited)
+	}
 }
