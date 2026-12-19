@@ -1,5 +1,14 @@
 /* Crolendar design tokens: dark-only single source of truth from site/tokens.json */
 
+@font-face {
+  font-family: "Inter"; /* ds-allow-hardcode */
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("../assets/fonts/inter-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
 :root {
   color-scheme: dark;
 
@@ -20,6 +29,9 @@
   --dl-wall-mask-mobile: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.35) 45%, #000 100%);
   --dl-wall-mask-desktop-x: linear-gradient(to left, transparent 0%, #000 14%, #000 62%, transparent 100%);
   --dl-wall-mask-desktop-y: linear-gradient(to bottom, transparent 0%, #000 20%, #000 80%, transparent 100%);
+  --dl-label-bg: radial-gradient(circle at 82% 86%, rgba(77, 163, 255, 0.16), transparent 68%), #111824;
+  --dl-label-art-mask-mobile: linear-gradient(to left, #000 25%, rgba(0, 0, 0, 0.35) 68%, transparent 100%);
+  --dl-label-art-mask-desktop: linear-gradient(to top, #000 35%, rgba(0, 0, 0, 0.65) 75%, transparent 100%);
   --surface-ok-tint: rgba(74, 222, 159, 0.12);
   --surface-warn-tint: rgba(245, 183, 79, 0.12);
 
@@ -139,6 +151,11 @@
   --deck-leave-y: 1.5rem;
   --dl-logo-size: 2.75rem;
   --dl-label-col: 18.5rem;
+  --dl-art-size-mobile: 11.5rem;
+  --dl-art-offset-mobile: -1.5rem;
+  --dl-art-size-desktop: 14.5rem;
+  --dl-art-offset-desktop-x: -2rem;
+  --dl-art-offset-desktop-y: -2.25rem;
   --docs-rail-w: 18rem;
   --search-pad-start: 2.35rem;
   --menu-slide-y: -0.75rem;

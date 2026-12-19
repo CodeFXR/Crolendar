@@ -61,9 +61,7 @@
     ]
   }
   </script>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" />
+  <link rel="preload" href="../assets/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="../styles/tokens.css" />
   <link rel="stylesheet" href="../styles/site.css" />
 </head>
@@ -160,11 +158,16 @@
 
     <section class="dl-row" aria-labelledby="dl-workstation-heading">
       <div class="slab slab-card dl-label-slab">
-        <h2 id="dl-workstation-heading" class="dl-label-title">crolendar</h2>
-        <p class="dl-label-role">Workstation</p>
-        <p class="dl-label-desc">
-          Full terminal calendar for your machine. Reads local jobs, remote SSH servers, and Kubernetes CronJobs.
-        </p>
+        <div class="dl-label-art" aria-hidden="true">
+          <img class="dl-label-art-img" src="../assets/dl-emblem-main.webp" alt="" width="640" height="640" decoding="async" />
+        </div>
+        <div class="dl-label-body">
+          <h2 id="dl-workstation-heading" class="dl-label-title">crolendar</h2>
+          <p class="dl-label-role">Workstation</p>
+          <p class="dl-label-desc">
+            Full terminal calendar for your machine. Reads local jobs, remote SSH servers, and Kubernetes CronJobs.
+          </p>
+        </div>
       </div>
 
       <div class="dl-cards">
@@ -272,11 +275,16 @@
 
     <section class="dl-row" aria-labelledby="dl-core-heading">
       <div class="slab slab-card dl-label-slab">
-        <h2 id="dl-core-heading" class="dl-label-title">crolendar-core</h2>
-        <p class="dl-label-role">SSH Remote Server</p>
-        <p class="dl-label-desc">
-          Tiny read-only helper installed on remote Linux hosts so your workstation can read their schedules over SSH.
-        </p>
+        <div class="dl-label-art" aria-hidden="true">
+          <img class="dl-label-art-img" src="../assets/dl-emblem-core.webp" alt="" width="640" height="640" decoding="async" />
+        </div>
+        <div class="dl-label-body">
+          <h2 id="dl-core-heading" class="dl-label-title">crolendar-core</h2>
+          <p class="dl-label-role">SSH Remote Server</p>
+          <p class="dl-label-desc">
+            Tiny read-only helper installed on remote Linux hosts so your workstation can read their schedules over SSH.
+          </p>
+        </div>
       </div>
 
       <div class="dl-cards">
@@ -384,11 +392,16 @@
 
     <section class="dl-row" aria-labelledby="dl-inbox-heading">
       <div class="slab slab-card dl-label-slab">
-        <h2 id="dl-inbox-heading" class="dl-label-title">crolendar-inbox</h2>
-        <p class="dl-label-role">Subject Approval CLI</p>
-        <p class="dl-label-desc">
-          Small command-line tool for reviewing and approving proposed jobs directly on a Linux server.
-        </p>
+        <div class="dl-label-art" aria-hidden="true">
+          <img class="dl-label-art-img" src="../assets/dl-emblem-inbox.webp" alt="" width="640" height="640" decoding="async" />
+        </div>
+        <div class="dl-label-body">
+          <h2 id="dl-inbox-heading" class="dl-label-title">crolendar-inbox</h2>
+          <p class="dl-label-role">Subject Approval CLI</p>
+          <p class="dl-label-desc">
+            Small command-line tool for reviewing and approving proposed jobs directly on a Linux server.
+          </p>
+        </div>
       </div>
 
       <div class="dl-cards">
