@@ -1,6 +1,7 @@
 package proposalcli
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
@@ -12,45 +13,131 @@ import (
 	"github.com/CodeFXR/Crolendar/internal/core"
 )
 
+// IOOptions configures input/output streams and terminal detection for CLI
+// subcommands. IsTTY defaults to checking whether Stdin is a real terminal.
+// No CLI bypass flag exists; TTY confirmation is a local friction guard.
+type IOOptions struct {
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+	IsTTY  func() bool
+}
+
+func (o IOOptions) normalized() IOOptions {
+	if o.Stdin == nil {
+		o.Stdin = os.Stdin
+	}
+	if o.Stdout == nil {
+		o.Stdout = os.Stdout
+	}
+	if o.Stderr == nil {
+		o.Stderr = os.Stderr
+	}
+	if o.IsTTY == nil {
+		if f, ok := o.Stdin.(*os.File); ok {
+			o.IsTTY = func() bool { return isTerminalFile(f) }
+		} else {
+			o.IsTTY = func() bool { return false }
+		}
+	}
+	return o
+}
+
 // RunSubcommand dispatches an Export Bridge CLI subcommand using the shared
 // internal/core proposal store and native exporters (P-3). prog is the binary
 // name ("crolendar" or "crolendar-inbox") used in usage and error messages.
 func RunSubcommand(prog, sub string, args []string) int {
 	ctx, stop := core.NotifyShutdownContext(context.Background())
 	defer stop()
-	return RunSubcommandIO(ctx, prog, sub, args, os.Stdout, os.Stderr)
+	return RunSubcommandWithOptions(ctx, prog, sub, args, IOOptions{
+		Stdin:  os.Stdin,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+	})
 }
 
 // RunSubcommandIO is the io.Writer-injectable entrypoint for testing and CLI dispatch.
 func RunSubcommandIO(ctx context.Context, prog, sub string, args []string, stdout, stderr io.Writer) int {
+	return RunSubcommandWithOptions(ctx, prog, sub, args, IOOptions{
+		Stdin:  os.Stdin,
+		Stdout: stdout,
+		Stderr: stderr,
+	})
+}
+
+// RunSubcommandWithOptions dispatches an Export Bridge CLI subcommand with
+// explicit I/O and TTY-detection hooks.
+func RunSubcommandWithOptions(ctx context.Context, prog, sub string, args []string, opts IOOptions) int {
 	if prog == "" {
 		prog = "crolendar"
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	opts = opts.normalized()
 
 	switch sub {
 	case "proposals":
-		return runProposalsList(ctx, prog, args, stdout, stderr)
+		return runProposalsList(ctx, prog, args, opts.Stdout, opts.Stderr)
 	case "propose":
-		return runProposeCLI(prog, args, stdout, stderr)
+		return runProposeCLI(prog, args, opts.Stdout, opts.Stderr)
 	case "show-proposal":
-		return runShowProposalCLI(prog, args, stdout, stderr)
+		return runShowProposalCLI(prog, args, opts.Stdout, opts.Stderr)
 	case "set-k8s-output":
-		return runSetK8sOutputCLI(prog, args, stdout, stderr)
+		return runSetK8sOutputCLI(prog, args, opts)
 	case "approve":
-		return runApproveCLI(ctx, prog, args, stdout, stderr)
+		return runApproveCLI(ctx, prog, args, opts)
 	case "reject":
-		return runRejectCLI(prog, args, stdout, stderr)
+		return runRejectCLI(prog, args, opts.Stdout, opts.Stderr)
 	case "withdraw":
-		return runWithdrawCLI(prog, args, stdout, stderr)
+		return runWithdrawCLI(prog, args, opts.Stdout, opts.Stderr)
 	case "remove-export":
-		return runRemoveExportCLI(ctx, prog, args, stdout, stderr)
+		return runRemoveExportCLI(ctx, prog, args, opts)
 	default:
-		fmt.Fprintf(stderr, "%s error: unknown subcommand %q\n", prog, core.SanitizeText(sub))
+		fmt.Fprintf(opts.Stderr, "%s error: unknown subcommand %q\n", prog, core.SanitizeText(sub))
 		return 2
 	}
+}
+
+func requireInteractiveConfirm(prog, action, prompt string, opts IOOptions) bool {
+	if !opts.IsTTY() {
+		fmt.Fprintf(opts.Stderr, "%s %s error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog, action)
+		return false
+	}
+	fmt.Fprint(opts.Stderr, prompt)
+	r := bufio.NewReader(opts.Stdin)
+	line, err := r.ReadString('\n')
+	if err != nil && strings.TrimSpace(line) == "" {
+		fmt.Fprintf(opts.Stderr, "%s %s aborted: confirmation not given\n", prog, action)
+		return false
+	}
+	if strings.ToLower(strings.TrimSpace(line)) != "yes" {
+		fmt.Fprintf(opts.Stderr, "%s %s aborted: type 'yes' to confirm\n", prog, action)
+		return false
+	}
+	return true
+}
+
+func sanitizeMultilineDisplay(s string) string {
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		clean := core.StripUnsafeInput(strings.TrimRight(line, "\r"))
+		clean = strings.ReplaceAll(clean, "\u200C", "")
+		clean = strings.ReplaceAll(clean, "\u200D", "")
+		lines[i] = clean
+	}
+	return strings.Join(lines, "\n")
+}
+
+func sanitizeList(items []string) []string {
+	out := make([]string, len(items))
+	for i, item := range items {
+		out[i] = core.SanitizeText(item)
+	}
+	return out
 }
 
 func runProposalsList(ctx context.Context, prog string, args []string, stdout, stderr io.Writer) int {
@@ -74,7 +161,7 @@ func runProposalsList(ctx context.Context, prog string, args []string, stdout, s
 		return 1
 	}
 	for _, w := range warns {
-		fmt.Fprintf(stderr, "warning: %s\n", w)
+		fmt.Fprintf(stderr, "warning: %s\n", core.SanitizeText(w))
 	}
 	if len(ps) == 0 {
 		fmt.Fprintln(stdout, "No proposals.")
@@ -82,12 +169,19 @@ func runProposalsList(ctx context.Context, prog string, args []string, stdout, s
 	}
 	for _, p := range ps {
 		drift, _ := core.CheckDrift(ctx, p, core.ExportOptions{})
-		status := core.UIStatusLabel(p.State, drift)
-		hashShort := p.ContentHash
+		status := core.SanitizeText(core.UIStatusLabel(p.State, drift))
+		hashShort := core.SanitizeText(p.ContentHash)
 		if len(hashShort) > 12 {
 			hashShort = hashShort[:12]
 		}
-		fmt.Fprintf(stdout, "%s\t[%s]\t%s\t%s\t%s\t%s\n", p.ID, status, p.Target, p.Proposer, hashShort, core.SanitizeText(p.Job.Title))
+		fmt.Fprintf(stdout, "%s\t[%s]\t%s\t%s\t%s\t%s\n",
+			core.SanitizeText(p.ID),
+			status,
+			core.SanitizeText(string(p.Target)),
+			core.SanitizeText(p.Proposer),
+			hashShort,
+			core.SanitizeText(p.Job.Title),
+		)
 	}
 	return 0
 }
@@ -144,8 +238,9 @@ func runProposeCLI(prog string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s propose error: %v\n", prog, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Created pending proposal %s (status: %s, hash: %s)\n", prop.ID, core.UIStatusLabel(prop.State, core.DriftNone), prop.ContentHash)
-	fmt.Fprintf(stdout, "Review with: %s show-proposal %s\n", prog, prop.ID)
+	fmt.Fprintf(stdout, "Created pending proposal %s (status: %s, hash: %s)\n",
+		core.SanitizeText(prop.ID), core.SanitizeText(core.UIStatusLabel(prop.State, core.DriftNone)), core.SanitizeText(prop.ContentHash))
+	fmt.Fprintf(stdout, "Review with: %s show-proposal %s\n", prog, core.SanitizeText(prop.ID))
 	return 0
 }
 
@@ -179,24 +274,24 @@ func runShowProposalCLI(prog string, args []string, stdout, stderr io.Writer) in
 		fmt.Fprintf(stderr, "%s show-proposal error: %v\n", prog, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "ID:       %s\n", prop.ID)
-	fmt.Fprintf(stdout, "Status:   %s\n", core.UIStatusLabel(prop.State, prev.Drift))
-	fmt.Fprintf(stdout, "Target:   %s\n", prop.Target)
+	fmt.Fprintf(stdout, "ID:       %s\n", core.SanitizeText(prop.ID))
+	fmt.Fprintf(stdout, "Status:   %s\n", core.SanitizeText(core.UIStatusLabel(prop.State, prev.Drift)))
+	fmt.Fprintf(stdout, "Target:   %s\n", core.SanitizeText(string(prop.Target)))
 	if prop.Target == core.ExportTargetK8sYAML {
-		outDisp := prop.K8sOutputPath
+		outDisp := core.SanitizeText(prop.K8sOutputPath)
 		if outDisp == "" {
-			outDisp = fmt.Sprintf("<unset — run `%s set-k8s-output <id> <path>` before approving>", prog)
+			outDisp = fmt.Sprintf("<unset -- run `%s set-k8s-output <id> <path>` before approving>", prog)
 		}
 		fmt.Fprintf(stdout, "K8sOut:   %s\n", outDisp)
 	}
-	fmt.Fprintf(stdout, "Proposer: %s\n", prop.Proposer)
+	fmt.Fprintf(stdout, "Proposer: %s\n", core.SanitizeText(prop.Proposer))
 	if prop.Reason != "" {
 		fmt.Fprintf(stdout, "Reason:   %s\n", core.SanitizeText(prop.Reason))
 	}
-	fmt.Fprintf(stdout, "Hash:     %s\n", prop.ContentHash)
+	fmt.Fprintf(stdout, "Hash:     %s\n", core.SanitizeText(prop.ContentHash))
 	fmt.Fprintf(stdout, "Title:    %s\n", core.SanitizeText(prop.Job.Title))
 	fmt.Fprintf(stdout, "Command:  %s\n", core.SanitizeText(prop.Command))
-	fmt.Fprintf(stdout, "Schedule: %s\n", prev.HumanSchedule)
+	fmt.Fprintf(stdout, "Schedule: %s\n", core.SanitizeText(prev.HumanSchedule))
 	if prev.FirstInPast {
 		fmt.Fprintln(stdout, "Warning:  first occurrence is already in the past")
 	}
@@ -209,17 +304,17 @@ func runShowProposalCLI(prog string, args []string, stdout, stderr io.Writer) in
 	fmt.Fprintln(stdout, "Note:     First run is the next scheduled occurrence (never run on enable).")
 	switch prev.Drift {
 	case core.DriftDrifted:
-		fmt.Fprintf(stdout, "DRIFTED:  %s\n", prev.DriftDetail)
+		fmt.Fprintf(stdout, "DRIFTED:  %s\n", core.SanitizeText(prev.DriftDetail))
 	case core.DriftMissing:
-		fmt.Fprintf(stdout, "MISSING:  %s\n", prev.DriftDetail)
+		fmt.Fprintf(stdout, "MISSING:  %s\n", core.SanitizeText(prev.DriftDetail))
 	}
-	fmt.Fprintf(stdout, "\nExact Artifact (%s):\n%s\n", prev.ArtifactTitle, prev.ArtifactText)
+	fmt.Fprintf(stdout, "\nExact Artifact (%s):\n%s\n", core.SanitizeText(prev.ArtifactTitle), sanitizeMultilineDisplay(prev.ArtifactText))
 	return 0
 }
 
-func runSetK8sOutputCLI(prog string, args []string, stdout, stderr io.Writer) int {
+func runSetK8sOutputCLI(prog string, args []string, opts IOOptions) int {
 	fs := flag.NewFlagSet("set-k8s-output", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(opts.Stderr)
 	propPath := fs.String("proposals", "", "Path to proposals.json")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -228,32 +323,40 @@ func runSetK8sOutputCLI(prog string, args []string, stdout, stderr io.Writer) in
 		return 2
 	}
 	if fs.NArg() != 2 {
-		fmt.Fprintf(stderr, "usage: %s set-k8s-output [--proposals path] <proposal-id> <output-file-path>\n", prog)
+		fmt.Fprintf(opts.Stderr, "usage: %s set-k8s-output [--proposals path] <proposal-id> <output-file-path>\n", prog)
 		return 2
+	}
+	propID := fs.Arg(0)
+	outPath := fs.Arg(1)
+	prompt := fmt.Sprintf("Confirm setting k8s_output_path for %s to %s? Type 'yes' to continue: ",
+		core.SanitizeText(propID), core.SanitizeText(outPath))
+	if !requireInteractiveConfirm(prog, "set-k8s-output", prompt, opts) {
+		return 1
 	}
 	store, err := core.NewProposalStore(*propPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s set-k8s-output error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %v\n", prog, err)
 		return 1
 	}
 	approver, err := core.NewHumanApprover("cli")
 	if err != nil {
-		fmt.Fprintf(stderr, "%s set-k8s-output error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %v\n", prog, err)
 		return 1
 	}
-	prop, err := store.SetK8sOutputPath(approver, fs.Arg(0), fs.Arg(1))
+	prop, err := store.SetK8sOutputPath(approver, propID, outPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s set-k8s-output error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %v\n", prog, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Set k8s_output_path for %s -> %s (updated hash: %s)\n", prop.ID, prop.K8sOutputPath, prop.ContentHash)
-	fmt.Fprintf(stdout, "Review with: %s show-proposal %s\n", prog, prop.ID)
+	fmt.Fprintf(opts.Stdout, "Set k8s_output_path for %s -> %s (updated hash: %s)\n",
+		core.SanitizeText(prop.ID), core.SanitizeText(prop.K8sOutputPath), core.SanitizeText(prop.ContentHash))
+	fmt.Fprintf(opts.Stdout, "Review with: %s show-proposal %s\n", prog, core.SanitizeText(prop.ID))
 	return 0
 }
 
-func runApproveCLI(ctx context.Context, prog string, args []string, stdout, stderr io.Writer) int {
+func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptions) int {
 	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(opts.Stderr)
 	propPath := fs.String("proposals", "", "Path to proposals.json")
 	expectedHash := fs.String("hash", "", "Required SHA-256 content hash shown by show-proposal (EB-2)")
 	k8sOut := fs.String("k8s-output", "", "Confirmed output file path for k8s_yaml target")
@@ -265,40 +368,55 @@ func runApproveCLI(ctx context.Context, prog string, args []string, stdout, stde
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintf(stderr, "usage: %s approve --hash <content-hash> [--k8s-output path] [--force-drift] <proposal-id>\n", prog)
+		fmt.Fprintf(opts.Stderr, "usage: %s approve --hash <content-hash> [--k8s-output path] [--force-drift] <proposal-id>\n", prog)
 		return 2
 	}
-	if strings.TrimSpace(*expectedHash) == "" {
-		fmt.Fprintf(stderr, "%s approve error: --hash is required to bind approval to the reviewed content (run `%s show-proposal <id>` first; EB-2)\n", prog, prog)
+	hashClean := strings.TrimSpace(*expectedHash)
+	if hashClean == "" {
+		fmt.Fprintf(opts.Stderr, "%s approve error: --hash is required to bind approval to the reviewed content (run `%s show-proposal <id>` first; EB-2)\n", prog, prog)
 		return 2
+	}
+	propID := fs.Arg(0)
+	shortHash := core.SanitizeText(hashClean)
+	if len(shortHash) > 12 {
+		shortHash = shortHash[:12]
+	}
+	prompt := fmt.Sprintf("Confirm approve and export of %s (hash %s)? Type 'yes' to continue: ",
+		core.SanitizeText(propID), shortHash)
+	if !requireInteractiveConfirm(prog, "approve", prompt, opts) {
+		return 1
 	}
 	store, err := core.NewProposalStore(*propPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s approve error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s approve error: %v\n", prog, err)
 		return 1
 	}
 	approver, err := core.NewHumanApprover("cli")
 	if err != nil {
-		fmt.Fprintf(stderr, "%s approve error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s approve error: %v\n", prog, err)
 		return 1
 	}
-	opts := core.ExportOptions{
+	exportOpts := core.ExportOptions{
 		K8sOutputPath: *k8sOut,
 		ForceDrift:    *forceDrift,
 	}
-	prop, err := store.ApproveAndExport(ctx, approver, fs.Arg(0), strings.TrimSpace(*expectedHash), opts)
+	prop, err := store.ApproveAndExport(ctx, approver, propID, hashClean, exportOpts)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s approve/export failed: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s approve/export failed: %v\n", prog, err)
 		if prop.Export != nil && prop.Export.FailedStep != "" {
-			fmt.Fprintf(stderr, "failed step: %s\n", prop.Export.FailedStep)
+			fmt.Fprintf(opts.Stderr, "failed step: %s\n", core.SanitizeText(prop.Export.FailedStep))
 			if len(prop.Export.WrittenPaths) > 0 {
-				fmt.Fprintf(stderr, "written artifacts: %s\n", strings.Join(prop.Export.WrittenPaths, ", "))
+				fmt.Fprintf(opts.Stderr, "written artifacts: %s\n", strings.Join(sanitizeList(prop.Export.WrittenPaths), ", "))
 			}
 		}
 		return 1
 	}
-	fmt.Fprintf(stdout, "Exported %s (status: %s, target: %s, artifacts: %s)\n",
-		prop.ID, core.UIStatusLabel(prop.State, core.DriftClean), prop.Target, strings.Join(prop.Export.ArtifactIDs, ", "))
+	fmt.Fprintf(opts.Stdout, "Exported %s (status: %s, target: %s, artifacts: %s)\n",
+		core.SanitizeText(prop.ID),
+		core.SanitizeText(core.UIStatusLabel(prop.State, core.DriftClean)),
+		core.SanitizeText(string(prop.Target)),
+		strings.Join(sanitizeList(prop.Export.ArtifactIDs), ", "),
+	)
 	return 0
 }
 
@@ -332,7 +450,7 @@ func runRejectCLI(prog string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s reject error: %v\n", prog, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Rejected %s (status: %s)\n", prop.ID, core.UIStatusLabel(prop.State, core.DriftNone))
+	fmt.Fprintf(stdout, "Rejected %s (status: %s)\n", core.SanitizeText(prop.ID), core.SanitizeText(core.UIStatusLabel(prop.State, core.DriftNone)))
 	return 0
 }
 
@@ -365,13 +483,13 @@ func runWithdrawCLI(prog string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s withdraw error: %v\n", prog, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Withdrew %s (status: %s)\n", prop.ID, core.UIStatusLabel(prop.State, core.DriftNone))
+	fmt.Fprintf(stdout, "Withdrew %s (status: %s)\n", core.SanitizeText(prop.ID), core.SanitizeText(core.UIStatusLabel(prop.State, core.DriftNone)))
 	return 0
 }
 
-func runRemoveExportCLI(ctx context.Context, prog string, args []string, stdout, stderr io.Writer) int {
+func runRemoveExportCLI(ctx context.Context, prog string, args []string, opts IOOptions) int {
 	fs := flag.NewFlagSet("remove-export", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(opts.Stderr)
 	propPath := fs.String("proposals", "", "Path to proposals.json")
 	forceDrift := fs.Bool("force-drift", false, "Explicit confirmation to remove a drifted artifact (EB-9)")
 	if err := fs.Parse(args); err != nil {
@@ -381,24 +499,29 @@ func runRemoveExportCLI(ctx context.Context, prog string, args []string, stdout,
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintf(stderr, "usage: %s remove-export [--force-drift] <proposal-id>\n", prog)
+		fmt.Fprintf(opts.Stderr, "usage: %s remove-export [--force-drift] <proposal-id>\n", prog)
 		return 2
+	}
+	propID := fs.Arg(0)
+	prompt := fmt.Sprintf("Confirm remove-export of %s? Type 'yes' to continue: ", core.SanitizeText(propID))
+	if !requireInteractiveConfirm(prog, "remove-export", prompt, opts) {
+		return 1
 	}
 	store, err := core.NewProposalStore(*propPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s remove-export error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s remove-export error: %v\n", prog, err)
 		return 1
 	}
 	approver, err := core.NewHumanApprover("cli")
 	if err != nil {
-		fmt.Fprintf(stderr, "%s remove-export error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s remove-export error: %v\n", prog, err)
 		return 1
 	}
-	_, summary, err := store.RemoveExport(ctx, approver, fs.Arg(0), core.ExportOptions{ForceDrift: *forceDrift})
+	_, summary, err := store.RemoveExport(ctx, approver, propID, core.ExportOptions{ForceDrift: *forceDrift})
 	if err != nil {
-		fmt.Fprintf(stderr, "%s remove-export error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s remove-export error: %v\n", prog, err)
 		return 1
 	}
-	fmt.Fprintln(stdout, summary)
+	fmt.Fprintln(opts.Stdout, core.SanitizeText(summary))
 	return 0
 }

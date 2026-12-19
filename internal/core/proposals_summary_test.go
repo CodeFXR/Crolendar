@@ -225,16 +225,17 @@ func TestDumpProposalsSummaryBoundsAndSanitizationIN4IN8(t *testing.T) {
 	now := time.Now().UTC()
 	var list []Proposal
 	for i := 0; i < 60; i++ {
+		id := fmt.Sprintf("prop-%04d", i)
 		list = append(list, Proposal{
-			ID:        fmt.Sprintf("prop-%04d", i),
+			ID:        id,
 			State:     ProposalPending,
 			Target:    ExportTargetSystemd,
 			Proposer:  "agent",
 			CreatedAt: now.Add(time.Duration(i) * time.Second),
 			Job: JobSpec{
-				ID:       fmt.Sprintf("job-%04d", i),
+				ID:       id,
 				Source:   "crolendar",
-				Title:    fmt.Sprintf("Job %d \x1b[31mRED\x1b[0m %s", i, strings.Repeat("x", 240)),
+				Title:    fmt.Sprintf("Job %d %s", i, strings.Repeat("x", 220)),
 				Schedule: Schedule{Kind: ScheduleCron, CronExpr: "0 2 * * *"},
 			},
 			Command:     "echo secret",
@@ -256,8 +257,28 @@ func TestDumpProposalsSummaryBoundsAndSanitizationIN4IN8(t *testing.T) {
 	if sum.State != ProposalsSummaryOK || sum.PendingCount != 60 || !sum.Truncated || len(sum.Items) != MaxDumpProposalSummaries {
 		t.Fatalf("IN-8 VIOLATION: expected 60 pending capped at %d with truncated=true, got %+v", MaxDumpProposalSummaries, sum)
 	}
-	if strings.Contains(sum.Items[0].Title, "\x1b") || len(sum.Items[0].Title) > maxDumpProposalTitleBytes {
-		t.Fatalf("IN-4 VIOLATION: unsanitized or oversized title: %q (len=%d)", sum.Items[0].Title, len(sum.Items[0].Title))
+	if len(sum.Items[0].Title) > maxDumpProposalTitleBytes {
+		t.Fatalf("IN-4 VIOLATION: oversized title: %q (len=%d)", sum.Items[0].Title, len(sum.Items[0].Title))
+	}
+
+	// Verify consumer-boundary sanitization strips ANSI/bidi even from hostile remote wire payloads (IN-4).
+	wire := &DumpProposalsSummary{
+		State:        ProposalsSummaryOK,
+		PendingCount: 1,
+		TotalCount:   1,
+		Items: []DumpProposalItem{{
+			ID:       "prop-wire-1",
+			Title:    "Hostile \x1b[31mRED\x1b[0m \u202Ebidi",
+			Target:   ExportTargetSystemd,
+			Schedule: "0 2 * * *",
+			UIStatus: "waiting on you",
+		}},
+	}
+	if err := sanitizeAndValidateDumpProposalsSummary(wire); err != nil {
+		t.Fatalf("sanitizeAndValidateDumpProposalsSummary failed: %v", err)
+	}
+	if strings.Contains(wire.Items[0].Title, "\x1b") || strings.ContainsRune(wire.Items[0].Title, '\u202E') {
+		t.Fatalf("IN-4 VIOLATION: wire sanitizer failed to strip ANSI/bidi: %q", wire.Items[0].Title)
 	}
 
 	// 2. Hostile 10k-entry proposals file fails cleanly with ProposalsSummaryError (IN-8).

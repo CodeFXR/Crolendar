@@ -162,7 +162,11 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 		if !lk.HasAgentKeys {
 			pubPath = lk.PubKeyPath
 		}
-		fmt.Fprintf(deps.stdout, "Handing off to OpenSSH ssh-copy-id for %s...\n", target)
+		if pubPath == "" && lk.HasAgentKeys {
+			fmt.Fprintf(deps.stdout, "Handing off to OpenSSH ssh-copy-id for %s (will offer all ssh-agent keys)...\n", target)
+		} else {
+			fmt.Fprintf(deps.stdout, "Handing off to OpenSSH ssh-copy-id for %s...\n", target)
+		}
 		copyCmd, err := sshinit.BuildCopyIDCmd(target, pubPath)
 		if err != nil {
 			fmt.Fprintf(deps.stderr, "crolendar host init error: %v\n", err)

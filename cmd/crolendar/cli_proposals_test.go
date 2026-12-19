@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
+	"github.com/CodeFXR/Crolendar/internal/proposalcli"
 )
 
 func captureStdoutStderr(t *testing.T, fn func() int) (int, string, string) {
@@ -153,12 +154,16 @@ func TestSoakFinding1_CLIMissingExportAllThreeExporters(t *testing.T) {
 			}
 			prop := ps[0]
 
-			// Initial approve/export via CLI.
-			code, out, errOut = captureStdoutStderr(t, func() int {
-				return runProposalSubcommand("approve", []string{"--proposals", propPath, "--hash", prop.ContentHash, prop.ID})
+			// Initial approve/export via CLI (interactive TTY confirmation required; M3).
+			var outBuf, errBuf bytes.Buffer
+			code = runProposalSubcommandWithOptions("approve", []string{"--proposals", propPath, "--hash", prop.ContentHash, prop.ID}, proposalcli.IOOptions{
+				Stdin:  strings.NewReader("yes\n"),
+				Stdout: &outBuf,
+				Stderr: &errBuf,
+				IsTTY:  func() bool { return true },
 			})
 			if code != 0 {
-				t.Fatalf("initial approve failed rc=%d out=%q err=%q", code, out, errOut)
+				t.Fatalf("initial approve failed rc=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
 			}
 
 			// Delete exported artifact externally -> CLI proposals & show-proposal must show missing.
@@ -179,20 +184,32 @@ func TestSoakFinding1_CLIMissingExportAllThreeExporters(t *testing.T) {
 			}
 
 			// Re-export WITHOUT --force-drift must succeed!
-			code, reOut, errOut := captureStdoutStderr(t, func() int {
-				return runProposalSubcommand("approve", []string{"--proposals", propPath, "--hash", prop.ContentHash, prop.ID})
+			outBuf.Reset()
+			errBuf.Reset()
+			code = runProposalSubcommandWithOptions("approve", []string{"--proposals", propPath, "--hash", prop.ContentHash, prop.ID}, proposalcli.IOOptions{
+				Stdin:  strings.NewReader("yes\n"),
+				Stdout: &outBuf,
+				Stderr: &errBuf,
+				IsTTY:  func() bool { return true },
 			})
+			reOut := outBuf.String()
 			if code != 0 || !strings.Contains(reOut, "status: done") {
-				t.Fatalf("SF-2 expected CLI re-export without --force-drift to succeed for %s, rc=%d out=%q err=%q", tc.name, code, reOut, errOut)
+				t.Fatalf("SF-2 expected CLI re-export without --force-drift to succeed for %s, rc=%d out=%q err=%q", tc.name, code, reOut, errBuf.String())
 			}
 
 			// Delete again -> remove-export WITHOUT --force-drift must succeed and report already gone!
 			tc.deleteArtifact(t, prop.ID)
-			code, rmOut, errOut := captureStdoutStderr(t, func() int {
-				return runProposalSubcommand("remove-export", []string{"--proposals", propPath, prop.ID})
+			outBuf.Reset()
+			errBuf.Reset()
+			code = runProposalSubcommandWithOptions("remove-export", []string{"--proposals", propPath, prop.ID}, proposalcli.IOOptions{
+				Stdin:  strings.NewReader("yes\n"),
+				Stdout: &outBuf,
+				Stderr: &errBuf,
+				IsTTY:  func() bool { return true },
 			})
+			rmOut := outBuf.String()
 			if code != 0 {
-				t.Fatalf("SF-2 expected CLI remove-export without --force-drift to succeed for %s, rc=%d out=%q err=%q", tc.name, code, rmOut, errOut)
+				t.Fatalf("SF-2 expected CLI remove-export without --force-drift to succeed for %s, rc=%d out=%q err=%q", tc.name, code, rmOut, errBuf.String())
 			}
 			lowerRm := strings.ToLower(rmOut)
 			if !strings.Contains(lowerRm, "already missing") && !strings.Contains(lowerRm, "already absent") && !strings.Contains(lowerRm, "already empty") {

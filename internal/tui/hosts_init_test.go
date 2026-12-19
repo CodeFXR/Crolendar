@@ -234,3 +234,40 @@ func TestHostsReloadClearsStaleLastTestError(t *testing.T) {
 		t.Fatalf("expected hostsError cleared after complete reload, got %q", m.view.hostsError)
 	}
 }
+
+func TestAuditF1_TUIShowsAllScannedFingerprintsBeforeTrust(t *testing.T) {
+	m := NewModel(context.Background(), core.NewAppState(nil, nil))
+	m.view.width = 120
+	m.view.height = 40
+	m.view.ready = true
+	m.view.state = viewHosts
+	m.view.focusGrid = true
+	m.view.hostsState = 3
+	m.view.hostsDraftTarget = "prod-3keys"
+	m.view.hostsTestResult = &core.SSHTestResult{Target: "prod-3keys", Kind: core.SSHTestHostKey, Summary: "host-key: unknown"}
+	m.view.hostsKeyInsp = &sshinit.HostKeyInspection{
+		Target:         "prod-3keys",
+		State:          sshinit.HostKeyUnknown,
+		KnownHostsPath: "/tmp/known_hosts",
+		Keys: []sshinit.ScannedKey{
+			{KeyType: "ssh-ed25519", Fingerprint: "SHA256:KeyOneEd25519Fingerprint111111", Line: "prod-3keys ssh-ed25519 AAAA"},
+			{KeyType: "ecdsa-sha2-nistp256", Fingerprint: "SHA256:KeyTwoEcdsaFingerprint2222222", Line: "prod-3keys ecdsa-sha2-nistp256 AAAA"},
+			{KeyType: "ssh-rsa", Fingerprint: "SHA256:KeyThreeRsaFingerprint3333333", Line: "prod-3keys ssh-rsa AAAA"},
+		},
+	}
+
+	for _, tc := range []struct {
+		name string
+		w, h int
+	}{
+		{"normal", 100, 34},
+		{"compact", 90, 20},
+	} {
+		rendered := renderHostsView(m, tc.w, tc.h)
+		for _, want := range []string{"KeyOneEd25519", "KeyTwoEcdsa", "KeyThreeRsa", "Trust all 3 keys"} {
+			if !strings.Contains(rendered, want) {
+				t.Fatalf("F1 (%s): expected %q rendered before trust, got:\n%s", tc.name, want, rendered)
+			}
+		}
+	}
+}

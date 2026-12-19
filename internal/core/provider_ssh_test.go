@@ -22,6 +22,9 @@ func TestSSHTransportTR1HostKeyVerificationStrict(t *testing.T) {
 	if !strings.Contains(joined, "StrictHostKeyChecking=yes") {
 		t.Fatalf("TR-1 violated: missing StrictHostKeyChecking=yes in %v", args)
 	}
+	if !strings.Contains(joined, "UpdateHostKeys=no") {
+		t.Fatalf("F2 violated: missing UpdateHostKeys=no in %v", args)
+	}
 	lower := strings.ToLower(joined)
 	if strings.Contains(lower, "stricthostkeychecking=no") || strings.Contains(lower, "accept-new") || strings.Contains(lower, "userknownhostsfile=/dev/null") {
 		t.Fatalf("TR-1 violated: weakened host key check in %v", args)

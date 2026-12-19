@@ -130,11 +130,25 @@ func RenderK8sCronJobYAML(p Proposal, now time.Time) (yamlContent string, artifa
 	return yamlContent, hex.EncodeToString(sum[:]), nil
 }
 
+func expectedK8sExportPath(p Proposal) (string, error) {
+	cleanPath, err := normalizeK8sOutputPath(p.K8sOutputPath)
+	if err != nil {
+		return "", err
+	}
+	if p.Export != nil && len(p.Export.WrittenPaths) > 0 && p.Export.WrittenPaths[0] != cleanPath {
+		return "", errors.New("recorded export path does not match approved k8s_output_path")
+	}
+	return cleanPath, nil
+}
+
 func checkK8sYAMLDrift(p Proposal) (DriftState, string) {
 	if p.Export == nil || len(p.Export.WrittenPaths) == 0 {
 		return DriftNone, ""
 	}
-	outPath := p.Export.WrittenPaths[0]
+	outPath, err := expectedK8sExportPath(p)
+	if err != nil {
+		return DriftDrifted, err.Error()
+	}
 	text, exists, managed, err := readSystemdUnitChecked(outPath, k8sYAMLMarker(p.ID))
 	if err != nil {
 		return DriftDrifted, "cannot read exported Kubernetes YAML file"
@@ -156,6 +170,9 @@ func normalizeK8sOutputPath(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", errors.New("Kubernetes YAML export requires an explicit output file path confirmed by the user (EB-13)")
+	}
+	if err := rejectControlOrNewline("k8s_output_path", trimmed); err != nil {
+		return "", err
 	}
 	cleanPath, err := validateConfigPath(trimmed)
 	if err != nil {
@@ -226,7 +243,10 @@ func removeK8sYAMLExport(p Proposal, opts ExportOptions) (string, error) {
 	if p.Export == nil || len(p.Export.WrittenPaths) == 0 {
 		return "Kubernetes YAML exports cannot be un-applied from a cluster by Crolendar (file export only; delete from cluster with kubectl if applied)", nil
 	}
-	outPath := p.Export.WrittenPaths[0]
+	outPath, err := expectedK8sExportPath(p)
+	if err != nil {
+		return "", fmt.Errorf("refusing to remove Kubernetes YAML export: %w", err)
+	}
 	_, exists, managed, readErr := readSystemdUnitChecked(outPath, k8sYAMLMarker(p.ID))
 	if readErr != nil {
 		return "", fmt.Errorf("cannot inspect Kubernetes YAML before removal: %w", readErr)

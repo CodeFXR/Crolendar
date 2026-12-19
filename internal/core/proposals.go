@@ -46,6 +46,16 @@ const (
 	ProposalWithdrawn    ProposalState = "withdrawn"     // UI: "withdrawn"
 )
 
+// ValidateProposalState rejects any unrecognized lifecycle state.
+func ValidateProposalState(state ProposalState) error {
+	switch state {
+	case ProposalPending, ProposalApproved, ProposalExported, ProposalRejected, ProposalExportFailed, ProposalWithdrawn:
+		return nil
+	default:
+		return fmt.Errorf("invalid proposal state %q", SanitizeText(string(state)))
+	}
+}
+
 // UIStatusLabel maps a ProposalState (and optional DriftState) to the canonical
 // user-facing vocabulary shared across TUI, CLI, and MCP read-back (P-2).
 func UIStatusLabel(state ProposalState, drift DriftState) string {
@@ -240,13 +250,94 @@ func ResolveProposalsPath(override string) (string, error) {
 	return filepath.Join(filepath.Dir(cfgPath), "proposals.json"), nil
 }
 
-// rejectControlOrNewline rejects NUL, CR, LF, ESC, and all ASCII C0/DEL control
-// characters in fields that land in systemd units, crontabs, or YAML (EB-3, EB-4).
+// rejectControlOrNewline rejects NUL, CR, LF, ESC, ASCII C0/DEL, C1 controls,
+// BiDi overrides/isolates, zero-width spoofing runes, and invalid UTF-8 in fields
+// that land in systemd units, crontabs, YAML, or approval previews (EB-3, EB-4).
 func rejectControlOrNewline(field, s string) error {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < 0x20 || c == 0x7f {
-			return fmt.Errorf("%s contains forbidden control character or newline (EB-3/EB-4)", field)
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || IsBlockedControlRune(r) || r == '\u200C' || r == '\u200D' {
+			return fmt.Errorf("%s contains forbidden control, bidi, or invisible format character (EB-3/EB-4)", field)
+		}
+	}
+	return nil
+}
+
+func validateStoredProposal(p Proposal) error {
+	if err := validateProposalID(p.ID); err != nil {
+		return fmt.Errorf("corrupt proposal id in store: %w", err)
+	}
+	if p.Job.ID != p.ID {
+		return fmt.Errorf("proposal %s has mismatched job.id %q", p.ID, SanitizeText(p.Job.ID))
+	}
+	if err := ValidateProposalState(p.State); err != nil {
+		return fmt.Errorf("proposal %s: %w", p.ID, err)
+	}
+	if err := ValidateExportTarget(p.Target); err != nil {
+		return fmt.Errorf("proposal %s: %w", p.ID, err)
+	}
+	if len(p.Job.Title) > maxJobSpecTitleBytes {
+		return fmt.Errorf("proposal %s title exceeds %d-byte limit", p.ID, maxJobSpecTitleBytes)
+	}
+	if err := rejectControlOrNewline("proposal title", p.Job.Title); err != nil {
+		return fmt.Errorf("proposal %s: %w", p.ID, err)
+	}
+	if err := validateExportCommand(p.Command, p.Target); err != nil {
+		return fmt.Errorf("proposal %s: %w", p.ID, err)
+	}
+	if len(p.Reason) > maxProposalReasonBytes {
+		return fmt.Errorf("proposal %s reason exceeds %d-byte limit", p.ID, maxProposalReasonBytes)
+	}
+	if p.Reason != "" {
+		if err := rejectControlOrNewline("proposal reason", p.Reason); err != nil {
+			return fmt.Errorf("proposal %s: %w", p.ID, err)
+		}
+	}
+	if len(p.Proposer) > maxProposalActorBytes {
+		return fmt.Errorf("proposal %s proposer exceeds %d-byte limit", p.ID, maxProposalActorBytes)
+	}
+	if p.Proposer != "" {
+		if err := rejectControlOrNewline("proposal proposer", p.Proposer); err != nil {
+			return fmt.Errorf("proposal %s: %w", p.ID, err)
+		}
+	}
+	if p.Target == ExportTargetK8sYAML {
+		if ns := strings.TrimSpace(p.K8sNamespace); ns != "" {
+			if err := validateK8sDNS1123Label("k8s_namespace", ns); err != nil {
+				return fmt.Errorf("proposal %s: %w", p.ID, err)
+			}
+		}
+		if img := strings.TrimSpace(p.K8sImage); img != "" {
+			if err := validateK8sImage(img); err != nil {
+				return fmt.Errorf("proposal %s: %w", p.ID, err)
+			}
+		}
+		if out := strings.TrimSpace(p.K8sOutputPath); out != "" {
+			if err := rejectControlOrNewline("k8s_output_path", out); err != nil {
+				return fmt.Errorf("proposal %s: %w", p.ID, err)
+			}
+			if _, err := normalizeK8sOutputPath(out); err != nil {
+				return fmt.Errorf("proposal %s: %w", p.ID, err)
+			}
+		}
+	}
+	if p.Export != nil {
+		if p.Export.Target != "" && p.Export.Target != p.Target {
+			return fmt.Errorf("proposal %s export target %q does not match proposal target %q", p.ID, SanitizeText(string(p.Export.Target)), p.Target)
+		}
+		if len(p.Export.WrittenPaths) > 8 || len(p.Export.ArtifactIDs) > 8 {
+			return fmt.Errorf("proposal %s export record exceeds artifact bounds", p.ID)
+		}
+		if p.Target == ExportTargetK8sYAML && len(p.Export.WrittenPaths) > 0 {
+			if strings.TrimSpace(p.K8sOutputPath) == "" {
+				return fmt.Errorf("proposal %s export has written_paths without k8s_output_path", p.ID)
+			}
+			expectedPath, err := normalizeK8sOutputPath(p.K8sOutputPath)
+			if err != nil {
+				return fmt.Errorf("proposal %s: %w", p.ID, err)
+			}
+			if p.Export.WrittenPaths[0] != expectedPath {
+				return fmt.Errorf("proposal %s export written_paths does not match k8s_output_path", p.ID)
+			}
 		}
 	}
 	return nil
@@ -312,6 +403,7 @@ func ComputeProposalContentHash(p Proposal) (string, error) {
 	cleanJob.LastSuccessfulTime = nil
 
 	payload := struct {
+		ID            string           `json:"id"`
 		Job           JobSpec          `json:"job"`
 		Command       string           `json:"command"`
 		Target        ExportTargetKind `json:"target"`
@@ -319,6 +411,7 @@ func ComputeProposalContentHash(p Proposal) (string, error) {
 		K8sImage      string           `json:"k8s_image,omitempty"`
 		K8sOutputPath string           `json:"k8s_output_path,omitempty"`
 	}{
+		ID:            p.ID,
 		Job:           cleanJob,
 		Command:       p.Command,
 		Target:        p.Target,
@@ -415,8 +508,8 @@ func (s *ProposalStore) loadLocked() ([]Proposal, []string, error) {
 	}
 	seenID := make(map[string]struct{}, len(env.Proposals))
 	for _, p := range env.Proposals {
-		if err := validateProposalID(p.ID); err != nil {
-			return nil, dirWarns, fmt.Errorf("corrupt proposal id in store: %w", err)
+		if err := validateStoredProposal(p); err != nil {
+			return nil, dirWarns, err
 		}
 		if _, dup := seenID[p.ID]; dup {
 			return nil, dirWarns, fmt.Errorf("duplicate proposal id %q in store", p.ID)
@@ -624,6 +717,9 @@ func (s *ProposalStore) Propose(in ProposeInput) (Proposal, error) {
 			}
 		}
 		if k8sOut != "" {
+			if err := rejectControlOrNewline("k8s_output_path", k8sOut); err != nil {
+				return Proposal{}, err
+			}
 			cleanOut, err := normalizeK8sOutputPath(k8sOut)
 			if err != nil {
 				return Proposal{}, fmt.Errorf("invalid k8s_output_path: %w", err)
@@ -1006,9 +1102,20 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 
 	if exportErr != nil {
 		// EB-7: Partial export is a first-class state with failing step & written artifacts preserved.
-		rec.Target = p.Target
-		rec.FailedStep = failedStep
-		rec.FailureError = TruncateUTF8Bytes(SanitizeText(exportErr.Error()), 256)
+		// If export refused before writing (e.g. drift_detected or foreign_collision), preserve any
+		// existing ExportRecord metadata so drift detection and remove-export never lose track of
+		// previously written artifacts.
+		if p.Export != nil && len(rec.WrittenPaths) == 0 && rec.ArtifactHash == "" {
+			preserved := *p.Export
+			preserved.Target = p.Target
+			preserved.FailedStep = failedStep
+			preserved.FailureError = TruncateUTF8Bytes(SanitizeText(exportErr.Error()), 256)
+			rec = preserved
+		} else {
+			rec.Target = p.Target
+			rec.FailedStep = failedStep
+			rec.FailureError = TruncateUTF8Bytes(SanitizeText(exportErr.Error()), 256)
+		}
 		p.State = ProposalExportFailed
 		p.Export = &rec
 		appendAudit(p, ProposalAuditEvent{

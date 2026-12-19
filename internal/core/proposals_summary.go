@@ -220,8 +220,8 @@ func readProposalsStrictlyReadOnly(path string) ([]Proposal, error) {
 	}
 	seenID := make(map[string]struct{}, len(env.Proposals))
 	for _, p := range env.Proposals {
-		if err := validateProposalID(p.ID); err != nil {
-			return nil, fmt.Errorf("corrupt proposal id in store: %w", err)
+		if err := validateStoredProposal(p); err != nil {
+			return nil, err
 		}
 		if _, dup := seenID[p.ID]; dup {
 			return nil, fmt.Errorf("duplicate proposal id %q in store", p.ID)

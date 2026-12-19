@@ -116,6 +116,7 @@ func buildSSHArgsForCommand(host, remoteCmd string) ([]string, error) {
 	return []string{
 		"-o", "BatchMode=yes",
 		"-o", "StrictHostKeyChecking=yes",
+		"-o", "UpdateHostKeys=no",
 		"-o", "ConnectTimeout=" + sshConnectTimeoutS,
 		"-o", "ServerAliveInterval=" + sshServerAliveIntS,
 		"-o", "ServerAliveCountMax=" + sshServerAliveCount,

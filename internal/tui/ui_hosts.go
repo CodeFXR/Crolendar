@@ -91,7 +91,7 @@ func formatHostStatusSummary(r hostRow) (string, lipgloss.Style, string) {
 }
 
 func renderHostsView(m Model, availWidth, bodyHeight int) string {
-	compact := bodyHeight < 18
+	compact := bodyHeight < 22
 	headerPad := 1
 	if compact {
 		headerPad = 0
@@ -262,16 +262,9 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 								}
 							case sshinit.HostKeyUnknown:
 								formLines = append(formLines,
-									warnTextStyle.Render(truncateWidth("Unknown host key. Verify fingerprint out-of-band:", innerW)),
+									warnTextStyle.Render(truncateWidth("Unknown host key. Verify ALL fingerprints out-of-band:", innerW)),
 								)
-								maxShow := 2
-								if compact {
-									maxShow = 1
-								}
-								for idx, k := range insp.Keys {
-									if idx >= maxShow {
-										break
-									}
+								for _, k := range insp.Keys {
 									formLines = append(formLines,
 										lipgloss.NewStyle().Foreground(softWhite).Render(truncateWidth(fmt.Sprintf("  %s %s", k.KeyType, k.Fingerprint), innerW)),
 									)
@@ -279,7 +272,11 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 								if !compact {
 									formLines = append(formLines, mutedTextStyle.Render(truncateWidth("Will append to: "+insp.KnownHostsPath, innerW)))
 								}
-								actionHint = "[y] Trust key  [t] Retry  [Enter] Save  [Esc] Cancel"
+								if len(insp.Keys) > 1 {
+									actionHint = fmt.Sprintf("[y] Trust all %d keys  [t] Retry  [Enter] Save  [Esc] Cancel", len(insp.Keys))
+								} else {
+									actionHint = "[y] Trust key  [t] Retry  [Enter] Save  [Esc] Cancel"
+								}
 							case sshinit.HostKeyViaProxy:
 								formLines = append(formLines,
 									warnTextStyle.Render(truncateWidth("Host uses ProxyJump/ProxyCommand; verify via OpenSSH.", innerW)),
@@ -296,7 +293,7 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 					case core.SSHTestAuthFailed:
 						if lk := m.view.hostsLocalKeys; lk != nil {
 							if lk.HasAnyKey() {
-								keyDesc := "ssh-agent key"
+								keyDesc := "all ssh-agent keys"
 								if !lk.HasAgentKeys && lk.PubKeyPath != "" {
 									keyDesc = lk.PubKeyPath
 								}

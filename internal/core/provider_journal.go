@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"os/user"
 	"sort"
@@ -31,9 +32,11 @@ const (
 	sdMsgUnitProcessExit = "98e322203f7a4ed290d09fe03c09fe15"
 	sdMsgUnitOOM         = "d9b373ed55a64feb8242e02dbe79a49c"
 
-	// Manager-only lifecycle fields (never _SYSTEMD_UNIT) so untrusted service
-	// output cannot forge unit start/stop/failure transitions (SF-5).
-	journalSystemdOutputFields = "UNIT,USER_UNIT,MESSAGE_ID,EXIT_CODE,EXIT_STATUS,JOB_RESULT,JOB_TYPE,UNIT_RESULT,INVOCATION_ID,_BOOT_ID,__REALTIME_TIMESTAMP,__MONOTONIC_TIMESTAMP,SYSLOG_IDENTIFIER,MESSAGE"
+	// Request manager lifecycle fields (UNIT/USER_UNIT) paired with kernel-trusted
+	// journald sender metadata (_COMM/_UID/_PID/_SYSTEMD_UNIT/_SYSTEMD_USER_UNIT)
+	// so unprivileged local processes cannot forge lifecycle transitions via the
+	// journal socket (J1).
+	journalSystemdOutputFields = "UNIT,USER_UNIT,MESSAGE_ID,EXIT_CODE,EXIT_STATUS,JOB_RESULT,JOB_TYPE,UNIT_RESULT,INVOCATION_ID,_BOOT_ID,_COMM,_UID,_PID,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,__REALTIME_TIMESTAMP,__MONOTONIC_TIMESTAMP,SYSLOG_IDENTIFIER,MESSAGE"
 )
 
 func buildUserJournalFallbackArgs(sinceArg, linesArg string, batch []string) []string {
@@ -59,6 +62,7 @@ type JournalHistoryProvider struct {
 	windowDays  int
 	maxLines    int
 	currentUser string
+	currentUID  string
 	runner      journalRunnerFunc
 
 	mu          sync.Mutex
@@ -69,13 +73,18 @@ type JournalHistoryProvider struct {
 // bounded to DefaultHistoryWindowDays (31d) and maxJournalLinesPerQuery (2000).
 func NewJournalHistoryProvider() *JournalHistoryProvider {
 	curUser := ""
+	curUID := strconv.Itoa(os.Getuid())
 	if u, err := user.Current(); err == nil {
 		curUser = strings.TrimSpace(u.Username)
+		if uid := strings.TrimSpace(u.Uid); uid != "" {
+			curUID = uid
+		}
 	}
 	return &JournalHistoryProvider{
 		windowDays:  DefaultHistoryWindowDays,
 		maxLines:    maxJournalLinesPerQuery,
 		currentUser: curUser,
+		currentUID:  curUID,
 		runner:      defaultJournalRunner,
 	}
 }
@@ -246,8 +255,9 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 			}
 			batch := units[start:end]
 			args := make([]string, 0, 12+2*len(batch))
-			// Request only manager lifecycle fields (UNIT/USER_UNIT), never _SYSTEMD_UNIT,
-			// so untrusted service stdout/stderr lines cannot forge lifecycle transitions.
+			// Request manager lifecycle fields plus kernel-trusted sender metadata
+			// (_COMM/_UID/_PID/_SYSTEMD_UNIT/_SYSTEMD_USER_UNIT) and verify sender
+			// identity in buildSystemdUnitRuns before accepting any transition (J1).
 			args = append(args,
 				"--no-pager",
 				"--output=json",
@@ -361,7 +371,7 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 					}
 				}
 			}
-			byUnit := buildSystemdUnitRuns(events, scope)
+			byUnit := buildSystemdUnitRuns(events, scope, p.currentUID)
 			for unit, runs := range byUnit {
 				for _, jobIdx := range sysJobIndexByScopeUnit[scope][unit] {
 					runsByJobIdx[jobIdx] = append(runsByJobIdx[jobIdx], runs...)
@@ -378,7 +388,7 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 		args := []string{
 			"--no-pager",
 			"--output=json",
-			"--output-fields=SYSLOG_IDENTIFIER,_COMM,__REALTIME_TIMESTAMP,__MONOTONIC_TIMESTAMP,_BOOT_ID,MESSAGE",
+			"--output-fields=SYSLOG_IDENTIFIER,_COMM,_UID,_PID,__REALTIME_TIMESTAMP,__MONOTONIC_TIMESTAMP,_BOOT_ID,MESSAGE",
 			"--since=" + sinceArg,
 			"-n", linesArg,
 			"--system",
@@ -564,21 +574,26 @@ func sanitizeJournalErr(stderr string, err error) string {
 }
 
 type journalEvent struct {
-	Unit         string
-	UserUnit     string
-	MessageID    string
-	ExitCode     string
-	ExitStatus   string
-	JobResult    string
-	JobType      string
-	UnitResult   string
-	InvocationID string
-	BootID       string
-	SyslogIdent  string
-	Message      string
-	Realtime     time.Time
-	MonoUsec     int64
-	HasMono      bool
+	Unit            string
+	UserUnit        string
+	MessageID       string
+	ExitCode        string
+	ExitStatus      string
+	JobResult       string
+	JobType         string
+	UnitResult      string
+	InvocationID    string
+	BootID          string
+	Comm            string
+	UID             string
+	PID             string
+	SystemdUnit     string
+	SystemdUserUnit string
+	SyslogIdent     string
+	Message         string
+	Realtime        time.Time
+	MonoUsec        int64
+	HasMono         bool
 }
 
 func parseJournalJSONLines(raw []byte) ([]journalEvent, int, int) {
@@ -619,19 +634,24 @@ func parseJournalJSONLines(raw []byte) ([]journalEvent, int, int) {
 			continue
 		}
 		ev := journalEvent{
-			Unit:         jsonFieldString(obj["UNIT"]),
-			UserUnit:     jsonFieldString(obj["USER_UNIT"]),
-			MessageID:    strings.ToLower(jsonFieldString(obj["MESSAGE_ID"])),
-			ExitCode:     strings.ToLower(jsonFieldString(obj["EXIT_CODE"])),
-			ExitStatus:   strings.TrimSpace(jsonFieldString(obj["EXIT_STATUS"])),
-			JobResult:    strings.ToLower(jsonFieldString(obj["JOB_RESULT"])),
-			JobType:      strings.ToLower(jsonFieldString(obj["JOB_TYPE"])),
-			UnitResult:   strings.ToLower(jsonFieldString(obj["UNIT_RESULT"])),
-			InvocationID: jsonFieldString(obj["INVOCATION_ID"]),
-			BootID:       jsonFieldString(obj["_BOOT_ID"]),
-			SyslogIdent:  jsonFieldString(obj["SYSLOG_IDENTIFIER"]),
-			Message:      jsonFieldString(obj["MESSAGE"]),
-			Realtime:     time.UnixMicro(rtUsec).UTC(),
+			Unit:            jsonFieldString(obj["UNIT"]),
+			UserUnit:        jsonFieldString(obj["USER_UNIT"]),
+			MessageID:       strings.ToLower(jsonFieldString(obj["MESSAGE_ID"])),
+			ExitCode:        strings.ToLower(jsonFieldString(obj["EXIT_CODE"])),
+			ExitStatus:      strings.TrimSpace(jsonFieldString(obj["EXIT_STATUS"])),
+			JobResult:       strings.ToLower(jsonFieldString(obj["JOB_RESULT"])),
+			JobType:         strings.ToLower(jsonFieldString(obj["JOB_TYPE"])),
+			UnitResult:      strings.ToLower(jsonFieldString(obj["UNIT_RESULT"])),
+			InvocationID:    jsonFieldString(obj["INVOCATION_ID"]),
+			BootID:          jsonFieldString(obj["_BOOT_ID"]),
+			Comm:            strings.TrimSpace(jsonFieldString(obj["_COMM"])),
+			UID:             strings.TrimSpace(jsonFieldString(obj["_UID"])),
+			PID:             strings.TrimSpace(jsonFieldString(obj["_PID"])),
+			SystemdUnit:     strings.TrimSpace(jsonFieldString(obj["_SYSTEMD_UNIT"])),
+			SystemdUserUnit: strings.TrimSpace(jsonFieldString(obj["_SYSTEMD_USER_UNIT"])),
+			SyslogIdent:     jsonFieldString(obj["SYSLOG_IDENTIFIER"]),
+			Message:         jsonFieldString(obj["MESSAGE"]),
+			Realtime:        time.UnixMicro(rtUsec).UTC(),
 		}
 		if monoStr := jsonFieldString(obj["__MONOTONIC_TIMESTAMP"]); monoStr != "" {
 			if m, err := strconv.ParseInt(monoStr, 10, 64); err == nil && m >= 0 {
@@ -709,7 +729,53 @@ func (r *pendingSystemdRun) toRecord() RunRecord {
 	return rec
 }
 
-func buildSystemdUnitRuns(events []journalEvent, scope string) map[string][]RunRecord {
+// isTrustedSystemdManagerEvent verifies kernel-authenticated journald sender
+// fields (_COMM, _UID, _PID, _SYSTEMD_UNIT, _SYSTEMD_USER_UNIT) so unprivileged
+// local processes cannot inject forged UNIT/USER_UNIT lifecycle records (J1).
+func isTrustedSystemdManagerEvent(ev journalEvent, scope, currentUID string) bool {
+	if ev.Comm != "systemd" {
+		return false
+	}
+	switch scope {
+	case "system":
+		if ev.UID != "0" || ev.PID != "1" {
+			return false
+		}
+		if ev.SystemdUnit != "" && ev.SystemdUnit != "init.scope" {
+			return false
+		}
+		return true
+	case "user":
+		if ev.UID == "" || (currentUID != "" && ev.UID != currentUID) {
+			return false
+		}
+		if ev.SystemdUnit != "" && ev.SystemdUnit != "user@"+ev.UID+".service" {
+			return false
+		}
+		if ev.SystemdUserUnit != "" && ev.SystemdUserUnit != "init.scope" {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// isTrustedCronDaemonEvent verifies kernel-authenticated journald sender fields
+// (_UID=0 and known cron daemon _COMM) before parsing cron history lines (J1).
+func isTrustedCronDaemonEvent(ev journalEvent) bool {
+	if ev.UID != "0" {
+		return false
+	}
+	switch strings.ToLower(ev.Comm) {
+	case "crond", "cron", "anacron", "systemd-cron":
+		return true
+	default:
+		return false
+	}
+}
+
+func buildSystemdUnitRuns(events []journalEvent, scope, currentUID string) map[string][]RunRecord {
 	type invKey struct {
 		unit string
 		inv  string
@@ -753,6 +819,9 @@ func buildSystemdUnitRuns(events []journalEvent, scope string) map[string][]RunR
 	}
 
 	for _, ev := range events {
+		if !isTrustedSystemdManagerEvent(ev, scope, currentUID) {
+			continue
+		}
 		unit := ev.Unit
 		if scope == "user" {
 			if ev.UserUnit != "" {
@@ -1068,6 +1137,9 @@ func buildCronRuns(events []journalEvent, cronIdxByCmd map[string][]int, current
 	}
 
 	for _, ev := range events {
+		if !isTrustedCronDaemonEvent(ev) {
+			continue
+		}
 		parsed, ok := parseCronJournalLine(ev.SyslogIdent, ev.Message)
 		if !ok {
 			continue

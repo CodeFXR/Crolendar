@@ -29,28 +29,36 @@ func printUsage(w io.Writer) {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runWithOptions(args, proposalcli.IOOptions{
+		Stdin:  os.Stdin,
+		Stdout: stdout,
+		Stderr: stderr,
+	})
+}
+
+func runWithOptions(args []string, opts proposalcli.IOOptions) int {
 	if len(args) == 0 {
-		printUsage(stderr)
+		printUsage(opts.Stderr)
 		return 2
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
-		printUsage(stdout)
+		printUsage(opts.Stdout)
 		return 0
 	case "--version", "-version", "version":
 		if len(args) > 1 {
-			fmt.Fprintln(stderr, "crolendar-inbox error: --version takes no arguments")
+			fmt.Fprintln(opts.Stderr, "crolendar-inbox error: --version takes no arguments")
 			return 2
 		}
-		fmt.Fprintf(stdout, "crolendar-inbox %s\n", core.ResolveVersion(version))
+		fmt.Fprintf(opts.Stdout, "crolendar-inbox %s\n", core.ResolveVersion(version))
 		return 0
 	case "proposals", "propose", "show-proposal", "set-k8s-output", "approve", "reject", "withdraw", "remove-export":
 		ctx, stop := core.NotifyShutdownContext(context.Background())
 		defer stop()
-		return proposalcli.RunSubcommandIO(ctx, "crolendar-inbox", args[0], args[1:], stdout, stderr)
+		return proposalcli.RunSubcommandWithOptions(ctx, "crolendar-inbox", args[0], args[1:], opts)
 	default:
-		fmt.Fprintf(stderr, "crolendar-inbox error: unknown command %q\n", core.SanitizeText(args[0]))
-		printUsage(stderr)
+		fmt.Fprintf(opts.Stderr, "crolendar-inbox error: unknown command %q\n", core.SanitizeText(args[0]))
+		printUsage(opts.Stderr)
 		return 2
 	}
 }

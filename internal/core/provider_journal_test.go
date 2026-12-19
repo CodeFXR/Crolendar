@@ -5,18 +5,48 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-func journalJSONLine(fields map[string]string) string {
+func rawJournalJSONLine(fields map[string]string) string {
 	b, err := json.Marshal(fields)
 	if err != nil {
 		panic(err)
 	}
 	return string(b)
+}
+
+func journalJSONLine(fields map[string]string) string {
+	cp := make(map[string]string, len(fields)+5)
+	for k, v := range fields {
+		cp[k] = v
+	}
+	if _, hasComm := cp["_COMM"]; !hasComm {
+		switch {
+		case cp["USER_UNIT"] != "":
+			uid := strconv.Itoa(os.Getuid())
+			cp["_COMM"] = "systemd"
+			cp["_UID"] = uid
+			cp["_PID"] = "1095"
+			cp["_SYSTEMD_UNIT"] = "user@" + uid + ".service"
+			cp["_SYSTEMD_USER_UNIT"] = "init.scope"
+		case cp["UNIT"] != "":
+			cp["_COMM"] = "systemd"
+			cp["_UID"] = "0"
+			cp["_PID"] = "1"
+			cp["_SYSTEMD_UNIT"] = "init.scope"
+		case cp["SYSLOG_IDENTIFIER"] != "":
+			cp["_COMM"] = strings.ToLower(cp["SYSLOG_IDENTIFIER"])
+			cp["_UID"] = "0"
+			cp["_PID"] = "512"
+		}
+	}
+	return rawJournalJSONLine(cp)
 }
 
 func usecStr(t time.Time) string {
@@ -740,9 +770,15 @@ func TestSoakFinding2_UserScopeFallbackNonSplitJournald(t *testing.T) {
 			if strings.Contains(joined, "--user") {
 				return nil, false, "", nil
 			}
-			// SF-5: fallback must never match _SYSTEMD_UNIT or pass --user.
-			if strings.Contains(joined, "_SYSTEMD_UNIT") {
-				t.Fatalf("SF-5 violated: fallback args referenced _SYSTEMD_UNIT: %v", args)
+			// SF-5 / J1: fallback must never filter by _SYSTEMD_UNIT=<unit> (service stdout),
+			// while requesting kernel-trusted sender metadata in --output-fields.
+			for _, a := range args {
+				if strings.HasPrefix(a, "_SYSTEMD_UNIT=") {
+					t.Fatalf("SF-5 violated: fallback args filtered on _SYSTEMD_UNIT=: %v", args)
+				}
+			}
+			if !strings.Contains(joined, "_UID") || !strings.Contains(joined, "_COMM") || !strings.Contains(joined, "_PID") {
+				t.Fatalf("J1 violated: fallback args missing trusted metadata fields: %v", args)
 			}
 			if !strings.Contains(joined, "USER_UNIT=soak-nightly-backup.service") {
 				t.Fatalf("expected USER_UNIT= match in fallback args, got %v", args)
@@ -895,4 +931,89 @@ func TestSoakFinding2_UserScopeFallbackNonSplitJournald(t *testing.T) {
 			t.Fatalf("SF-7 expected HistoryNotCovered + HistoryPartial + warning, got job=%+v hist=%+v", out2[0], hist2)
 		}
 	})
+}
+
+func TestJournalJ1AntiForgeryTrustedFields(t *testing.T) {
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	curUID := strconv.Itoa(os.Getuid())
+
+	forgedSys := strings.Join([]string{
+		// Unprivileged local process forging UNIT + MESSAGE_ID
+		rawJournalJSONLine(map[string]string{
+			"UNIT": "backup.service", "MESSAGE_ID": sdMsgUnitFailed, "UNIT_RESULT": "exit-code",
+			"INVOCATION_ID": "forged-1", "_COMM": "python3", "_UID": "1000", "_PID": "9999",
+			"__REALTIME_TIMESTAMP": usecStr(t0),
+		}),
+		// Root process that is NOT PID 1 forging system manager event
+		rawJournalJSONLine(map[string]string{
+			"UNIT": "backup.service", "MESSAGE_ID": sdMsgUnitFailed, "UNIT_RESULT": "exit-code",
+			"INVOCATION_ID": "forged-2", "_COMM": "systemd", "_UID": "0", "_PID": "4242",
+			"__REALTIME_TIMESTAMP": usecStr(t0.Add(time.Second)),
+		}),
+		// Missing trusted sender fields altogether
+		rawJournalJSONLine(map[string]string{
+			"UNIT": "backup.service", "MESSAGE_ID": sdMsgUnitFailed, "UNIT_RESULT": "exit-code",
+			"INVOCATION_ID": "forged-3", "__REALTIME_TIMESTAMP": usecStr(t0.Add(2 * time.Second)),
+		}),
+	}, "\n")
+
+	forgedUser := strings.Join([]string{
+		// User service renaming its comm to "systemd" via prctl(PR_SET_NAME) inside its own user unit
+		rawJournalJSONLine(map[string]string{
+			"USER_UNIT": "nightly.service", "MESSAGE_ID": sdMsgUnitFailed, "UNIT_RESULT": "exit-code",
+			"INVOCATION_ID": "forged-u1", "_COMM": "systemd", "_UID": curUID, "_PID": "5555",
+			"_SYSTEMD_UNIT": "user@" + curUID + ".service", "_SYSTEMD_USER_UNIT": "evil.service",
+			"__REALTIME_TIMESTAMP": usecStr(t0),
+		}),
+		// Different UID forging user manager event
+		rawJournalJSONLine(map[string]string{
+			"USER_UNIT": "nightly.service", "MESSAGE_ID": sdMsgUnitFailed, "UNIT_RESULT": "exit-code",
+			"INVOCATION_ID": "forged-u2", "_COMM": "systemd", "_UID": "99999", "_PID": "5556",
+			"_SYSTEMD_UNIT": "user@99999.service", "_SYSTEMD_USER_UNIT": "init.scope",
+			"__REALTIME_TIMESTAMP": usecStr(t0.Add(time.Second)),
+		}),
+	}, "\n")
+
+	forgedCron := strings.Join([]string{
+		// Unprivileged local process spoofing SYSLOG_IDENTIFIER=CROND
+		rawJournalJSONLine(map[string]string{
+			"SYSLOG_IDENTIFIER": "CROND", "_COMM": "logger", "_UID": "1000", "_PID": "7777",
+			"__REALTIME_TIMESTAMP": usecStr(t0),
+			"MESSAGE":              "(alice) FAILED (/usr/local/bin/sync-data)",
+		}),
+		// Unprivileged process renaming comm to crond
+		rawJournalJSONLine(map[string]string{
+			"SYSLOG_IDENTIFIER": "CROND", "_COMM": "crond", "_UID": "1000", "_PID": "7778",
+			"__REALTIME_TIMESTAMP": usecStr(t0.Add(time.Second)),
+			"MESSAGE":              "(alice) CMD (/usr/local/bin/sync-data)",
+		}),
+	}, "\n")
+
+	jobs := []JobSpec{
+		{SchemaVersion: 1, ID: "system:backup.timer", Source: "systemd", Owner: "system", Title: "backup.timer", TargetUnit: "backup.service", Schedule: mustCron(t, "0 2 * * *", "UTC")},
+		{SchemaVersion: 1, ID: "user:nightly.timer", Source: "systemd", Owner: "user", Title: "nightly.timer", TargetUnit: "nightly.service", Schedule: mustCron(t, "0 3 * * *", "UTC")},
+		{SchemaVersion: 1, ID: "cron-1", Source: "cron", Title: "/usr/local/bin/sync-data", Schedule: mustCron(t, "0 4 * * *", "UTC")},
+	}
+
+	p := NewJournalHistoryProvider()
+	p.currentUser = "alice"
+	p.currentUID = curUID
+	p.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "SYSLOG_IDENTIFIER=CROND"):
+			return []byte(forgedCron), false, "", nil
+		case strings.Contains(joined, "--user") || strings.Contains(joined, "USER_UNIT="):
+			return []byte(forgedUser), false, "", nil
+		default:
+			return []byte(forgedSys), false, "", nil
+		}
+	}
+
+	out, _ := p.EnrichJobs(context.Background(), jobs)
+	for _, j := range out {
+		if j.LastRun != nil || len(j.RecentRuns) != 0 {
+			t.Fatalf("J1 anti-forgery violated: forged journal event accepted for %s: %+v", j.ID, j.LastRun)
+		}
+	}
 }

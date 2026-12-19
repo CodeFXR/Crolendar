@@ -243,7 +243,8 @@ func exportToSystemd(ctx context.Context, p Proposal, opts ExportOptions, now ti
 	marker := systemdManagedMarker(p.ID)
 
 	// EB-6: Refuse overwriting any foreign unit file without Crolendar's marker.
-	for _, checkPath := range []string{svcPath, tmrPath} {
+	svcExists, tmrExists := false, false
+	for idx, checkPath := range []string{svcPath, tmrPath} {
 		_, exists, managed, readErr := readSystemdUnitChecked(checkPath, marker)
 		if readErr != nil {
 			return ExportRecord{}, "check_existing_unit", fmt.Errorf("cannot inspect %s: %w", filepath.Base(checkPath), readErr)
@@ -251,12 +252,19 @@ func exportToSystemd(ctx context.Context, p Proposal, opts ExportOptions, now ti
 		if exists && !managed {
 			return ExportRecord{}, "foreign_collision", fmt.Errorf("refusing to overwrite foreign systemd unit %s (missing Crolendar marker; EB-6)", filepath.Base(checkPath))
 		}
+		if idx == 0 {
+			svcExists = exists
+		} else {
+			tmrExists = exists
+		}
 	}
 
-	// EB-9: Refuse overwriting drifted Crolendar unit unless explicitly confirmed.
-	// Only enforce drift check when the proposal was previously fully exported;
-	// partial export_failed retries still enforce EB-6 marker ownership above.
-	if p.State == ProposalExported && p.Export != nil && p.Export.ArtifactHash != "" {
+	// EB-9: Refuse overwriting drifted Crolendar units unless explicitly confirmed.
+	// Also enforce drift check on retries (ProposalApproved/ProposalExportFailed) when
+	// both unit files already exist on disk, while still allowing partial single-file
+	// recovery/cleanup (SEC-52).
+	checkDrift := p.Export != nil && p.Export.ArtifactHash != "" && (p.State == ProposalExported || (svcExists && tmrExists))
+	if checkDrift {
 		drift, reason := checkSystemdDrift(p, unitDir)
 		if drift == DriftDrifted && !opts.ForceDrift {
 			return ExportRecord{}, "drift_detected", fmt.Errorf("exported systemd units drifted (%s); confirm drift overwrite explicitly (EB-9)", reason)
@@ -328,7 +336,7 @@ func removeSystemdExport(ctx context.Context, p Proposal, opts ExportOptions) (s
 
 	var drift DriftState
 	var reason string
-	if p.State == ProposalExported {
+	if p.State == ProposalExported || (p.State == ProposalExportFailed && svcExists && tmrExists && p.Export != nil && p.Export.ArtifactHash != "") {
 		drift, reason = checkSystemdDrift(p, unitDir)
 		if drift == DriftDrifted && !opts.ForceDrift {
 			return "", fmt.Errorf("exported systemd units drifted (%s); confirm drift removal explicitly (EB-9)", reason)

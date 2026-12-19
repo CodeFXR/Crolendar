@@ -108,11 +108,14 @@ func TranslateScheduleToSystemd(job JobSpec, now time.Time) ([]string, error) {
 			}
 			// If the calendar expression already specifies its own trailing TZ, preserve it;
 			// otherwise attach explicitTZ when set so systemd honors the JobSpec timezone.
-			_, perExprTZ, err := parseSystemdCalendarRule(clean)
+			rule, warn, err := parseSystemdCalendarRule(clean)
 			if err != nil {
 				return nil, fmt.Errorf("invalid OnCalendar expression %q: %w", SanitizeText(clean), err)
 			}
-			if perExprTZ == "" && explicitTZ != "" {
+			if warn != "" {
+				return nil, fmt.Errorf("invalid OnCalendar expression %q: %s", SanitizeText(clean), SanitizeText(warn))
+			}
+			if rule.tzName == "" && explicitTZ != "" {
 				clean = clean + " " + explicitTZ
 			}
 			exprs = append(exprs, clean)
@@ -147,9 +150,12 @@ func TranslateScheduleToSystemd(job JobSpec, now time.Time) ([]string, error) {
 	// EB-11 / EB-12: Re-parse generated OnCalendar expressions through the core
 	// engine using machine-local fallback (matching systemd's own evaluation) and
 	// prove exact 91-day UTC occurrence equivalence.
-	parsed, _, err := NewCalendarSchedule(exprs, nil)
+	parsed, calWarns, err := NewCalendarSchedule(exprs, nil)
 	if err != nil {
 		return nil, fmt.Errorf("generated OnCalendar expression invalid: %w", err)
+	}
+	if len(calWarns) > 0 {
+		return nil, fmt.Errorf("generated OnCalendar expression invalid: %s", SanitizeText(calWarns[0]))
 	}
 	if err := VerifyScheduleEquivalence(job.Schedule, job.TimeZone, parsed, "", now); err != nil {
 		return nil, fmt.Errorf("systemd schedule cannot faithfully represent job schedule (EB-11/EB-12): %w", err)
@@ -333,6 +339,9 @@ func TranslateScheduleToCron(job JobSpec, now time.Time) (cronExpr string, expli
 		}
 		cronExpr = cExpr
 		if tzFromCal != "" {
+			if _, _, tzErr := ValidateTimeZone(tzFromCal); tzErr != nil {
+				return "", "", fmt.Errorf("invalid timezone in OnCalendar expression for cron export: %w", tzErr)
+			}
 			explicitTZ = tzFromCal
 		}
 	default:
@@ -357,9 +366,12 @@ func systemdCalendarToCron(raw string) (string, string, error) {
 	if err := rejectControlOrNewline("calendar expression", clean); err != nil {
 		return "", "", err
 	}
-	rule, perTZ, err := parseSystemdCalendarRule(clean)
+	rule, warn, err := parseSystemdCalendarRule(clean)
 	if err != nil {
 		return "", "", fmt.Errorf("invalid OnCalendar expression: %w", err)
+	}
+	if warn != "" {
+		return "", "", fmt.Errorf("invalid OnCalendar expression: %s", SanitizeText(warn))
 	}
 	if rule.hasYearFilter {
 		return "", "", errors.New("year-restricted OnCalendar schedule cannot be represented in 5-field cron (EB-11)")
@@ -382,7 +394,7 @@ func systemdCalendarToCron(raw string) (string, string, error) {
 	domField := formatCronMask(uint64(rule.dom), 1, 31)
 	monField := formatCronMask(uint64(rule.month), 1, 12)
 	dowField := formatCronMask(uint64(rule.dow), 0, 6)
-	return fmt.Sprintf("%s %s %s %s %s", minField, hourField, domField, monField, dowField), perTZ, nil
+	return fmt.Sprintf("%s %s %s %s %s", minField, hourField, domField, monField, dowField), rule.tzName, nil
 }
 
 func fullRangeMask(minVal, maxVal int) uint64 {

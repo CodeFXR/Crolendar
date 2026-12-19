@@ -4,20 +4,47 @@ package sshinit
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-const maxKnownHostsBytes = 4 * 1024 * 1024 // 4 MiB safety cap
+const (
+	maxKnownHostsBytes = 4 * 1024 * 1024 // 4 MiB safety cap
+	knownHostsLockWait = 5 * time.Second
+)
 
-func checkSSHDirOwnershipAndMode(mode, uid, euid uint32) error {
+func processSupplementaryGroups() []int {
+	groups, err := os.Getgroups()
+	if err != nil {
+		return nil
+	}
+	return groups
+}
+
+func isProcessOwnGroup(gid, egid uint32, suppGroups []int) bool {
+	if gid == egid {
+		return true
+	}
+	for _, g := range suppGroups {
+		if g >= 0 && uint32(g) == gid {
+			return true
+		}
+	}
+	return false
+}
+
+func checkSSHDirOwnershipAndMode(mode, uid, gid, euid, egid uint32, suppGroups []int) error {
 	if mode&unix.S_IFMT != unix.S_IFDIR {
 		return errors.New("ssh directory path is not a directory")
 	}
@@ -27,10 +54,13 @@ func checkSSHDirOwnershipAndMode(mode, uid, euid uint32) error {
 	if mode&0o002 != 0 {
 		return errors.New("refusing world-writable ssh directory")
 	}
+	if mode&0o020 != 0 && !isProcessOwnGroup(gid, egid, suppGroups) {
+		return errors.New("refusing group-writable ssh directory owned by another group")
+	}
 	return nil
 }
 
-func checkKnownHostsOwnershipAndMode(mode, uid, euid uint32) error {
+func checkKnownHostsOwnershipAndMode(mode, uid, gid, euid, egid uint32, suppGroups []int) error {
 	if mode&unix.S_IFMT != unix.S_IFREG {
 		return errors.New("refusing symlink or non-regular known_hosts file")
 	}
@@ -39,6 +69,9 @@ func checkKnownHostsOwnershipAndMode(mode, uid, euid uint32) error {
 	}
 	if mode&0o002 != 0 {
 		return errors.New("refusing world-writable known_hosts file")
+	}
+	if mode&0o020 != 0 && !isProcessOwnGroup(gid, egid, suppGroups) {
+		return errors.New("refusing group-writable known_hosts file owned by another group")
 	}
 	return nil
 }
@@ -59,17 +92,105 @@ func openPrivateSSHDir(dir string) (int, error) {
 		_ = unix.Close(dirFD)
 		return -1, fmt.Errorf("cannot stat ssh directory: %w", err)
 	}
-	if err := checkSSHDirOwnershipAndMode(uint32(st.Mode), st.Uid, uint32(os.Geteuid())); err != nil {
+	if err := checkSSHDirOwnershipAndMode(
+		uint32(st.Mode), st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), processSupplementaryGroups(),
+	); err != nil {
 		_ = unix.Close(dirFD)
 		return -1, err
 	}
 	return dirFD, nil
 }
 
+func acquireKnownHostsLock(dirFD int, base string, euid, egid uint32, suppGroups []int) (func(), error) {
+	lockName := "." + base + ".crolendar.lock"
+	lockFD, err := unix.Openat(dirFD, lockName, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return nil, errors.New("refusing symlinked known_hosts lock file")
+		}
+		return nil, fmt.Errorf("cannot open known_hosts lock file: %w", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(lockFD, &st); err != nil {
+		_ = unix.Close(lockFD)
+		return nil, fmt.Errorf("cannot stat known_hosts lock file: %w", err)
+	}
+	if err := checkKnownHostsOwnershipAndMode(uint32(st.Mode), st.Uid, st.Gid, euid, egid, suppGroups); err != nil {
+		_ = unix.Close(lockFD)
+		return nil, err
+	}
+	deadline := time.Now().Add(knownHostsLockWait)
+	for {
+		err := unix.Flock(lockFD, unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EINTR) {
+			_ = unix.Close(lockFD)
+			return nil, fmt.Errorf("cannot lock known_hosts: %w", err)
+		}
+		if time.Now().After(deadline) {
+			_ = unix.Close(lockFD)
+			return nil, errors.New("timed out waiting for known_hosts lock")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return func() {
+		_ = unix.Flock(lockFD, unix.LOCK_UN)
+		_ = unix.Close(lockFD)
+	}, nil
+}
+
+func knownHostsHasExistingPattern(existing []byte, knownHostsPath, expectedPattern string) error {
+	if expectedPattern == "" || len(existing) == 0 {
+		return nil
+	}
+	hasHashed := false
+	for _, rawLine := range strings.Split(string(existing), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		hostField := fields[0]
+		if strings.HasPrefix(hostField, "@") {
+			if len(fields) < 4 {
+				continue
+			}
+			hostField = fields[1]
+		}
+		if strings.HasPrefix(hostField, "|1|") {
+			hasHashed = true
+			continue
+		}
+		for _, tok := range strings.Split(hostField, ",") {
+			if tok == expectedPattern {
+				return fmt.Errorf("existing host key for %s appeared in %s before trust (refusing to overwrite; TR-1)", expectedPattern, knownHostsPath)
+			}
+		}
+	}
+	if hasHashed {
+		cctx, cancel := context.WithTimeout(context.Background(), defaultCommandTimeout)
+		defer cancel()
+		stdout, stderr, exitCode, runErr := defaultRunner(cctx, nil, "ssh-keygen", "-F", expectedPattern, "-f", knownHostsPath)
+		if exitCode == 0 && strings.TrimSpace(string(stdout)) != "" {
+			return fmt.Errorf("existing hashed host key for %s appeared in %s before trust (refusing to overwrite; TR-1)", expectedPattern, knownHostsPath)
+		}
+		if runErr != nil && !errors.Is(runErr, exec.ErrNotFound) && (exitCode != 1 || strings.TrimSpace(string(stderr)) != "") {
+			return fmt.Errorf("failed to re-verify hashed known_hosts %s before trust", knownHostsPath)
+		}
+	}
+	return nil
+}
+
 // appendKnownHostsAtomic appends validated host-key lines to path with symlink refusal
-// (O_NOFOLLOW / dirfd), ownership/mode validation, and atomic rename (0600 on create,
-// preserving existing non-world-writable mode up to 0644).
-func appendKnownHostsAtomic(path string, lines []string) error {
+// (O_NOFOLLOW / dirfd), ownership/mode validation (including foreign-group-writable
+// refusal), serialized advisory locking, and atomic rename (0600 on create, preserving
+// existing non-world-writable mode up to 0644).
+func appendKnownHostsAtomic(path string, expectedPattern string, lines []string) error {
 	if len(lines) == 0 {
 		return errors.New("no host key lines to append")
 	}
@@ -89,6 +210,15 @@ func appendKnownHostsAtomic(path string, lines []string) error {
 	defer unix.Close(dirFD)
 
 	euid := uint32(os.Geteuid())
+	egid := uint32(os.Getegid())
+	suppGroups := processSupplementaryGroups()
+
+	unlock, lockErr := acquireKnownHostsLock(dirFD, base, euid, egid, suppGroups)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlock()
+
 	targetMode := uint32(0o600)
 	var existing []byte
 
@@ -99,7 +229,7 @@ func appendKnownHostsAtomic(path string, lines []string) error {
 			_ = unix.Close(inFD)
 			return fmt.Errorf("cannot stat known_hosts: %w", stErr)
 		}
-		if modeErr := checkKnownHostsOwnershipAndMode(uint32(st.Mode), st.Uid, euid); modeErr != nil {
+		if modeErr := checkKnownHostsOwnershipAndMode(uint32(st.Mode), st.Uid, st.Gid, euid, egid, suppGroups); modeErr != nil {
 			_ = unix.Close(inFD)
 			return modeErr
 		}
@@ -127,6 +257,9 @@ func appendKnownHostsAtomic(path string, lines []string) error {
 			return fmt.Errorf("known_hosts exceeds %d byte limit", maxKnownHostsBytes)
 		}
 		existing = data
+		if existErr := knownHostsHasExistingPattern(existing, path, expectedPattern); existErr != nil {
+			return existErr
+		}
 	} else if !errors.Is(err, unix.ENOENT) {
 		if errors.Is(err, unix.ELOOP) {
 			return errors.New("refusing symlinked known_hosts file")
@@ -187,7 +320,7 @@ func appendKnownHostsAtomic(path string, lines []string) error {
 	// Re-check target right before atomic rename.
 	var st unix.Stat_t
 	if err := unix.Fstatat(dirFD, base, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
-		if modeErr := checkKnownHostsOwnershipAndMode(uint32(st.Mode), st.Uid, euid); modeErr != nil {
+		if modeErr := checkKnownHostsOwnershipAndMode(uint32(st.Mode), st.Uid, st.Gid, euid, egid, suppGroups); modeErr != nil {
 			return modeErr
 		}
 	} else if !errors.Is(err, unix.ENOENT) {

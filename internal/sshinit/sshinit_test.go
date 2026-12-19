@@ -205,8 +205,107 @@ func TestBuildCopyIDCmdStrictAndOptionSafe(t *testing.T) {
 	if !strings.Contains(joined, "-o StrictHostKeyChecking=yes") {
 		t.Fatalf("expected StrictHostKeyChecking=yes in args, got %q", joined)
 	}
+	if !strings.Contains(joined, "-o UpdateHostKeys=no") || !strings.Contains(joined, "-o ForwardAgent=no") || !strings.Contains(joined, "-o ClearAllForwardings=yes") {
+		t.Fatalf("expected UpdateHostKeys=no, ForwardAgent=no, ClearAllForwardings=yes in args, got %q", joined)
+	}
 	if !strings.Contains(joined, "-- ops@192.168.1.50") {
 		t.Fatalf("expected -- terminator before target, got %q", joined)
+	}
+	// F7: shell metacharacters in identity path must be rejected and SSH_ASKPASS stripped.
+	if _, err := BuildCopyIDCmd("ops@192.168.1.50", "/tmp/$(id).pub"); err == nil {
+		t.Fatal("F7 expected BuildCopyIDCmd to reject shell metacharacters in pubKeyPath")
+	}
+	t.Setenv("SSH_ASKPASS", "/tmp/evil-askpass")
+	t.Setenv("SSH_ASKPASS_REQUIRE", "force")
+	cmdEnv, err := BuildCopyIDCmd("ops@192.168.1.50", "/home/jvm/.ssh/id_ed25519.pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range cmdEnv.Env {
+		if strings.HasPrefix(kv, "SSH_ASKPASS=") || strings.HasPrefix(kv, "SSH_ASKPASS_REQUIRE=") {
+			t.Fatalf("F7 expected SSH_ASKPASS* stripped from cmd.Env, found %q", kv)
+		}
+	}
+	interCmd, err := BuildInteractiveHostKeyCmd("ops@192.168.1.50")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(interCmd.Args, " "), "-o UpdateHostKeys=no") {
+		t.Fatalf("F2 expected UpdateHostKeys=no in BuildInteractiveHostKeyCmd: %v", interCmd.Args)
+	}
+}
+
+func TestAuditF3F5_FailClosedKeygenAndUnmodeledSSHConfig(t *testing.T) {
+	// F3: ssh-keygen -F error must fail closed (never fall through to HostKeyUnknown).
+	tmpDir := t.TempDir()
+	kh := filepath.Join(tmpDir, "known_hosts")
+	if err := os.WriteFile(kh, []byte("other.host ssh-ed25519 AAAA\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	errRunner := func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, []byte, int, error) {
+		switch name {
+		case "ssh":
+			return []byte("hostname 192.168.1.50\nport 22\nuserknownhostsfile " + kh + "\n"), nil, 0, nil
+		case "ssh-keygen":
+			return nil, []byte("permission denied"), 255, os.ErrPermission
+		}
+		t.Fatalf("must not proceed to %s after ssh-keygen -F error", name)
+		return nil, nil, 1, nil
+	}
+	insp := inspectHostKeyWithRunner(context.Background(), "192.168.1.50", errRunner)
+	if insp.State != HostKeyUnreachable {
+		t.Fatalf("F3 expected HostKeyUnreachable on ssh-keygen -F failure, got %q", insp.State)
+	}
+
+	// F3: Unmodeled OpenSSH config options must fail closed.
+	for name, cfgOut := range map[string]string{
+		"knownhostscommand":       "hostname 192.168.1.50\nport 22\nknownhostscommand /usr/bin/kh\n",
+		"hostkeyalias":            "hostname 192.168.1.50\nport 22\nhostkeyalias alias-name\n",
+		"canonicalizehostname":    "hostname 192.168.1.50\nport 22\ncanonicalizehostname yes\n",
+		"userknownhostsfile_none": "hostname 192.168.1.50\nport 22\nuserknownhostsfile none\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := func(ctx context.Context, stdin []byte, cmd string, args ...string) ([]byte, []byte, int, error) {
+				if cmd == "ssh" {
+					return []byte(cfgOut), nil, 0, nil
+				}
+				t.Fatalf("unexpected cmd %s for %s", cmd, name)
+				return nil, nil, 1, nil
+			}
+			got := inspectHostKeyWithRunner(context.Background(), "192.168.1.50", r)
+			if got.State != HostKeyUnreachable {
+				t.Fatalf("F3 (%s) expected HostKeyUnreachable, got %q", name, got.State)
+			}
+		})
+	}
+
+	// F3: TrustHostKeys refuses when pattern already appeared in known_hosts (race/TOCTOU protection).
+	sshDir := filepath.Join(tmpDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	khRace := filepath.Join(sshDir, "known_hosts")
+	validB64 := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	if err := os.WriteFile(khRace, []byte("192.168.1.50 ssh-ed25519 "+validB64+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raceInsp := HostKeyInspection{
+		Target: "192.168.1.50",
+		Resolved: ResolvedSSHConfig{
+			Target:   "192.168.1.50",
+			HostName: "192.168.1.50",
+			Port:     22,
+		},
+		State:          HostKeyUnknown,
+		KnownHostsPath: khRace,
+		Keys: []ScannedKey{{
+			KeyType:     "ssh-ed25519",
+			Fingerprint: "SHA256:abcdef0123456789ABCDEF0123456789",
+			Line:        "192.168.1.50 ssh-ed25519 " + validB64,
+		}},
+	}
+	if err := TrustHostKeys(raceInsp); err == nil {
+		t.Fatal("F3 expected TrustHostKeys to refuse when host already exists in known_hosts")
 	}
 }
 

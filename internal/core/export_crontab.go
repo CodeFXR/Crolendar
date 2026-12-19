@@ -44,7 +44,7 @@ func defaultCrontabExportIO() CrontabExportIO {
 			err := cmd.Run()
 			if err != nil {
 				low := strings.ToLower(strings.TrimSpace(stderr.buf.String()))
-				if strings.Contains(low, "no crontab for") {
+				if isNoCrontabStderr(low) {
 					return "", false, nil
 				}
 				return "", false, fmt.Errorf("crontab -l failed: %s", sanitizeExportErr(stderr.buf.String(), err))

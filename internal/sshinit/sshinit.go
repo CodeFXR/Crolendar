@@ -26,11 +26,63 @@ const (
 // CommandRunner executes a local command with bounded stdout/stderr for testability.
 type CommandRunner func(ctx context.Context, stdin []byte, name string, args ...string) (stdout, stderr []byte, exitCode int, err error)
 
+func subprocessEnvWithCLocale() []string {
+	base := os.Environ()
+	env := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		key, _, hasEq := strings.Cut(kv, "=")
+		if hasEq {
+			switch key {
+			case "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG":
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+	return append(env, "LC_ALL=C", "LANG=C")
+}
+
+func interactiveSSHEnv() []string {
+	base := os.Environ()
+	env := make([]string, 0, len(base))
+	for _, kv := range base {
+		key, _, hasEq := strings.Cut(kv, "=")
+		if hasEq {
+			switch key {
+			case "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE":
+				continue
+			}
+		}
+		env = append(env, kv)
+	}
+	return env
+}
+
+func validateSafeIdentityPath(field, p string) error {
+	if p == "" {
+		return fmt.Errorf("%s must not be empty", field)
+	}
+	if p[0] == '-' {
+		return fmt.Errorf("invalid %s", field)
+	}
+	for _, r := range p {
+		if core.IsBlockedControlRune(r) || r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s contains forbidden control character", field)
+		}
+		switch r {
+		case '`', '$', '"', '\'', '\\', ';', '|', '&', '<', '>', '(', ')', '*', '?', '[', ']', '{', '}', '!', '\n', '\r':
+			return fmt.Errorf("%s contains unsafe shell metacharacter", field)
+		}
+	}
+	return nil
+}
+
 func defaultRunner(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, []byte, int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = subprocessEnvWithCLocale()
 	cmd.WaitDelay = 2 * time.Second
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
@@ -74,15 +126,19 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 
 // ResolvedSSHConfig holds the read-only local resolution from `ssh -G -- <target>`.
 type ResolvedSSHConfig struct {
-	Target              string
-	HostName            string
-	Port                int
-	User                string
-	UserKnownHostsFiles []string
-	GlobalKnownHosts    []string
-	IdentityFiles       []string
-	HashKnownHosts      bool
-	ViaProxy            bool
+	Target                 string
+	HostName               string
+	Port                   int
+	User                   string
+	UserKnownHostsFiles    []string
+	GlobalKnownHosts       []string
+	IdentityFiles          []string
+	HashKnownHosts         bool
+	ViaProxy               bool
+	HostKeyAlias           string
+	KnownHostsCommand      string
+	CanonicalizeHostname   string
+	UserKnownHostsDisabled bool
 }
 
 // KnownHostsPattern returns the OpenSSH known_hosts host lookup key ("host" or "[host]:port").
@@ -101,6 +157,9 @@ func (c ResolvedSSHConfig) PrimaryKnownHostsPath() (string, error) {
 		if err == nil && exp != "" && exp != "/dev/null" && !strings.EqualFold(exp, "none") {
 			return exp, nil
 		}
+	}
+	if c.UserKnownHostsDisabled {
+		return "", errors.New("UserKnownHostsFile is set to none or /dev/null; cannot persist host keys safely")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -142,6 +201,7 @@ func parseSSHConfigOutput(target, output string) (ResolvedSSHConfig, error) {
 		Target: target,
 		Port:   22,
 	}
+	sawUserKnownHostsFile := false
 	for _, rawLine := range strings.Split(output, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
@@ -165,8 +225,9 @@ func parseSSHConfigOutput(target, output string) (ResolvedSSHConfig, error) {
 		case "user":
 			cfg.User = val
 		case "userknownhostsfile":
+			sawUserKnownHostsFile = true
 			for _, f := range strings.Fields(val) {
-				if f != "" && !strings.EqualFold(f, "none") {
+				if f != "" && !strings.EqualFold(f, "none") && f != "/dev/null" {
 					cfg.UserKnownHostsFiles = append(cfg.UserKnownHostsFiles, f)
 				}
 			}
@@ -186,7 +247,22 @@ func parseSSHConfigOutput(target, output string) (ResolvedSSHConfig, error) {
 			if val != "" && !strings.EqualFold(val, "none") {
 				cfg.ViaProxy = true
 			}
+		case "hostkeyalias":
+			if val != "" && !strings.EqualFold(val, "none") {
+				cfg.HostKeyAlias = val
+			}
+		case "knownhostscommand":
+			if val != "" && !strings.EqualFold(val, "none") {
+				cfg.KnownHostsCommand = val
+			}
+		case "canonicalizehostname":
+			if val != "" {
+				cfg.CanonicalizeHostname = strings.ToLower(val)
+			}
 		}
+	}
+	if sawUserKnownHostsFile && len(cfg.UserKnownHostsFiles) == 0 {
+		cfg.UserKnownHostsDisabled = true
 	}
 	if cfg.HostName == "" {
 		// Fall back to target host component if ssh -G omitted hostname.
@@ -286,6 +362,33 @@ func inspectHostKeyWithRunner(ctx context.Context, target string, run CommandRun
 			Error:    core.SanitizeText(pathErr.Error()),
 		}
 	}
+	if cfg.KnownHostsCommand != "" {
+		return HostKeyInspection{
+			Target:         cfg.Target,
+			Resolved:       cfg,
+			State:          HostKeyUnreachable,
+			KnownHostsPath: primaryPath,
+			Error:          "SSH config sets KnownHostsCommand; verify host keys directly with OpenSSH",
+		}
+	}
+	if cfg.HostKeyAlias != "" {
+		return HostKeyInspection{
+			Target:         cfg.Target,
+			Resolved:       cfg,
+			State:          HostKeyUnreachable,
+			KnownHostsPath: primaryPath,
+			Error:          "SSH config sets HostKeyAlias; verify host keys directly with OpenSSH",
+		}
+	}
+	if cfg.CanonicalizeHostname != "" && cfg.CanonicalizeHostname != "no" {
+		return HostKeyInspection{
+			Target:         cfg.Target,
+			Resolved:       cfg,
+			State:          HostKeyUnreachable,
+			KnownHostsPath: primaryPath,
+			Error:          "SSH config enables CanonicalizeHostname; verify host keys directly with OpenSSH",
+		}
+	}
 
 	// Step 1: Check ALL known_hosts files (user + global) for an existing entry.
 	// If ANY entry exists when ssh already returned host-key verification failure,
@@ -315,13 +418,39 @@ func inspectHostKeyWithRunner(ctx context.Context, target string, run CommandRun
 	var existingIn []string
 	for _, kf := range checkFiles {
 		if _, statErr := os.Stat(kf); statErr != nil {
-			continue
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			return HostKeyInspection{
+				Target:         cfg.Target,
+				Resolved:       cfg,
+				State:          HostKeyUnreachable,
+				KnownHostsPath: primaryPath,
+				Error:          fmt.Sprintf("cannot inspect known_hosts %s (%s); refusing to guess host key state", kf, core.SanitizeText(statErr.Error())),
+			}
 		}
 		cctx, cancel := context.WithTimeout(ctx, defaultCommandTimeout)
-		stdout, _, exitCode, _ := run(cctx, nil, "ssh-keygen", "-F", pattern, "-f", kf)
+		stdout, stderr, exitCode, runErr := run(cctx, nil, "ssh-keygen", "-F", pattern, "-f", kf)
 		cancel()
 		if exitCode == 0 && strings.TrimSpace(string(stdout)) != "" {
 			existingIn = append(existingIn, kf)
+			continue
+		}
+		if exitCode != 1 || strings.TrimSpace(string(stderr)) != "" || (runErr != nil && exitCode == -1) {
+			errMsg := core.SanitizeText(strings.TrimSpace(string(stderr)))
+			if errMsg == "" && runErr != nil {
+				errMsg = core.SanitizeText(runErr.Error())
+			}
+			if errMsg == "" {
+				errMsg = fmt.Sprintf("ssh-keygen -F exited with code %d", exitCode)
+			}
+			return HostKeyInspection{
+				Target:         cfg.Target,
+				Resolved:       cfg,
+				State:          HostKeyUnreachable,
+				KnownHostsPath: primaryPath,
+				Error:          fmt.Sprintf("cannot inspect existing known_hosts %s (%s); refusing to guess host key state", kf, errMsg),
+			}
 		}
 	}
 	if len(existingIn) > 0 {
@@ -516,7 +645,7 @@ func TrustHostKeys(inspection HostKeyInspection) error {
 		}
 		lines = append(lines, rechecked[0].line)
 	}
-	return appendKnownHostsAtomic(inspection.KnownHostsPath, lines)
+	return appendKnownHostsAtomic(inspection.KnownHostsPath, expectedPattern, lines)
 }
 
 // LocalKeyInfo reports whether the user has at least one SSH public key ready for ssh-copy-id.
@@ -584,21 +713,29 @@ func inspectLocalKeysWithRunner(ctx context.Context, target string, run CommandR
 
 // BuildCopyIDCmd constructs an *exec.Cmd for handing off directly to OpenSSH `ssh-copy-id`
 // on the user's real terminal (zero password transit through Crolendar).
-// Enforces StrictHostKeyChecking=yes so host-key verification remains fail-closed (TR-1).
+// Enforces StrictHostKeyChecking=yes, UpdateHostKeys=no, and forwarding disabled (TR-1).
 func BuildCopyIDCmd(target string, pubKeyPath string) (*exec.Cmd, error) {
 	cleanTarget := strings.TrimSpace(target)
 	if err := core.ValidateSSHHost(cleanTarget); err != nil {
 		return nil, err
 	}
-	args := []string{"-o", "StrictHostKeyChecking=yes"}
+	args := []string{
+		"-o", "StrictHostKeyChecking=yes",
+		"-o", "UpdateHostKeys=no",
+		"-o", "ClearAllForwardings=yes",
+		"-o", "ForwardAgent=no",
+		"-o", "ForwardX11=no",
+	}
 	if cleanKey := strings.TrimSpace(pubKeyPath); cleanKey != "" {
-		if cleanKey[0] == '-' {
-			return nil, errors.New("invalid identity file path")
+		if err := validateSafeIdentityPath("identity file path", cleanKey); err != nil {
+			return nil, err
 		}
 		args = append(args, "-i", cleanKey)
 	}
 	args = append(args, "--", cleanTarget)
-	return exec.Command("ssh-copy-id", args...), nil
+	cmd := exec.Command("ssh-copy-id", args...)
+	cmd.Env = interactiveSSHEnv()
+	return cmd, nil
 }
 
 // BuildKeygenCmd constructs an *exec.Cmd for generating a new ed25519 SSH key directly in
@@ -612,13 +749,15 @@ func BuildKeygenCmd(keyPath string) (*exec.Cmd, error) {
 		}
 		cleanPath = filepath.Join(home, ".ssh", "id_ed25519")
 	}
-	if cleanPath[0] == '-' {
-		return nil, errors.New("invalid ssh key path")
+	if err := validateSafeIdentityPath("ssh key path", cleanPath); err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(cleanPath), 0o700); err != nil {
 		return nil, fmt.Errorf("cannot prepare ssh directory: %w", err)
 	}
-	return exec.Command("ssh-keygen", "-t", "ed25519", "-f", cleanPath), nil
+	cmd := exec.Command("ssh-keygen", "-t", "ed25519", "-f", cleanPath)
+	cmd.Env = interactiveSSHEnv()
+	return cmd, nil
 }
 
 // BuildInteractiveHostKeyCmd constructs an interactive `ssh` command strictly for
@@ -629,9 +768,10 @@ func BuildInteractiveHostKeyCmd(target string) (*exec.Cmd, error) {
 	if err := core.ValidateSSHHost(cleanTarget); err != nil {
 		return nil, err
 	}
-	return exec.Command(
+	cmd := exec.Command(
 		"ssh",
 		"-o", "StrictHostKeyChecking=ask",
+		"-o", "UpdateHostKeys=no",
 		"-o", "ClearAllForwardings=yes",
 		"-o", "ForwardAgent=no",
 		"-o", "ForwardX11=no",
@@ -639,7 +779,9 @@ func BuildInteractiveHostKeyCmd(target string) (*exec.Cmd, error) {
 		"--",
 		cleanTarget,
 		"true",
-	), nil
+	)
+	cmd.Env = interactiveSSHEnv()
+	return cmd, nil
 }
 
 // RemoteArchInfo holds the detected OS/architecture and exact install guidance when
@@ -673,6 +815,7 @@ func detectRemoteArchWithRunner(ctx context.Context, target, appVersion string, 
 	args := []string{
 		"-o", "BatchMode=yes",
 		"-o", "StrictHostKeyChecking=yes",
+		"-o", "UpdateHostKeys=no",
 		"-o", "ConnectTimeout=4",
 		"-o", "ClearAllForwardings=yes",
 		"-o", "ForwardAgent=no",

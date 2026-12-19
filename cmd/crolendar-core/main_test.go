@@ -246,11 +246,12 @@ exit 1
 		t.Fatal(err)
 	}
 
+	curUID := os.Getuid()
 	journalScript := fmt.Sprintf(`#!/bin/sh
-printf '{"MESSAGE_ID":"7d4958e842da4a758f6c1cdc7b36dcc5","UNIT":"alpha.service","INVOCATION_ID":"inv-alpha-1","__REALTIME_TIMESTAMP":"%d","__MONOTONIC_TIMESTAMP":"1000000","_BOOT_ID":"boot1"}\n'
-printf '{"MESSAGE_ID":"39f53479d3a045ac8e11786248231fbf","UNIT":"alpha.service","INVOCATION_ID":"inv-alpha-1","JOB_RESULT":"done","__REALTIME_TIMESTAMP":"%d","__MONOTONIC_TIMESTAMP":"1350000","_BOOT_ID":"boot1"}\n'
+printf '{"MESSAGE_ID":"7d4958e842da4a758f6c1cdc7b36dcc5","USER_UNIT":"alpha.service","INVOCATION_ID":"inv-alpha-1","_COMM":"systemd","_UID":"%d","_PID":"100","_SYSTEMD_UNIT":"user@%d.service","_SYSTEMD_USER_UNIT":"init.scope","__REALTIME_TIMESTAMP":"%d","__MONOTONIC_TIMESTAMP":"1000000","_BOOT_ID":"boot1"}\n'
+printf '{"MESSAGE_ID":"39f53479d3a045ac8e11786248231fbf","USER_UNIT":"alpha.service","INVOCATION_ID":"inv-alpha-1","JOB_RESULT":"done","_COMM":"systemd","_UID":"%d","_PID":"100","_SYSTEMD_UNIT":"user@%d.service","_SYSTEMD_USER_UNIT":"init.scope","__REALTIME_TIMESTAMP":"%d","__MONOTONIC_TIMESTAMP":"1350000","_BOOT_ID":"boot1"}\n'
 exit 0
-`, startUS, endUS)
+`, curUID, curUID, startUS, curUID, curUID, endUS)
 	if err := os.WriteFile(filepath.Join(stubBin, "journalctl"), []byte(journalScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
