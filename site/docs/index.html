@@ -9,6 +9,56 @@
   <link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png?v=3" />
   <link rel="icon" href="../favicon.ico?v=3" />
   <link rel="apple-touch-icon" sizes="180x180" href="../assets/apple-touch-icon.png?v=3" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Crolendar" />
+  <meta property="og:title" content="Documentation Hub: Crolendar" />
+  <meta property="og:description" content="Complete Crolendar reference: Cosign and SHA-256 verification, CLI flags, TUI keybindings, Kubernetes RBAC, Export Bridge CLI, MCP security model, and troubleshooting." />
+  <meta property="og:url" content="https://crolendar.codefxr.com/docs/" />
+  <meta property="og:image" content="https://crolendar.codefxr.com/assets/og-card.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="Crolendar documentation and terminal timeline preview" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Documentation Hub: Crolendar" />
+  <meta name="twitter:description" content="Complete Crolendar reference: Cosign and SHA-256 verification, CLI flags, TUI keybindings, Kubernetes RBAC, Export Bridge CLI, MCP security model, and troubleshooting." />
+  <meta name="twitter:image" content="https://crolendar.codefxr.com/assets/og-card.png" />
+  <meta name="twitter:image:alt" content="Crolendar documentation and terminal timeline preview" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "TechArticle",
+        "headline": "Crolendar Documentation Hub",
+        "description": "Complete Crolendar reference: Cosign and SHA-256 verification, CLI flags, TUI keybindings, Kubernetes RBAC, Export Bridge CLI, MCP security model, and troubleshooting.",
+        "url": "https://crolendar.codefxr.com/docs/",
+        "image": "https://crolendar.codefxr.com/assets/og-card.png",
+        "author": {
+          "@type": "Organization",
+          "name": "CodeFXR",
+          "url": "https://github.com/CodeFXR"
+        }
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "Home",
+            "item": "https://crolendar.codefxr.com/"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "name": "Docs",
+            "item": "https://crolendar.codefxr.com/docs/"
+          }
+        ]
+      }
+    ]
+  }
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" />
@@ -351,7 +401,7 @@ sudo apk add --allow-untrusted "crolendar-core_${VERSION}_linux_${ARCH}.apk"</co
         </div>
       </section>
 
-      <section id="cli-flags" class="doc-section" data-doc-section data-keywords="cli flags dump demo ssh kube-context kubeconfig systemd crontab config jobs proposals" hidden>
+      <section id="cli-flags" class="doc-section" data-doc-section data-keywords="cli flags dump demo ssh kube-context kubeconfig systemd crontab config jobs proposals">
         <h2 class="doc-h2">CLI Usage and Flags</h2>
         <div id="cli-common" class="code-block">
           <div class="code-head">
@@ -400,7 +450,7 @@ crolendar-core --dump</code></pre>
         </div>
       </section>
 
-      <section id="ssh-host-onboarding" class="doc-section" data-doc-section data-keywords="ssh host init onboarding setup known_hosts fingerprint ssh-copy-id ssh-keygen proxyjump crolendar-core" hidden>
+      <section id="ssh-host-onboarding" class="doc-section" data-doc-section data-keywords="ssh host init onboarding setup known_hosts fingerprint ssh-copy-id ssh-keygen proxyjump crolendar-core">
         <h2 class="doc-h2">SSH Host Onboarding</h2>
         <p class="prose">
           Onboard any <code>~/.ssh/config</code> alias, hostname, IPv4/IPv6 address, or <code>user@host</code> without storing credentials in Crolendar.
@@ -429,7 +479,7 @@ crolendar host init --label prod-db prod-1</code></pre>
         </ul>
       </section>
 
-      <section id="kubernetes-rbac" class="doc-section" data-doc-section data-keywords="kubernetes k8s rbac clusterrole batch cronjobs jobs readonly" hidden>
+      <section id="kubernetes-rbac" class="doc-section" data-doc-section data-keywords="kubernetes k8s rbac clusterrole batch cronjobs jobs readonly">
         <h2 class="doc-h2">Least-Privilege Kubernetes RBAC</h2>
         <p class="prose">
           Crolendar only needs read-only <code>get</code> and <code>list</code> permissions on <code>batch/v1</code> <code>cronjobs</code> and <code>jobs</code>. It reads no pods or secrets and requires nothing installed on cluster nodes.
@@ -450,7 +500,7 @@ rules:
         </div>
       </section>
 
-      <section id="controls" class="doc-section" data-doc-section data-keywords="tui keyboard controls shortcuts views agenda month week day history hosts inbox alerts settings" hidden>
+      <section id="controls" class="doc-section" data-doc-section data-keywords="tui keyboard controls shortcuts views agenda month week day history hosts inbox alerts settings">
         <h2 class="doc-h2">TUI Controls</h2>
         <div id="tui-shortcuts" class="table-wrap">
           <table class="data-table">
@@ -479,7 +529,7 @@ rules:
         </div>
       </section>
 
-      <section id="export-bridge-cli" class="doc-section" data-doc-section data-keywords="export bridge propose show-proposal approve reject withdraw remove-export k8s_yaml systemd crontab drift hash" hidden>
+      <section id="export-bridge-cli" class="doc-section" data-doc-section data-keywords="export bridge propose show-proposal approve reject withdraw remove-export k8s_yaml systemd crontab drift hash">
         <h2 class="doc-h2">Export Bridge CLI</h2>
         <p id="eb-targets" class="prose">
           Crolendar never runs jobs and never runs a background daemon. Approved proposals materialize into native scheduler artifacts owned by your local user:
@@ -548,7 +598,7 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
         </div>
       </section>
 
-      <section id="mcp-server-reference" class="doc-section" data-doc-section data-keywords="mcp model context protocol agent skill stdio propose_job list_sources list_jobs next_runs get_run_history" hidden>
+      <section id="mcp-server-reference" class="doc-section" data-doc-section data-keywords="mcp model context protocol agent skill stdio propose_job list_sources list_jobs next_runs get_run_history">
         <h2 class="doc-h2">MCP Server Reference</h2>
         <p class="prose">
           <code>crolendar mcp</code> runs a stdio-only Model Context Protocol server scoped strictly to your local user and configured sources (zero network ports). Agents can inspect schedules and submit pending proposals, but cannot approve, reject, export, or execute anything.
@@ -567,7 +617,7 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
         </p>
       </section>
 
-      <section id="troubleshooting" class="doc-section" data-doc-section data-keywords="troubleshooting errors permissions w-2 hm-2 known_hosts ssh 127 journald rocky drift missing rbac" hidden>
+      <section id="troubleshooting" class="doc-section" data-doc-section data-keywords="troubleshooting errors permissions w-2 hm-2 known_hosts ssh 127 journald rocky drift missing rbac">
         <h2 class="doc-h2">Troubleshooting</h2>
         <div id="troubleshoot-table" class="table-wrap">
           <table class="data-table">
@@ -614,7 +664,7 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
         </div>
       </section>
 
-      <section id="security-policy" class="doc-section" data-doc-section data-keywords="security policy vulnerability report disclosure supported versions platform limits macos windows" hidden>
+      <section id="security-policy" class="doc-section" data-doc-section data-keywords="security policy vulnerability report disclosure supported versions platform limits macos windows">
         <h2 class="doc-h2">Security Policy and Platform Limits</h2>
         <p class="prose">
           Security fixes are provided for the latest release line on <code>main</code>. Older pre-releases and snapshots are not supported.

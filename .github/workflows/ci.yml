@@ -71,7 +71,7 @@ jobs:
           import pathlib, re, sys
           pat = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
           hits = []
-          for ext in ("*.go", "*.md"):
+          for ext in ("*.go", "*.md", "*.html", "*.css", "*.js"):
               for p in sorted(pathlib.Path(".").rglob(ext)):
                   rel = p.as_posix()
                   if rel == "internal/tui/ui_test.go" or ".git/" in rel:
@@ -83,6 +83,11 @@ jobs:
               print("\n".join(hits))
               sys.exit(1)
           '
+
+      - name: Verify static site build
+        run: |
+          sh site/build.sh /tmp/crolendar-site-ci
+          rm -rf /tmp/crolendar-site-ci
 
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...

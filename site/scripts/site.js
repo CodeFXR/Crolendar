@@ -41,6 +41,33 @@
 
     var closeBtn = overlay.querySelector("[data-menu-close]");
     var links = Array.prototype.slice.call(overlay.querySelectorAll("a"));
+    var inertedSiblings = [];
+
+    function getFocusable() {
+      return Array.prototype.slice.call(
+        overlay.querySelectorAll(
+          'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      );
+    }
+
+    function setBackgroundInert(makeInert) {
+      if (makeInert) {
+        inertedSiblings = [];
+        Array.prototype.slice.call(document.body.children).forEach(function (child) {
+          if (child === overlay || child.tagName === "SCRIPT") return;
+          if (!child.hasAttribute("inert")) {
+            child.setAttribute("inert", "");
+            inertedSiblings.push(child);
+          }
+        });
+      } else {
+        inertedSiblings.forEach(function (el) {
+          el.removeAttribute("inert");
+        });
+        inertedSiblings = [];
+      }
+    }
 
     function setOpen(open, restoreFocus) {
       toggle.setAttribute("aria-expanded", String(open));
@@ -51,8 +78,10 @@
       overlay.setAttribute("data-open", open ? "true" : "false");
       if (open) {
         overlay.removeAttribute("inert");
+        setBackgroundInert(true);
       } else {
         overlay.setAttribute("inert", "");
+        setBackgroundInert(false);
       }
       document.body.classList.toggle("menu-open", open);
       if (open) {
@@ -84,9 +113,26 @@
     });
 
     document.addEventListener("keydown", function (event) {
-      if (event.key === "Escape" && overlay.getAttribute("data-open") === "true") {
+      if (overlay.getAttribute("data-open") !== "true") return;
+      if (event.key === "Escape") {
         event.preventDefault();
         setOpen(false, true);
+        return;
+      }
+      if (event.key === "Tab") {
+        var focusables = getFocusable();
+        if (!focusables.length) return;
+        var first = focusables[0];
+        var last = focusables[focusables.length - 1];
+        if (event.shiftKey) {
+          if (document.activeElement === first || !overlay.contains(document.activeElement)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !overlay.contains(document.activeElement)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     });
   }
@@ -148,15 +194,33 @@
   function initCopyButtons() {
     var live = document.getElementById("copy-live-region");
     var buttons = document.querySelectorAll("[data-copy-target]");
+
+    function fallbackCopyText(text) {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.className = "sr-only";
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = false;
+      try {
+        ok = document.execCommand("copy");
+      } catch (e) {
+        ok = false;
+      }
+      document.body.removeChild(ta);
+      return ok;
+    }
+
     buttons.forEach(function (btn) {
       btn.addEventListener("click", function () {
         var targetId = btn.getAttribute("data-copy-target");
         var source = targetId ? document.getElementById(targetId) : null;
         if (!source) return;
         var text = source.textContent.trim();
+        var original = btn.getAttribute("data-copy-label") || "Copy";
 
         function markCopied() {
-          var original = btn.getAttribute("data-copy-label") || "Copy";
           btn.setAttribute("data-copied", "true");
           btn.textContent = "Copied";
           if (live) {
@@ -168,10 +232,28 @@
           }, 1800);
         }
 
+        function markFailed() {
+          btn.textContent = "Copy failed";
+          if (live) {
+            live.textContent = "Copy failed. Select and copy the command manually.";
+          }
+          window.setTimeout(function () {
+            btn.textContent = original;
+          }, 1800);
+        }
+
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(text).then(markCopied).catch(function () {
-            /* fallback ignored if clipboard blocked */
+            if (fallbackCopyText(text)) {
+              markCopied();
+            } else {
+              markFailed();
+            }
           });
+        } else if (fallbackCopyText(text)) {
+          markCopied();
+        } else {
+          markFailed();
         }
       });
     });
@@ -291,14 +373,19 @@
         }
       }
 
+      var reducedMotion =
+        window.matchMedia &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      var scrollBehavior = reducedMotion ? "auto" : "smooth";
+
       if (opts.subId) {
         var subEl = document.getElementById(opts.subId);
         if (subEl && subEl.scrollIntoView) {
-          subEl.scrollIntoView({ behavior: "smooth", block: "start" });
+          subEl.scrollIntoView({ behavior: scrollBehavior, block: "start" });
         }
       } else if (opts.scrollToTop) {
         var topY = content.getBoundingClientRect().top + window.scrollY - 84;
-        window.scrollTo({ top: Math.max(0, topY), behavior: "smooth" });
+        window.scrollTo({ top: Math.max(0, topY), behavior: scrollBehavior });
       }
     }
 
