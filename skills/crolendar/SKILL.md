@@ -41,7 +41,7 @@ Even if you have shell access and can see a `proposal_id` or `content_hash`:
 |---|---|---|
 | `crolendar` | Workstation ("machine you look *at*") | Interactive TUI, `--dump`, SSH client, Kubernetes client, Export Bridge, `crolendar mcp` |
 | `crolendar-core` | Remote SSH hosts ("machines you look *into*", monitor-only) | Strictly read-only host-local `--dump` and `--version` probe (emits bounded command-free, hash-free proposal summaries; no TUI, no MCP, no Kubernetes, no SSH client, no write path) |
-| `crolendar-inbox` | Subject SSH servers with local Export Bridge approvals | Host-local human Export Bridge CLI only (`propose`, `proposals`, `show-proposal`, `set-k8s-output`, `approve --hash`, `reject`, `withdraw`, `remove-export`, `--version`; no TUI, no MCP, no Kubernetes client, no SSH) |
+| `crolendar-inbox` | Subject SSH servers with local Export Bridge approvals | Host-local operator Export Bridge CLI only (`propose`, `proposals`, `show-proposal`, `set-k8s-output`, `approve --hash`, `reject`, `withdraw`, `remove-export`, `--version`; no TUI, no MCP, no Kubernetes client, no SSH) |
 
 Source tiers (`SourceKind`): **`local`** (`cron`, `systemd`, `crolendar`), **`host`** (`ssh:<target>`), **`cluster`** (`k8s:<context>`).
 
@@ -59,7 +59,7 @@ Source tiers (`SourceKind`): **`local`** (`cron`, `systemd`, `crolendar`), **`ho
 4. **`get_run_history`** (`readOnlyHint: true`) — Input: `source`, `id`, `limit` (default `50`, max `200`). Returns `availability`, `history_state`, `last_run`, up to 10 recent `runs` (`start`, `end`, `duration`, `has_duration`, `outcome`: `success` | `failure` | `unknown`), and `unattributed_runs`. Missing exit signals report `unknown`, never `success`.
 5. **`propose_job`** (`readOnlyHint: false`, `destructiveHint: false`) — Creates a `pending` proposal (`waiting on you`, zero system effect).
    - Required: `title`, `command` (executed via `/bin/sh -c`; newlines/control chars rejected), `schedule` (5-field cron or `OnCalendar`), `target` (`systemd`, `crontab`, or `k8s_yaml`).
-   - Optional: `schedule_kind` (`cron` default or `calendar`), `calendars` (list for `calendar`), `timezone` (IANA TZ; empty = machine local), `k8s_namespace` (default `default`), `k8s_image` (default `busybox:stable`), `k8s_output_path` (suggested path; human confirms), `reason`.
+   - Optional: `schedule_kind` (`cron` default or `calendar`), `calendars` (list for `calendar`), `timezone` (IANA TZ; empty = machine local), `k8s_namespace` (default `default`), `k8s_image` (default `busybox:stable`), `k8s_output_path` (suggested path; operator confirms in interactive terminal), `reason`.
    - Returns `proposal_id`, `ui_status`, `content_hash`, `human_schedule`, `next_runs`, `first_in_past`, `notice`.
 6. **`list_proposals`** (`readOnlyHint: true`) — Input: `state` (`pending`, `exported`, `rejected`, `export_failed`, `withdrawn`), `limit` (default `50`, max `200`). Returns live `ui_status` and `drift`.
 7. **`get_proposal`** (`readOnlyHint: true`) — Input: `proposal_id`. Returns status, `human_schedule`, `next_runs`, and append-only audit `history` (hashes and metadata only; never command text).
@@ -72,7 +72,7 @@ Source tiers (`SourceKind`): **`local`** (`cron`, `systemd`, `crolendar`), **`ho
 | `exported` + `clean` | `done` | Materialized and matches recorded hash |
 | `exported` + `drifted` | `drifted` | Edited externally (or 1 of 2 systemd units gone) |
 | `exported` + `missing` | `missing` | Exported artifact/block deleted externally |
-| `rejected` | `rejected` | Rejected by human |
+| `rejected` | `rejected` | Rejected via TUI or CLI |
 | `export_failed` | `failed` | Export failed (`failed_step` / `failure_error` set) |
 | `withdrawn` | `withdrawn` | Withdrawn or cleanly removed |
 
@@ -112,7 +112,7 @@ Exported artifacts: `systemd` writes user units (`~/.config/systemd/user/crolend
 
 ## Explaining TUI Navigation and Config to Humans
 
-- **TUI views (`1`–`9`):** `1` Agenda, `2` Month, `3` Week, `4` Day, `5` History (`e` failures-only, `Enter`/`i` inspect), `6` Hosts (`a` add + guided SSH onboarding, `i` guided setup on existing host, `e` relabel, `t` test, `d` remove), `7` Inbox (human proposal review/approval), `8` Alerts (full wrapped errors/warnings/suspended notices; `d` clear one, `c` clear all; resolved issues prune on clean reload while outage-affected hosts preserve dismissals), `9` Settings (Tool Controls `Hide system defaults` + collapsed `Host -> Scheduler -> Job` color tree; `c` group/job color, `x` clear; precedence `per-job > host|sched > host > default`).
+- **TUI views (`1`–`9`):** `1` Agenda, `2` Month, `3` Week, `4` Day, `5` History (`e` failures-only, `Enter`/`i` inspect), `6` Hosts (`a` add + guided SSH onboarding, `i` guided setup on existing host, `e` relabel, `t` test, `d` remove), `7` Inbox (interactive proposal review/approval), `8` Alerts (full wrapped errors/warnings/suspended notices; `d` clear one, `c` clear all; resolved issues prune on clean reload while outage-affected hosts preserve dismissals), `9` Settings (Tool Controls `Hide system defaults` + collapsed `Host -> Scheduler -> Job` color tree; `c` group/job color, `x` clear; precedence `per-job > host|sched > host > default`).
 - **Composable filters:** `f`/`F` source, `g`/`G` host/cluster, `n`/`N` k8s namespace, `s` hide/show OS system defaults, `0` reset, `i` Job Inspector, `r` reload, `?` help.
 - **Schedule & timezone rules:** 5-field Vixie cron uses OR when both DOM and DOW are restricted; `CRON_TZ` shifts schedule evaluation (`TZ` does not). Decision B evaluates in job timezone and displays in viewer timezone; DST gaps are skipped and fall-back folds take the earlier instant.
 - **Config files (`$XDG_CONFIG_HOME/crolendar/`, human-managed):** `config.json` (schema v2: `overrides`, `group_overrides`, `dismissed_alerts`, `hosts`, `kube_context`, `hide_system_defaults`; secret-free per `HM-1`), `jobs.json`, `proposals.json`. On malformed/duplicate config fields, `HM-2` pauses disk writes until the human repairs `config.json`.

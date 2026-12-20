@@ -20,7 +20,7 @@ var mcpProposalToolTimeout = 5 * time.Second
 
 // registerProposalTools registers ONLY agent-safe proposal submission (pending
 // state only, zero system effect) and status read-back tools. Approval,
-// rejection, withdrawal, export, and removal exist exclusively in human
+// rejection, withdrawal, export, and removal exist exclusively in operator
 // clients (TUI and CLI; EB-1).
 func (s *Server) registerProposalTools(srv *mcp.Server) {
 	boolFalse := false

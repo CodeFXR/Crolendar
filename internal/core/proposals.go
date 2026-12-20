@@ -116,17 +116,19 @@ const (
 )
 
 // HumanApprover is a sealed capability proving that an approval, rejection,
-// export, or removal was initiated by a human client (TUI or CLI) and NEVER by
-// an MCP agent (EB-1). The unexported sealed field prevents struct-literal forgery
-// from outside internal/core, and NewHumanApprover only accepts "tui" or "cli".
+// export, or removal was initiated by an operator client (TUI or CLI) and NEVER
+// by an MCP agent (EB-1). The unexported sealed field prevents struct-literal
+// forgery from outside internal/core, and NewHumanApprover only accepts "tui"
+// or "cli". CLI approve/remove-export/set-k8s-output additionally enforce an
+// interactive TTY confirmation as a local friction guard.
 type HumanApprover struct {
 	actor  string
 	client string
 	sealed bool
 }
 
-// NewHumanApprover constructs a HumanApprover capability for human clients only.
-// Only clientKind == "tui" or "cli" is accepted; MCP or arbitrary names are rejected (EB-1).
+// NewHumanApprover constructs a HumanApprover capability for operator clients
+// ("tui" or "cli") only; MCP or arbitrary names are rejected (EB-1).
 func NewHumanApprover(clientKind string) (HumanApprover, error) {
 	switch strings.ToLower(strings.TrimSpace(clientKind)) {
 	case "tui":
@@ -134,7 +136,7 @@ func NewHumanApprover(clientKind string) (HumanApprover, error) {
 	case "cli":
 		return HumanApprover{actor: "user:cli", client: "cli", sealed: true}, nil
 	default:
-		return HumanApprover{}, fmt.Errorf("approval requires a human client (tui or cli), got %q (EB-1)", SanitizeText(clientKind))
+		return HumanApprover{}, fmt.Errorf("approval requires an operator client (tui or cli), got %q (EB-1)", SanitizeText(clientKind))
 	}
 }
 
@@ -1341,9 +1343,10 @@ func CheckDrift(ctx context.Context, p Proposal, opts ExportOptions) (DriftState
 	}
 }
 
-// SetK8sOutputPath lets a human client set or confirm the destination file path
-// for a pending/failed k8s_yaml proposal, updating ContentHash and voiding any
-// prior approval so approval always binds to the exact destination path (EB-2).
+// SetK8sOutputPath lets an operator client (TUI or CLI) set or confirm the
+// destination file path for a pending/failed k8s_yaml proposal, updating
+// ContentHash and voiding any prior approval so approval always binds to the
+// exact destination path (EB-2).
 func (s *ProposalStore) SetK8sOutputPath(approver HumanApprover, id, outPath string) (Proposal, error) {
 	if err := approver.valid(); err != nil {
 		return Proposal{}, err
@@ -1705,7 +1708,7 @@ func (s *ProposalStore) ApproveAndExport(ctx context.Context, approver HumanAppr
 	return updated, err
 }
 
-// Reject transitions a pending or export_failed proposal to rejected (human only; EB-1).
+// Reject transitions a pending or export_failed proposal to rejected (operator TUI/CLI; EB-1).
 func (s *ProposalStore) Reject(approver HumanApprover, id, reason string) (Proposal, error) {
 	if err := approver.valid(); err != nil {
 		return Proposal{}, err
@@ -1757,7 +1760,7 @@ func (s *ProposalStore) Reject(approver HumanApprover, id, reason string) (Propo
 	return updated, err
 }
 
-// Withdraw marks a pending proposal as withdrawn (human only; EB-1).
+// Withdraw marks a pending proposal as withdrawn (operator TUI/CLI; EB-1).
 func (s *ProposalStore) Withdraw(approver HumanApprover, id string) (Proposal, error) {
 	if err := approver.valid(); err != nil {
 		return Proposal{}, err
