@@ -100,7 +100,7 @@ func TranslateScheduleToSystemd(job JobSpec, now time.Time) ([]string, error) {
 		}
 		for _, raw := range job.Schedule.Calendars {
 			clean := strings.TrimSpace(raw)
-			if err := rejectControlOrNewline("calendar expression", clean); err != nil {
+			if err := rejectCommandControlOrSpoof("calendar expression", clean); err != nil {
 				return nil, err
 			}
 			if clean == "" {
@@ -175,7 +175,7 @@ func TranslateScheduleToSystemd(job JobSpec, now time.Time) ([]string, error) {
 // into exact systemd OnCalendar expression(s), preserving Vixie DOM/DOW OR semantics.
 func cronExprToSystemdCalendars(rawExpr, explicitTZ string) ([]string, error) {
 	expr := strings.TrimSpace(rawExpr)
-	if err := rejectControlOrNewline("cron expression", expr); err != nil {
+	if err := rejectCommandControlOrSpoof("cron expression", expr); err != nil {
 		return nil, err
 	}
 	if expr == "" {
@@ -313,7 +313,7 @@ func TranslateScheduleToCron(job JobSpec, now time.Time) (cronExpr string, expli
 		return "", "", errors.New("one-shot schedules cannot be faithfully represented as recurring 5-field cron expressions (EB-11)")
 	case ScheduleCron:
 		expr := strings.TrimSpace(job.Schedule.CronExpr)
-		if err := rejectControlOrNewline("cron expression", expr); err != nil {
+		if err := rejectCommandControlOrSpoof("cron expression", expr); err != nil {
 			return "", "", err
 		}
 		if strings.EqualFold(expr, "@reboot") {
@@ -371,7 +371,7 @@ func TranslateScheduleToCron(job JobSpec, now time.Time) (cronExpr string, expli
 // seconds, no year restrictions, no reverse '~' month-end days, no combined DOM+DOW AND).
 func systemdCalendarToCron(raw string) (string, string, error) {
 	clean := strings.TrimSpace(raw)
-	if err := rejectControlOrNewline("calendar expression", clean); err != nil {
+	if err := rejectCommandControlOrSpoof("calendar expression", clean); err != nil {
 		return "", "", err
 	}
 	rule, warn, err := parseSystemdCalendarRule(clean)

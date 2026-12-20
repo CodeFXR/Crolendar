@@ -189,6 +189,7 @@ type ViewState struct {
 	inboxError           string
 	inboxNotice          string
 	inboxStoreErr        string
+	inboxWarnings        []string
 }
 
 // Model is the Bubble Tea TUI client wrapping client-agnostic core.AppState
@@ -840,6 +841,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, testSSHHostCmd(m.appCtx, m.hostTester, m.view.hostTestGen, msg.target)
 
 	case proposalsLoadedMsg:
+		m.view.inboxWarnings = core.SanitizeAndCapWarnings(msg.warnings)
+		m.view.alertsGen++
 		if msg.err != nil {
 			m.view.inboxStoreErr = core.SanitizeText(msg.err.Error())
 		} else {

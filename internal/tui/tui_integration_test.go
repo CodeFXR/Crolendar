@@ -1068,3 +1068,66 @@ func TestSoakFinding1_TUIMissingExportPresentationAndRecoveryAllThreeExporters(t
 		})
 	}
 }
+
+func TestAuditR4_QuarantineWarningsVisibleInInboxAndAlerts(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := core.NewProposalStore(filepath.Join(dir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := store.Propose(core.ProposeInput{
+		Title: "Healthy job", Command: "/usr/bin/true", ScheduleExpr: "0 2 * * *", Target: core.ExportTargetSystemd, Proposer: "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Append a decode-poisoned entry alongside the valid proposal.
+	trimmed := strings.TrimSpace(string(raw))
+	idx := strings.LastIndex(trimmed, "]")
+	if idx < 0 {
+		t.Fatalf("unexpected proposals.json shape: %s", trimmed)
+	}
+	poisoned := trimmed[:idx] + `,{"id":"p-bad000000001","unknown_legacy_field":1}]}`
+	if err := os.WriteFile(store.Path(), []byte(poisoned), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	app := core.NewAppState(nil, []core.JobProvider{stubTUIProvider{name: "cron", items: nil}})
+	app.ProposalStore = store
+	m := NewModel(ctx, app)
+	m.view.loading = false
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'7'}}) // Inbox
+	m = next.(Model)
+	next, _ = m.Update(loadProposalsCmd(ctx, store, m.exportOpts)())
+	m = next.(Model)
+
+	if len(m.view.proposals) != 1 || m.view.proposals[0].ID != good.ID {
+		t.Fatalf("expected 1 valid proposal loaded in TUI, got %+v", m.view.proposals)
+	}
+	inboxPlain := ansi.Strip(m.View())
+	if !strings.Contains(inboxPlain, "quarantined") || !strings.Contains(inboxPlain, "p-bad000000001") {
+		t.Fatalf("expected quarantined proposal warning rendered in TUI Inbox view:\n%s", inboxPlain)
+	}
+
+	alerts := m.activeAlerts()
+	foundAlert := false
+	for _, a := range alerts {
+		if a.Source == "inbox" && strings.Contains(a.Message, "quarantined") && strings.Contains(a.Message, "p-bad000000001") {
+			foundAlert = true
+			break
+		}
+	}
+	if !foundAlert {
+		t.Fatalf("expected quarantined proposal warning surfaced in TUI Alerts view, got %+v", alerts)
+	}
+}

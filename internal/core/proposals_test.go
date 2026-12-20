@@ -2018,3 +2018,407 @@ func TestAuditR3_P1_MutexContentionCancelDriftUnknownAndSummaryDriftCap(t *testi
 		t.Fatalf("P1: expected DriftUnknown on canceled CheckDrift, got %q", d)
 	}
 }
+
+func TestAuditR4_M2_StateFlipVariantsAcrossAllTargets(t *testing.T) {
+	ctx := context.Background()
+	approver, err := NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Crontab: flip exported -> export_failed + clear ArtifactIDs MUST still
+	// detect drift (CheckDrift) and block RemoveExport, AND flip -> pending/approved/export_failed
+	// MUST block Reject and Withdraw so the live crontab block is never stranded.
+	t.Run("crontab_flip_variants_and_reject_withdraw_guard", func(t *testing.T) {
+		store, _ := newTestProposalStore(t)
+		liveTab := ""
+		tabIO := CrontabExportIO{
+			Read: func(ctx context.Context) (string, bool, error) { return liveTab, liveTab != "", nil },
+			Install: func(ctx context.Context, tmp string) error {
+				b, rErr := os.ReadFile(tmp)
+				if rErr != nil {
+					return rErr
+				}
+				liveTab = string(b)
+				return nil
+			},
+		}
+		opts := ExportOptions{CrontabIO: tabIO}
+		p, err := store.Propose(ProposeInput{
+			Title: "Crontab flip", Command: "/usr/bin/true", ScheduleExpr: "0 4 * * *", Target: ExportTargetCrontab, Proposer: "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exp, err := store.ApproveAndExport(ctx, approver, p.ID, p.ContentHash, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Hand-edit the live crontab block on disk.
+		liveTab = strings.Replace(liveTab, "/usr/bin/true", "/usr/bin/false", 1)
+
+		// Flip exported -> export_failed AND clear ArtifactIDs.
+		raw, _ := os.ReadFile(store.Path())
+		var env proposalsFileEnvelope
+		_ = json.Unmarshal(raw, &env)
+		env.Proposals[0].State = ProposalExportFailed
+		env.Proposals[0].Export.ArtifactIDs = nil
+		mut, _ := json.MarshalIndent(env, "", "  ")
+		_ = os.WriteFile(store.Path(), mut, 0o600)
+
+		if d, _ := CheckDrift(ctx, env.Proposals[0], opts); d != DriftDrifted {
+			t.Fatalf("M2: crontab flip to export_failed + cleared ArtifactIDs hid drift: got %q, want drifted", d)
+		}
+		if _, _, err := store.RemoveExport(ctx, approver, exp.ID, opts); err == nil || !strings.Contains(err.Error(), "drifted") {
+			t.Fatalf("M2: expected crontab RemoveExport to block on drifted state-flipped proposal, got: %v", err)
+		}
+		if _, err := store.Reject(approver, exp.ID, "try strand"); err == nil {
+			t.Fatal("M2: Reject allowed stranding live crontab block after export_failed flip")
+		}
+		if _, err := store.Withdraw(approver, exp.ID); err == nil {
+			t.Fatal("M2: Withdraw allowed stranding live crontab block after export_failed flip")
+		}
+
+		// Flip exported -> pending MUST also block Reject and Withdraw.
+		env.Proposals[0].State = ProposalPending
+		mut, _ = json.MarshalIndent(env, "", "  ")
+		_ = os.WriteFile(store.Path(), mut, 0o600)
+		if _, err := store.Reject(approver, exp.ID, "try strand pending"); err == nil {
+			t.Fatal("M2: Reject allowed stranding live crontab block after pending flip")
+		}
+		if _, err := store.Withdraw(approver, exp.ID); err == nil {
+			t.Fatal("M2: Withdraw allowed stranding live crontab block after pending flip")
+		}
+	})
+
+	// (b) K8s YAML: flip exported -> approved + clear WrittenPaths MUST NOT bypass
+	// re-export drift gate, CheckDrift, RemoveExport, or Reject/Withdraw stranding guard.
+	t.Run("k8s_flip_clear_written_paths_reexport_and_reject_guard", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		outPath := filepath.Join(dir, "job.yaml")
+		opts := ExportOptions{K8sOutputPath: outPath}
+		p, err := store.Propose(ProposeInput{
+			Title: "K8s flip", Command: "/usr/bin/true", ScheduleExpr: "0 6 * * *", Target: ExportTargetK8sYAML, K8sOutputPath: outPath, Proposer: "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exp, err := store.ApproveAndExport(ctx, approver, p.ID, p.ContentHash, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Hand-edit exported YAML on disk.
+		orig, _ := os.ReadFile(outPath)
+		_ = os.WriteFile(outPath, append(orig, []byte("# hand-edited\n")...), 0o600)
+
+		// Flip exported -> approved AND clear WrittenPaths.
+		raw, _ := os.ReadFile(store.Path())
+		var env proposalsFileEnvelope
+		_ = json.Unmarshal(raw, &env)
+		env.Proposals[0].State = ProposalApproved
+		env.Proposals[0].Export.WrittenPaths = nil
+		mut, _ := json.MarshalIndent(env, "", "  ")
+		_ = os.WriteFile(store.Path(), mut, 0o600)
+
+		if d, _ := CheckDrift(ctx, env.Proposals[0], opts); d != DriftDrifted {
+			t.Fatalf("M2: k8s flip to approved + cleared WrittenPaths hid drift: got %q", d)
+		}
+		if _, err := store.Export(ctx, approver, exp.ID, opts); err == nil || !strings.Contains(err.Error(), "drifted") {
+			t.Fatalf("M2: k8s re-export bypassed drift gate after approved flip + cleared WrittenPaths: %v", err)
+		}
+		if _, _, err := store.RemoveExport(ctx, approver, exp.ID, opts); err == nil || !strings.Contains(err.Error(), "drifted") {
+			t.Fatalf("M2: k8s RemoveExport bypassed drift gate after approved flip + cleared WrittenPaths: %v", err)
+		}
+		if _, err := store.Reject(approver, exp.ID, "try strand"); err == nil {
+			t.Fatal("M2: Reject allowed stranding live k8s YAML after approved flip")
+		}
+
+		// Even stripping Export=nil completely MUST still trigger the re-export drift gate on an existing managed YAML file!
+		env.Proposals[0].Export = nil
+		mut, _ = json.MarshalIndent(env, "", "  ")
+		_ = os.WriteFile(store.Path(), mut, 0o600)
+		if _, err := store.Export(ctx, approver, exp.ID, opts); err == nil || !strings.Contains(err.Error(), "drifted") {
+			t.Fatalf("M2: k8s re-export bypassed drift gate when Export record was stripped: %v", err)
+		}
+	})
+
+	// (c) Systemd: flip exported -> export_failed + clear WrittenPaths/ArtifactIDs MUST
+	// still detect drift and block Reject/Withdraw.
+	t.Run("systemd_flip_clear_ids_and_reject_withdraw_guard", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		unitDir := filepath.Join(dir, "units")
+		sysOpts := ExportOptions{
+			SystemdUnitDir: unitDir,
+			SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+		}
+		p, err := store.Propose(ProposeInput{
+			Title: "Systemd flip", Command: "/usr/bin/true", ScheduleExpr: "0 7 * * *", Target: ExportTargetSystemd, Proposer: "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exp, err := store.ApproveAndExport(ctx, approver, p.ID, p.ContentHash, sysOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, tmrName := systemdUnitNames(exp.ID)
+		tmrPath := filepath.Join(unitDir, tmrName)
+		orig, _ := os.ReadFile(tmrPath)
+		_ = os.WriteFile(tmrPath, append(orig, []byte("# edited\n")...), 0o600)
+
+		raw, _ := os.ReadFile(store.Path())
+		var env proposalsFileEnvelope
+		_ = json.Unmarshal(raw, &env)
+		env.Proposals[0].State = ProposalExportFailed
+		env.Proposals[0].Export.WrittenPaths = nil
+		env.Proposals[0].Export.ArtifactIDs = nil
+		mut, _ := json.MarshalIndent(env, "", "  ")
+		_ = os.WriteFile(store.Path(), mut, 0o600)
+
+		if d, _ := CheckDrift(ctx, env.Proposals[0], sysOpts); d != DriftDrifted {
+			t.Fatalf("M2: systemd flip to export_failed + cleared IDs/paths hid drift: got %q", d)
+		}
+		if _, err := store.Reject(approver, exp.ID, "try strand"); err == nil {
+			t.Fatal("M2: Reject allowed stranding live systemd units after export_failed flip")
+		}
+		if _, err := store.Withdraw(approver, exp.ID); err == nil {
+			t.Fatal("M2: Withdraw allowed stranding live systemd units after export_failed flip")
+		}
+	})
+}
+
+func TestAuditR4_QuarantineDecodePoisonTruncationCapAndZWNJ(t *testing.T) {
+	// (a) Decode-level poison (unknown field, type error, oversized JobSpec, huge ID)
+	// MUST quarantine per-entry without bricking valid entries on List/Get/Summary,
+	// truncate huge ID keys in warnings, and still pause writes.
+	t.Run("decode_level_quarantine_and_key_truncation", func(t *testing.T) {
+		store, _ := newTestProposalStore(t)
+		good, err := store.Propose(ProposeInput{
+			Title: "Good survivor", Command: "/usr/bin/true", ScheduleExpr: "0 2 * * *", Target: ExportTargetSystemd, Proposer: "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		goodJSON, err := json.Marshal(good)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hugeID := "p-" + strings.Repeat("a", 200*1024)
+		oversizedTitle := strings.Repeat("T", maxJobSpecTitleBytes+100)
+		rawStore := fmt.Sprintf(`{"schema_version":1,"proposals":[`+
+			`%s,`+
+			`{"id":"p-unknown00001","legacy_unknown_field":true},`+
+			`{"id":"p-badtype00001","state":["not-a-string"]},`+
+			`{"id":"p-bigjob000001","job":{"schema_version":1,"id":"p-bigjob000001","title":%q,"schedule":{"kind":"cron","cron_expr":"0 1 * * *"}}},`+
+			`{"id":%q,"state":"bogus"}`+
+			`]}`, string(goodJSON), oversizedTitle, hugeID)
+		if err := os.WriteFile(store.Path(), []byte(rawStore), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ps, warns, err := store.List()
+		if err != nil {
+			t.Fatalf("expected decode-level poison to quarantine per-entry instead of bricking List, got err: %v", err)
+		}
+		if len(ps) != 1 || ps[0].ID != good.ID {
+			t.Fatalf("expected 1 valid survivor %s, got %+v", good.ID, ps)
+		}
+		if len(warns) != 4 {
+			t.Fatalf("expected 4 quarantine warnings, got %d: %v", len(warns), warns)
+		}
+		for i, w := range warns {
+			if len(w) > maxProviderWarningBytes {
+				t.Fatalf("quarantine warning[%d] exceeded %d-byte cap (len=%d)", i, maxProviderWarningBytes, len(w))
+			}
+		}
+		if _, err := store.Get("p-unknown00001"); err == nil || !strings.Contains(err.Error(), "quarantined") {
+			t.Fatalf("expected Get on decode-quarantined ID to report quarantined error, got: %v", err)
+		}
+		sum := ReadProposalsSummary(context.Background(), store.Path(), ExportOptions{})
+		if sum.State != ProposalsSummaryError || sum.TotalCount != 1 || sum.PendingCount != 1 {
+			t.Fatalf("expected ReadProposalsSummary to quarantine decode poison while reporting valid count=1, got %+v", sum)
+		}
+		if _, err := store.Propose(ProposeInput{
+			Title: "Blocked write", Command: "/usr/bin/true", ScheduleExpr: "0 3 * * *", Target: ExportTargetSystemd, Proposer: "user",
+		}); err == nil {
+			t.Fatal("expected Propose write to fail closed while decode-quarantined entries exist")
+		}
+	})
+
+	// (b) >maxProviderWarnings quarantined entries MUST emit an explicit suppressed count.
+	t.Run("quarantine_warnings_capped_with_suppressed_count", func(t *testing.T) {
+		store, _ := newTestProposalStore(t)
+		var entries []string
+		for i := 0; i < 25; i++ {
+			entries = append(entries, fmt.Sprintf(`{"id":"p-bad%08d","unknown_legacy":%d}`, i, i))
+		}
+		raw := `{"schema_version":1,"proposals":[` + strings.Join(entries, ",") + `]}`
+		if err := os.WriteFile(store.Path(), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, warns, err := store.List()
+		if err != nil {
+			t.Fatalf("List failed on 25 quarantined entries: %v", err)
+		}
+		if len(warns) != maxProviderWarnings {
+			t.Fatalf("expected exactly %d warnings (cap + suppressed line), got %d", maxProviderWarnings, len(warns))
+		}
+		last := warns[len(warns)-1]
+		if !strings.Contains(last, "6 additional quarantined") || !strings.Contains(last, "suppressed") {
+			t.Fatalf("expected explicit suppressed count in final warning, got %q", last)
+		}
+	})
+
+	// (c) ZWNJ/ZWJ MUST be rejected in schedules, timezones, and paths (matching comment),
+	// while still permitted in prose Title/Reason.
+	t.Run("zwnj_rejected_in_schedules_and_paths", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		if _, err := store.Propose(ProposeInput{
+			Title: "OK\u200CTitle", Reason: "OK\u200DReason", Command: "/usr/bin/true", ScheduleExpr: "0 1 * * *", Target: ExportTargetSystemd, Proposer: "user",
+		}); err != nil {
+			t.Fatalf("expected ZWNJ/ZWJ allowed in prose Title/Reason, got: %v", err)
+		}
+		if _, err := store.Propose(ProposeInput{
+			Title: "Bad cron ZWNJ", Command: "/usr/bin/true", ScheduleExpr: "0\u200C 1 * * *", Target: ExportTargetSystemd, Proposer: "user",
+		}); err == nil {
+			t.Fatal("expected ZWNJ in CronExpr to be rejected")
+		}
+		if _, err := store.Propose(ProposeInput{
+			Title: "Bad cal ZWNJ", Command: "/usr/bin/true", ScheduleKind: ScheduleCalendar, Calendars: []string{"*-*-*\u200C 01:00:00"}, Target: ExportTargetSystemd, Proposer: "user",
+		}); err == nil {
+			t.Fatal("expected ZWNJ in Calendars to be rejected")
+		}
+		if _, err := store.Propose(ProposeInput{
+			Title: "Bad path ZWNJ", Command: "/usr/bin/true", ScheduleExpr: "0 1 * * *", Target: ExportTargetK8sYAML, K8sOutputPath: filepath.Join(dir, "job\u200C.yaml"), Proposer: "user",
+		}); err == nil {
+			t.Fatal("expected ZWNJ in K8sOutputPath to be rejected")
+		}
+		// Stored validation must also reject ZWNJ in CronExpr, Calendars, K8sOutputPath, ArtifactIDs, WrittenPaths.
+		base := Proposal{
+			ID: "p-000000000001", Target: ExportTargetK8sYAML, State: ProposalPending, Command: "/usr/bin/true",
+			Job: JobSpec{ID: "p-000000000001", Title: "OK", Schedule: Schedule{Kind: ScheduleCron, CronExpr: "0 1 * * *"}},
+		}
+		badCron := base
+		badCron.Job.Schedule.CronExpr = "0 1 * * *\u200C"
+		if err := validateStoredProposal(badCron); err == nil {
+			t.Fatal("expected validateStoredProposal to reject ZWNJ in CronExpr")
+		}
+		badPath := base
+		badPath.K8sOutputPath = filepath.Join(dir, "a\u200Db.yaml")
+		if err := validateStoredProposal(badPath); err == nil {
+			t.Fatal("expected validateStoredProposal to reject ZWNJ/ZWJ in K8sOutputPath")
+		}
+	})
+}
+
+func TestAuditR4_P1_SummaryCapCanceledCtxDriftUnknownAndCancelableMutators(t *testing.T) {
+	ctx := context.Background()
+	approver, err := NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) ReadProposalsSummary MUST cap drift checks at MaxDumpProposalSummaries (50)
+	// when >50 clean exported proposals exist (even with 0 pending proposals).
+	t.Run("summary_drift_check_cap_at_50_exported", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		unitDir := filepath.Join(dir, "units")
+		sysOpts := ExportOptions{
+			SystemdUnitDir: unitDir,
+			SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+		}
+		baseTime := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+		var oldestID string
+		total := MaxDumpProposalSummaries + 10
+		for i := 0; i < total; i++ {
+			store.nowFn = func() time.Time { return baseTime.Add(time.Duration(i) * time.Minute) }
+			p, err := store.Propose(ProposeInput{
+				Title: fmt.Sprintf("Exported %02d", i), Command: "/usr/bin/true", ScheduleExpr: "0 1 * * *", Target: ExportTargetSystemd, Proposer: "user",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApproveAndExport(ctx, approver, p.ID, p.ContentHash, sysOpts); err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				oldestID = p.ID
+			}
+		}
+		// Hand-drift ONLY the oldest proposal (#60 in newest-first order); since
+		// ReadProposalsSummary caps drift checks at 50, it MUST stop at #50 with
+		// Truncated=true and NOT inspect #60.
+		_, oldestTmr := systemdUnitNames(oldestID)
+		oldestPath := filepath.Join(unitDir, oldestTmr)
+		orig, _ := os.ReadFile(oldestPath)
+		_ = os.WriteFile(oldestPath, append(orig, []byte("# drifted\n")...), 0o600)
+
+		sum := ReadProposalsSummary(ctx, store.Path(), sysOpts)
+		if sum.State != ProposalsSummaryOK || !sum.Truncated || sum.TotalCount != total || len(sum.Items) != 0 {
+			t.Fatalf("P1: expected ReadProposalsSummary to cap drift checks at %d with Truncated=true & 0 items, got %+v", MaxDumpProposalSummaries, sum)
+		}
+	})
+
+	// (b) Pre-canceled ctx in ReadProposalsSummary MUST abort BEFORE reading/parsing proposals.json.
+	t.Run("summary_canceled_ctx_before_parse", func(t *testing.T) {
+		store, _ := newTestProposalStore(t)
+		if err := os.WriteFile(store.Path(), []byte("{not-json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		sum := ReadProposalsSummary(cctx, store.Path(), ExportOptions{})
+		if sum.State != ProposalsSummaryError || !strings.Contains(sum.Error, "canceled or timed out") {
+			t.Fatalf("P1: expected ReadProposalsSummary to abort on canceled ctx before parsing, got %+v", sum)
+		}
+	})
+
+	// (c) DriftUnknown MUST map to UIStatusLabel "unknown" (never "done") AND be
+	// accepted by sanitizeAndValidateDumpProposalsSummary end to end.
+	t.Run("drift_unknown_end_to_end", func(t *testing.T) {
+		if got := UIStatusLabel(ProposalExported, DriftUnknown); got != "unknown" {
+			t.Fatalf("P1: UIStatusLabel(exported, unknown) = %q, want %q", got, "unknown")
+		}
+		sum := &DumpProposalsSummary{
+			State:      ProposalsSummaryError,
+			TotalCount: 1,
+			Items: []DumpProposalItem{{
+				ID:        "p-000000000001",
+				Title:     "Timed out drift",
+				Target:    ExportTargetCrontab,
+				Schedule:  "0 1 * * *",
+				UIStatus:  UIStatusLabel(ProposalExported, DriftUnknown),
+				Drift:     DriftUnknown,
+				CreatedAt: time.Now().UTC(),
+			}},
+		}
+		if err := sanitizeAndValidateDumpProposalsSummary(sum); err != nil {
+			t.Fatalf("P1: sanitizeAndValidateDumpProposalsSummary rejected DriftUnknown: %v", err)
+		}
+	})
+
+	// (d) Export, ApproveAndExport, and RemoveExport MUST honor ctx deadlines while waiting on contended lock.
+	t.Run("cancelable_export_and_remove_under_contended_lock", func(t *testing.T) {
+		store, _ := newTestProposalStore(t)
+		if err := store.lockCtx(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer store.unlock()
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		if _, err := store.Export(shortCtx, approver, "p-000000000001", ExportOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("P1: Export did not honor ctx under contended lock: %v", err)
+		}
+		shortCtx2, cancel2 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel2()
+		if _, err := store.ApproveAndExport(shortCtx2, approver, "p-000000000001", strings.Repeat("a", 64), ExportOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("P1: ApproveAndExport did not honor ctx under contended lock: %v", err)
+		}
+		shortCtx3, cancel3 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel3()
+		if _, _, err := store.RemoveExport(shortCtx3, approver, "p-000000000001", ExportOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("P1: RemoveExport did not honor ctx under contended lock: %v", err)
+		}
+	})
+}

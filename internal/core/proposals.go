@@ -65,6 +65,8 @@ func UIStatusLabel(state ProposalState, drift DriftState) string {
 			return "drifted"
 		case DriftMissing:
 			return "missing"
+		case DriftUnknown:
+			return "unknown"
 		}
 	}
 	switch state {
@@ -240,6 +242,11 @@ type proposalsFileEnvelope struct {
 	Proposals     []Proposal `json:"proposals"`
 }
 
+type proposalsRawEnvelope struct {
+	SchemaVersion int               `json:"schema_version"`
+	Proposals     []json.RawMessage `json:"proposals"`
+}
+
 // ResolveProposalsPath resolves $XDG_CONFIG_HOME/crolendar/proposals.json (or override)
 // under the exact ConfigStore path validation discipline (EB-18).
 func ResolveProposalsPath(override string) (string, error) {
@@ -378,7 +385,7 @@ func validateStoredProposal(p Proposal) error {
 		return fmt.Errorf("proposal %s timezone exceeds 128-byte limit", p.ID)
 	}
 	if p.Job.TimeZone != "" {
-		if err := rejectControlOrNewline("proposal timezone", p.Job.TimeZone); err != nil {
+		if err := rejectCommandControlOrSpoof("proposal timezone", p.Job.TimeZone); err != nil {
 			return fmt.Errorf("proposal %s: %w", p.ID, err)
 		}
 	}
@@ -386,7 +393,7 @@ func validateStoredProposal(p Proposal) error {
 		return fmt.Errorf("proposal %s schedule timezone exceeds 128-byte limit", p.ID)
 	}
 	if p.Job.Schedule.TimeZone != "" {
-		if err := rejectControlOrNewline("proposal schedule timezone", p.Job.Schedule.TimeZone); err != nil {
+		if err := rejectCommandControlOrSpoof("proposal schedule timezone", p.Job.Schedule.TimeZone); err != nil {
 			return fmt.Errorf("proposal %s: %w", p.ID, err)
 		}
 	}
@@ -399,7 +406,7 @@ func validateStoredProposal(p Proposal) error {
 		return fmt.Errorf("proposal %s cron_expr exceeds 512-byte limit", p.ID)
 	}
 	if p.Job.Schedule.CronExpr != "" {
-		if err := rejectControlOrNewline("proposal cron_expr", p.Job.Schedule.CronExpr); err != nil {
+		if err := rejectCommandControlOrSpoof("proposal cron_expr", p.Job.Schedule.CronExpr); err != nil {
 			return fmt.Errorf("proposal %s: %w", p.ID, err)
 		}
 	}
@@ -410,7 +417,7 @@ func validateStoredProposal(p Proposal) error {
 		if len(cal) > 512 {
 			return fmt.Errorf("proposal %s calendar expression exceeds 512-byte limit", p.ID)
 		}
-		if err := rejectControlOrNewline("proposal calendar expression", cal); err != nil {
+		if err := rejectCommandControlOrSpoof("proposal calendar expression", cal); err != nil {
 			return fmt.Errorf("proposal %s: %w", p.ID, err)
 		}
 	}
@@ -483,7 +490,7 @@ func validateStoredProposal(p Proposal) error {
 			}
 		}
 		if out := strings.TrimSpace(p.K8sOutputPath); out != "" {
-			if err := rejectControlOrNewline("k8s_output_path", out); err != nil {
+			if err := rejectCommandControlOrSpoof("k8s_output_path", out); err != nil {
 				return fmt.Errorf("proposal %s: %w", p.ID, err)
 			}
 			if _, err := normalizeK8sOutputPath(out); err != nil {
@@ -508,7 +515,7 @@ func validateStoredProposal(p Proposal) error {
 			return fmt.Errorf("proposal %s export failed_step exceeds 64-byte limit", p.ID)
 		}
 		if p.Export.FailedStep != "" {
-			if err := rejectControlOrNewline("export failed_step", p.Export.FailedStep); err != nil {
+			if err := rejectCommandControlOrSpoof("export failed_step", p.Export.FailedStep); err != nil {
 				return fmt.Errorf("proposal %s: %w", p.ID, err)
 			}
 		}
@@ -527,7 +534,7 @@ func validateStoredProposal(p Proposal) error {
 			if len(aid) > 512 {
 				return fmt.Errorf("proposal %s export artifact_id exceeds 512-byte limit", p.ID)
 			}
-			if err := rejectControlOrNewline("export artifact_id", aid); err != nil {
+			if err := rejectCommandControlOrSpoof("export artifact_id", aid); err != nil {
 				return fmt.Errorf("proposal %s: %w", p.ID, err)
 			}
 		}
@@ -535,7 +542,7 @@ func validateStoredProposal(p Proposal) error {
 			if strings.TrimSpace(wp) == "" || len(wp) > 1024 {
 				return fmt.Errorf("proposal %s export written_path out of bounds", p.ID)
 			}
-			if err := rejectControlOrNewline("export written_path", wp); err != nil {
+			if err := rejectCommandControlOrSpoof("export written_path", wp); err != nil {
 				return fmt.Errorf("proposal %s: %w", p.ID, err)
 			}
 			if _, err := validateConfigPath(wp); err != nil {
@@ -790,11 +797,25 @@ func (s *ProposalStore) loadLockedContext(ctx context.Context, allowQuarantine b
 			return nil, dirWarns, nil, err
 		}
 	}
+	return decodeProposalsStoreBytes(ctx, data, dirWarns, allowQuarantine)
+}
+
+// decodeProposalsStoreBytes decodes proposals.json with strict outer-envelope
+// validation and per-entry raw-JSON decoding so a single decode-poisoned entry
+// (unknown field, type error, oversized JobSpec, legacy schema_version) or
+// validation-poisoned entry quarantines individually on read paths while
+// keeping mutating paths (allowQuarantine == false) strictly fail-closed.
+func decodeProposalsStoreBytes(ctx context.Context, data []byte, dirWarns []string, allowQuarantine bool) ([]Proposal, []string, map[string]string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, dirWarns, nil, err
+		}
+	}
 	if err := rejectDuplicateJSONKeys(data, maxDumpJSONDepth); err != nil {
 		return nil, dirWarns, nil, fmt.Errorf("parse proposals store: %w", err)
 	}
 
-	var env proposalsFileEnvelope
+	var env proposalsRawEnvelope
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&env); err != nil {
@@ -815,41 +836,71 @@ func (s *ProposalStore) loadLockedContext(ctx context.Context, allowQuarantine b
 	warns := append([]string(nil), dirWarns...)
 	quarantined := make(map[string]string)
 	seenID := make(map[string]struct{}, len(env.Proposals))
-	firstErr := error(nil)
-	for i, p := range env.Proposals {
+	suppressed := 0
+
+	for i, rawEntry := range env.Proposals {
 		if i&63 == 0 && ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, warns, quarantined, err
 			}
 		}
+		var p Proposal
 		var entryErr error
-		if err := validateStoredProposal(p); err != nil {
-			entryErr = err
-		} else if _, dup := seenID[p.ID]; dup {
-			entryErr = fmt.Errorf("duplicate proposal id %q in store", p.ID)
+		entryDec := json.NewDecoder(bytes.NewReader(rawEntry))
+		entryDec.DisallowUnknownFields()
+		if err := entryDec.Decode(&p); err != nil {
+			entryErr = fmt.Errorf("decode proposal entry #%d: %w", i, err)
+		} else {
+			var extra any
+			if err := entryDec.Decode(&extra); err != io.EOF {
+				entryErr = fmt.Errorf("proposal entry #%d contains trailing data", i)
+			}
+		}
+		if entryErr == nil {
+			if err := validateStoredProposal(p); err != nil {
+				entryErr = err
+			} else if _, dup := seenID[p.ID]; dup {
+				entryErr = fmt.Errorf("duplicate proposal id %q in store", p.ID)
+			}
 		}
 		if entryErr != nil {
 			if !allowQuarantine {
 				return nil, warns, quarantined, entryErr
 			}
-			if firstErr == nil {
-				firstErr = entryErr
+			rawID := strings.TrimSpace(p.ID)
+			if rawID == "" {
+				var peek struct {
+					ID string `json:"id"`
+				}
+				if json.Unmarshal(rawEntry, &peek) == nil {
+					rawID = strings.TrimSpace(peek.ID)
+				}
 			}
-			key := SanitizeText(p.ID)
+			// Truncate rawID BEFORE SanitizeText so a multi-MB invalid ID never
+			// allocates or emits an unbounded quarantine warning.
+			key := TruncateUTF8Bytes(SanitizeText(TruncateUTF8Bytes(rawID, maxProposalIDLen*4)), maxProposalIDLen)
 			if key == "" {
 				key = fmt.Sprintf("#%d", i)
 			}
-			msg := TruncateUTF8Bytes(SanitizeText(entryErr.Error()), 240)
-			quarantined[key] = msg
-			if len(warns) < maxProviderWarnings {
+			msg := TruncateUTF8Bytes(SanitizeText(TruncateUTF8Bytes(entryErr.Error(), 1024)), 240)
+			if _, exists := quarantined[key]; exists {
+				quarantined[fmt.Sprintf("%s#%d", key, i)] = msg
+			} else {
+				quarantined[key] = msg
+			}
+			if len(warns) < maxProviderWarnings-1 {
 				warns = append(warns, fmt.Sprintf("proposals store: quarantined invalid proposal %s (%s)", key, msg))
+			} else {
+				suppressed++
 			}
 			continue
 		}
 		seenID[p.ID] = struct{}{}
 		valid = append(valid, p)
 	}
-	_ = firstErr
+	if suppressed > 0 {
+		warns = append(warns, fmt.Sprintf("proposals store: %d additional quarantined invalid proposal(s) suppressed", suppressed))
+	}
 	return valid, warns, quarantined, nil
 }
 
@@ -1060,7 +1111,7 @@ func (s *ProposalStore) ProposeContext(ctx context.Context, in ProposeInput) (Pr
 	switch kind {
 	case ScheduleCron:
 		expr := strings.TrimSpace(in.ScheduleExpr)
-		if err := rejectControlOrNewline("schedule", expr); err != nil {
+		if err := rejectCommandControlOrSpoof("schedule", expr); err != nil {
 			return Proposal{}, err
 		}
 		sched, err = NewCronSchedule(expr, tz)
@@ -1074,7 +1125,7 @@ func (s *ProposalStore) ProposeContext(ctx context.Context, in ProposeInput) (Pr
 			cals = []string{strings.TrimSpace(in.ScheduleExpr)}
 		}
 		for _, c := range cals {
-			if err := rejectControlOrNewline("calendar schedule", c); err != nil {
+			if err := rejectCommandControlOrSpoof("calendar schedule", c); err != nil {
 				return Proposal{}, err
 			}
 		}
@@ -1114,7 +1165,7 @@ func (s *ProposalStore) ProposeContext(ctx context.Context, in ProposeInput) (Pr
 			}
 		}
 		if k8sOut != "" {
-			if err := rejectControlOrNewline("k8s_output_path", k8sOut); err != nil {
+			if err := rejectCommandControlOrSpoof("k8s_output_path", k8sOut); err != nil {
 				return Proposal{}, err
 			}
 			cleanOut, err := normalizeK8sOutputPath(k8sOut)
@@ -1215,7 +1266,7 @@ func (s *ProposalStore) ProposeContext(ctx context.Context, in ProposeInput) (Pr
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ps, _, loadErr := s.loadLocked()
+		ps, _, _, loadErr := s.loadLockedContext(ctx, false)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -1312,12 +1363,11 @@ func NextProposalRunsForProposal(p Proposal, now time.Time, count int) ([]time.T
 }
 
 // CheckDrift evaluates the on-disk drift status for any proposal carrying an
-// Export record (exported, export_failed, or state-flipped approved; EB-9, L5, M2, P1).
+// Export record (exported, export_failed, or state-flipped pending/approved; EB-9, L5, M2, P1).
+// Never short-circuits on export_failed with cleared ArtifactIDs/WrittenPaths so
+// state-flip + clear mutations cannot hide live on-disk drift.
 func CheckDrift(ctx context.Context, p Proposal, opts ExportOptions) (DriftState, string) {
 	if p.Export == nil {
-		return DriftNone, ""
-	}
-	if p.State == ProposalExportFailed && len(p.Export.WrittenPaths) == 0 && len(p.Export.ArtifactIDs) == 0 {
 		return DriftNone, ""
 	}
 	if ctx != nil && ctx.Err() != nil {
@@ -1520,7 +1570,7 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 	case ExportTargetCrontab:
 		rec, failedStep, exportErr = exportToCrontab(ctx, *p, opts, configDir, now)
 	case ExportTargetK8sYAML:
-		rec, failedStep, exportErr = exportToK8sYAML(*p, opts, now)
+		rec, failedStep, exportErr = exportToK8sYAML(ctx, *p, opts, now)
 	default:
 		failedStep = "validate_target"
 		exportErr = ValidateExportTarget(p.Target)
@@ -1624,8 +1674,8 @@ func (s *ProposalStore) Export(ctx context.Context, approver HumanApprover, id s
 	}
 
 	var updated Proposal
-	err := s.withLock(func() error {
-		ps, _, loadErr := s.loadLocked()
+	err := s.withLockContext(ctx, func() error {
+		ps, _, _, loadErr := s.loadLockedContext(ctx, false)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -1664,8 +1714,8 @@ func (s *ProposalStore) ApproveAndExport(ctx context.Context, approver HumanAppr
 	}
 
 	var updated Proposal
-	err := s.withLock(func() error {
-		ps, _, loadErr := s.loadLocked()
+	err := s.withLockContext(ctx, func() error {
+		ps, _, _, loadErr := s.loadLockedContext(ctx, false)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -1708,6 +1758,24 @@ func (s *ProposalStore) ApproveAndExport(ctx context.Context, approver HumanAppr
 	return updated, err
 }
 
+// proposalHasLiveOrRecordedExport reports whether p carries an Export record
+// indicating live or previously exported artifacts (including state-flipped
+// proposals or cleared WrittenPaths/ArtifactIDs), so Reject and Withdraw refuse
+// to strand scheduler artifacts on disk (EB-7, M2).
+func proposalHasLiveOrRecordedExport(p Proposal) bool {
+	if p.Export == nil {
+		return false
+	}
+	if p.State != ProposalExportFailed {
+		return true
+	}
+	return len(p.Export.WrittenPaths) > 0 ||
+		len(p.Export.ArtifactIDs) > 0 ||
+		p.Export.ArtifactHash != "" ||
+		!p.Export.ExportedAt.IsZero() ||
+		p.Export.FailedStep == ""
+}
+
 // Reject transitions a pending or export_failed proposal to rejected (operator TUI/CLI; EB-1).
 func (s *ProposalStore) Reject(approver HumanApprover, id, reason string) (Proposal, error) {
 	if err := approver.valid(); err != nil {
@@ -1737,8 +1805,8 @@ func (s *ProposalStore) Reject(approver HumanApprover, id, reason string) (Propo
 		if p.State != ProposalPending && p.State != ProposalExportFailed && p.State != ProposalApproved {
 			return fmt.Errorf("cannot reject proposal %s in state %q", p.ID, p.State)
 		}
-		if p.State == ProposalExportFailed && p.Export != nil && len(p.Export.WrittenPaths) > 0 {
-			return fmt.Errorf("proposal %s has partial artifacts on disk (%d file(s)); run remove-export first so nothing is stranded (EB-7)", p.ID, len(p.Export.WrittenPaths))
+		if proposalHasLiveOrRecordedExport(*p) {
+			return fmt.Errorf("proposal %s carries exported or partial artifacts; run remove-export first so nothing is stranded (EB-7/M2)", p.ID)
 		}
 		now := s.now()
 		p.State = ProposalRejected
@@ -1788,8 +1856,8 @@ func (s *ProposalStore) Withdraw(approver HumanApprover, id string) (Proposal, e
 		if p.State != ProposalPending && p.State != ProposalExportFailed {
 			return fmt.Errorf("cannot withdraw proposal %s in state %q", p.ID, p.State)
 		}
-		if p.State == ProposalExportFailed && p.Export != nil && len(p.Export.WrittenPaths) > 0 {
-			return fmt.Errorf("proposal %s has partial artifacts on disk (%d file(s)); run remove-export first so nothing is stranded (EB-7)", p.ID, len(p.Export.WrittenPaths))
+		if proposalHasLiveOrRecordedExport(*p) {
+			return fmt.Errorf("proposal %s carries exported or partial artifacts; run remove-export first so nothing is stranded (EB-7/M2)", p.ID)
 		}
 		now := s.now()
 		p.State = ProposalWithdrawn
@@ -1821,8 +1889,8 @@ func (s *ProposalStore) RemoveExport(ctx context.Context, approver HumanApprover
 	}
 	var updated Proposal
 	var summary string
-	err := s.withLock(func() error {
-		ps, _, loadErr := s.loadLocked()
+	err := s.withLockContext(ctx, func() error {
+		ps, _, _, loadErr := s.loadLockedContext(ctx, false)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -1837,8 +1905,7 @@ func (s *ProposalStore) RemoveExport(ctx context.Context, approver HumanApprover
 			return fmt.Errorf("proposal %q not found", id)
 		}
 		p := &ps[idx]
-		hasRecordedArtifacts := p.Export != nil && (len(p.Export.WrittenPaths) > 0 || len(p.Export.ArtifactIDs) > 0)
-		if p.State != ProposalExported && p.State != ProposalExportFailed && !hasRecordedArtifacts {
+		if p.State != ProposalExported && p.State != ProposalExportFailed && !proposalHasLiveOrRecordedExport(*p) {
 			return fmt.Errorf("proposal %s has no exported artifact to remove (state: %s)", p.ID, p.State)
 		}
 		// M2 / EB-2: Re-verify content/ID/destination hash against ApprovedHash before

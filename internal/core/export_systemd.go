@@ -280,9 +280,10 @@ func exportToSystemd(ctx context.Context, p Proposal, opts ExportOptions, now ti
 	marker := systemdManagedMarker(p.ID)
 
 	// EB-6: Refuse overwriting any foreign unit file without Crolendar's marker.
-	svcExists, tmrExists := false, false
+	svcText, svcExists := "", false
+	tmrText, tmrExists := "", false
 	for idx, checkPath := range []string{svcPath, tmrPath} {
-		_, exists, managed, readErr := readSystemdUnitChecked(checkPath, marker)
+		text, exists, managed, readErr := readSystemdUnitChecked(checkPath, marker)
 		if readErr != nil {
 			return ExportRecord{}, "check_existing_unit", fmt.Errorf("cannot inspect %s: %w", filepath.Base(checkPath), readErr)
 		}
@@ -290,27 +291,33 @@ func exportToSystemd(ctx context.Context, p Proposal, opts ExportOptions, now ti
 			return ExportRecord{}, "foreign_collision", fmt.Errorf("refusing to overwrite foreign systemd unit %s (missing Crolendar marker; EB-6)", filepath.Base(checkPath))
 		}
 		if idx == 0 {
-			svcExists = exists
+			svcText, svcExists = text, exists
 		} else {
-			tmrExists = exists
+			tmrText, tmrExists = text, exists
 		}
 	}
 
-	// EB-9: Refuse overwriting drifted Crolendar units unless explicitly confirmed.
-	// Also enforce drift check on retries (ProposalApproved/ProposalExportFailed) whenever
-	// any Crolendar unit file already exists on disk (M2, L5, SEC-52).
-	if p.Export != nil && (p.State == ProposalExported || svcExists || tmrExists) {
-		drift, reason := checkSystemdDrift(ctx, p, unitDir)
+	// EB-9 / M2: Refuse overwriting drifted Crolendar units unless explicitly confirmed.
+	// Gate on Export record OR existing managed unit files on disk (never stored state alone).
+	if p.Export != nil || svcExists || tmrExists {
+		var drift DriftState
+		var reason string
+		if p.Export != nil {
+			drift, reason = checkSystemdDrift(ctx, p, unitDir)
+		} else if (svcExists && svcText != serviceContent) || (tmrExists && tmrText != timerContent) {
+			drift = DriftDrifted
+			reason = "existing Crolendar systemd unit files were modified on disk"
+		}
 		if drift == DriftDrifted && !opts.ForceDrift {
 			return ExportRecord{}, "drift_detected", fmt.Errorf("exported systemd units drifted (%s); confirm drift overwrite explicitly (EB-9)", reason)
+		}
+		if drift == DriftUnknown {
+			return ExportRecord{}, "drift_check_canceled", fmt.Errorf("cannot verify systemd unit drift (%s)", reason)
 		}
 	}
 
 	rec := ExportRecord{
-		Target:       ExportTargetSystemd,
-		ArtifactIDs:  []string{serviceName, timerName},
-		ArtifactHash: artifactHash,
-		ExportedAt:   now.UTC(),
+		Target: ExportTargetSystemd,
 	}
 
 	// Step 1: Write .service atomically (EB-7 tracks every written path).
@@ -318,12 +325,16 @@ func exportToSystemd(ctx context.Context, p Proposal, opts ExportOptions, now ti
 		return rec, "write_service", fmt.Errorf("write %s: %w", serviceName, err)
 	}
 	rec.WrittenPaths = append(rec.WrittenPaths, svcPath)
+	rec.ArtifactIDs = []string{serviceName}
 
 	// Step 2: Write .timer atomically.
 	if err := writeConfigFileAtomic(tmrPath, []byte(timerContent)); err != nil {
 		return rec, "write_timer", fmt.Errorf("write %s: %w", timerName, err)
 	}
 	rec.WrittenPaths = append(rec.WrittenPaths, tmrPath)
+	rec.ArtifactIDs = []string{serviceName, timerName}
+	rec.ArtifactHash = artifactHash
+	rec.ExportedAt = now.UTC()
 
 	runner := opts.SystemdRunner
 	if runner == nil {

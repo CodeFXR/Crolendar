@@ -35,6 +35,8 @@ type alertsCacheKey struct {
 	dismissedLen   int
 	configErr      string
 	inboxStoreErr  string
+	inboxWarnsPtr  *string
+	inboxWarnsLen  int
 	overridesLen   int
 	configHostsLen int
 }
@@ -61,6 +63,8 @@ func (m Model) alertsCacheKey() alertsCacheKey {
 		dismissedLen:   len(m.app.DismissedAlerts),
 		configErr:      m.app.ConfigErr,
 		inboxStoreErr:  m.view.inboxStoreErr,
+		inboxWarnsPtr:  unsafe.SliceData(m.view.inboxWarnings),
+		inboxWarnsLen:  len(m.view.inboxWarnings),
 		overridesLen:   len(m.app.Overrides),
 		configHostsLen: len(m.app.ConfigHosts),
 	}
@@ -124,6 +128,9 @@ func (m Model) collectRawAlerts() []alertItem {
 	}
 	if m.view.inboxStoreErr != "" {
 		add(alertError, "inbox", "proposals store error", m.view.inboxStoreErr)
+	}
+	for _, w := range m.view.inboxWarnings {
+		add(alertWarn, "inbox", "proposals store warning", w)
 	}
 	for _, st := range m.app.ProviderStatuses {
 		for _, w := range st.Warnings {

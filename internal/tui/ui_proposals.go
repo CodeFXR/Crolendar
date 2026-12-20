@@ -65,14 +65,14 @@ func loadProposalsCmd(ctx context.Context, store *core.ProposalStore, opts core.
 		return nil
 	}
 	return func() tea.Msg {
-		ps, warns, err := store.List()
+		ps, warns, err := store.ListContext(ctx)
 		if err != nil {
 			return proposalsLoadedMsg{warnings: warns, err: err}
 		}
 		drifts := make(map[string]core.DriftState, len(ps))
 		checker := core.NewDriftChecker(opts)
 		for _, p := range ps {
-			if p.State == core.ProposalExported || p.State == core.ProposalExportFailed {
+			if p.Export != nil {
 				d, _ := checker.Check(ctx, p)
 				if d != core.DriftNone {
 					drifts[p.ID] = d
@@ -684,7 +684,7 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.app.ProposalStore == nil {
 			return m, nil
 		}
-		if p.State != core.ProposalExported && p.State != core.ProposalExportFailed {
+		if p.State != core.ProposalExported && p.State != core.ProposalExportFailed && p.Export == nil {
 			m.view.inboxError = "No exported artifact to remove"
 			return m, nil
 		}
@@ -737,6 +737,13 @@ func renderInboxView(m Model, width, height int) string {
 		lines = append(lines, okTextStyle.Render(truncateWidth(m.view.inboxNotice, innerW)))
 	} else if m.view.inboxStoreErr != "" {
 		lines = append(lines, errorTextStyle.Render(truncateWidth("proposals.json corrupt (writes paused): "+m.view.inboxStoreErr, innerW)))
+	}
+	if len(m.view.inboxWarnings) > 0 {
+		banner := strings.TrimPrefix(m.view.inboxWarnings[0], "proposals store: ")
+		if len(m.view.inboxWarnings) > 1 {
+			banner = fmt.Sprintf("%s (+%d more — see [8] Alerts)", banner, len(m.view.inboxWarnings)-1)
+		}
+		appendWrappedStyled(&lines, "Store warning (writes paused if quarantined): "+banner, warnTextStyle, innerW)
 	}
 	lines = append(lines, lipgloss.NewStyle().Foreground(borderGray).Render(strings.Repeat("─", innerW)))
 
@@ -890,6 +897,8 @@ func renderInboxView(m Model, width, height int) string {
 			appendWrappedStyled(&detailLines, "DRIFTED:  "+prev.DriftDetail, errorTextStyle, innerW)
 		case core.DriftMissing:
 			appendWrappedStyled(&detailLines, "MISSING:  "+prev.DriftDetail, warnTextStyle, innerW)
+		case core.DriftUnknown:
+			appendWrappedStyled(&detailLines, "UNKNOWN:  "+prev.DriftDetail, warnTextStyle, innerW)
 		}
 		if p.Export != nil && p.Export.FailedStep != "" {
 			appendWrappedStyled(&detailLines, fmt.Sprintf("Failed step: %s (%s)", p.Export.FailedStep, p.Export.FailureError), errorTextStyle, innerW)

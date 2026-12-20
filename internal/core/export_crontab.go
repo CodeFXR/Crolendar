@@ -344,18 +344,19 @@ func exportToCrontab(ctx context.Context, p Proposal, opts ExportOptions, config
 		return ExportRecord{}, "validate_markers", err
 	}
 
-	// EB-6: If a block already exists for this ID without a prior ExportRecord,
-	// ensure it carries our managed header comment before replacing.
+	// EB-6 / EB-9 / M2: If a block already exists for this ID, verify our
+	// managed header comment and enforce drift detection regardless of whether
+	// p.Export or stored state was modified.
 	if span.found {
 		expectedHeader := fmt.Sprintf("# Managed by Crolendar (proposal:%s)", p.ID)
 		if !strings.Contains(span.existingBlock, expectedHeader) {
 			return ExportRecord{}, "foreign_collision", fmt.Errorf("existing crontab block for %s lacks Crolendar managed header (EB-6)", p.ID)
 		}
-		if p.Export != nil && !opts.ForceDrift {
+		if !opts.ForceDrift {
 			_, expectedHash, rErr := RenderCrontabBlock(p, span.priorCRONTZ, exportRefTime(p))
 			sum := sha256.Sum256([]byte(span.existingBlock))
 			gotHash := hex.EncodeToString(sum[:])
-			if rErr != nil || p.Export.ArtifactHash == "" || !isValidSHA256Hex(p.Export.ArtifactHash) || gotHash != expectedHash || gotHash != p.Export.ArtifactHash {
+			if rErr != nil || gotHash != expectedHash || (p.Export != nil && (p.Export.ArtifactHash == "" || !isValidSHA256Hex(p.Export.ArtifactHash) || gotHash != p.Export.ArtifactHash)) {
 				return ExportRecord{}, "drift_detected", errors.New("managed crontab block drifted on disk; confirm drift overwrite explicitly (EB-9)")
 			}
 		}
@@ -386,10 +387,7 @@ func exportToCrontab(ctx context.Context, p Proposal, opts ExportOptions, config
 	// removable scheduler artifact in WrittenPaths).
 	backupPath := filepath.Join(configDir, "crontab.backup")
 	rec := ExportRecord{
-		Target:       ExportTargetCrontab,
-		ArtifactIDs:  []string{"crontab:" + p.ID},
-		ArtifactHash: artifactHash,
-		ExportedAt:   now.UTC(),
+		Target: ExportTargetCrontab,
 	}
 	if _, statErr := os.Stat(backupPath); errors.Is(statErr, os.ErrNotExist) {
 		if bErr := writeConfigFileAtomic(backupPath, []byte(raw)); bErr != nil {
@@ -427,6 +425,9 @@ func exportToCrontab(ctx context.Context, p Proposal, opts ExportOptions, config
 		return rec, "crontab_install", err
 	}
 
+	rec.ArtifactIDs = []string{"crontab:" + p.ID}
+	rec.ArtifactHash = artifactHash
+	rec.ExportedAt = now.UTC()
 	return rec, "", nil
 }
 

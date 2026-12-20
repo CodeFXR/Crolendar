@@ -44,7 +44,7 @@ func validateK8sDNS1123Label(field, val string) error {
 }
 
 func validateK8sImage(image string) error {
-	if err := rejectControlOrNewline("k8s image", image); err != nil {
+	if err := rejectCommandControlOrSpoof("k8s image", image); err != nil {
 		return err
 	}
 	if len(image) == 0 || len(image) > 256 {
@@ -197,7 +197,7 @@ func normalizeK8sOutputPath(raw string) (string, error) {
 	if trimmed == "" {
 		return "", errors.New("Kubernetes YAML export requires an explicit output file path confirmed by the user (EB-13)")
 	}
-	if err := rejectControlOrNewline("k8s_output_path", trimmed); err != nil {
+	if err := rejectCommandControlOrSpoof("k8s_output_path", trimmed); err != nil {
 		return "", err
 	}
 	cleanPath, err := validateConfigPath(trimmed)
@@ -214,7 +214,7 @@ func normalizeK8sOutputPath(raw string) (string, error) {
 	return cleanPath, nil
 }
 
-func exportToK8sYAML(p Proposal, opts ExportOptions, now time.Time) (ExportRecord, string, error) {
+func exportToK8sYAML(ctx context.Context, p Proposal, opts ExportOptions, now time.Time) (ExportRecord, string, error) {
 	cleanPath, err := normalizeK8sOutputPath(p.K8sOutputPath)
 	if err != nil {
 		return ExportRecord{}, "validate_output_path", err
@@ -235,7 +235,7 @@ func exportToK8sYAML(p Proposal, opts ExportOptions, now time.Time) (ExportRecor
 	}
 
 	// EB-6: Refuse overwriting any existing foreign file lacking our marker.
-	_, exists, managed, readErr := readSystemdUnitChecked(cleanPath, k8sYAMLMarker(p.ID))
+	existingText, exists, managed, readErr := readSystemdUnitChecked(cleanPath, k8sYAMLMarker(p.ID))
 	if readErr != nil {
 		return ExportRecord{}, "check_existing_file", fmt.Errorf("cannot inspect output file: %w", readErr)
 	}
@@ -243,24 +243,38 @@ func exportToK8sYAML(p Proposal, opts ExportOptions, now time.Time) (ExportRecor
 		return ExportRecord{}, "foreign_collision", fmt.Errorf("refusing to overwrite foreign file %s (missing Crolendar marker; EB-6)", filepath.Base(cleanPath))
 	}
 
-	// EB-9: Refuse overwriting drifted Crolendar file unless explicitly confirmed.
-	if p.Export != nil && (p.State == ProposalExported || len(p.Export.WrittenPaths) > 0) {
-		drift, reason := checkK8sYAMLDrift(context.Background(), p)
+	// EB-9 / M2: Refuse overwriting drifted Crolendar file unless explicitly confirmed.
+	// Gate on Export record OR existing managed file on disk (never stored state or WrittenPaths alone).
+	if p.Export != nil || exists {
+		var drift DriftState
+		var reason string
+		if p.Export != nil {
+			drift, reason = checkK8sYAMLDrift(ctx, p)
+		} else {
+			sum := sha256.Sum256([]byte(existingText))
+			if hex.EncodeToString(sum[:]) != artifactHash {
+				drift = DriftDrifted
+				reason = "existing Crolendar Kubernetes YAML file was modified on disk"
+			}
+		}
 		if drift == DriftDrifted && !opts.ForceDrift {
 			return ExportRecord{}, "drift_detected", fmt.Errorf("exported Kubernetes YAML drifted (%s); confirm drift overwrite explicitly (EB-9)", reason)
+		}
+		if drift == DriftUnknown {
+			return ExportRecord{}, "drift_check_canceled", fmt.Errorf("cannot verify Kubernetes YAML drift (%s)", reason)
 		}
 	}
 
 	rec := ExportRecord{
-		Target:       ExportTargetK8sYAML,
-		ArtifactIDs:  []string{"k8s_yaml:" + cleanPath},
-		ArtifactHash: artifactHash,
-		ExportedAt:   now.UTC(),
+		Target: ExportTargetK8sYAML,
 	}
 
 	if err := writeConfigFileAtomic(cleanPath, []byte(yamlContent)); err != nil {
 		return rec, "write_yaml", fmt.Errorf("write Kubernetes YAML file: %w", err)
 	}
+	rec.ArtifactIDs = []string{"k8s_yaml:" + cleanPath}
+	rec.ArtifactHash = artifactHash
+	rec.ExportedAt = now.UTC()
 	rec.WrittenPaths = []string{cleanPath}
 	return rec, "", nil
 }

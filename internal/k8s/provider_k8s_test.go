@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1224,8 +1225,8 @@ func TestAuditR2_K1_ExactBudgetGlobalJobsCapAndDeterministicSurvivors(t *testing
 		if res.History == nil || !res.History.Truncated {
 			t.Fatalf("K1: expected Truncated=true when global Jobs cap is hit, got %+v", res.History)
 		}
-		if res.History.UnattributedRuns > 5 {
-			t.Fatalf("K1: global Jobs cap exceeded: loaded %d stray Jobs (limit 5)", res.History.UnattributedRuns)
+		if res.History.UnattributedRuns != 5 {
+			t.Fatalf("K1: global Jobs cap mismatch: loaded %d stray Jobs (want exact 5)", res.History.UnattributedRuns)
 		}
 		if !strings.Contains(strings.Join(res.Warnings, "\n"), "global Job history cap") {
 			t.Fatalf("K1: expected global Job history cap warning, got %v", res.Warnings)
@@ -1316,8 +1317,8 @@ func TestAuditR2_K1_ExactBudgetGlobalJobsCapAndDeterministicSurvivors(t *testing
 		if res.History == nil || !res.History.Truncated {
 			t.Fatalf("K1 (workers=4): expected Truncated=true when global Jobs cap hit, got %+v", res.History)
 		}
-		if res.History.UnattributedRuns > 7 {
-			t.Fatalf("K1 (workers=4): concurrent wave overshot global Jobs budget 7: got %d", res.History.UnattributedRuns)
+		if res.History.UnattributedRuns != 7 {
+			t.Fatalf("K1 (workers=4): concurrent wave Jobs budget mismatch: got %d (want exact 7)", res.History.UnattributedRuns)
 		}
 	})
 
@@ -1331,6 +1332,231 @@ func TestAuditR2_K1_ExactBudgetGlobalJobsCapAndDeterministicSurvivors(t *testing
 		pg, err := decodeK8sListPageBounded(context.Background(), []byte(hugeCont), "v1", "NamespaceList", 10)
 		if err != nil || !pg.ExceededItemCap || pg.Continue != "" {
 			t.Fatalf("K2: expected oversized continue token to stop cleanly with ExceededItemCap=true, got pg=%+v err=%v", pg, err)
+		}
+	})
+}
+
+func TestAuditR4_K1_ExactBudgetHonesty(t *testing.T) {
+	// (a) CronJob budget fills cleanly at wave boundary with unscanned empty namespaces:
+	// MUST NOT set Truncated=true unless a trailing namespace actually contains a CronJob.
+	t.Run("cronjobs_wave_boundary_exact_vs_overflow", func(t *testing.T) {
+		nsNames := []string{"ns-01", "ns-02", "ns-03", "ns-04", "ns-05", "ns-06"}
+		var nsItems []string
+		for _, n := range nsNames {
+			nsItems = append(nsItems, fmt.Sprintf(`{"metadata":{"name":%q}}`, n))
+		}
+		var ns05HasCJ atomic.Bool
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[`+strings.Join(nsItems, ",")+`]}`)
+		})
+		for _, n := range nsNames {
+			nsName := n
+			mux.HandleFunc("/apis/batch/v1/namespaces/"+nsName+"/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case nsName == "ns-01" || nsName == "ns-02":
+					writeK8sJSON(w, http.StatusOK, fmt.Sprintf(
+						`{"apiVersion":"batch/v1","kind":"CronJobList","items":[`+
+							`{"metadata":{"name":"cj-1","namespace":%q,"uid":"%s-1"},"spec":{"schedule":"0 1 * * *"}},`+
+							`{"metadata":{"name":"cj-2","namespace":%q,"uid":"%s-2"},"spec":{"schedule":"0 2 * * *"}}`+
+							`]}`, nsName, nsName, nsName, nsName))
+				case nsName == "ns-05" && ns05HasCJ.Load():
+					writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[{"metadata":{"name":"cj-extra","namespace":"ns-05","uid":"ns-05-1"},"spec":{"schedule":"0 3 * * *"}}]}`)
+				default:
+					writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[]}`)
+				}
+			})
+			mux.HandleFunc("/apis/batch/v1/namespaces/"+nsName+"/jobs", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+			})
+		}
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		p, err := NewK8sProviderFromRESTConfig("wave-exact", "default", &rest.Config{Host: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.workers = 2
+		p.maxCronJobsTotal = 4
+
+		// Exact 4 CronJobs in wave 1, ns-03..ns-06 empty -> MUST NOT claim Truncated.
+		resExact, err := p.ListJobs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resExact.Jobs) != 4 {
+			t.Fatalf("K1: expected exact 4 CronJobs, got %d", len(resExact.Jobs))
+		}
+		if resExact.History != nil && resExact.History.Truncated {
+			t.Fatalf("K1: exact wave-boundary CronJob budget with empty trailing namespaces falsely reported Truncated=true (warnings=%v)", resExact.Warnings)
+		}
+
+		// Add 1 CronJob in ns-05 -> MUST detect overflow via probe and report Truncated=true.
+		ns05HasCJ.Store(true)
+		resOver, err := p.ListJobs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resOver.Jobs) != 4 {
+			t.Fatalf("K1: expected capped 4 CronJobs on overflow, got %d", len(resOver.Jobs))
+		}
+		if resOver.History == nil || !resOver.History.Truncated {
+			t.Fatalf("K1: expected Truncated=true when trailing ns-05 contains an extra CronJob, got %+v", resOver.History)
+		}
+	})
+
+	// (b) Exact Jobs budget with empty continue page + empty trailing namespaces (both
+	// empty-CJ and non-empty-CJ namespaces under workers=4): MUST stay deterministic
+	// and NOT claim Truncated=true unless an extra Job actually exists.
+	t.Run("jobs_exact_budget_empty_continue_and_trailing_ns", func(t *testing.T) {
+		nsNames := []string{"ns-01", "ns-02", "ns-03", "ns-04"}
+		var nsItems []string
+		for _, n := range nsNames {
+			nsItems = append(nsItems, fmt.Sprintf(`{"metadata":{"name":%q}}`, n))
+		}
+		var page2HasJob atomic.Bool
+		var ns03HasJob atomic.Bool
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[`+strings.Join(nsItems, ",")+`]}`)
+		})
+		for _, n := range nsNames {
+			nsName := n
+			mux.HandleFunc("/apis/batch/v1/namespaces/"+nsName+"/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+				if nsName == "ns-02" {
+					// Include a CronJob in ns-02 so the len(cronJobs) > 0 branch is exercised too.
+					time.Sleep(15 * time.Millisecond)
+					writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[{"metadata":{"name":"cj-2","namespace":"ns-02","uid":"u-ns02"},"spec":{"schedule":"0 4 * * *"}}]}`)
+					return
+				}
+				if nsName != "ns-01" {
+					// Delay siblings so ns-01 reliably drains remainingJobs to 0 first.
+					time.Sleep(15 * time.Millisecond)
+				}
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[]}`)
+			})
+			mux.HandleFunc("/apis/batch/v1/namespaces/"+nsName+"/jobs", func(w http.ResponseWriter, r *http.Request) {
+				switch nsName {
+				case "ns-01":
+					if r.URL.Query().Get("continue") == "" {
+						var items []string
+						for i := 0; i < 5; i++ {
+							items = append(items, fmt.Sprintf(`{"metadata":{"name":"j-%d","namespace":"ns-01","creationTimestamp":"2026-01-01T00:00:00Z"}}`, i))
+						}
+						writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","metadata":{"continue":"p2"},"items":[`+strings.Join(items, ",")+`]}`)
+						return
+					}
+					if page2HasJob.Load() {
+						writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[{"metadata":{"name":"j-extra-p2","namespace":"ns-01","creationTimestamp":"2026-01-01T00:00:00Z"}}]}`)
+						return
+					}
+					writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+				case "ns-03":
+					if ns03HasJob.Load() {
+						writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[{"metadata":{"name":"j-extra-ns3","namespace":"ns-03","creationTimestamp":"2026-01-01T00:00:00Z"}}]}`)
+						return
+					}
+					writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+				default:
+					writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+				}
+			})
+		}
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		p, err := NewK8sProviderFromRESTConfig("jobs-exact", "default", &rest.Config{Host: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.workers = 4
+		p.maxJobsTotal = 5
+
+		// 1. Exact 5 Jobs on ns-01 page 1, empty page 2, empty ns-02..ns-04 -> Truncated MUST be false.
+		for run := 0; run < 3; run++ {
+			res, err := p.ListJobs(context.Background())
+			if err != nil {
+				t.Fatalf("run %d: %v", run, err)
+			}
+			if res.History == nil || res.History.UnattributedRuns != 5 {
+				t.Fatalf("K1 run %d: expected exact 5 UnattributedRuns, got %+v", run, res.History)
+			}
+			if res.History.Truncated {
+				t.Fatalf("K1 run %d: exact Jobs budget with empty continue page & empty trailing namespaces falsely set Truncated=true (warnings=%v)", run, res.Warnings)
+			}
+		}
+
+		// 2. Real Job on ns-01 page 2 -> Truncated MUST be true and total still exact 5.
+		page2HasJob.Store(true)
+		resP2, err := p.ListJobs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resP2.History == nil || resP2.History.UnattributedRuns != 5 || !resP2.History.Truncated {
+			t.Fatalf("K1: expected exact 5 Jobs + Truncated=true when page 2 has an extra Job, got %+v", resP2.History)
+		}
+
+		// 3. Empty page 2, real Job in trailing ns-03 -> Truncated MUST be true and total still exact 5.
+		page2HasJob.Store(false)
+		ns03HasJob.Store(true)
+		resNS3, err := p.ListJobs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resNS3.History == nil || resNS3.History.UnattributedRuns != 5 || !resNS3.History.Truncated {
+			t.Fatalf("K1: expected exact 5 Jobs + Truncated=true when trailing ns-03 has an extra Job, got %+v", resNS3.History)
+		}
+	})
+
+	// (c) Single-namespace CronJob pagination where page 1 fills exact maxCronJobsTotal
+	// with a continue token pointing to an empty page 2 MUST NOT report Truncated=true.
+	t.Run("cronjobs_exact_budget_empty_continue_page", func(t *testing.T) {
+		var p2HasCJ atomic.Bool
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[{"metadata":{"name":"ns-only"}}]}`)
+		})
+		mux.HandleFunc("/apis/batch/v1/namespaces/ns-only/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("continue") == "" {
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","metadata":{"continue":"p2"},"items":[`+
+					`{"metadata":{"name":"cj-1","namespace":"ns-only","uid":"u1"},"spec":{"schedule":"0 1 * * *"}},`+
+					`{"metadata":{"name":"cj-2","namespace":"ns-only","uid":"u2"},"spec":{"schedule":"0 2 * * *"}}]}`)
+				return
+			}
+			if p2HasCJ.Load() {
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[{"metadata":{"name":"cj-3","namespace":"ns-only","uid":"u3"},"spec":{"schedule":"0 3 * * *"}}]}`)
+				return
+			}
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[]}`)
+		})
+		mux.HandleFunc("/apis/batch/v1/namespaces/ns-only/jobs", func(w http.ResponseWriter, r *http.Request) {
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		p, err := NewK8sProviderFromRESTConfig("cj-cont-exact", "default", &rest.Config{Host: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.maxCronJobsTotal = 2
+
+		resEmpty, err := p.ListJobs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resEmpty.Jobs) != 2 || (resEmpty.History != nil && resEmpty.History.Truncated) {
+			t.Fatalf("K1: exact CronJob budget with empty continue page falsely set Truncated=true: jobs=%d hist=%+v", len(resEmpty.Jobs), resEmpty.History)
+		}
+
+		p2HasCJ.Store(true)
+		resMore, err := p.ListJobs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resMore.Jobs) != 2 || resMore.History == nil || !resMore.History.Truncated {
+			t.Fatalf("K1: expected capped 2 CronJobs + Truncated=true when page 2 has an extra CronJob, got jobs=%d hist=%+v", len(resMore.Jobs), resMore.History)
 		}
 	})
 }

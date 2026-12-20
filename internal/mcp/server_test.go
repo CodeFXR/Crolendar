@@ -965,8 +965,24 @@ func TestAuditR3_P1_MCPDeadlineOverridesLongCallerDeadline(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Fatalf("P1: handleListProposals ignored mcpProposalToolTimeout under 1h caller deadline (elapsed=%v)", elapsed)
 	}
-	// Either returned timeout error OR DriftUnknown (never DriftDrifted!).
-	if err == nil && len(out.Proposals) > 0 && out.Proposals[0].Drift == string(core.DriftDrifted) {
-		t.Fatalf("P1: timeout masqueraded as DriftDrifted: %+v", out.Proposals[0])
+	// Either returned timeout error OR DriftUnknown + UIStatus "unknown" (never "drifted" or "done"!).
+	if err == nil && len(out.Proposals) > 0 {
+		if out.Proposals[0].Drift != string(core.DriftUnknown) || out.Proposals[0].UIStatus != "unknown" {
+			t.Fatalf("P1: timeout masqueraded as drift=%q ui_status=%q (want unknown/unknown): %+v", out.Proposals[0].Drift, out.Proposals[0].UIStatus, out.Proposals[0])
+		}
+	}
+
+	// Also verify handleGetProposal honors mcpProposalToolTimeout under a 1h caller deadline
+	// and surfaces Drift="unknown" + UIStatus="unknown" (never "done" or "drifted").
+	startGet := time.Now()
+	_, getOut, getErr := srv.handleGetProposal(longCtx, nil, GetProposalInput{ProposalID: p.ID})
+	if time.Since(startGet) > 2*time.Second {
+		t.Fatalf("P1: handleGetProposal ignored mcpProposalToolTimeout under 1h caller deadline (elapsed=%v)", time.Since(startGet))
+	}
+	if getErr != nil {
+		t.Fatalf("P1: unexpected handleGetProposal error: %v", getErr)
+	}
+	if getOut.Proposal.Drift != string(core.DriftUnknown) || getOut.Proposal.UIStatus != "unknown" {
+		t.Fatalf("P1: handleGetProposal timeout masqueraded as drift=%q ui_status=%q (want unknown/unknown)", getOut.Proposal.Drift, getOut.Proposal.UIStatus)
 	}
 }

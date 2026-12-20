@@ -155,7 +155,7 @@ func runProposalsList(ctx context.Context, prog string, args []string, stdout, s
 		fmt.Fprintf(stderr, "%s proposals error: %v\n", prog, err)
 		return 1
 	}
-	ps, warns, err := store.List()
+	ps, warns, err := store.ListContext(ctx)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s proposals error: %v\n", prog, err)
 		return 1
@@ -308,6 +308,8 @@ func runShowProposalCLI(prog string, args []string, stdout, stderr io.Writer) in
 		fmt.Fprintf(stdout, "DRIFTED:  %s\n", core.SanitizeText(prev.DriftDetail))
 	case core.DriftMissing:
 		fmt.Fprintf(stdout, "MISSING:  %s\n", core.SanitizeText(prev.DriftDetail))
+	case core.DriftUnknown:
+		fmt.Fprintf(stdout, "UNKNOWN:  %s\n", core.SanitizeText(prev.DriftDetail))
 	}
 	fmt.Fprintf(stdout, "\nExact Artifact (%s):\n%s\n", core.SanitizeText(prev.ArtifactTitle), sanitizeMultilineDisplay(prev.ArtifactText))
 	return 0
