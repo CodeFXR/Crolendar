@@ -76,6 +76,37 @@ func effectiveJobTimeZone(job JobSpec) string {
 	return strings.TrimSpace(job.TimeZone)
 }
 
+// validateExportTimeZone validates an explicit timezone for proposal creation,
+// storage, and export translation. Unlike read-only schedule parsing, exports
+// MUST reject literal "Local" (case-insensitive) because CRON_TZ=Local,
+// systemd OnCalendar=... Local, and Kubernetes CronJob timeZone="Local" are
+// rejected or misbehave on target schedulers.
+func validateExportTimeZone(raw string) (string, error) {
+	tz := strings.TrimSpace(raw)
+	if tz == "" {
+		return "", nil
+	}
+	if strings.EqualFold(tz, "local") {
+		suggested := DetectLocalTimeZone()
+		if suggested == "" {
+			suggested = "UTC"
+		}
+		return "", fmt.Errorf("timezone %q is not a concrete IANA timezone (CRON_TZ, systemd OnCalendar, and Kubernetes CronJob do not portably accept \"Local\"); omit --timezone for machine local time or specify a concrete IANA zone such as %q", SanitizeText(tz), suggested)
+	}
+	norm, _, err := ValidateTimeZone(tz)
+	if err != nil {
+		return "", err
+	}
+	if strings.EqualFold(norm, "local") {
+		suggested := DetectLocalTimeZone()
+		if suggested == "" {
+			suggested = "UTC"
+		}
+		return "", fmt.Errorf("timezone %q is not a concrete IANA timezone; omit --timezone for machine local time or specify a concrete IANA zone such as %q", SanitizeText(tz), suggested)
+	}
+	return norm, nil
+}
+
 // TranslateScheduleToSystemd translates a JobSpec's declarative Schedule into
 // one or more systemd.time(7) OnCalendar expressions and proves 91-day
 // occurrence equivalence against the core engine (EB-11, EB-12).
@@ -83,11 +114,9 @@ func TranslateScheduleToSystemd(job JobSpec, now time.Time) ([]string, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	explicitTZ := effectiveJobTimeZone(job)
-	if explicitTZ != "" {
-		if _, _, err := ValidateTimeZone(explicitTZ); err != nil {
-			return nil, fmt.Errorf("invalid timezone for systemd export: %w", err)
-		}
+	explicitTZ, err := validateExportTimeZone(effectiveJobTimeZone(job))
+	if err != nil {
+		return nil, fmt.Errorf("invalid timezone for systemd export: %w", err)
 	}
 
 	var exprs []string
@@ -114,6 +143,13 @@ func TranslateScheduleToSystemd(job JobSpec, now time.Time) ([]string, error) {
 			}
 			if warn != "" {
 				return nil, fmt.Errorf("invalid OnCalendar expression %q: %s", SanitizeText(clean), SanitizeText(warn))
+			}
+			if rule.tzName == "" && explicitTZ == "" && rule.hasExplicitLocal {
+				suggested := DetectLocalTimeZone()
+				if suggested == "" {
+					suggested = "UTC"
+				}
+				return nil, fmt.Errorf("invalid OnCalendar expression %q: literal \"Local\" timezone is not accepted by systemd timers; omit \"Local\" for machine local time or specify a concrete IANA zone such as %q", SanitizeText(clean), suggested)
 			}
 			if rule.tzName == "" && explicitTZ != "" {
 				if rule.hasExplicitLocal {
@@ -299,11 +335,9 @@ func TranslateScheduleToCron(job JobSpec, now time.Time) (cronExpr string, expli
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	explicitTZ = effectiveJobTimeZone(job)
-	if explicitTZ != "" {
-		if _, _, err := ValidateTimeZone(explicitTZ); err != nil {
-			return "", "", fmt.Errorf("invalid timezone for cron export: %w", err)
-		}
+	explicitTZ, err = validateExportTimeZone(effectiveJobTimeZone(job))
+	if err != nil {
+		return "", "", fmt.Errorf("invalid timezone for cron export: %w", err)
 	}
 
 	switch job.Schedule.Kind {
@@ -341,16 +375,17 @@ func TranslateScheduleToCron(job JobSpec, now time.Time) (cronExpr string, expli
 		if len(job.Schedule.Calendars) != 1 {
 			return "", "", errors.New("multi-rule systemd OnCalendar schedules cannot be represented as a single 5-field cron expression (EB-11)")
 		}
-		cExpr, tzFromCal, convErr := systemdCalendarToCron(job.Schedule.Calendars[0])
+		cExpr, tzFromCal, convErr := systemdCalendarToCron(job.Schedule.Calendars[0], explicitTZ)
 		if convErr != nil {
 			return "", "", convErr
 		}
 		cronExpr = cExpr
 		if tzFromCal != "" {
-			if _, _, tzErr := ValidateTimeZone(tzFromCal); tzErr != nil {
+			normCalTZ, tzErr := validateExportTimeZone(tzFromCal)
+			if tzErr != nil {
 				return "", "", fmt.Errorf("invalid timezone in OnCalendar expression for cron export: %w", tzErr)
 			}
-			explicitTZ = tzFromCal
+			explicitTZ = normCalTZ
 		}
 	default:
 		return "", "", fmt.Errorf("unsupported schedule kind %q for cron export", job.Schedule.Kind)
@@ -369,7 +404,7 @@ func TranslateScheduleToCron(job JobSpec, now time.Time) (cronExpr string, expli
 // systemdCalendarToCron converts a single simple systemd OnCalendar rule to a
 // 5-field cron expression ONLY when it can be represented without loss (no sub-minute
 // seconds, no year restrictions, no reverse '~' month-end days, no combined DOM+DOW AND).
-func systemdCalendarToCron(raw string) (string, string, error) {
+func systemdCalendarToCron(raw, explicitTZ string) (string, string, error) {
 	clean := strings.TrimSpace(raw)
 	if err := rejectCommandControlOrSpoof("calendar expression", clean); err != nil {
 		return "", "", err
@@ -380,6 +415,13 @@ func systemdCalendarToCron(raw string) (string, string, error) {
 	}
 	if warn != "" {
 		return "", "", fmt.Errorf("invalid OnCalendar expression: %s", SanitizeText(warn))
+	}
+	if rule.tzName == "" && explicitTZ == "" && rule.hasExplicitLocal {
+		suggested := DetectLocalTimeZone()
+		if suggested == "" {
+			suggested = "UTC"
+		}
+		return "", "", fmt.Errorf("invalid OnCalendar expression: literal \"Local\" timezone is not a concrete IANA timezone; omit \"Local\" for machine local time or specify a concrete IANA zone such as %q", suggested)
 	}
 	if rule.hasYearFilter {
 		return "", "", errors.New("year-restricted OnCalendar schedule cannot be represented in 5-field cron (EB-11)")

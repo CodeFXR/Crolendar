@@ -405,15 +405,16 @@ func (s *Server) hostLabelForTarget(target string) string {
 type ListSourcesInput struct{}
 
 type SourceStatusItem struct {
-	Name         string               `json:"name"`
-	Kind         core.SourceKind      `json:"kind"`
-	Label        string               `json:"label,omitempty"`
-	Count        int                  `json:"count"`
-	SkippedCount int                  `json:"skipped_count,omitempty"`
-	Status       string               `json:"status"`
-	Error        string               `json:"error,omitempty"`
-	Warnings     []string             `json:"warnings,omitempty"`
-	History      *core.HistorySummary `json:"history,omitempty"`
+	Name               string               `json:"name"`
+	Kind               core.SourceKind      `json:"kind"`
+	Label              string               `json:"label,omitempty"`
+	Count              int                  `json:"count"`
+	SkippedCount       int                  `json:"skipped_count,omitempty"`
+	Status             string               `json:"status"`
+	UnavailableSources []string             `json:"unavailable_sources,omitempty"`
+	Error              string               `json:"error,omitempty"`
+	Warnings           []string             `json:"warnings,omitempty"`
+	History            *core.HistorySummary `json:"history,omitempty"`
 }
 
 type ListSourcesOutput struct {
@@ -438,8 +439,16 @@ func (s *Server) handleListSources(ctx context.Context, _ *mcp.CallToolRequest, 
 		if st.Err != nil {
 			status = "error"
 			errStr = truncateBytes(core.SanitizeText(st.Err.Error()), 512)
+		} else if st.Unavailable {
+			status = "unavailable"
 		} else if len(st.Warnings) > 0 {
 			status = "warning"
+		}
+		var unavailSources []string
+		for _, us := range st.UnavailableSources {
+			if clean := truncateBytes(core.SanitizeText(us), 128); clean != "" && len(unavailSources) < 16 {
+				unavailSources = append(unavailSources, clean)
+			}
 		}
 		label := ""
 		if kind == core.SourceKindHost {
@@ -451,15 +460,16 @@ func (s *Server) handleListSources(ctx context.Context, _ *mcp.CallToolRequest, 
 			histCopy = &h
 		}
 		items = append(items, SourceStatusItem{
-			Name:         truncateBytes(core.SanitizeText(st.Name), 256),
-			Kind:         kind,
-			Label:        truncateBytes(label, 128),
-			Count:        st.Count,
-			SkippedCount: st.SkippedCount,
-			Status:       status,
-			Error:        errStr,
-			Warnings:     capWarnings(st.Warnings),
-			History:      histCopy,
+			Name:               truncateBytes(core.SanitizeText(st.Name), 256),
+			Kind:               kind,
+			Label:              truncateBytes(label, 128),
+			Count:              st.Count,
+			SkippedCount:       st.SkippedCount,
+			Status:             status,
+			UnavailableSources: unavailSources,
+			Error:              errStr,
+			Warnings:           capWarnings(st.Warnings),
+			History:            histCopy,
 		})
 	}
 
@@ -865,7 +875,7 @@ func (s *Server) handleGetRunHistory(ctx context.Context, _ *mcp.CallToolRequest
 }
 
 func classifyHistoryState(j core.JobSpec, h core.HistorySummary) string {
-	if j.Source == core.OwnJobsSource {
+	if j.Source == core.OwnJobsSource || core.JobSchedulerKind(j) == core.OwnJobsSource {
 		return "no_executor"
 	}
 	if j.LastRun != nil || len(j.RecentRuns) > 0 {
@@ -888,12 +898,12 @@ func mcpSourceCovered(j core.JobSpec, h core.HistorySummary) bool {
 		return false
 	}
 	want := ""
-	switch {
-	case j.Source == "systemd":
+	switch core.JobSchedulerKind(j) {
+	case "systemd":
 		want = "systemd"
-	case j.Source == "cron":
+	case "cron":
 		want = "cron"
-	case j.SourceKind() == core.SourceKindCluster:
+	case "k8s":
 		want = "kubernetes"
 	}
 	if want == "" {

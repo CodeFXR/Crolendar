@@ -32,6 +32,7 @@ type DumpProviderStatus struct {
 	Kind         SourceKind      `json:"kind,omitempty"`
 	Count        int             `json:"count"`
 	SkippedCount int             `json:"skipped_count,omitempty"`
+	Unavailable  bool            `json:"unavailable,omitempty"`
 	Warnings     []string        `json:"warnings,omitempty"`
 	Error        string          `json:"error,omitempty"`
 	History      *HistorySummary `json:"history,omitempty"`
@@ -172,6 +173,7 @@ func BuildDumpEnvelope(res ProviderLoadResult, hostTZ string, now time.Time) (Du
 			Kind:         st.Kind,
 			Count:        count,
 			SkippedCount: skipped,
+			Unavailable:  st.Unavailable,
 			Warnings:     sanitizeAndCapWarnings(st.Warnings),
 			Error:        errMsg,
 			History:      stHist,

@@ -366,7 +366,9 @@ func inspectHostKeyCmd(ctx context.Context, fn func(context.Context, string) ssh
 
 func trustHostKeysCmd(fn func(sshinit.HostKeyInspection) error, gen uint64, target string, insp sshinit.HostKeyInspection) tea.Cmd {
 	if fn == nil {
-		fn = sshinit.TrustHostKeys
+		fn = func(i sshinit.HostKeyInspection) error {
+			return sshinit.TrustHostKeysWithActor(i, "user:tui")
+		}
 	}
 	return func() tea.Msg {
 		return hostKeyTrustMsg{

@@ -1,6 +1,6 @@
 //go:build linux
 
-package proposalcli
+package core
 
 import (
 	"os"
@@ -8,7 +8,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func isTerminalFile(f *os.File) bool {
+// IsTerminalFile reports whether f is connected to an interactive terminal (TTY).
+func IsTerminalFile(f *os.File) bool {
 	if f == nil {
 		return false
 	}

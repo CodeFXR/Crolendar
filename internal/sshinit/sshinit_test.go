@@ -100,6 +100,7 @@ func TestInspectHostKeyChangedHardStopsAndRefusesTrust(t *testing.T) {
 
 func TestInspectHostKeyUnknownAndTrustAtomicAppend(t *testing.T) {
 	tmpDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
 	sshDir := filepath.Join(tmpDir, ".ssh")
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -155,6 +156,7 @@ func TestTrustHostKeysRefusesSymlinkKnownHosts(t *testing.T) {
 		t.Skip("symlink test on unix only")
 	}
 	tmpDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
 	sshDir := filepath.Join(tmpDir, ".ssh")
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -238,6 +240,7 @@ func TestBuildCopyIDCmdStrictAndOptionSafe(t *testing.T) {
 func TestAuditF3F5_FailClosedKeygenAndUnmodeledSSHConfig(t *testing.T) {
 	// F3: ssh-keygen -F error must fail closed (never fall through to HostKeyUnknown).
 	tmpDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
 	kh := filepath.Join(tmpDir, "known_hosts")
 	if err := os.WriteFile(kh, []byte("other.host ssh-ed25519 AAAA\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -353,12 +356,27 @@ func TestAuditR2_F2_DetectRemoteArchEnforcesUpdateHostKeysNo(t *testing.T) {
 		t.Fatalf("expected ssh binary, got %q", gotName)
 	}
 	joined := strings.Join(gotArgs, " ")
-	for _, want := range []string{"BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "-- prod-1"} {
+	for _, want := range []string{"BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "PermitLocalCommand=no", "-- prod-1"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("F2: detectRemoteArch missing %q in argv: %v", want, gotArgs)
 		}
 	}
 	if info.OS != "linux" || info.Arch != "amd64" {
 		t.Fatalf("expected linux/amd64 arch info, got %+v", info)
+	}
+	// Also assert PermitLocalCommand=no on interactive onboarding builders.
+	copyCmd, err := BuildCopyIDCmd("ops@192.168.1.50", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(copyCmd.Args, " "), "PermitLocalCommand=no") {
+		t.Fatalf("expected PermitLocalCommand=no in BuildCopyIDCmd: %v", copyCmd.Args)
+	}
+	interCmd, err := BuildInteractiveHostKeyCmd("ops@192.168.1.50")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(interCmd.Args, " "), "PermitLocalCommand=no") {
+		t.Fatalf("expected PermitLocalCommand=no in BuildInteractiveHostKeyCmd: %v", interCmd.Args)
 	}
 }

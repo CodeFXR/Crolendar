@@ -715,3 +715,118 @@ func TestCronProviderMissingBinaryAutoSkipsCleanly(t *testing.T) {
 		t.Fatal("expected explicit missing --crontab file to return an error")
 	}
 }
+
+func TestPreV030_CronAutoSkipEverSucceededGuardAndDumpPropagation(t *testing.T) {
+	// (a) Ever-succeeded guard: after crontab succeeds once (even with 0 jobs),
+	// subsequent disappearance MUST return an error, NOT silent Unavailable.
+	p := NewCronProvider("")
+	call := 0
+	p.runCmd = func(ctx context.Context) (string, bool, error) {
+		call++
+		if call == 1 {
+			return "", false, nil // succeeded cleanly with empty crontab
+		}
+		return "", true, nil // crontab disappeared on reload
+	}
+	res1, err := p.ListJobs(context.Background())
+	if err != nil || res1.Unavailable {
+		t.Fatalf("expected initial empty crontab load to succeed cleanly, res=%+v err=%v", res1, err)
+	}
+	res2, err := p.ListJobs(context.Background())
+	if err == nil || res2.Unavailable || !strings.Contains(err.Error(), "previously available") {
+		t.Fatalf("expected disappearance after prior success to fail loudly, res=%+v err=%v", res2, err)
+	}
+
+	// (b) DumpEnvelope round-trips DumpProviderStatus.Unavailable=true.
+	env, err := BuildDumpEnvelope(ProviderLoadResult{
+		Statuses: []ProviderStatus{
+			{Name: "cron", Kind: SourceKindLocal, Count: 0, Unavailable: true},
+			{Name: "systemd", Kind: SourceKindLocal, Count: 0},
+		},
+	}, "UTC", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := EncodeDumpEnvelope(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeDumpEnvelope(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Statuses) != 2 || !decoded.Statuses[0].Unavailable || decoded.Statuses[1].Unavailable {
+		t.Fatalf("expected DumpProviderStatus.Unavailable preserved across wire, got %+v", decoded.Statuses)
+	}
+
+	// (c) SSHProvider surfaces remote unavailable sub-schedulers on UnavailableSources,
+	// distinguishes all-unavailable from clean-zero, and fails when all active schedulers fail.
+	sshPartial, err := NewSSHProvider("node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPartial.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+		return wire, false, "", 0, nil
+	}
+	sshRes, err := sshPartial.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected SSHProvider error: %v", err)
+	}
+	if sshRes.Unavailable || len(sshRes.UnavailableSources) != 1 || sshRes.UnavailableSources[0] != "cron" {
+		t.Fatalf("expected Unavailable=false and UnavailableSources=[cron], got %+v", sshRes)
+	}
+
+	// All remote schedulers unavailable -> SSHProvider marks Unavailable=true.
+	allUnavailWire, err := EncodeDumpEnvelope(DumpEnvelope{
+		SchemaVersion: CurrentDumpSchemaVersion,
+		HostTimeZone:  "UTC",
+		Jobs:          []JobSpec{},
+		Statuses: []DumpProviderStatus{
+			{Name: "cron", Kind: SourceKindLocal, Unavailable: true},
+			{Name: "systemd", Kind: SourceKindLocal, Unavailable: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshAllUnavail, _ := NewSSHProvider("node-b")
+	sshAllUnavail.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+		return allUnavailWire, false, "", 0, nil
+	}
+	allRes, err := sshAllUnavail.ListJobs(context.Background())
+	if err != nil || !allRes.Unavailable || len(allRes.UnavailableSources) != 2 {
+		t.Fatalf("expected all-unavailable remote host to surface Unavailable=true, res=%+v err=%v", allRes, err)
+	}
+
+	// Remote cron unavailable + remote systemd failed -> must return an error, NOT silent ok.
+	unavailPlusErrWire, err := EncodeDumpEnvelope(DumpEnvelope{
+		SchemaVersion: CurrentDumpSchemaVersion,
+		HostTimeZone:  "UTC",
+		Jobs:          []JobSpec{},
+		Statuses: []DumpProviderStatus{
+			{Name: "cron", Kind: SourceKindLocal, Unavailable: true},
+			{Name: "systemd", Kind: SourceKindLocal, Error: "systemctl failed"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshErr, _ := NewSSHProvider("node-c")
+	sshErr.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+		return unavailPlusErrWire, false, "", 0, nil
+	}
+	if _, err := sshErr.ListJobs(context.Background()); err == nil {
+		t.Fatal("expected remote host with cron unavailable + systemd errored to return an error")
+	}
+
+	// (d) BuildSSHArgs & BuildSSHFallbackArgs enforce PermitLocalCommand=no.
+	for _, argsFn := range []func(string) ([]string, error){BuildSSHArgs, BuildSSHFallbackArgs} {
+		args, err := argsFn("prod-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(args, " "), "PermitLocalCommand=no") {
+			t.Fatalf("expected PermitLocalCommand=no in SSH argv, got %v", args)
+		}
+	}
+}

@@ -35,7 +35,7 @@ func (o IOOptions) normalized() IOOptions {
 	}
 	if o.IsTTY == nil {
 		if f, ok := o.Stdin.(*os.File); ok {
-			o.IsTTY = func() bool { return isTerminalFile(f) }
+			o.IsTTY = func() bool { return core.IsTerminalFile(f) }
 		} else {
 			o.IsTTY = func() bool { return false }
 		}
@@ -105,7 +105,7 @@ func requireInteractiveConfirm(prog, action, prompt string, opts IOOptions) bool
 		return false
 	}
 	fmt.Fprint(opts.Stderr, prompt)
-	r := bufio.NewReader(opts.Stdin)
+	r := bufio.NewReader(io.LimitReader(opts.Stdin, 4096))
 	line, err := r.ReadString('\n')
 	if err != nil && strings.TrimSpace(line) == "" {
 		fmt.Fprintf(opts.Stderr, "%s %s aborted: confirmation not given\n", prog, action)
@@ -116,6 +116,78 @@ func requireInteractiveConfirm(prog, action, prompt string, opts IOOptions) bool
 		return false
 	}
 	return true
+}
+
+func proposalDestinationDisplay(prop core.Proposal, prev *core.ProposalPreview, k8sOutFlag string) string {
+	if prev != nil && strings.TrimSpace(prev.ArtifactTitle) != "" {
+		return core.SanitizeText(prev.ArtifactTitle)
+	}
+	switch prop.Target {
+	case core.ExportTargetSystemd:
+		if prop.Export != nil && len(prop.Export.WrittenPaths) > 0 {
+			return strings.Join(sanitizeList(prop.Export.WrittenPaths), ", ")
+		}
+		return fmt.Sprintf("~/.config/systemd/user/crolendar-%s.{service,timer}", core.SanitizeText(prop.ID))
+	case core.ExportTargetCrontab:
+		return fmt.Sprintf("user crontab managed block (crolendar:%s)", core.SanitizeText(prop.ID))
+	case core.ExportTargetK8sYAML:
+		dest := strings.TrimSpace(prop.K8sOutputPath)
+		if dest == "" {
+			dest = strings.TrimSpace(k8sOutFlag)
+		}
+		if dest == "" && prop.Export != nil && len(prop.Export.WrittenPaths) > 0 {
+			dest = prop.Export.WrittenPaths[0]
+		}
+		if dest == "" {
+			return "<unset>"
+		}
+		return "Kubernetes CronJob YAML -> " + core.SanitizeText(dest)
+	default:
+		return core.SanitizeText(string(prop.Target))
+	}
+}
+
+func formatApproveConfirmPrompt(prop core.Proposal, prev *core.ProposalPreview, hashClean, k8sOutFlag string, forceDrift bool) string {
+	schedule := core.HumanScheduleSummary(prop.Job)
+	if prev != nil && strings.TrimSpace(prev.HumanSchedule) != "" {
+		schedule = prev.HumanSchedule
+	}
+	forceDriftText := "no (refuse if artifact drifted)"
+	if forceDrift {
+		forceDriftText = "YES (will overwrite drifted artifact)"
+	}
+	var b strings.Builder
+	b.WriteString("Review and confirm approve + export:\n")
+	fmt.Fprintf(&b, "  ID:          %s\n", core.SanitizeText(prop.ID))
+	fmt.Fprintf(&b, "  Title:       %s\n", core.SanitizeText(prop.Job.Title))
+	fmt.Fprintf(&b, "  Target:      %s\n", core.SanitizeText(string(prop.Target)))
+	fmt.Fprintf(&b, "  Destination: %s\n", proposalDestinationDisplay(prop, prev, k8sOutFlag))
+	fmt.Fprintf(&b, "  Command:     %s\n", core.SanitizeText(prop.Command))
+	fmt.Fprintf(&b, "  Schedule:    %s\n", core.SanitizeText(schedule))
+	fmt.Fprintf(&b, "  Hash:        %s\n", core.SanitizeText(hashClean))
+	fmt.Fprintf(&b, "  Force-drift: %s\n", forceDriftText)
+	if prev != nil && prev.Drift != core.DriftNone && prev.Drift != core.DriftClean {
+		fmt.Fprintf(&b, "  Drift state: %s (%s)\n", core.SanitizeText(string(prev.Drift)), core.SanitizeText(prev.DriftDetail))
+	}
+	b.WriteString("Type 'yes' to approve and export: ")
+	return b.String()
+}
+
+func formatRemoveExportConfirmPrompt(prop core.Proposal, forceDrift bool) string {
+	forceDriftText := "no (refuse if artifact drifted)"
+	if forceDrift {
+		forceDriftText = "YES (will remove drifted artifact)"
+	}
+	var b strings.Builder
+	b.WriteString("Review and confirm remove-export:\n")
+	fmt.Fprintf(&b, "  ID:          %s\n", core.SanitizeText(prop.ID))
+	fmt.Fprintf(&b, "  Title:       %s\n", core.SanitizeText(prop.Job.Title))
+	fmt.Fprintf(&b, "  Target:      %s\n", core.SanitizeText(string(prop.Target)))
+	fmt.Fprintf(&b, "  Destination: %s\n", proposalDestinationDisplay(prop, nil, ""))
+	fmt.Fprintf(&b, "  Command:     %s\n", core.SanitizeText(prop.Command))
+	fmt.Fprintf(&b, "  Force-drift: %s\n", forceDriftText)
+	b.WriteString("Type 'yes' to remove exported artifact(s): ")
+	return b.String()
 }
 
 func sanitizeMultilineDisplay(s string) string {
@@ -380,13 +452,8 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 		return 2
 	}
 	propID := fs.Arg(0)
-	shortHash := core.SanitizeText(hashClean)
-	if len(shortHash) > 12 {
-		shortHash = shortHash[:12]
-	}
-	prompt := fmt.Sprintf("Confirm approve and export of %s (hash %s)? Type 'yes' to continue: ",
-		core.SanitizeText(propID), shortHash)
-	if !requireInteractiveConfirm(prog, "approve", prompt, opts) {
+	if !opts.IsTTY() {
+		fmt.Fprintf(opts.Stderr, "%s approve error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog)
 		return 1
 	}
 	store, err := core.NewProposalStore(*propPath)
@@ -402,6 +469,22 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 	exportOpts := core.ExportOptions{
 		K8sOutputPath: *k8sOut,
 		ForceDrift:    *forceDrift,
+	}
+	// T-03: Load and render the exact proposal summary into the interactive
+	// confirmation prompt itself so approval is never blind (command, target,
+	// destination, schedule, hash, and force-drift state).
+	propToConfirm, err := store.GetContext(ctx, propID)
+	if err != nil {
+		fmt.Fprintf(opts.Stderr, "%s approve error: %v\n", prog, err)
+		return 1
+	}
+	var prevPtr *core.ProposalPreview
+	if prev, prevErr := core.RenderProposalPreviewContext(ctx, propToConfirm, exportOpts, time.Now()); prevErr == nil {
+		prevPtr = &prev
+	}
+	prompt := formatApproveConfirmPrompt(propToConfirm, prevPtr, hashClean, *k8sOut, *forceDrift)
+	if !requireInteractiveConfirm(prog, "approve", prompt, opts) {
+		return 1
 	}
 	prop, err := store.ApproveAndExport(ctx, approver, propID, hashClean, exportOpts)
 	if err != nil {
@@ -506,8 +589,8 @@ func runRemoveExportCLI(ctx context.Context, prog string, args []string, opts IO
 		return 2
 	}
 	propID := fs.Arg(0)
-	prompt := fmt.Sprintf("Confirm remove-export of %s? Type 'yes' to continue: ", core.SanitizeText(propID))
-	if !requireInteractiveConfirm(prog, "remove-export", prompt, opts) {
+	if !opts.IsTTY() {
+		fmt.Fprintf(opts.Stderr, "%s remove-export error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog)
 		return 1
 	}
 	store, err := core.NewProposalStore(*propPath)
@@ -518,6 +601,15 @@ func runRemoveExportCLI(ctx context.Context, prog string, args []string, opts IO
 	approver, err := core.NewHumanApprover("cli")
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "%s remove-export error: %v\n", prog, err)
+		return 1
+	}
+	propToRemove, err := store.GetContext(ctx, propID)
+	if err != nil {
+		fmt.Fprintf(opts.Stderr, "%s remove-export error: %v\n", prog, err)
+		return 1
+	}
+	prompt := formatRemoveExportConfirmPrompt(propToRemove, *forceDrift)
+	if !requireInteractiveConfirm(prog, "remove-export", prompt, opts) {
 		return 1
 	}
 	_, summary, err := store.RemoveExport(ctx, approver, propID, core.ExportOptions{ForceDrift: *forceDrift})

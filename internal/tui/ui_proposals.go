@@ -787,7 +787,7 @@ func renderInboxView(m Model, width, height int) string {
 	case inboxModeConfirmDrift:
 		detail := "artifact hash mismatch on disk"
 		if m.view.inboxPreview != nil && m.view.inboxPreview.DriftDetail != "" {
-			detail = m.view.inboxPreview.DriftDetail
+			detail = core.SanitizeText(m.view.inboxPreview.DriftDetail)
 		}
 		opLabel := "overwrite"
 		if m.view.inboxDriftAction == "remove" {
@@ -796,8 +796,18 @@ func renderInboxView(m Model, width, height int) string {
 		lines = append(lines,
 			"",
 			errorTextStyle.Render("DRIFT DETECTED — EXPLICIT CONFIRMATION REQUIRED (EB-9)"),
-			truncateWidth("Reason: "+detail, innerW),
-			truncateWidth(fmt.Sprintf("You edited the exported artifact on disk. Proceed to %s anyway?", opLabel), innerW),
+		)
+		if prev := m.view.inboxPreview; prev != nil {
+			p := prev.Proposal
+			appendWrappedPlain(&lines, fmt.Sprintf("ID:          %s   Target: %s", core.SanitizeText(p.ID), core.SanitizeText(string(p.Target))), innerW)
+			appendWrappedPlain(&lines, fmt.Sprintf("Destination: %s", core.SanitizeText(prev.ArtifactTitle)), innerW)
+			appendWrappedPlain(&lines, fmt.Sprintf("Command:     %s", core.SanitizeText(p.Command)), innerW)
+			appendWrappedPlain(&lines, fmt.Sprintf("Schedule:    %s", core.SanitizeText(prev.HumanSchedule)), innerW)
+		}
+		appendWrappedStyled(&lines, fmt.Sprintf("Force-drift: YES (will %s drifted artifact)", opLabel), warnTextStyle, innerW)
+		appendWrappedPlain(&lines, "Reason:      "+detail, innerW)
+		appendWrappedPlain(&lines, fmt.Sprintf("You edited the exported artifact on disk. Proceed to %s anyway?", opLabel), innerW)
+		lines = append(lines,
 			"",
 			warnTextStyle.Render("[y] Yes, proceed over drifted artifact    [n/Esc] Cancel"),
 		)
@@ -865,20 +875,23 @@ func renderInboxView(m Model, width, height int) string {
 		var detailLines []string
 		appendWrappedPlain(&detailLines, fmt.Sprintf("ID:       %s   Status: %s   Target: %s", p.ID, statusStr, p.Target), innerW)
 		appendWrappedPlain(&detailLines, fmt.Sprintf("Proposer: %s   Age: %s   Hash: %s...", core.SanitizeText(p.Proposer), formatProposalAge(p.CreatedAt, time.Now()), hashShort), innerW)
-		appendWrappedPlain(&detailLines, fmt.Sprintf("Title:    %s", core.SanitizeText(p.Job.Title)), innerW)
-		if p.Target == core.ExportTargetK8sYAML {
-			outDisp := p.K8sOutputPath
-			if outDisp == "" {
-				outDisp = "<unset — press [o] to set and bind output path>"
-			}
-			appendWrappedPlain(&detailLines, fmt.Sprintf("Output:   %s", outDisp), innerW)
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Title:       %s", core.SanitizeText(p.Job.Title)), innerW)
+		destDisp := core.SanitizeText(prev.ArtifactTitle)
+		if p.Target == core.ExportTargetK8sYAML && strings.TrimSpace(p.K8sOutputPath) == "" {
+			destDisp = "<unset — press [o] to set and bind output path>"
 		}
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Destination: %s", destDisp), innerW)
 		if p.Reason != "" {
-			appendWrappedPlain(&detailLines, fmt.Sprintf("Reason:   %s", core.SanitizeText(p.Reason)), innerW)
+			appendWrappedPlain(&detailLines, fmt.Sprintf("Reason:      %s", core.SanitizeText(p.Reason)), innerW)
 		}
 		// Full command wrapped without truncation so zero characters can hide off-screen (EB-17).
-		appendWrappedPlain(&detailLines, fmt.Sprintf("Command:  %s", core.SanitizeText(p.Command)), innerW)
-		appendWrappedPlain(&detailLines, fmt.Sprintf("Schedule: %s", prev.HumanSchedule), innerW)
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Command:     %s", core.SanitizeText(p.Command)), innerW)
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Schedule:    %s", core.SanitizeText(prev.HumanSchedule)), innerW)
+		if prev.Drift == core.DriftDrifted {
+			appendWrappedStyled(&detailLines, "Force-drift: required ([a]/[d] opens explicit drift confirmation)", warnTextStyle, innerW)
+		} else {
+			appendWrappedPlain(&detailLines, "Force-drift: no (clean/protected)", innerW)
+		}
 		if prev.FirstInPast {
 			appendWrappedStyled(&detailLines, "Warning:  first occurrence is already in the past (EB-14)", warnTextStyle, innerW)
 		}

@@ -116,12 +116,13 @@ type JobOverride struct {
 // ProviderResult holds the declarative JobSpecs, non-fatal diagnostics, and optional
 // host history summary returned by a JobProvider.ListJobs call.
 type ProviderResult struct {
-	Jobs         []JobSpec
-	Warnings     []string
-	SkippedCount int
-	Unavailable  bool // true when an optional local scheduler binary/subsystem is absent in auto mode
-	History      *HistorySummary
-	Proposals    *DumpProposalsSummary
+	Jobs               []JobSpec
+	Warnings           []string
+	SkippedCount       int
+	Unavailable        bool     // true when an optional scheduler binary/subsystem is absent in auto mode
+	UnavailableSources []string // sub-schedulers unavailable on a composite/remote source (e.g. "cron" on ssh:<host>)
+	History            *HistorySummary
+	Proposals          *DumpProposalsSummary
 }
 
 // JobProvider defines the single read-only adapter contract for all job sources

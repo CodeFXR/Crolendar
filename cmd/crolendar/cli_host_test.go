@@ -24,6 +24,7 @@ func TestRunHostInitFullWorkflowAndSave(t *testing.T) {
 		stdin:   strings.NewReader("y\ny\n"),
 		stdout:  &out,
 		stderr:  &errBuf,
+		isTTY:   func() bool { return true },
 		version: "0.1.0",
 		hostTester: func(ctx context.Context, target string) core.SSHTestResult {
 			probe++
@@ -121,5 +122,48 @@ func TestRunHostInitChangedKeyHardStops(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), "HARD STOP") {
 		t.Fatalf("expected HARD STOP in stderr, got %q", errBuf.String())
+	}
+}
+
+func TestRunHostInitRequiresTTYForUnknownHostKeyTrust(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	var out, errBuf bytes.Buffer
+	trusted := false
+	deps := hostInitDeps{
+		stdin:   strings.NewReader("y\n"),
+		stdout:  &out,
+		stderr:  &errBuf,
+		isTTY:   func() bool { return false },
+		version: "0.2.0",
+		hostTester: func(ctx context.Context, target string) core.SSHTestResult {
+			return core.SSHTestResult{Target: target, Kind: core.SSHTestHostKey, Summary: "host-key: unknown"}
+		},
+		hostKeyInspector: func(ctx context.Context, target string) sshinit.HostKeyInspection {
+			return sshinit.HostKeyInspection{
+				Target:         target,
+				State:          sshinit.HostKeyUnknown,
+				KnownHostsPath: "/tmp/known_hosts",
+				Keys: []sshinit.ScannedKey{{
+					KeyType:     "ssh-ed25519",
+					Fingerprint: "SHA256:NonTTYTestFingerprint1234567890",
+					Line:        "10.0.0.6 ssh-ed25519 AAAA",
+				}},
+			}
+		},
+		hostKeyTruster: func(insp sshinit.HostKeyInspection) error {
+			trusted = true
+			return nil
+		},
+	}
+
+	code := runHostSubcommandWithDeps(context.Background(), []string{"init", "--config", cfgPath, "ops@10.0.0.6"}, deps)
+	if code != 1 {
+		t.Fatalf("expected exit 1 when trusting unknown host key on non-TTY stdin, got %d", code)
+	}
+	if trusted {
+		t.Fatal("hostKeyTruster must NOT be called when stdin is not a TTY")
+	}
+	if !strings.Contains(errBuf.String(), "TTY") {
+		t.Fatalf("expected TTY error in stderr, got %q", errBuf.String())
 	}
 }

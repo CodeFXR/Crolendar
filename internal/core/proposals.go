@@ -388,12 +388,18 @@ func validateStoredProposal(p Proposal) error {
 		if err := rejectCommandControlOrSpoof("proposal timezone", p.Job.TimeZone); err != nil {
 			return fmt.Errorf("proposal %s: %w", p.ID, err)
 		}
+		if _, err := validateExportTimeZone(p.Job.TimeZone); err != nil {
+			return fmt.Errorf("proposal %s: %w", p.ID, err)
+		}
 	}
 	if len(p.Job.Schedule.TimeZone) > 128 {
 		return fmt.Errorf("proposal %s schedule timezone exceeds 128-byte limit", p.ID)
 	}
 	if p.Job.Schedule.TimeZone != "" {
 		if err := rejectCommandControlOrSpoof("proposal schedule timezone", p.Job.Schedule.TimeZone); err != nil {
+			return fmt.Errorf("proposal %s: %w", p.ID, err)
+		}
+		if _, err := validateExportTimeZone(p.Job.Schedule.TimeZone); err != nil {
 			return fmt.Errorf("proposal %s: %w", p.ID, err)
 		}
 	}
@@ -419,6 +425,11 @@ func validateStoredProposal(p Proposal) error {
 		}
 		if err := rejectCommandControlOrSpoof("proposal calendar expression", cal); err != nil {
 			return fmt.Errorf("proposal %s: %w", p.ID, err)
+		}
+		if effectiveJobTimeZone(p.Job) == "" {
+			if rule, _, err := parseSystemdCalendarRule(strings.TrimSpace(cal)); err == nil && rule.hasExplicitLocal && rule.tzName == "" {
+				return fmt.Errorf("proposal %s calendar expression uses literal \"Local\" timezone without a concrete IANA zone", p.ID)
+			}
 		}
 	}
 	if len(p.Job.Schedule.Instants) > 64 {
@@ -1094,11 +1105,9 @@ func (s *ProposalStore) ProposeContext(ctx context.Context, in ProposeInput) (Pr
 		}
 	}
 
-	tz := strings.TrimSpace(in.TimeZone)
-	if tz != "" {
-		if _, _, err := ValidateTimeZone(tz); err != nil {
-			return Proposal{}, fmt.Errorf("invalid timezone: %w", err)
-		}
+	tz, err := validateExportTimeZone(in.TimeZone)
+	if err != nil {
+		return Proposal{}, fmt.Errorf("invalid timezone: %w", err)
 	}
 
 	kind := in.ScheduleKind
@@ -1107,7 +1116,6 @@ func (s *ProposalStore) ProposeContext(ctx context.Context, in ProposeInput) (Pr
 	}
 	var sched Schedule
 	var rawSched string
-	var err error
 	switch kind {
 	case ScheduleCron:
 		expr := strings.TrimSpace(in.ScheduleExpr)

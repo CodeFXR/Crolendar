@@ -117,6 +117,7 @@ func buildSSHArgsForCommand(host, remoteCmd string) ([]string, error) {
 		"-o", "BatchMode=yes",
 		"-o", "StrictHostKeyChecking=yes",
 		"-o", "UpdateHostKeys=no",
+		"-o", "PermitLocalCommand=no",
 		"-o", "ConnectTimeout=" + sshConnectTimeoutS,
 		"-o", "ServerAliveInterval=" + sshServerAliveIntS,
 		"-o", "ServerAliveCountMax=" + sshServerAliveCount,
@@ -203,18 +204,32 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	}
 
 	var warnings []string
+	var unavailableSources []string
+	seenUnavail := make(map[string]struct{})
 	skippedTotal := 0
-	allRemoteFailed := len(env.Statuses) > 0
+	anyRemoteOK := false
+	anyRemoteErr := false
+	anyRemoteUnavail := false
 	for _, st := range env.Statuses {
 		skippedTotal += st.SkippedCount
-		if st.Error == "" {
-			allRemoteFailed = false
-		} else {
+		if st.Error != "" {
+			anyRemoteErr = true
 			name := SanitizeText(st.Name)
 			if name == "" {
 				name = "remote"
 			}
 			warnings = append(warnings, fmt.Sprintf("%s (%s): %s", p.host, name, SanitizeText(st.Error)))
+		} else if st.Unavailable {
+			anyRemoteUnavail = true
+			name := truncateUTF8Bytes(SanitizeText(st.Name), maxJobKeyBytes)
+			if name != "" && len(unavailableSources) < maxDumpStatuses {
+				if _, dup := seenUnavail[name]; !dup {
+					seenUnavail[name] = struct{}{}
+					unavailableSources = append(unavailableSources, name)
+				}
+			}
+		} else {
+			anyRemoteOK = true
 		}
 		for _, w := range st.Warnings {
 			if clean := SanitizeText(w); clean != "" {
@@ -229,12 +244,14 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	}
 	warnings = sanitizeAndCapWarnings(warnings)
 
+	allRemoteFailed := len(env.Statuses) > 0 && anyRemoteErr && !anyRemoteOK
+	allRemoteUnavailable := len(env.Statuses) > 0 && anyRemoteUnavail && !anyRemoteOK && !anyRemoteErr
 	if len(env.Jobs) == 0 && allRemoteFailed {
 		detail := "all remote providers failed"
 		if len(warnings) > 0 {
 			detail = warnings[0]
 		}
-		return ProviderResult{Warnings: warnings, SkippedCount: skippedTotal}, fmt.Errorf("remote host %s: %s", p.host, detail)
+		return ProviderResult{Warnings: warnings, SkippedCount: skippedTotal, UnavailableSources: unavailableSources}, fmt.Errorf("remote host %s: %s", p.host, detail)
 	}
 
 	sourceName := p.Name()
@@ -268,11 +285,13 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	}
 
 	return ProviderResult{
-		Jobs:         jobs,
-		Warnings:     warnings,
-		SkippedCount: skippedTotal,
-		History:      env.History,
-		Proposals:    proposalsSummary,
+		Jobs:               jobs,
+		Warnings:           warnings,
+		SkippedCount:       skippedTotal,
+		Unavailable:        allRemoteUnavailable && len(jobs) == 0,
+		UnavailableSources: unavailableSources,
+		History:            env.History,
+		Proposals:          proposalsSummary,
 	}, nil
 }
 

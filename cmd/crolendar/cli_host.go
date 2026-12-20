@@ -18,6 +18,7 @@ type hostInitDeps struct {
 	stdin              io.Reader
 	stdout             io.Writer
 	stderr             io.Writer
+	isTTY              func() bool
 	version            string
 	hostTester         func(ctx context.Context, target string) core.SSHTestResult
 	hostKeyInspector   func(ctx context.Context, target string) sshinit.HostKeyInspection
@@ -29,13 +30,18 @@ type hostInitDeps struct {
 
 func defaultHostInitDeps() hostInitDeps {
 	return hostInitDeps{
-		stdin:              os.Stdin,
-		stdout:             os.Stdout,
-		stderr:             os.Stderr,
-		version:            core.ResolveVersion(version),
-		hostTester:         core.TestSSHHost,
-		hostKeyInspector:   sshinit.InspectHostKey,
-		hostKeyTruster:     sshinit.TrustHostKeys,
+		stdin:  os.Stdin,
+		stdout: os.Stdout,
+		stderr: os.Stderr,
+		isTTY: func() bool {
+			return core.IsTerminalFile(os.Stdin)
+		},
+		version:          core.ResolveVersion(version),
+		hostTester:       core.TestSSHHost,
+		hostKeyInspector: sshinit.InspectHostKey,
+		hostKeyTruster: func(insp sshinit.HostKeyInspection) error {
+			return sshinit.TrustHostKeysWithActor(insp, "user:cli")
+		},
 		localKeyInspector:  sshinit.InspectLocalKeys,
 		remoteArchDetector: sshinit.DetectRemoteArch,
 		runInteractive: func(cmd *exec.Cmd) error {
@@ -96,7 +102,15 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 		return 2
 	}
 	cleanLabel := strings.TrimSpace(core.SanitizeText(*label))
-	reader := bufio.NewReader(deps.stdin)
+	isTTY := deps.isTTY
+	if isTTY == nil {
+		if f, ok := deps.stdin.(*os.File); ok {
+			isTTY = func() bool { return core.IsTerminalFile(f) }
+		} else {
+			isTTY = func() bool { return false }
+		}
+	}
+	reader := bufio.NewReader(io.LimitReader(deps.stdin, 16*1024))
 
 	fmt.Fprintf(deps.stdout, "Probing %s (BatchMode=yes, StrictHostKeyChecking=yes)...\n", target)
 	res := deps.hostTester(ctx, target)
@@ -112,6 +126,10 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 			fmt.Fprintf(deps.stdout, "Unknown SSH host key for %s:\n", target)
 			for _, k := range insp.Keys {
 				fmt.Fprintf(deps.stdout, "  %s %s\n", k.KeyType, k.Fingerprint)
+			}
+			if !isTTY() {
+				fmt.Fprintln(deps.stderr, "crolendar host init error: interactive terminal (TTY) required to confirm and trust unknown SSH host keys (non-interactive stdin refused)")
+				return 1
 			}
 			if !promptYesNo(reader, deps.stdout, fmt.Sprintf("Trust and append to %s? [y/N]: ", insp.KnownHostsPath)) {
 				fmt.Fprintln(deps.stderr, "Aborted: host key not trusted.")

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,25 +30,37 @@ var cronPalette = []string{
 	"#EC4899",
 }
 
+type cronRunnerFunc func(ctx context.Context) (stdout string, unavailable bool, err error)
+
 // CronProvider reads local user cron jobs (via `crontab -l` or an explicit file path)
 // in read-only mode and converts them into declarative, JSON-serializable JobSpecs.
+// In auto-discovery mode (FilePath == ""), missing `crontab` reports Unavailable=true
+// on initial discovery; if `crontab` previously succeeded and later disappears, it
+// fails loudly rather than silently dropping cron coverage.
 type CronProvider struct {
 	FilePath string
+	runCmd   cronRunnerFunc
+
+	mu            sync.Mutex
+	everSucceeded bool
 }
 
 // NewCronProvider creates a read-only CronProvider. When filePath is empty, it reads
 // the current user's crontab via `crontab -l`.
-func NewCronProvider(filePath string) CronProvider {
-	return CronProvider{FilePath: filePath}
+func NewCronProvider(filePath string) *CronProvider {
+	return &CronProvider{FilePath: filePath}
 }
 
-func (p CronProvider) Name() string {
+func (p *CronProvider) Name() string {
 	return cronProviderSource
 }
 
-func (p CronProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
+func (p *CronProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if p == nil {
+		return ProviderResult{}, errors.New("cron provider is nil")
 	}
 	var raw string
 	var unavail bool
@@ -57,13 +70,28 @@ func (p CronProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		sourceRef = p.FilePath
 		raw, err = readCrontabFile(ctx, p.FilePath)
 	} else {
-		raw, unavail, err = readSystemCrontab(ctx)
+		p.mu.Lock()
+		prevEverSucceeded := p.everSucceeded
+		runner := p.runCmd
+		p.mu.Unlock()
+		if runner == nil {
+			runner = readSystemCrontab
+		}
+		raw, unavail, err = runner(ctx)
+		if err == nil && unavail {
+			if prevEverSucceeded {
+				return ProviderResult{}, errors.New("crontab command not found (previously available)")
+			}
+			return ProviderResult{Unavailable: true}, nil
+		}
+		if err == nil {
+			p.mu.Lock()
+			p.everSucceeded = true
+			p.mu.Unlock()
+		}
 	}
 	if err != nil {
 		return ProviderResult{}, err
-	}
-	if unavail {
-		return ProviderResult{Unavailable: true}, nil
 	}
 	items, warnings, skipped := parseCrontabFull(raw, sourceRef)
 	return ProviderResult{

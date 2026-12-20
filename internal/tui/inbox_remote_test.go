@@ -193,12 +193,25 @@ func TestAuditR2_L5_TUIExportFailedDriftedEntersConfirmDrift(t *testing.T) {
 		t.Fatalf("L5: expected loadProposalsCmd to record DriftDrifted for export_failed, got %q", m.view.proposalDrifts[p.ID])
 	}
 
-	// Open review screen and press 'a' -> must open inboxModeConfirmDrift (action="export").
+	// Open review screen -> verify T-03 review fields render visibly before approval.
 	m.openProposalReview(0)
+	reviewOut := renderInboxView(m, 96, 30)
+	for _, want := range []string{p.ID, "Destination:", "/usr/bin/true", "0 5 * * *", "Force-drift:"} {
+		if !strings.Contains(reviewOut, want) {
+			t.Fatalf("T-03: TUI inbox review view missing %q:\n%s", want, reviewOut)
+		}
+	}
+	// Press 'a' -> must open inboxModeConfirmDrift (action="export") with full T-03 summary.
 	m2, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
 	m = m2.(Model)
 	if cmd != nil || m.view.inboxState != inboxModeConfirmDrift || m.view.inboxDriftAction != "export" {
 		t.Fatalf("L5: expected 'a' on drifted export_failed to open inboxModeConfirmDrift(export), got state=%d action=%q", m.view.inboxState, m.view.inboxDriftAction)
+	}
+	confirmOut := renderInboxView(m, 96, 30)
+	for _, want := range []string{p.ID, "systemd", "Destination:", "/usr/bin/true", "0 5 * * *", "Force-drift: YES"} {
+		if !strings.Contains(confirmOut, want) {
+			t.Fatalf("T-03: TUI inboxModeConfirmDrift missing %q:\n%s", want, confirmOut)
+		}
 	}
 	// Cancel and press 'd' -> must open inboxModeConfirmDrift (action="remove").
 	m2, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})

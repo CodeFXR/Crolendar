@@ -20,15 +20,16 @@ const (
 
 // ProviderStatus reports the load outcome of a single JobProvider.
 type ProviderStatus struct {
-	Name         string
-	Kind         SourceKind
-	Count        int
-	SkippedCount int
-	Unavailable  bool
-	Warnings     []string
-	Err          error
-	History      *HistorySummary
-	Proposals    *DumpProposalsSummary
+	Name               string
+	Kind               SourceKind
+	Count              int
+	SkippedCount       int
+	Unavailable        bool
+	UnavailableSources []string
+	Warnings           []string
+	Err                error
+	History            *HistorySummary
+	Proposals          *DumpProposalsSummary
 }
 
 // ProviderLoadResult holds aggregated JobSpecs, per-provider status, and local
@@ -40,14 +41,15 @@ type ProviderLoadResult struct {
 }
 
 type singleProviderOutcome struct {
-	name         string
-	items        []JobSpec
-	warnings     []string
-	skippedCount int
-	unavailable  bool
-	err          error
-	history      *HistorySummary
-	proposals    *DumpProposalsSummary
+	name               string
+	items              []JobSpec
+	warnings           []string
+	skippedCount       int
+	unavailable        bool
+	unavailableSources []string
+	err                error
+	history            *HistorySummary
+	proposals          *DumpProposalsSummary
 }
 
 type providerSlot struct {
@@ -366,14 +368,15 @@ func assembleProviderOutcomes(outcomes []singleProviderOutcome) ProviderLoadResu
 		}
 
 		res.Statuses = append(res.Statuses, ProviderStatus{
-			Name:         sourceName,
-			Kind:         ClassifySourceKind(sourceName),
-			Count:        added,
-			SkippedCount: out.skippedCount,
-			Unavailable:  out.unavailable,
-			Warnings:     warnings,
-			History:      out.history,
-			Proposals:    CloneDumpProposalsSummary(out.proposals),
+			Name:               sourceName,
+			Kind:               ClassifySourceKind(sourceName),
+			Count:              added,
+			SkippedCount:       out.skippedCount,
+			Unavailable:        out.unavailable,
+			UnavailableSources: out.unavailableSources,
+			Warnings:           warnings,
+			History:            out.history,
+			Proposals:          CloneDumpProposalsSummary(out.proposals),
 		})
 	}
 	return res
@@ -481,6 +484,7 @@ func loadSingleProviderSafe(ctx context.Context, s *providerSlot, idx int, nameC
 	out.warnings = res.Warnings
 	out.skippedCount = res.SkippedCount
 	out.unavailable = res.Unavailable
+	out.unavailableSources = res.UnavailableSources
 	out.history = res.History
 	out.proposals = res.Proposals
 	out.err = err

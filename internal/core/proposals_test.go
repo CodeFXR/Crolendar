@@ -2422,3 +2422,94 @@ func TestAuditR4_P1_SummaryCapCanceledCtxDriftUnknownAndCancelableMutators(t *te
 		}
 	})
 }
+
+func TestPreV030_RejectTimezoneLocalInProposalsAndExporters(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+
+	// (a) Propose MUST reject --timezone Local (any case) across all 3 export targets
+	// and suggest a concrete IANA timezone (DetectLocalTimeZone or UTC).
+	for _, target := range []ExportTargetKind{ExportTargetSystemd, ExportTargetCrontab, ExportTargetK8sYAML} {
+		for _, tz := range []string{"Local", "local", "LOCAL"} {
+			in := ProposeInput{
+				Title:        "Bad Local TZ",
+				Command:      "/usr/bin/true",
+				ScheduleKind: ScheduleCron,
+				ScheduleExpr: "0 4 * * *",
+				TimeZone:     tz,
+				Target:       target,
+				Proposer:     "user",
+			}
+			if target == ExportTargetK8sYAML {
+				in.K8sOutputPath = filepath.Join(dir, "bad.yaml")
+			}
+			_, err := store.Propose(in)
+			if err == nil {
+				t.Fatalf("expected Propose to reject TimeZone=%q for target %s", tz, target)
+			}
+			if !strings.Contains(err.Error(), "concrete IANA") {
+				t.Fatalf("expected concrete IANA guidance in error for TimeZone=%q target=%s, got: %v", tz, target, err)
+			}
+		}
+	}
+
+	// (b) Bare trailing "Local" in OnCalendar with empty TimeZone MUST be rejected
+	// across systemd and crontab/k8s translators.
+	for _, target := range []ExportTargetKind{ExportTargetSystemd, ExportTargetCrontab, ExportTargetK8sYAML} {
+		in := ProposeInput{
+			Title:        "Bare Local OnCalendar",
+			Command:      "/usr/bin/true",
+			ScheduleKind: ScheduleCalendar,
+			Calendars:    []string{"Mon *-*-* 09:00:00 Local"},
+			Target:       target,
+			Proposer:     "user",
+		}
+		if target == ExportTargetK8sYAML {
+			in.K8sOutputPath = filepath.Join(dir, "cal.yaml")
+		}
+		if _, err := store.Propose(in); err == nil {
+			t.Fatalf("expected Propose to reject bare OnCalendar trailing Local for target %s", target)
+		}
+	}
+
+	// (c) Direct translator calls with Job.TimeZone="Local" MUST also fail closed.
+	sched, err := NewCronSchedule("0 4 * * *", "Local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badJob := JobSpec{ID: "j1", Title: "t", TimeZone: "Local", Schedule: sched}
+	if _, err := TranslateScheduleToSystemd(badJob, time.Now()); err == nil {
+		t.Fatal("expected TranslateScheduleToSystemd to reject Local timezone")
+	}
+	if _, _, err := TranslateScheduleToCron(badJob, time.Now()); err == nil {
+		t.Fatal("expected TranslateScheduleToCron to reject Local timezone")
+	}
+
+	// (d) Stored proposal mutated on disk to TimeZone="Local" MUST be quarantined at load.
+	good, err := store.Propose(ProposeInput{
+		Title:        "Good UTC Job",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 4 * * *",
+		TimeZone:     "UTC",
+		Target:       ExportTargetCrontab,
+		Proposer:     "user",
+	})
+	if err != nil {
+		t.Fatalf("expected valid UTC proposal to succeed: %v", err)
+	}
+	raw, err := os.ReadFile(store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := strings.ReplaceAll(string(raw), `"UTC"`, `"Local"`)
+	if err := os.WriteFile(store.Path(), []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	listed, warns, err := store.ListContext(context.Background())
+	if err != nil {
+		t.Fatalf("expected quarantine read to succeed without bricking store: %v", err)
+	}
+	if len(listed) != 0 || len(warns) == 0 || !strings.Contains(warns[0], good.ID) {
+		t.Fatalf("expected mutated Local proposal to be quarantined, listed=%d warns=%v", len(listed), warns)
+	}
+}

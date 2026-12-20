@@ -624,9 +624,16 @@ func prioritizeScannedKeys(keys []ScannedKey) []ScannedKey {
 }
 
 // TrustHostKeys appends the scanned, strictly validated host-key lines from an Unknown
-// inspection into the user's known_hosts file with symlink refusal and atomic replacement.
+// inspection into the user's known_hosts file with symlink refusal and atomic replacement,
+// and appends a durable audit entry to host_trust_audit.jsonl (Dread #1).
 // Refuses to run unless inspection.State == HostKeyUnknown (never overrides Changed keys).
 func TrustHostKeys(inspection HostKeyInspection) error {
+	return TrustHostKeysWithActor(inspection, "user")
+}
+
+// TrustHostKeysWithActor behaves like TrustHostKeys and records actor (e.g.
+// "user:cli" or "user:tui") in the local host trust audit log (Dread #1).
+func TrustHostKeysWithActor(inspection HostKeyInspection, actor string) error {
 	if inspection.State != HostKeyUnknown {
 		return fmt.Errorf("refusing to trust host key in state %q", inspection.State)
 	}
@@ -645,7 +652,24 @@ func TrustHostKeys(inspection HostKeyInspection) error {
 		}
 		lines = append(lines, rechecked[0].line)
 	}
-	return appendKnownHostsAtomic(inspection.KnownHostsPath, expectedPattern, lines)
+	auditPath, err := ResolveHostTrustAuditPath()
+	if err != nil {
+		return fmt.Errorf("cannot resolve host trust audit log path: %w", err)
+	}
+	if err := verifyHostTrustAuditTarget(auditPath); err != nil {
+		return err
+	}
+	auditLine, err := buildHostTrustAuditLine(inspection, actor, expectedPattern, time.Now())
+	if err != nil {
+		return err
+	}
+	if err := appendKnownHostsAtomic(inspection.KnownHostsPath, expectedPattern, lines); err != nil {
+		return err
+	}
+	if err := appendHostTrustAuditLine(auditPath, auditLine); err != nil {
+		return fmt.Errorf("known_hosts updated, but failed to record host trust audit entry: %w", err)
+	}
+	return nil
 }
 
 // LocalKeyInfo reports whether the user has at least one SSH public key ready for ssh-copy-id.
@@ -722,6 +746,7 @@ func BuildCopyIDCmd(target string, pubKeyPath string) (*exec.Cmd, error) {
 	args := []string{
 		"-o", "StrictHostKeyChecking=yes",
 		"-o", "UpdateHostKeys=no",
+		"-o", "PermitLocalCommand=no",
 		"-o", "ClearAllForwardings=yes",
 		"-o", "ForwardAgent=no",
 		"-o", "ForwardX11=no",
@@ -772,6 +797,7 @@ func BuildInteractiveHostKeyCmd(target string) (*exec.Cmd, error) {
 		"ssh",
 		"-o", "StrictHostKeyChecking=ask",
 		"-o", "UpdateHostKeys=no",
+		"-o", "PermitLocalCommand=no",
 		"-o", "ClearAllForwardings=yes",
 		"-o", "ForwardAgent=no",
 		"-o", "ForwardX11=no",
@@ -816,6 +842,7 @@ func detectRemoteArchWithRunner(ctx context.Context, target, appVersion string, 
 		"-o", "BatchMode=yes",
 		"-o", "StrictHostKeyChecking=yes",
 		"-o", "UpdateHostKeys=no",
+		"-o", "PermitLocalCommand=no",
 		"-o", "ConnectTimeout=4",
 		"-o", "ClearAllForwardings=yes",
 		"-o", "ForwardAgent=no",

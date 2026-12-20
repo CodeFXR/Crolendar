@@ -986,3 +986,62 @@ func TestAuditR3_P1_MCPDeadlineOverridesLongCallerDeadline(t *testing.T) {
 		t.Fatalf("P1: handleGetProposal timeout masqueraded as drift=%q ui_status=%q (want unknown/unknown)", getOut.Proposal.Drift, getOut.Proposal.UIStatus)
 	}
 }
+
+type preV030MockProvider struct {
+	name string
+	res  core.ProviderResult
+	err  error
+}
+
+func (m preV030MockProvider) Name() string { return m.name }
+func (m preV030MockProvider) ListJobs(ctx context.Context) (core.ProviderResult, error) {
+	return m.res, m.err
+}
+
+func TestPreV030_MCPListSourcesUnavailableAndRemoteHistoryCoverage(t *testing.T) {
+	srv := NewServer(Options{
+		Version: "0.2.0-test",
+		Loader: core.NewProviderLoader([]core.JobProvider{
+			preV030MockProvider{name: "cron", res: core.ProviderResult{Unavailable: true}},
+			preV030MockProvider{name: "ssh:prod", res: core.ProviderResult{UnavailableSources: []string{"cron"}}},
+		}),
+		NowFn: func() time.Time { return time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC) },
+	})
+	session, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	res := callToolJSON[ListSourcesOutput](t, session, "list_sources", map[string]any{})
+	byName := make(map[string]SourceStatusItem, len(res.Sources))
+	for _, s := range res.Sources {
+		byName[s.Name] = s
+	}
+	if byName["cron"].Status != "unavailable" {
+		t.Fatalf("expected local unavailable cron status=%q, got %+v", "unavailable", byName["cron"])
+	}
+	if byName["ssh:prod"].Status != "ok" || len(byName["ssh:prod"].UnavailableSources) != 1 || byName["ssh:prod"].UnavailableSources[0] != "cron" {
+		t.Fatalf("expected ssh:prod unavailable_sources=[cron], got %+v", byName["ssh:prod"])
+	}
+
+	// Remote SSH cron job must be classified via core.JobSchedulerKind as uncovered when
+	// remote HistorySummary only covers ["systemd"].
+	remoteCronJob := core.JobSpec{
+		ID:     "cron:cron-123",
+		Source: "ssh:prod",
+		Title:  "backup",
+	}
+	remoteHist := core.HistorySummary{
+		Availability:   core.HistoryPartial,
+		CoveredSources: []string{"systemd"},
+	}
+	if got := classifyHistoryState(remoteCronJob, remoteHist); got != "partial_uncovered" {
+		t.Fatalf("expected remote cron job under systemd-only history to be partial_uncovered, got %q", got)
+	}
+	remoteSystemdJob := core.JobSpec{
+		ID:     "systemd:backup.timer",
+		Source: "ssh:prod",
+		Title:  "backup.timer",
+	}
+	if got := classifyHistoryState(remoteSystemdJob, remoteHist); got != "no_runs" {
+		t.Fatalf("expected remote systemd job under systemd-covered history to be no_runs, got %q", got)
+	}
+}
