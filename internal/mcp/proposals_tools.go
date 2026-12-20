@@ -40,7 +40,7 @@ func (s *Server) registerProposalTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "propose_job",
 		Title:       "Propose Scheduled Job",
-		Description: "Submit a pending scheduled-job proposal for explicit human review and approval in the Crolendar TUI or CLI. Never approves, exports, or executes anything.",
+		Description: "Submit a pending scheduled-job proposal for interactive terminal review and hash-bound approval in the Crolendar TUI or CLI. Never approves, exports, or executes anything.",
 		Annotations: proposeAnn,
 	}, s.handleProposeJob)
 
@@ -221,7 +221,7 @@ func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest,
 		HumanSchedule: core.HumanScheduleSummary(prop.Job),
 		NextRuns:      runStrs,
 		FirstInPast:   firstInPast,
-		Notice:        "Proposal recorded as pending (waiting on you). A human must review and approve it in the Crolendar TUI or CLI before anything is exported.",
+		Notice:        "Proposal recorded as pending (waiting on you). Approval requires interactive terminal confirmation in the Crolendar TUI or CLI (a friction guard against casual scripting, not proof of a human; an MCP-only agent cannot approve).",
 	}
 	return nil, out, nil
 }

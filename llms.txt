@@ -1,6 +1,6 @@
 # Crolendar
 
-> One calendar for scheduled jobs across cron, systemd timers (with journald run history), Kubernetes CronJobs, local own jobs, and remote SSH hosts, with a human-approved Export Bridge and stdio MCP server.
+> One calendar for scheduled jobs across cron, systemd timers (with journald run history), Kubernetes CronJobs, local own jobs, and remote SSH hosts, with an interactive hash-bound Export Bridge and stdio MCP server.
 
 Crolendar ships static Linux (`amd64` and `arm64`) binaries written in Go and licensed under AGPL-3.0:
 
@@ -8,7 +8,7 @@ Crolendar ships static Linux (`amd64` and `arm64`) binaries written in Go and li
 - `crolendar-core` — strictly read-only remote SSH host probe containing host-local `--dump` and `--version` only (`cron`, `systemd`, `journald`, `jobs.json`, bounded command-free/hash-free proposal summaries; no TUI, no MCP, no Kubernetes, no write path).
 - `crolendar-inbox` — host-local Export Bridge CLI for subject servers (`propose`, `proposals`, `show-proposal`, `set-k8s-output`, `approve --hash`, `reject`, `withdraw`, `remove-export`, `--version`; no TUI, no MCP, no Kubernetes client, no SSH).
 
-All timeline reads (TUI, `--dump`, MCP read tools) are read-only. AI agents can submit pending job proposals via `crolendar mcp` (`propose_job`), while approval is strictly human-only on the target host bound to the SHA-256 content hash (`propose -> approve -> create`). Approved jobs are materialized into native user systemd units (`Persistent=false`), marker-delimited user crontab blocks, or local Kubernetes CronJob YAML files. Crolendar never executes jobs and never runs a background daemon.
+All timeline reads (TUI, `--dump`, MCP read tools) are read-only. AI agents can submit pending job proposals via `crolendar mcp` (`propose_job`), which cannot approve or export. Approval runs locally on the target host bound to the SHA-256 content hash (`propose -> approve -> create`) and requires an interactive terminal confirmation (a friction guard against casual scripting, not cryptographic proof of human presence). Approved jobs are materialized into native user systemd units (`Persistent=false`), marker-delimited user crontab blocks, or local Kubernetes CronJob YAML files. Crolendar never executes jobs and never runs a background daemon.
 
 Limits: full coverage is Linux and Kubernetes; macOS is legacy user `crontab` only (no `launchd`); there is no Windows Task Scheduler support; published releases target Linux `amd64` and `arm64`.
 

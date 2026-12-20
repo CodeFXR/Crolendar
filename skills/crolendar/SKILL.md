@@ -1,11 +1,11 @@
 ---
 name: crolendar
-description: Query scheduled jobs, compute upcoming occurrences, inspect run history, and submit pending job proposals in Crolendar via MCP or read-only CLI. Explains human-only approval, host setup, and configuration workflows without approving proposals or editing config and scheduler files directly.
+description: Query scheduled jobs, compute upcoming occurrences, inspect run history, and submit pending job proposals in Crolendar via MCP or read-only CLI. Explains interactive terminal approval, host setup, and configuration workflows without approving proposals or editing config and scheduler files directly.
 ---
 
 # Crolendar Agent Skill
 
-Crolendar reads scheduled jobs and run history from `cron`, `systemd` timers (`journald`), Kubernetes `batch/v1` `CronJobs`, local own jobs (`jobs.json`), and remote SSH hosts (`crolendar-core --dump`) onto one timeline. All timeline inspection (TUI, `--dump`, and MCP read tools) is read-only; the only system writes are explicit, human-approved Export Bridge artifacts (user systemd units, managed user crontab blocks, or local Kubernetes CronJob YAML files). Crolendar never executes jobs and never runs a background daemon.
+Crolendar reads scheduled jobs and run history from `cron`, `systemd` timers (`journald`), Kubernetes `batch/v1` `CronJobs`, local own jobs (`jobs.json`), and remote SSH hosts (`crolendar-core --dump`) onto one timeline. All timeline inspection (TUI, `--dump`, and MCP read tools) is read-only; the only system writes are hash-bound Export Bridge artifacts (user systemd units, managed user crontab blocks, or local Kubernetes CronJob YAML files) requiring interactive terminal confirmation (a friction guard against casual scripting, not proof of a human; `crolendar mcp` cannot approve or export). Crolendar never executes jobs and never runs a background daemon.
 
 ## Platform Scope and Limits
 
@@ -19,7 +19,7 @@ Crolendar reads scheduled jobs and run history from `cron`, `systemd` timers (`j
 
 Even if you have shell access and can see a `proposal_id` or `content_hash`:
 
-1. **Never run human-only approval or export commands:** never execute `crolendar approve`, `crolendar reject`, `crolendar withdraw`, `crolendar remove-export`, `crolendar set-k8s-output`, `crolendar host init`, or any `crolendar-inbox` approval/mutation command (`EB-1`).
+1. **Never run operator approval or mutation commands:** never execute `crolendar approve`, `crolendar reject`, `crolendar withdraw`, `crolendar remove-export`, `crolendar set-k8s-output`, `crolendar host init`, or any `crolendar-inbox` approval/mutation command (`EB-1`). Note: `crolendar mcp` cannot approve or export; CLI `approve`, `remove-export`, and `set-k8s-output` enforce an interactive TTY confirmation (a friction guard against casual scripting, not proof of a human), while `reject` and `withdraw` have no TTY gate and remain operator-only by policy.
 2. **Never edit Crolendar stores or native schedulers directly** to bypass approval: never modify `config.json`, `jobs.json`, `proposals.json`, user crontabs (`crontab -e` / `crontab -`), or `~/.config/systemd/user/` unit files on the user's behalf.
 3. **Never apply exported Kubernetes YAML** (`kubectl apply -f ...`) unless the human explicitly directs that separate cluster action.
 4. **Never weaken transport or file security:** never disable OpenSSH host-key checking (`StrictHostKeyChecking=no`), bypass `known_hosts`, or override `0700`/`0600` config directory guards.
@@ -30,7 +30,7 @@ Even if you have shell access and can see a `proposal_id` or `content_hash`:
 - **Only propose what the human asked for:** never create speculative proposals.
 - **Check for duplicates first:** call `list_jobs` and `list_proposals` before calling `propose_job`.
 - **State timezones explicitly:** always specify the IANA timezone (e.g. `UTC`, `America/Denver`) or state explicitly that machine local time is used when reporting times or proposing schedules.
-- **Say "proposed," never "scheduled" or "active":** a pending proposal (`waiting on you`) has zero system effect until a human reviews and approves it and read-back shows `done`.
+- **Say "proposed," never "scheduled" or "active":** a pending proposal (`waiting on you`) has zero system effect until reviewed and approved in an interactive terminal and read-back shows `done`.
 - **Surface warnings honestly:** never smooth over `partial: true`, unreachable/errored sources, `suspended` jobs, `first_in_past` or never-firing schedules, truncated responses, `unavailable` history, or `drifted`/`missing` exports. Report them directly to the human.
 
 ---
@@ -68,7 +68,7 @@ Source tiers (`SourceKind`): **`local`** (`cron`, `systemd`, `crolendar`), **`ho
 
 | State + Drift | `ui_status` | Meaning |
 |---|---|---|
-| `pending` | `waiting on you` | Pending human review; zero system effect |
+| `pending` | `waiting on you` | Pending review and interactive approval; zero system effect |
 | `exported` + `clean` | `done` | Materialized and matches recorded hash |
 | `exported` + `drifted` | `drifted` | Edited externally (or 1 of 2 systemd units gone) |
 | `exported` + `missing` | `missing` | Exported artifact/block deleted externally |
@@ -92,19 +92,19 @@ Source tiers (`SourceKind`): **`local`** (`cron`, `systemd`, `crolendar`), **`ho
 | `crolendar propose [flags]` | Submit a `pending` proposal (`--title`, `--command`, `--schedule`, `--schedule-kind`, `--timezone`, `--target`, `--k8s-namespace`, `--k8s-image`, `--k8s-output`, `--reason`) |
 | `crolendar --version` / `crolendar-core --version` | Print binary version |
 
-### Human-Only Commands (For Telling the Human, Never for Agents to Run)
+### Operator Commands (For Telling the User, Never for Agents to Run)
 
-When handing off a proposal or recovery step to the user, explain the exact command for **the human** to review and execute on the target machine:
+When handing off a proposal or recovery step to the user, explain the exact command for the operator to review and execute on the target machine (`crolendar mcp` cannot approve or export; CLI `approve`, `remove-export`, and `set-k8s-output` require interactive TTY confirmation as a friction guard against casual scripting, not proof of a human; `reject` and `withdraw` have no TTY gate):
 
-| Human-Only Command | When to Tell the Human |
+| Operator Command | When to Tell the User |
 |---|---|
-| `crolendar host init [--label <name>] <target>` | Human-only: guided SSH host onboarding via OpenSSH (`known_hosts` all-fingerprint verification, `UpdateHostKeys=no`, `ssh-copy-id` handover, `crolendar-core` arch guidance, and saving to `config.json`) |
-| `crolendar-inbox show-proposal <id>` / `crolendar-inbox approve --hash <sha256> <id>` | Human-only on a remote subject server: inspect the unmasked command/artifact and approve locally with interactive TTY confirmation (`crolendar-core` and `crolendar-inbox` must run as the same user) |
-| `crolendar set-k8s-output <id> <path>` | Human-only (TTY confirmation required): bind local YAML destination for a `k8s_yaml` proposal (recomputes `content_hash`) |
-| `crolendar approve --hash <sha256> [--k8s-output] [--force-drift] <id>` | Human-only (TTY confirmation required): approve and materialize after reviewing `show-proposal <id>` (re-exporting a `missing` artifact does not require `--force-drift`; `drifted` requires `--force-drift`) |
-| `crolendar reject [--reason <text>] <id>` | Human-only: reject a pending proposal |
-| `crolendar withdraw <id>` | Human-only: withdraw a proposal |
-| `crolendar remove-export [--force-drift] <id>` | Human-only (TTY confirmation required): remove exported systemd units, managed crontab block (preserving foreign bytes), or YAML file (`missing` cleans up without `--force-drift`) |
+| `crolendar host init [--label <name>] <target>` | Interactive terminal: guided SSH host onboarding via OpenSSH (`known_hosts` all-fingerprint verification, `UpdateHostKeys=no`, `ssh-copy-id` handover, `crolendar-core` arch guidance, and saving to `config.json`) |
+| `ssh -o UpdateHostKeys=no <host>` then `crolendar-inbox show-proposal <id>` / `crolendar-inbox approve --hash <sha256> <id>` | Remote subject server (TTY confirmation required on `approve`): inspect the unmasked command/artifact and approve locally (`crolendar-core` and `crolendar-inbox` must run as the same user) |
+| `crolendar set-k8s-output <id> <path>` | TTY confirmation required: bind local YAML destination for a `k8s_yaml` proposal (recomputes `content_hash`) |
+| `crolendar approve --hash <sha256> [--k8s-output] [--force-drift] <id>` | TTY confirmation required: approve and materialize after reviewing `show-proposal <id>` (re-exporting a `missing` artifact does not require `--force-drift`; `drifted` requires `--force-drift`) |
+| `crolendar reject [--reason <text>] <id>` | Operator command (no TTY gate): reject a pending proposal |
+| `crolendar withdraw <id>` | Operator command (no TTY gate): withdraw a proposal |
+| `crolendar remove-export [--force-drift] <id>` | TTY confirmation required: remove exported systemd units, managed crontab block (preserving foreign bytes), or YAML file (`missing` cleans up without `--force-drift`) |
 
 Exported artifacts: `systemd` writes user units (`~/.config/systemd/user/crolendar-<id>.{service,timer}`, `Persistent=false`, never runs on enable); `crontab` writes a marker-delimited block and keeps a one-time `crontab.backup`; `k8s_yaml` writes a local manifest only (human applies with `kubectl apply -f`).
 

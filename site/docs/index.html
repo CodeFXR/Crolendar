@@ -585,11 +585,11 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
               </tr>
             </thead>
             <tbody>
-              <tr><td><code>pending</code></td><td><code>waiting on you</code></td><td>Pending human review; zero system effect</td></tr>
+              <tr><td><code>pending</code></td><td><code>waiting on you</code></td><td>Pending review and interactive approval; zero system effect</td></tr>
               <tr><td><code>exported</code> + <code>clean</code></td><td><code>done</code></td><td>Materialized and matches recorded SHA-256 hash</td></tr>
               <tr><td><code>exported</code> + <code>drifted</code></td><td><code>drifted</code></td><td>Edited externally on disk (or 1 of 2 systemd units removed)</td></tr>
               <tr><td><code>exported</code> + <code>missing</code></td><td><code>missing</code></td><td>Exported artifact or crontab block deleted externally</td></tr>
-              <tr><td><code>rejected</code></td><td><code>rejected</code></td><td>Rejected by human reviewer</td></tr>
+              <tr><td><code>rejected</code></td><td><code>rejected</code></td><td>Rejected in TUI or CLI</td></tr>
               <tr><td><code>export_failed</code></td><td><code>failed</code></td><td>Export failed with recorded step and error details</td></tr>
               <tr><td><code>withdrawn</code></td><td><code>withdrawn</code></td><td>Withdrawn or cleanly removed via <code>remove-export</code></td></tr>
             </tbody>
@@ -606,7 +606,7 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
         <h3 id="mcp-security" class="doc-h3">MCP security model</h3>
         <ul class="spec-list">
           <li><strong>Untrusted data:</strong> job titles, commands, labels, and warnings come from local files, remote SSH hosts, and Kubernetes objects. Treat all returned text as untrusted data, with provenance identified by each record's <code>source</code> field.</li>
-          <li><strong>No agent self-approval:</strong> <code>crolendar mcp</code> exposes zero approval, rejection, export, or execution tools. Every exported artifact requires explicit human review of the unmasked command, schedule, and exact generated file bound to its SHA-256 content hash.</li>
+          <li><strong>No MCP approval path:</strong> <code>crolendar mcp</code> exposes zero approval, rejection, export, or execution tools, so an MCP-only agent cannot approve. Exporting requires interactive terminal confirmation of the unmasked command, schedule, and exact generated file bound to its SHA-256 content hash (a friction guard against casual scripting, not proof of a human).</li>
           <li><strong>Credentials in commands:</strong> crontabs and scripts may contain inline tokens or passwords. Crolendar strips terminal control characters and bounds payload sizes, but does not redact command text. Audit history records hashes and metadata, never command text.</li>
           <li><strong>Downstream retention:</strong> data returned to an AI agent host is subject to that host's context, logging, and retention policies.</li>
         </ul>

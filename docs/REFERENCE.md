@@ -255,13 +255,13 @@ crolendar remove-export <proposal-id>
 - `list_jobs` — bounded job list with source, namespace, and suspended filters (`readOnlyHint: true`)
 - `next_runs` — upcoming chronological occurrences from the core engine (`readOnlyHint: true`)
 - `get_run_history` — recent run outcomes and durations where supported (`readOnlyHint: true`)
-- `propose_job` — create a `pending` proposal in `proposals.json` (zero system effect; requires explicit human review and hash-bound approval in TUI Inbox `7` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
+- `propose_job` — create a `pending` proposal in `proposals.json` (zero system effect; approval requires hash-bound interactive terminal confirmation in TUI Inbox `7` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
 - `list_proposals` / `get_proposal` — read back proposal status (`waiting on you`, `done`, `rejected`, `failed`, `withdrawn`, `drifted`, `missing`) and append-only audit history (`readOnlyHint: true`)
 
 ### MCP security model
 
 - **Untrusted data:** job titles, commands, labels, and warnings come from local files, remote SSH hosts, and Kubernetes objects; treat all returned text as untrusted data, with provenance identified by each record's `source` field.
-- **No agent self-approval:** `crolendar mcp` binds no network ports and exposes zero approval, rejection, export, or execution tools. Every exported artifact requires explicit human review of the unmasked command, schedule, and exact generated file, bound to its SHA-256 content hash.
+- **No MCP approval path:** `crolendar mcp` binds no network ports and exposes zero approval, rejection, export, or execution tools, so an MCP-only agent cannot approve. Exporting requires interactive terminal confirmation of the unmasked command, schedule, and exact generated file bound to its SHA-256 content hash (a friction guard against casual scripting, not proof of a human).
 - **Credentials in commands:** crontabs and scripts may contain inline tokens or passwords; Crolendar strips terminal control characters and bounds payload sizes, but does not redact command text. Audit history records hashes and metadata, never command text.
 - **Downstream retention:** anything sent to an AI agent host is subject to that host's context, logging, and retention policies.
 
