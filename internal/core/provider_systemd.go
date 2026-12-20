@@ -323,16 +323,58 @@ type systemdUnitProps struct {
 	TruncatedMonotonic     int
 }
 
+const maxSystemdWarningsInline = 64
+
+type systemdWarningCapper struct {
+	items      []string
+	suppressed int
+	limit      int
+}
+
+func newSystemdWarningCapper(limit int) *systemdWarningCapper {
+	if limit <= 0 {
+		limit = maxSystemdWarningsInline
+	}
+	return &systemdWarningCapper{limit: limit}
+}
+
+func (w *systemdWarningCapper) Add(msg string) {
+	if msg == "" {
+		return
+	}
+	if len(w.items) < w.limit {
+		w.items = append(w.items, truncateUTF8Bytes(sanitizeText(msg), maxProviderWarningBytes))
+		return
+	}
+	w.suppressed++
+}
+
+func (w *systemdWarningCapper) AddAll(msgs []string) {
+	for _, m := range msgs {
+		w.Add(m)
+	}
+}
+
+func (w *systemdWarningCapper) Slice() []string {
+	if w.suppressed > 0 {
+		return append(w.items, fmt.Sprintf("... and %d more warning(s) suppressed", w.suppressed))
+	}
+	return w.items
+}
+
 func loadSystemdScope(ctx context.Context, runner systemctlRunner, scope string, budget int) ([]JobSpec, []string, int, bool, error) {
 	if budget <= 0 {
 		return nil, nil, 0, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	scopeFlag := "--" + scope
 	fromLegacyList := false
 
 	var validEntries []systemdListTimerEntry
 	var unitNames []string
-	var warnings []string
+	warns := newSystemdWarningCapper(maxSystemdWarningsInline)
 	skipped := 0
 
 	stdout, stderr, err := runner(ctx, scopeFlag, "list-timers", "--all", "--output=json", "--no-pager")
@@ -363,7 +405,12 @@ func loadSystemdScope(ctx context.Context, runner systemctlRunner, scope string,
 			if len(legOut) > maxSystemdBytes {
 				return nil, nil, 0, false, fmt.Errorf("systemctl %s output exceeds %d byte limit", scope, maxSystemdBytes)
 			}
-			validEntries, unitNames, warnings, skipped = parseLegacyTimerUnitList(legOut, scope, budget)
+			var legWarns []string
+			validEntries, unitNames, legWarns, skipped, err = parseLegacyTimerUnitList(ctx, legOut, scope, budget)
+			warns.AddAll(legWarns)
+			if err != nil {
+				return nil, warns.Slice(), skipped, false, err
+			}
 		} else {
 			if lowerErr != "" {
 				return nil, nil, 0, false, fmt.Errorf("systemctl %s list-timers failed: %s", scope, sanitizeText(lowerErr))
@@ -379,20 +426,22 @@ func loadSystemdScope(ctx context.Context, runner systemctlRunner, scope string,
 			return nil, nil, 0, false, fmt.Errorf("systemctl %s output exceeds %d byte limit", scope, maxSystemdBytes)
 		}
 
-		validEntries, unitNames, warnings, skipped, err = decodeSystemdListTimersJSON([]byte(trimmed), scope, budget)
+		var decWarns []string
+		validEntries, unitNames, decWarns, skipped, err = decodeSystemdListTimersJSON(ctx, []byte(trimmed), scope, budget)
+		warns.AddAll(decWarns)
 		if err != nil {
-			return nil, nil, skipped, false, err
+			return nil, warns.Slice(), skipped, false, err
 		}
 	}
 
 	if len(validEntries) == 0 {
-		return nil, warnings, skipped, false, nil
+		return nil, warns.Slice(), skipped, false, nil
 	}
 
 	propsByUnit := make(map[string]systemdUnitProps, len(unitNames))
 	for start := 0; start < len(unitNames); start += maxSystemdShowBatch {
 		if ctx.Err() != nil {
-			return nil, warnings, skipped, false, fmt.Errorf("systemd show cancelled: %w", ctx.Err())
+			return nil, warns.Slice(), skipped, false, fmt.Errorf("systemd show cancelled: %w", ctx.Err())
 		}
 		end := start + maxSystemdShowBatch
 		if end > len(unitNames) {
@@ -409,9 +458,9 @@ func loadSystemdScope(ctx context.Context, runner systemctlRunner, scope string,
 				errTxt = sanitizeText(err.Error())
 			}
 			if fromLegacyList {
-				warnings = append(warnings, fmt.Sprintf("systemd %s show failed (schedule details unavailable): %s", scope, errTxt))
+				warns.Add(fmt.Sprintf("systemd %s show failed (schedule details unavailable): %s", scope, errTxt))
 			} else {
-				warnings = append(warnings, fmt.Sprintf("systemd %s show failed (using next-run fallback): %s", scope, errTxt))
+				warns.Add(fmt.Sprintf("systemd %s show failed (using next-run fallback): %s", scope, errTxt))
 			}
 			break
 		}
@@ -421,24 +470,31 @@ func loadSystemdScope(ctx context.Context, runner systemctlRunner, scope string,
 	}
 
 	items := make([]JobSpec, 0, len(validEntries))
-	for _, entry := range validEntries {
+	for i, entry := range validEntries {
+		if i&63 == 0 && ctx.Err() != nil {
+			return items, warns.Slice(), skipped, false, fmt.Errorf("systemd %s build cancelled: %w", scope, ctx.Err())
+		}
 		pr := propsByUnit[entry.Unit]
 		item, itemWarns := buildSystemdJobSpec(scope, entry, pr, fromLegacyList)
-		warnings = append(warnings, itemWarns...)
+		warns.AddAll(itemWarns)
 		items = append(items, item)
 	}
-	return items, warnings, skipped, false, nil
+	return items, warns.Slice(), skipped, false, nil
 }
 
-func parseLegacyTimerUnitList(raw, scope string, budget int) ([]systemdListTimerEntry, []string, []string, int) {
+func parseLegacyTimerUnitList(ctx context.Context, raw, scope string, budget int) ([]systemdListTimerEntry, []string, []string, int, error) {
 	var validEntries []systemdListTimerEntry
 	var unitNames []string
-	var warnings []string
+	warns := newSystemdWarningCapper(maxSystemdWarningsInline)
 	seenUnits := make(map[string]struct{})
 	capWarned := false
 	skipped := 0
 
-	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	for i, line := range lines {
+		if i&63 == 0 && ctx != nil && ctx.Err() != nil {
+			return validEntries, unitNames, warns.Slice(), skipped, fmt.Errorf("systemd %s legacy list cancelled: %w", scope, ctx.Err())
+		}
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
 			continue
@@ -446,7 +502,7 @@ func parseLegacyTimerUnitList(raw, scope string, budget int) ([]systemdListTimer
 		unit := fields[0]
 		if !isValidSystemdUnitName(unit) {
 			skipped++
-			warnings = append(warnings, fmt.Sprintf("systemd %s: skipped invalid timer unit name", scope))
+			warns.Add(fmt.Sprintf("systemd %s: skipped invalid timer unit name", scope))
 			continue
 		}
 		if _, dup := seenUnits[unit]; dup {
@@ -455,7 +511,7 @@ func parseLegacyTimerUnitList(raw, scope string, budget int) ([]systemdListTimer
 		if len(validEntries) >= budget {
 			skipped++
 			if !capWarned {
-				warnings = append(warnings, fmt.Sprintf("systemd %s timer cap reached; remaining timers ignored", scope))
+				warns.Add(fmt.Sprintf("systemd %s timer cap reached; remaining timers ignored", scope))
 				capWarned = true
 			}
 			break
@@ -464,10 +520,10 @@ func parseLegacyTimerUnitList(raw, scope string, budget int) ([]systemdListTimer
 		validEntries = append(validEntries, systemdListTimerEntry{Unit: unit})
 		unitNames = append(unitNames, unit)
 	}
-	return validEntries, unitNames, warnings, skipped
+	return validEntries, unitNames, warns.Slice(), skipped, nil
 }
 
-func decodeSystemdListTimersJSON(data []byte, scope string, budget int) ([]systemdListTimerEntry, []string, []string, int, error) {
+func decodeSystemdListTimersJSON(ctx context.Context, data []byte, scope string, budget int) ([]systemdListTimerEntry, []string, []string, int, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
 	if err != nil {
@@ -480,30 +536,33 @@ func decodeSystemdListTimersJSON(data []byte, scope string, budget int) ([]syste
 
 	var validEntries []systemdListTimerEntry
 	var unitNames []string
-	var warnings []string
+	warns := newSystemdWarningCapper(maxSystemdWarningsInline)
 	seenUnits := make(map[string]struct{})
 	capWarned := false
 	skipped := 0
 
+	itemIdx := 0
 	for dec.More() {
+		if itemIdx&63 == 0 && ctx != nil && ctx.Err() != nil {
+			return validEntries, unitNames, warns.Slice(), skipped, fmt.Errorf("systemd %s JSON decode cancelled: %w", scope, ctx.Err())
+		}
+		itemIdx++
 		if len(validEntries) >= budget {
 			skipped++
 			if !capWarned {
-				warnings = append(warnings, fmt.Sprintf("systemd %s timer cap reached; remaining timers ignored", scope))
+				warns.Add(fmt.Sprintf("systemd %s timer cap reached; remaining timers ignored", scope))
 				capWarned = true
 			}
-			if err := skipJSONValue(dec); err != nil {
-				return nil, nil, nil, skipped, fmt.Errorf("invalid systemctl %s JSON: %w", scope, err)
-			}
-			continue
+			// Stop decoding excess items once budget is reached (K2).
+			return validEntries, unitNames, warns.Slice(), skipped, nil
 		}
 		var e systemdListTimerEntry
 		if err := dec.Decode(&e); err != nil {
-			return nil, nil, nil, skipped, fmt.Errorf("invalid systemctl %s JSON entry: %w", scope, err)
+			return nil, nil, warns.Slice(), skipped, fmt.Errorf("invalid systemctl %s JSON entry: %w", scope, err)
 		}
 		if !isValidSystemdUnitName(e.Unit) {
 			skipped++
-			warnings = append(warnings, fmt.Sprintf("systemd %s: skipped invalid timer unit name", scope))
+			warns.Add(fmt.Sprintf("systemd %s: skipped invalid timer unit name", scope))
 			continue
 		}
 		if _, dup := seenUnits[e.Unit]; dup {
@@ -514,12 +573,12 @@ func decodeSystemdListTimersJSON(data []byte, scope string, budget int) ([]syste
 		unitNames = append(unitNames, e.Unit)
 	}
 	if _, err := dec.Token(); err != nil {
-		return nil, nil, nil, skipped, fmt.Errorf("invalid systemctl %s JSON: %w", scope, err)
+		return nil, nil, warns.Slice(), skipped, fmt.Errorf("invalid systemctl %s JSON: %w", scope, err)
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, nil, nil, skipped, fmt.Errorf("invalid systemctl %s JSON: trailing data", scope)
+		return nil, nil, warns.Slice(), skipped, fmt.Errorf("invalid systemctl %s JSON: trailing data", scope)
 	}
-	return validEntries, unitNames, warnings, skipped, nil
+	return validEntries, unitNames, warns.Slice(), skipped, nil
 }
 
 // isValidSystemdUnitName enforces systemd.unit(5)'s valid unit name grammar:

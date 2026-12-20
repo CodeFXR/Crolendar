@@ -70,9 +70,10 @@ func loadProposalsCmd(ctx context.Context, store *core.ProposalStore, opts core.
 			return proposalsLoadedMsg{warnings: warns, err: err}
 		}
 		drifts := make(map[string]core.DriftState, len(ps))
+		checker := core.NewDriftChecker(opts)
 		for _, p := range ps {
 			if p.State == core.ProposalExported || p.State == core.ProposalExportFailed {
-				d, _ := core.CheckDrift(ctx, p, opts)
+				d, _ := checker.Check(ctx, p)
 				if d != core.DriftNone {
 					drifts[p.ID] = d
 				}

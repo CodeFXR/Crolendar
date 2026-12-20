@@ -3,6 +3,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -14,11 +15,20 @@ import (
 
 const proposalsLockTimeout = 5 * time.Second
 
-// acquireProposalsFileLock takes an exclusive advisory flock on a sibling lock
-// file in the validated private config directory via dirFD + O_NOFOLLOW with
-// bounded retry so concurrent processes serialize safely without symlink/TOCTOU
-// traversal or unbounded hangs (EB-15, G-03, L2).
 func acquireProposalsFileLock(proposalsPath string) (func(), error) {
+	return acquireProposalsFileLockContext(context.Background(), proposalsPath)
+}
+
+// acquireProposalsFileLockContext takes an exclusive advisory flock on a sibling
+// lock file in the validated private config directory via dirFD + O_NOFOLLOW with
+// bounded retry and context cancellation support (EB-15, G-03, L2, P1).
+func acquireProposalsFileLockContext(ctx context.Context, proposalsPath string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dir := filepath.Dir(proposalsPath)
 	dirFD, _, err := openPrivateConfigDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -70,6 +80,10 @@ func acquireProposalsFileLock(proposalsPath string) (func(), error) {
 		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EINTR) {
 			_ = unix.Close(fd)
 			return nil, fmt.Errorf("lock proposals store: %w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			_ = unix.Close(fd)
+			return nil, err
 		}
 		if time.Now().After(deadline) {
 			_ = unix.Close(fd)

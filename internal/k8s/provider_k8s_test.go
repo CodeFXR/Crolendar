@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1079,4 +1080,201 @@ func TestStep7ExportedK8sCronJobYAMLStrictBatchV1Validity(t *testing.T) {
 	if len(containers[0].Command) != 3 || containers[0].Command[0] != "/bin/sh" || containers[0].Command[1] != "-c" || containers[0].Command[2] != prop.Command {
 		t.Fatalf("unexpected container command: %#v", containers[0].Command)
 	}
+}
+
+func TestAuditR2_K2_StreamingDecodeAndSpecWarningCapper(t *testing.T) {
+	// (a) Streaming decode MUST stop at maxItems without parsing trailing malformed items.
+	var sb strings.Builder
+	sb.WriteString(`{"apiVersion":"batch/v1","kind":"CronJobList","items":[`)
+	for i := 0; i < 5; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(fmt.Sprintf(`{"metadata":{"name":"cj-%d"}}`, i))
+	}
+	// Item #6 is intentionally invalid JSON; old json.Unmarshal would fail or materialize everything.
+	sb.WriteString(`,{INVALID_TRAILING_JSON`)
+
+	page, err := decodeK8sListPageBounded(context.Background(), []byte(sb.String()), "batch/v1", "CronJobList", 5)
+	if err != nil {
+		t.Fatalf("K2: expected streaming decode to stop cleanly at maxItems=5 before invalid item #6, got err: %v", err)
+	}
+	if !page.ExceededItemCap || len(page.Items) != 5 {
+		t.Fatalf("K2: expected ExceededItemCap=true len=5, got capped=%v len=%d", page.ExceededItemCap, len(page.Items))
+	}
+
+	// (b) Streaming decode respects canceled context immediately.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := decodeK8sListPageBounded(cctx, []byte(sb.String()), "batch/v1", "CronJobList", 5); !errors.Is(err, context.Canceled) {
+		t.Fatalf("K2: expected context.Canceled from decodeK8sListPageBounded, got: %v", err)
+	}
+
+	// (c) Per-CronJob spec warnings inside loadNamespace MUST be capped inline via k8sWarningCapper.
+	var cjItems []string
+	for i := 0; i < 100; i++ {
+		cjItems = append(cjItems, fmt.Sprintf(
+			`{"metadata":{"name":"bad-cj-%03d","namespace":"noisy","uid":"u-%03d"},"spec":{"schedule":"invalid-cron-%d"}}`,
+			i, i, i,
+		))
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[{"metadata":{"name":"noisy"}}]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/noisy/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[`+strings.Join(cjItems, ",")+`]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/noisy/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	p, err := NewK8sProviderFromRESTConfig("k2-noisy", "default", &rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coreClient, batchClient, err := p.ensureClients()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = coreClient
+	nsRes := p.loadNamespace(context.Background(), batchClient, "noisy", 200, 2, 200, 200, time.Now())
+	if len(nsRes.warnings) > maxK8sWarningsInline+1 {
+		t.Fatalf("K2: per-CronJob spec warnings bypassed capper: got %d warnings (limit %d+1)", len(nsRes.warnings), maxK8sWarningsInline)
+	}
+	if !strings.Contains(strings.Join(nsRes.warnings, "\n"), "suppressed") {
+		t.Fatalf("K2: expected suppressed-count warning summary, got %d warnings: %v", len(nsRes.warnings), nsRes.warnings)
+	}
+}
+
+func TestAuditR2_K1_ExactBudgetGlobalJobsCapAndDeterministicSurvivors(t *testing.T) {
+	// (a) Exact maxCronJobsTotal with ZERO extra items and ZERO remaining namespaces MUST NOT set Truncated=true.
+	t.Run("exact_budget_not_truncated", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[{"metadata":{"name":"ns-a"}},{"metadata":{"name":"ns-b"}}]}`)
+		})
+		for _, ns := range []string{"ns-a", "ns-b"} {
+			nsName := ns
+			mux.HandleFunc("/apis/batch/v1/namespaces/"+nsName+"/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, http.StatusOK, fmt.Sprintf(
+					`{"apiVersion":"batch/v1","kind":"CronJobList","items":[`+
+						`{"metadata":{"name":"cj-1","namespace":%q,"uid":"%s-1"},"spec":{"schedule":"0 1 * * *"}},`+
+						`{"metadata":{"name":"cj-2","namespace":%q,"uid":"%s-2"},"spec":{"schedule":"0 2 * * *"}}`+
+						`]}`, nsName, nsName, nsName, nsName))
+			})
+			mux.HandleFunc("/apis/batch/v1/namespaces/"+nsName+"/jobs", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+			})
+		}
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		p, _ := NewK8sProviderFromRESTConfig("exact-cap", "default", &rest.Config{Host: srv.URL})
+		p.maxCronJobsTotal = 4
+		res, err := p.ListJobs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Jobs) != 4 {
+			t.Fatalf("K1: expected 4 CronJobs, got %d", len(res.Jobs))
+		}
+		if res.History != nil && res.History.Truncated {
+			t.Fatalf("K1: exact budget hit with zero extra CronJobs falsely reported Truncated=true (warnings=%v)", res.Warnings)
+		}
+	})
+
+	// (b) Sparse-CronJob cluster MUST respect global Jobs budget across namespaces.
+	t.Run("global_jobs_budget", func(t *testing.T) {
+		mux := http.NewServeMux()
+		nsNames := []string{"ns-1", "ns-2", "ns-3", "ns-4", "ns-5"}
+		var nsItems []string
+		for _, n := range nsNames {
+			nsItems = append(nsItems, fmt.Sprintf(`{"metadata":{"name":%q}}`, n))
+		}
+		mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[`+strings.Join(nsItems, ",")+`]}`)
+		})
+		for _, n := range nsNames {
+			nsName := n
+			mux.HandleFunc("/apis/batch/v1/namespaces/"+nsName+"/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[]}`)
+			})
+			mux.HandleFunc("/apis/batch/v1/namespaces/"+nsName+"/jobs", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, http.StatusOK, fmt.Sprintf(
+					`{"apiVersion":"batch/v1","kind":"JobList","items":[`+
+						`{"metadata":{"name":"j1","namespace":%q,"creationTimestamp":"2026-01-01T00:00:00Z"}},`+
+						`{"metadata":{"name":"j2","namespace":%q,"creationTimestamp":"2026-01-01T00:00:00Z"}},`+
+						`{"metadata":{"name":"j3","namespace":%q,"creationTimestamp":"2026-01-01T00:00:00Z"}}`+
+						`]}`, nsName, nsName, nsName))
+			})
+		}
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		p, _ := NewK8sProviderFromRESTConfig("jobs-cap", "default", &rest.Config{Host: srv.URL})
+		p.workers = 1
+		p.maxJobsTotal = 5
+		res, err := p.ListJobs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.History == nil || !res.History.Truncated {
+			t.Fatalf("K1: expected Truncated=true when global Jobs cap is hit, got %+v", res.History)
+		}
+		if res.History.UnattributedRuns > 5 {
+			t.Fatalf("K1: global Jobs cap exceeded: loaded %d stray Jobs (limit 5)", res.History.UnattributedRuns)
+		}
+		if !strings.Contains(strings.Join(res.Warnings, "\n"), "global Job history cap") {
+			t.Fatalf("K1: expected global Job history cap warning, got %v", res.Warnings)
+		}
+	})
+
+	// (c) Deterministic survivor selection across repeated runs even with skewed latencies.
+	t.Run("deterministic_survivors", func(t *testing.T) {
+		nsNames := []string{"ns-01", "ns-02", "ns-03", "ns-04", "ns-05", "ns-06"}
+		var nsItems []string
+		for _, n := range nsNames {
+			nsItems = append(nsItems, fmt.Sprintf(`{"metadata":{"name":%q}}`, n))
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[`+strings.Join(nsItems, ",")+`]}`)
+		})
+		for idx, n := range nsNames {
+			nsName := n
+			delay := time.Duration(len(nsNames)-idx) * 2 * time.Millisecond // deliberately slow earlier namespaces
+			mux.HandleFunc("/apis/batch/v1/namespaces/"+nsName+"/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(delay)
+				writeK8sJSON(w, http.StatusOK, fmt.Sprintf(
+					`{"apiVersion":"batch/v1","kind":"CronJobList","items":[{"metadata":{"name":"cj","namespace":%q,"uid":"u-%s"},"spec":{"schedule":"0 1 * * *"}}]}`,
+					nsName, nsName))
+			})
+			mux.HandleFunc("/apis/batch/v1/namespaces/"+nsName+"/jobs", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+			})
+		}
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		p, _ := NewK8sProviderFromRESTConfig("det-cap", "default", &rest.Config{Host: srv.URL})
+		p.maxCronJobsTotal = 3
+		p.workers = 4
+		wantIDs := []string{"ns-01/cj", "ns-02/cj", "ns-03/cj"}
+		for run := 0; run < 4; run++ {
+			res, err := p.ListJobs(context.Background())
+			if err != nil {
+				t.Fatalf("run %d: %v", run, err)
+			}
+			var got []string
+			for _, j := range res.Jobs {
+				got = append(got, j.ID)
+			}
+			if strings.Join(got, ",") != strings.Join(wantIDs, ",") {
+				t.Fatalf("K1 run %d: nondeterministic survivors got=%v want=%v", run, got, wantIDs)
+			}
+		}
+	})
 }

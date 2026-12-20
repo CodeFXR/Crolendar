@@ -146,6 +146,8 @@ type ViewState struct {
 	historyFailuresOnly  bool
 	alertsCursor         int
 	alertsNotice         string
+	alertsGen            uint64
+	alertsCache          *alertsCollectionCache
 	alertSources         map[string]string
 	hostsState           int // 0: List, 1: AddTarget, 2: AddLabel, 3: AddConfirm, 4: Relabel
 	hostsCursor          int
@@ -236,6 +238,7 @@ func NewModel(ctx context.Context, app core.AppState) Model {
 			input:              ti,
 			hideSystemDefaults: app.HideSystemDefaults,
 			cache:              &tuiRenderCache{},
+			alertsCache:        &alertsCollectionCache{},
 		},
 	}
 	if len(app.Providers) > 0 {

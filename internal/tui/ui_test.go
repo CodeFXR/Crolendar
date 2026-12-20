@@ -1486,3 +1486,72 @@ func TestOwnJobsRenderInTUIAgendaSidebarAndInspector(t *testing.T) {
 		t.Fatalf("expected honest own-jobs history message in Inspector, got:\n%s", insp)
 	}
 }
+
+func TestAuditR2_W1_AlertCollectionCachingAndNonWarningCaps(t *testing.T) {
+	hugeErr := strings.Repeat("E", 10*1024)
+	var jobs []core.JobSpec
+	for i := 0; i < 400; i++ {
+		jobs = append(jobs, core.JobSpec{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
+			ID:            fmt.Sprintf("susp-%03d", i),
+			Source:        "k8s:prod",
+			Title:         fmt.Sprintf("suspended-cronjob-number-%03d", i),
+			Suspended:     true,
+		})
+	}
+	app := core.NewAppState(jobs, nil)
+	app.ProviderStatuses = []core.ProviderStatus{
+		{Name: "ssh:prod-1", Err: errors.New(hugeErr)},
+	}
+	app.ConfigErr = strings.Repeat("C", 10*1024)
+
+	m := NewModel(context.Background(), app)
+	m.view.inboxStoreErr = strings.Repeat("I", 10*1024)
+	m.view.width = 100
+	m.view.height = 34
+	m.view.ready = true
+
+	alerts := m.activeAlerts()
+	if len(alerts) < 4 {
+		t.Fatalf("W1: expected at least 4 alerts (provider/config/inbox/suspended), got %d", len(alerts))
+	}
+	foundSuspendedTrunc := false
+	for _, a := range alerts {
+		if len(a.Message) > maxAlertMessageBytes {
+			t.Fatalf("W1: alert %q message exceeded %dB cap: got %dB", a.Title, maxAlertMessageBytes, len(a.Message))
+		}
+		if a.Source == "suspended" && strings.Contains(a.Message, "more") {
+			foundSuspendedTrunc = true
+		}
+	}
+	if !foundSuspendedTrunc {
+		t.Fatalf("W1: expected 400 suspended jobs summary to cap with '+N more', got alerts=%+v", alerts)
+	}
+
+	// Caching check: repeated activeAlerts, activeAlertSummary, and renderAlertsView calls
+	// MUST hit the cache with zero recomputation.
+	if m.view.alertsCache.computes != 1 {
+		t.Fatalf("W1: expected 1 compute after first activeAlerts, got %d", m.view.alertsCache.computes)
+	}
+	for i := 0; i < 5; i++ {
+		_ = m.activeAlerts()
+		_, _ = m.activeAlertSummary()
+		_ = renderAlertsView(m, 95, 30)
+	}
+	if m.view.alertsCache.computes != 1 {
+		t.Fatalf("W1: expected alerts collection cache hit across repeated renders (computes=1), got %d", m.view.alertsCache.computes)
+	}
+
+	// Dismissing an alert invalidates the cache and triggers exactly 1 recompute.
+	m.view.state = viewAlerts
+	m.view.focusGrid = true
+	m2, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = m2.(Model)
+	after := m.activeAlerts()
+	if len(after) != len(alerts)-1 {
+		t.Fatalf("W1: expected %d alerts after dismiss, got %d", len(alerts)-1, len(after))
+	}
+	if m.view.alertsCache.computes != 2 {
+		t.Fatalf("W1: expected cache recompute on dismiss (computes=2), got %d", m.view.alertsCache.computes)
+	}
+}

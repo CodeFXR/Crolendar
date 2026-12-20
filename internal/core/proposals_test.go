@@ -1761,3 +1761,79 @@ func TestAuditR2_M1_OnCalendarLocalWithExplicitTZ(t *testing.T) {
 		t.Fatalf("expected exported state, got %q", exported.State)
 	}
 }
+
+func TestAuditR2_P1_ProposeValidatesBeforeStoreParseAndSummarySkipsExcessDrift(t *testing.T) {
+	// (a) Invalid input to ProposeContext MUST fail on input validation BEFORE parsing proposals.json.
+	store, _ := newTestProposalStore(t)
+	if err := os.WriteFile(store.Path(), []byte("{corrupt json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := store.ProposeContext(context.Background(), ProposeInput{
+		Title:        "Bad schedule",
+		Command:      "/usr/bin/true",
+		ScheduleExpr: "not-a-cron",
+		Target:       ExportTargetSystemd,
+		Proposer:     "user",
+	})
+	if err == nil || !strings.Contains(err.Error(), "invalid cron schedule") {
+		t.Fatalf("P1: expected input validation error before parsing corrupt store, got: %v", err)
+	}
+
+	// (b) Already-canceled context aborts ProposeContext, ListContext, GetContext immediately.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := store.ProposeContext(cctx, ProposeInput{Title: "x", Command: "/bin/true", ScheduleExpr: "0 1 * * *", Target: ExportTargetSystemd, Proposer: "u"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("P1: expected context.Canceled from ProposeContext, got: %v", err)
+	}
+	if _, _, err := store.ListContext(cctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("P1: expected context.Canceled from ListContext, got: %v", err)
+	}
+	if _, err := store.GetContext(cctx, "p-000000000001"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("P1: expected context.Canceled from GetContext, got: %v", err)
+	}
+
+	// (c) ReadProposalsSummary skips drift subprocesses when pending items already fill MaxDumpProposalSummaries.
+	sumStore, _ := newTestProposalStore(t)
+	approver, _ := NewHumanApprover("cli")
+	liveTab := ""
+	readCalls := 0
+	tabIO := CrontabExportIO{
+		Read: func(ctx context.Context) (string, bool, error) {
+			readCalls++
+			return liveTab, liveTab != "", nil
+		},
+		Install: func(ctx context.Context, tmp string) error {
+			b, rErr := os.ReadFile(tmp)
+			if rErr != nil {
+				return rErr
+			}
+			liveTab = string(b)
+			return nil
+		},
+	}
+	expP, err := sumStore.Propose(ProposeInput{
+		Title: "Exported crontab", Command: "/usr/bin/true", ScheduleExpr: "0 1 * * *", Target: ExportTargetCrontab, Proposer: "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sumStore.ApproveAndExport(context.Background(), approver, expP.ID, expP.ContentHash, ExportOptions{CrontabIO: tabIO}); err != nil {
+		t.Fatal(err)
+	}
+	// Create MaxDumpProposalSummaries+1 pending proposals across distinct proposers so summary cap is already full.
+	for i := 0; i <= MaxDumpProposalSummaries; i++ {
+		if _, err := sumStore.Propose(ProposeInput{
+			Title: fmt.Sprintf("Pending %d", i), Command: "/usr/bin/true", ScheduleExpr: "0 2 * * *", Target: ExportTargetSystemd, Proposer: fmt.Sprintf("proposer-%d", i/10),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readCalls = 0
+	sum := ReadProposalsSummary(context.Background(), sumStore.Path(), ExportOptions{CrontabIO: tabIO})
+	if sum.State != ProposalsSummaryOK || !sum.Truncated || len(sum.Items) != MaxDumpProposalSummaries {
+		t.Fatalf("P1: unexpected summary state: %+v", sum)
+	}
+	if readCalls != 0 {
+		t.Fatalf("P1: expected ReadProposalsSummary to skip drift subprocesses when pending items fill cap, got %d crontab reads", readCalls)
+	}
+}

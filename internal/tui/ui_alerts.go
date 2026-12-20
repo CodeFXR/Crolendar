@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unsafe"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
 
@@ -13,6 +14,56 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
+
+const (
+	maxAlertSourceBytes  = 96
+	maxAlertTitleBytes   = 128
+	maxAlertMessageBytes = 512
+)
+
+type alertsCacheKey struct {
+	dataGen        uint64
+	alertsGen      uint64
+	statusesPtr    *core.ProviderStatus
+	statusesLen    int
+	jobsPtr        *core.JobSpec
+	jobsLen        int
+	configWarnsPtr *string
+	configWarnsLen int
+	dismissedPtr   *string
+	dismissedLen   int
+	configErr      string
+	inboxStoreErr  string
+	overridesLen   int
+	configHostsLen int
+}
+
+type alertsCollectionCache struct {
+	valid    bool
+	key      alertsCacheKey
+	raw      []alertItem
+	active   []alertItem
+	computes uint64
+}
+
+func (m Model) alertsCacheKey() alertsCacheKey {
+	return alertsCacheKey{
+		dataGen:        m.view.dataGen,
+		alertsGen:      m.view.alertsGen,
+		statusesPtr:    unsafe.SliceData(m.app.ProviderStatuses),
+		statusesLen:    len(m.app.ProviderStatuses),
+		jobsPtr:        unsafe.SliceData(m.app.Jobs),
+		jobsLen:        len(m.app.Jobs),
+		configWarnsPtr: unsafe.SliceData(m.app.ConfigWarnings),
+		configWarnsLen: len(m.app.ConfigWarnings),
+		dismissedPtr:   unsafe.SliceData(m.app.DismissedAlerts),
+		dismissedLen:   len(m.app.DismissedAlerts),
+		configErr:      m.app.ConfigErr,
+		inboxStoreErr:  m.view.inboxStoreErr,
+		overridesLen:   len(m.app.Overrides),
+		configHostsLen: len(m.app.ConfigHosts),
+	}
+}
 
 type alertSeverity int
 
@@ -36,14 +87,15 @@ func alertFingerprint(sev alertSeverity, source, msg string) string {
 }
 
 // collectRawAlerts gathers all active error, warning, and suspended-job notices
-// deterministically before dismissed-alert filtering.
+// deterministically before dismissed-alert filtering, capping every alert field
+// at the 512 B boundary before hashing or storing (W1).
 func (m Model) collectRawAlerts() []alertItem {
 	var out []alertItem
 	seen := make(map[string]struct{})
 	add := func(sev alertSeverity, source, title, msg string) {
-		source = core.SanitizeText(source)
-		title = core.SanitizeText(title)
-		msg = core.SanitizeText(msg)
+		source = core.TruncateUTF8Bytes(core.SanitizeText(source), maxAlertSourceBytes)
+		title = core.TruncateUTF8Bytes(core.SanitizeText(title), maxAlertTitleBytes)
+		msg = core.TruncateUTF8Bytes(core.SanitizeText(msg), maxAlertMessageBytes)
 		if msg == "" {
 			return
 		}
@@ -85,8 +137,8 @@ func (m Model) collectRawAlerts() []alertItem {
 	for _, j := range m.app.Jobs {
 		if j.Suspended {
 			eff := m.app.EffectiveJob(j)
-			name := eff.DisplayName()
-			if src := eff.DisplaySource(); src != "" {
+			name := core.TruncateUTF8Bytes(core.SanitizeText(eff.DisplayName()), 64)
+			if src := core.TruncateUTF8Bytes(core.SanitizeText(eff.DisplaySource()), 48); src != "" {
 				suspendedLabels = append(suspendedLabels, fmt.Sprintf("%s [%s]", name, src))
 			} else {
 				suspendedLabels = append(suspendedLabels, name)
@@ -95,34 +147,69 @@ func (m Model) collectRawAlerts() []alertItem {
 	}
 	if len(suspendedLabels) > 0 {
 		sort.Strings(suspendedLabels)
+		// Build bounded summary incrementally so 10k suspended jobs never allocate
+		// a multi-megabyte joined string before truncation (W1).
+		const suffix = " (no upcoming runs)"
+		const labelBudget = maxAlertMessageBytes - len(suffix) - 24
+		var b strings.Builder
+		shown := 0
+		for i, lbl := range suspendedLabels {
+			sep := ""
+			if i > 0 {
+				sep = ", "
+			}
+			if b.Len()+len(sep)+len(lbl) > labelBudget && shown > 0 {
+				break
+			}
+			b.WriteString(sep)
+			b.WriteString(lbl)
+			shown++
+		}
+		if shown < len(suspendedLabels) {
+			b.WriteString(fmt.Sprintf(", ... +%d more", len(suspendedLabels)-shown))
+		}
+		b.WriteString(suffix)
 		add(
 			alertInfo,
 			"suspended",
 			fmt.Sprintf("Suspended jobs (%d)", len(suspendedLabels)),
-			strings.Join(suspendedLabels, ", ")+" (no upcoming runs)",
+			b.String(),
 		)
 	}
 
 	return out
 }
 
-// activeAlerts returns all current alerts that have not been dismissed by the user.
+// activeAlerts returns all current alerts that have not been dismissed by the user,
+// cached per state snapshot so repeated TUI renders do not re-collect/re-hash (W1).
 func (m Model) activeAlerts() []alertItem {
+	key := m.alertsCacheKey()
+	if m.view.alertsCache != nil && m.view.alertsCache.valid && m.view.alertsCache.key == key {
+		return m.view.alertsCache.active
+	}
 	raw := m.collectRawAlerts()
-	if len(raw) == 0 || len(m.app.DismissedAlerts) == 0 {
-		return raw
-	}
-	dismissed := make(map[string]struct{}, len(m.app.DismissedAlerts))
-	for _, id := range m.app.DismissedAlerts {
-		dismissed[id] = struct{}{}
-	}
-	out := make([]alertItem, 0, len(raw))
-	for _, a := range raw {
-		if _, gone := dismissed[a.ID]; !gone {
-			out = append(out, a)
+	active := raw
+	if len(raw) > 0 && len(m.app.DismissedAlerts) > 0 {
+		dismissed := make(map[string]struct{}, len(m.app.DismissedAlerts))
+		for _, id := range m.app.DismissedAlerts {
+			dismissed[id] = struct{}{}
 		}
+		filtered := make([]alertItem, 0, len(raw))
+		for _, a := range raw {
+			if _, gone := dismissed[a.ID]; !gone {
+				filtered = append(filtered, a)
+			}
+		}
+		active = filtered
 	}
-	return out
+	if m.view.alertsCache != nil {
+		m.view.alertsCache.valid = true
+		m.view.alertsCache.key = key
+		m.view.alertsCache.raw = raw
+		m.view.alertsCache.active = active
+		m.view.alertsCache.computes++
+	}
+	return active
 }
 
 // activeAlertSummary returns total unread alert count and highest severity present.
@@ -216,6 +303,7 @@ func (m *Model) syncDismissedAlerts() bool {
 	}
 	if changed {
 		m.app.DismissedAlerts = kept
+		m.view.alertsGen++
 	}
 	return changed
 }
@@ -250,6 +338,7 @@ func (m Model) handleAlertsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		target := alerts[idx]
 		m.recordAlertSources([]alertItem{target})
 		m.app.DismissedAlerts = appendUniqueString(m.app.DismissedAlerts, target.ID)
+		m.view.alertsGen++
 		if idx >= len(alerts)-1 && idx > 0 {
 			m.view.alertsCursor = idx - 1
 		}
@@ -266,6 +355,7 @@ func (m Model) handleAlertsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		for _, a := range alerts {
 			m.app.DismissedAlerts = appendUniqueString(m.app.DismissedAlerts, a.ID)
 		}
+		m.view.alertsGen++
 		m.view.alertsCursor = 0
 		m.view.alertsNotice = fmt.Sprintf("Cleared %d alert(s)", len(alerts))
 		if cmd := m.persistConfigIfAllowed(); cmd != nil {

@@ -770,3 +770,42 @@ func TestSystemdPartialScopeReloadArmedLabelAndStrictUnitNames(t *testing.T) {
 		t.Fatalf("expected non-nil error when previously working auto systemd becomes transiently unavailable")
 	}
 }
+
+func TestAuditR2_K2_SystemdInlineWarningCapAndCtxCancel(t *testing.T) {
+	// (a) 200 invalid unit names MUST cap warnings inline with suppressed-count summary.
+	var entries []string
+	for i := 0; i < 200; i++ {
+		entries = append(entries, fmt.Sprintf(`{"unit":"-bad-%d.timer"}`, i))
+	}
+	raw := "[" + strings.Join(entries, ",") + "]"
+	_, _, warns, skipped, err := decodeSystemdListTimersJSON(context.Background(), []byte(raw), "user", 500)
+	if err != nil {
+		t.Fatalf("unexpected decode error: %v", err)
+	}
+	if skipped != 200 {
+		t.Fatalf("expected 200 skipped invalid units, got %d", skipped)
+	}
+	if len(warns) > maxSystemdWarningsInline+1 {
+		t.Fatalf("K2: systemd warnings unbounded: got %d (limit %d+1)", len(warns), maxSystemdWarningsInline)
+	}
+	if !strings.Contains(strings.Join(warns, "\n"), "suppressed") {
+		t.Fatalf("K2: expected suppressed warning count summary, got %v", warns)
+	}
+
+	// (b) Streaming JSON decode stops at budget without decoding malformed trailing items.
+	truncatedJSON := `[{"unit":"a.timer"},{"unit":"b.timer"},{INVALID_JSON`
+	valid, _, _, _, err := decodeSystemdListTimersJSON(context.Background(), []byte(truncatedJSON), "user", 2)
+	if err != nil || len(valid) != 2 {
+		t.Fatalf("K2: expected systemd JSON decode to stop at budget=2 before invalid trailing entry, got len=%d err=%v", len(valid), err)
+	}
+
+	// (c) Already-canceled context aborts both JSON and legacy decoders immediately.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, _, _, err := decodeSystemdListTimersJSON(cctx, []byte(raw), "user", 500); !errors.Is(err, context.Canceled) {
+		t.Fatalf("K2: expected context.Canceled from decodeSystemdListTimersJSON, got: %v", err)
+	}
+	if _, _, _, _, err := parseLegacyTimerUnitList(cctx, "a.timer loaded active waiting\n", "user", 500); !errors.Is(err, context.Canceled) {
+		t.Fatalf("K2: expected context.Canceled from parseLegacyTimerUnitList, got: %v", err)
+	}
+}

@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
@@ -40,6 +39,7 @@ const (
 	maxK8sPagesPerList     = 10
 	maxK8sCronJobsTotal    = 2000
 	maxK8sJobsPerNamespace = 2000
+	maxK8sJobsTotal        = 8000 // cluster-wide Jobs cap across namespaces (K1)
 	maxK8sWorkers          = 4
 	maxK8sResponseBytes    = 8 * 1024 * 1024 // 8 MiB hard per-page response cap (K-8)
 	maxK8sWarningsInline   = 64
@@ -217,6 +217,7 @@ type K8sProvider struct {
 	maxPagesPerList  int
 	maxCronJobsTotal int
 	maxJobsPerNS     int
+	maxJobsTotal     int
 	workers          int
 
 	clientOnce  sync.Once
@@ -354,7 +355,7 @@ func (p *K8sProvider) ensureClients() (coreClient, batchClient rest.Interface, e
 	return p.coreClient, p.batchClient, p.clientErr
 }
 
-func (p *K8sProvider) effectiveLimits() (maxNS, pageSize, maxPages, maxCJs, maxJobsNS, workers int) {
+func (p *K8sProvider) effectiveLimits() (maxNS, pageSize, maxPages, maxCJs, maxJobsNS, maxJobsCluster, workers int) {
 	maxNS = p.maxNamespaces
 	if maxNS <= 0 {
 		maxNS = maxK8sNamespaces
@@ -375,6 +376,10 @@ func (p *K8sProvider) effectiveLimits() (maxNS, pageSize, maxPages, maxCJs, maxJ
 	if maxJobsNS <= 0 {
 		maxJobsNS = maxK8sJobsPerNamespace
 	}
+	maxJobsCluster = p.maxJobsTotal
+	if maxJobsCluster <= 0 {
+		maxJobsCluster = maxK8sJobsTotal
+	}
 	workers = p.workers
 	if workers <= 0 {
 		workers = maxK8sWorkers
@@ -382,13 +387,147 @@ func (p *K8sProvider) effectiveLimits() (maxNS, pageSize, maxPages, maxCJs, maxJ
 	return
 }
 
-type k8sRawListEnvelope struct {
-	APIVersion string `json:"apiVersion"`
-	Kind       string `json:"kind"`
-	Metadata   struct {
-		Continue string `json:"continue"`
-	} `json:"metadata"`
-	Items []json.RawMessage `json:"items"`
+type k8sBoundedListPage struct {
+	APIVersion          string
+	Kind                string
+	Continue            string
+	Items               []json.RawMessage
+	ExceededItemCap     bool
+	VersionKindMismatch bool
+}
+
+func skipK8sJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		for dec.More() {
+			if _, err := dec.Token(); err != nil {
+				return err
+			}
+			if err := skipK8sJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	case '[':
+		for dec.More() {
+			if err := skipK8sJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	}
+	return nil
+}
+
+// decodeK8sListPageBounded streams a Kubernetes *List JSON response and bounds
+// item materialization AT decode time to maxItems while periodically checking
+// ctx.Err() so a hostile server returning millions of empty items inside an
+// 8 MiB page cannot allocate unbounded json.RawMessage slices or outrun the
+// provider deadline (K2).
+func decodeK8sListPageBounded(ctx context.Context, raw []byte, expectedAPI, expectedKind string, maxItems int) (k8sBoundedListPage, error) {
+	if maxItems <= 0 {
+		maxItems = 1
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return k8sBoundedListPage{}, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return k8sBoundedListPage{}, errors.New("expected JSON object")
+	}
+
+	var page k8sBoundedListPage
+	for dec.More() {
+		if ctx != nil && ctx.Err() != nil {
+			return page, ctx.Err()
+		}
+		keyTok, err := dec.Token()
+		if err != nil {
+			return page, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return page, errors.New("expected string key in list envelope")
+		}
+		switch key {
+		case "apiVersion":
+			if err := dec.Decode(&page.APIVersion); err != nil {
+				return page, err
+			}
+			if expectedAPI != "" && page.APIVersion != "" && page.APIVersion != expectedAPI {
+				page.VersionKindMismatch = true
+			}
+		case "kind":
+			if err := dec.Decode(&page.Kind); err != nil {
+				return page, err
+			}
+			if expectedKind != "" && page.Kind != "" && page.Kind != expectedKind {
+				page.VersionKindMismatch = true
+			}
+		case "metadata":
+			var meta struct {
+				Continue string `json:"continue"`
+			}
+			if err := dec.Decode(&meta); err != nil {
+				return page, err
+			}
+			page.Continue = meta.Continue
+		case "items":
+			if page.VersionKindMismatch {
+				// Avoid decoding any items when APIVersion/Kind already failed K-10 check.
+				return page, nil
+			}
+			arrTok, err := dec.Token()
+			if err != nil {
+				return page, err
+			}
+			if arrTok == nil {
+				continue
+			}
+			arrDelim, ok := arrTok.(json.Delim)
+			if !ok || arrDelim != '[' {
+				return page, errors.New("expected items array")
+			}
+			for dec.More() {
+				if len(page.Items)&63 == 0 && ctx != nil && ctx.Err() != nil {
+					return page, ctx.Err()
+				}
+				if len(page.Items) >= maxItems {
+					// Stop immediately at maxItems without materializing trailing items (K2).
+					page.ExceededItemCap = true
+					return page, nil
+				}
+				var item json.RawMessage
+				if err := dec.Decode(&item); err != nil {
+					return page, err
+				}
+				page.Items = append(page.Items, item)
+			}
+			if _, err := dec.Token(); err != nil {
+				return page, err
+			}
+		default:
+			if err := skipK8sJSONValue(dec); err != nil {
+				return page, err
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return page, err
+	}
+	return page, nil
 }
 
 type k8sNamespaceItemMeta struct {
@@ -434,18 +573,21 @@ type k8sSafeJob struct {
 }
 
 type k8sNSResult struct {
-	namespace      string
-	jobs           []core.JobSpec
-	warnings       []string
-	skippedCount   int
-	strayCount     int
-	forbidden      bool
-	partialErr     bool
-	truncated      bool
-	truncatedCount int
-	timedOut       bool
-	historyCovered bool
-	perJobDropped  int
+	namespace        string
+	jobs             []core.JobSpec
+	warnings         []string
+	skippedCount     int
+	strayCount       int
+	loadedJobsCount  int
+	forbidden        bool
+	partialErr       bool
+	truncated        bool
+	truncatedCount   int
+	timedOut         bool
+	historyCovered   bool
+	perJobDropped    int
+	cjCappedByBudget bool
+	jobsCappedGlobal bool
 }
 
 // ListJobs queries the configured Kubernetes cluster read-only for all readable
@@ -474,7 +616,7 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 		}
 	}
 
-	maxNS, pageSize, maxPages, maxCJs, maxJobsNS, workers := p.effectiveLimits()
+	maxNS, pageSize, maxPages, maxCJs, maxJobsNS, maxJobsCluster, workers := p.effectiveLimits()
 	now := time.Now()
 	if p.nowFn != nil {
 		now = p.nowFn()
@@ -522,44 +664,18 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 	}
 	sort.Strings(namespaces)
 
-	// 2. Query CronJobs + Jobs per namespace using bounded worker pool + shared global CronJob budget (K-7, K-8, K1).
-	results := make([]k8sNSResult, len(namespaces))
+	// 2. Query CronJobs + Jobs per namespace in deterministic sorted waves of `workers`
+	// namespaces with shared global CronJob and Job budgets (K-7, K-8, K1).
+	// Committing wave results in sorted namespace order guarantees deterministic
+	// survivor selection and prevents false "cluster has more" when the cluster
+	// hits exact maxCJs with zero remaining items.
 	if workers > len(namespaces) {
 		workers = len(namespaces)
 	}
-	nsIdxCh := make(chan int, len(namespaces))
-	for i := range namespaces {
-		nsIdxCh <- i
+	if workers < 1 {
+		workers = 1
 	}
-	close(nsIdxCh)
 
-	var remainingCJs atomic.Int64
-	remainingCJs.Store(int64(maxCJs))
-	var globalCapHit atomic.Bool
-
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range nsIdxCh {
-				ns := namespaces[idx]
-				if workCtx.Err() != nil {
-					results[idx] = k8sNSResult{namespace: ns, timedOut: true}
-					continue
-				}
-				if remainingCJs.Load() <= 0 {
-					globalCapHit.Store(true)
-					results[idx] = k8sNSResult{namespace: ns, truncated: true}
-					continue
-				}
-				results[idx] = p.loadNamespace(workCtx, batchClient, ns, pageSize, maxPages, maxCJs, maxJobsNS, &remainingCJs, &globalCapHit, now)
-			}
-		}()
-	}
-	wg.Wait()
-
-	// 3. Aggregate deterministically in namespace order, respecting maxK8sCronJobsTotal (K-8).
 	var allJobs []core.JobSpec
 	warnings := append([]string{}, topWarnings...)
 	skipped := topSkipped
@@ -573,50 +689,152 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 	coveredNS := 0
 	perJobDroppedTotal := 0
 	jobCapReached := false
+	jobsBudgetHit := false
+	remainingJobs := maxJobsCluster
+	unscannedNS := 0
 
-	for _, r := range results {
-		skipped += r.skippedCount
-		warnings = append(warnings, r.warnings...)
-		if r.timedOut {
-			timedOutNS++
+	for waveStart := 0; waveStart < len(namespaces); waveStart += workers {
+		if workCtx.Err() != nil {
+			timedOutNS += len(namespaces) - waveStart
+			break
 		}
-		if r.forbidden {
-			forbiddenNS++
-		}
-		if r.partialErr {
-			partialErrNS++
-		}
-		if r.truncated {
+		remainingCJs := maxCJs - len(allJobs)
+		if remainingCJs <= 0 {
+			// CronJob budget is already full before starting this wave; record
+			// remaining namespaces honestly without fetching them.
+			unscannedNS = len(namespaces) - waveStart
 			truncated = true
-			truncatedCount += r.truncatedCount
+			break
 		}
-		if r.historyCovered {
-			coveredNS++
+
+		waveEnd := waveStart + workers
+		if waveEnd > len(namespaces) {
+			waveEnd = len(namespaces)
 		}
-		perJobDroppedTotal += r.perJobDropped
-		if r.strayCount > 0 {
-			unattributedTotal += r.strayCount
-			unattributedByNS[r.namespace] = r.strayCount
+		waveLen := waveEnd - waveStart
+		waveResults := make([]k8sNSResult, waveLen)
+		// Allow each namespace in the wave at most remainingCJs + 1? No: pass exact
+		// remainingCJs so listK8sCronJobsInNS stops at remainingCJs and flags
+		// cjCappedByBudget ONLY if a (remainingCJs+1)-th item or continue token exists.
+		waveJobsCap := maxJobsNS
+		if remainingJobs < waveJobsCap {
+			waveJobsCap = remainingJobs
 		}
-		for _, j := range r.jobs {
-			if len(allJobs) >= maxCJs {
-				if !jobCapReached {
-					jobCapReached = true
-					truncated = true
-					truncatedCount += len(allJobs)
-					warnings = append(warnings, fmt.Sprintf("k8s: truncated at %d CronJobs (cluster has more)", maxCJs))
+		if waveJobsCap < 0 {
+			waveJobsCap = 0
+		}
+
+		var wg sync.WaitGroup
+		for i := 0; i < waveLen; i++ {
+			idx := i
+			ns := namespaces[waveStart+i]
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if workCtx.Err() != nil {
+					waveResults[idx] = k8sNSResult{namespace: ns, timedOut: true}
+					return
 				}
+				waveResults[idx] = p.loadNamespace(workCtx, batchClient, ns, pageSize, maxPages, remainingCJs, waveJobsCap, now)
+			}()
+		}
+		wg.Wait()
+
+		// Commit wave results strictly in sorted namespace order (K1 determinism).
+		stopWaves := false
+		for i, r := range waveResults {
+			if len(allJobs) >= maxCJs {
+				// Budget already filled by an earlier namespace in this wave.
+				if len(r.jobs) > 0 || r.cjCappedByBudget {
+					if !jobCapReached {
+						jobCapReached = true
+						truncated = true
+						truncatedCount += len(allJobs)
+						warnings = append(warnings, fmt.Sprintf("k8s: truncated at %d CronJobs (cluster has more)", maxCJs))
+					}
+					stopWaves = true
+					break
+				}
+				// Later namespace in the same wave had 0 CronJobs; keep scanning if
+				// there are still later namespaces in this wave, or finish cleanly.
+				continue
+			}
+
+			skipped += r.skippedCount
+			warnings = append(warnings, r.warnings...)
+			if r.timedOut {
+				timedOutNS++
+			}
+			if r.forbidden {
+				forbiddenNS++
+			}
+			if r.partialErr {
+				partialErrNS++
+			}
+			if r.truncated {
+				truncated = true
+				truncatedCount += r.truncatedCount
+			}
+			if r.jobsCappedGlobal {
+				jobsBudgetHit = true
+				truncated = true
+			}
+			if r.historyCovered {
+				coveredNS++
+			}
+			perJobDroppedTotal += r.perJobDropped
+			if r.strayCount > 0 {
+				unattributedTotal += r.strayCount
+				unattributedByNS[r.namespace] = r.strayCount
+			}
+			remainingJobs -= r.loadedJobsCount
+			if remainingJobs <= 0 && r.loadedJobsCount > 0 {
+				remainingJobs = 0
+				if r.truncated {
+					jobsBudgetHit = true
+				}
+			}
+
+			for _, j := range r.jobs {
+				if len(allJobs) >= maxCJs {
+					if !jobCapReached {
+						jobCapReached = true
+						truncated = true
+						truncatedCount += len(allJobs)
+						warnings = append(warnings, fmt.Sprintf("k8s: truncated at %d CronJobs (cluster has more)", maxCJs))
+					}
+					stopWaves = true
+					break
+				}
+				allJobs = append(allJobs, j)
+			}
+			if r.cjCappedByBudget && !jobCapReached {
+				jobCapReached = true
+				truncated = true
+				truncatedCount += len(allJobs)
+				warnings = append(warnings, fmt.Sprintf("k8s: truncated at %d CronJobs (cluster has more)", maxCJs))
+				stopWaves = true
 				break
 			}
-			allJobs = append(allJobs, j)
+			if stopWaves {
+				_ = i
+				break
+			}
+		}
+		if stopWaves {
+			break
 		}
 	}
 
-	if globalCapHit.Load() && !jobCapReached {
+	if unscannedNS > 0 && !jobCapReached {
 		jobCapReached = true
 		truncated = true
 		truncatedCount += len(allJobs)
-		warnings = append(warnings, fmt.Sprintf("k8s: truncated at %d CronJobs (cluster has more)", maxCJs))
+		warnings = append(warnings, fmt.Sprintf("k8s: reached %d CronJob cap; %d remaining namespace(s) not scanned", maxCJs, unscannedNS))
+	}
+	if jobsBudgetHit {
+		truncated = true
+		warnings = append(warnings, fmt.Sprintf("k8s: global Job history cap (%d) reached; remaining namespaces omitted Job history", maxJobsCluster))
 	}
 	if timedOutNS > 0 {
 		truncated = true
@@ -694,21 +912,27 @@ func listK8sNamespaces(ctx context.Context, coreClient rest.Interface, pageSize,
 		if len(raw) > maxK8sResponseBytes {
 			return nil, false, skipped, warns.Slice(), fmt.Errorf("namespace list response exceeds %d-byte cap", maxK8sResponseBytes)
 		}
-		var env k8sRawListEnvelope
-		if uErr := json.Unmarshal(raw, &env); uErr != nil {
+		pageObj, uErr := decodeK8sListPageBounded(ctx, raw, "v1", "NamespaceList", maxItems)
+		if uErr != nil {
+			if errors.Is(uErr, context.DeadlineExceeded) || errors.Is(uErr, context.Canceled) || ctx.Err() != nil {
+				if len(namespaces) > 0 {
+					truncated = true
+					warns.Add(fmt.Sprintf("k8s: namespace discovery timed out at %d namespaces", len(namespaces)))
+					return namespaces, truncated, skipped, warns.Slice(), nil
+				}
+				return nil, false, skipped, warns.Slice(), ctx.Err()
+			}
 			return nil, false, skipped, warns.Slice(), fmt.Errorf("invalid namespace list JSON: %w", uErr)
 		}
-		if (env.APIVersion != "" && env.APIVersion != "v1") || (env.Kind != "" && env.Kind != "NamespaceList") {
-			return nil, false, skipped, warns.Slice(), fmt.Errorf("unexpected namespace list version/kind %q/%q", core.SanitizeText(env.APIVersion), core.SanitizeText(env.Kind))
+		if pageObj.VersionKindMismatch {
+			return nil, false, skipped, warns.Slice(), fmt.Errorf("unexpected namespace list version/kind %q/%q", core.SanitizeText(pageObj.APIVersion), core.SanitizeText(pageObj.Kind))
 		}
-		items := env.Items
-		if len(items) > maxItems {
+		if pageObj.ExceededItemCap {
 			truncated = true
-			skipped += len(items) - maxItems
-			warns.Add(fmt.Sprintf("k8s: namespace page exceeded %d-item cap (%d returned); truncating", maxItems, len(items)))
-			items = items[:maxItems]
+			skipped++
+			warns.Add(fmt.Sprintf("k8s: namespace page exceeded %d-item cap; truncating", maxItems))
 		}
-		for i, itemRaw := range items {
+		for i, itemRaw := range pageObj.Items {
 			if i&63 == 0 && ctx.Err() != nil {
 				truncated = true
 				warns.Add(fmt.Sprintf("k8s: namespace discovery timed out at %d namespaces", len(namespaces)))
@@ -736,15 +960,15 @@ func listK8sNamespaces(ctx context.Context, coreClient rest.Interface, pageSize,
 			seen[name] = struct{}{}
 			namespaces = append(namespaces, name)
 		}
-		if env.Metadata.Continue == "" {
+		if pageObj.ExceededItemCap || pageObj.Continue == "" {
 			return namespaces, truncated, skipped, warns.Slice(), nil
 		}
-		if env.Metadata.Continue == cont {
+		if pageObj.Continue == cont {
 			truncated = true
 			warns.Add("k8s: namespace pagination token repeated; stopping")
 			return namespaces, truncated, skipped, warns.Slice(), nil
 		}
-		cont = env.Metadata.Continue
+		cont = pageObj.Continue
 	}
 	if cont != "" {
 		truncated = true
@@ -753,13 +977,18 @@ func listK8sNamespaces(ctx context.Context, coreClient rest.Interface, pageSize,
 	return namespaces, truncated, skipped, warns.Slice(), nil
 }
 
-func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxCJs, maxJobsNS int, remainingCJs *atomic.Int64, globalCapHit *atomic.Bool, now time.Time) k8sNSResult {
-	res := k8sNSResult{namespace: ns}
+func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxCJs, maxJobsBudget int, now time.Time) (res k8sNSResult) {
+	res = k8sNSResult{namespace: ns}
+	nsWarns := newK8sWarningCapper(maxK8sWarningsInline)
+	defer func() {
+		res.warnings = nsWarns.Slice()
+	}()
 
-	// 1. List batch/v1 CronJobs in ns (paginated, strict per-object decoding, shared global cap per K-8/K-10/K-11/K1).
-	cronJobs, cjTrunc, cjSkipped, cjWarns, cjErr := listK8sCronJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxCJs, remainingCJs, globalCapHit)
+	// 1. List batch/v1 CronJobs in ns (paginated, strict per-object decoding, bounded by remaining budget per K-8/K-10/K-11/K1/K2).
+	cronJobs, cjTrunc, cjCapped, cjSkipped, cjWarns, cjErr := listK8sCronJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxCJs)
 	res.skippedCount += cjSkipped
-	res.warnings = append(res.warnings, cjWarns...)
+	res.cjCappedByBudget = cjCapped
+	nsWarns.AddAll(cjWarns)
 	if cjTrunc {
 		res.truncated = true
 		res.truncatedCount += len(cronJobs)
@@ -767,7 +996,7 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 	if cjErr != nil {
 		if apierrors.IsForbidden(cjErr) {
 			res.forbidden = true
-			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing cronjobs)", core.SanitizeText(ns)))
+			nsWarns.Add(fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing cronjobs)", core.SanitizeText(ns)))
 			return res
 		}
 		if errors.Is(cjErr, context.DeadlineExceeded) || errors.Is(cjErr, context.Canceled) || ctx.Err() != nil {
@@ -777,17 +1006,23 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 			}
 		} else {
 			res.partialErr = true
-			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: cronjobs list failed: %s", core.SanitizeText(ns), sanitizeK8sErr(cjErr)))
+			nsWarns.Add(fmt.Sprintf("k8s namespace %s: cronjobs list failed: %s", core.SanitizeText(ns), sanitizeK8sErr(cjErr)))
 			if len(cronJobs) == 0 {
 				return res
 			}
 		}
 	}
 	if len(cronJobs) == 0 {
-		// Still inspect Jobs to count stray Jobs and surface partial RBAC/skew errors.
-		jobsInNS, jTrunc, jSkipped, jWarns, jErr := listK8sJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxJobsNS)
+		if maxJobsBudget <= 0 {
+			res.jobsCappedGlobal = true
+			res.truncated = true
+			return res
+		}
+		// Still inspect Jobs (within global Job budget) to count stray Jobs and surface partial RBAC/skew errors.
+		jobsInNS, jTrunc, jSkipped, jWarns, jErr := listK8sJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxJobsBudget)
+		res.loadedJobsCount = len(jobsInNS)
 		res.skippedCount += jSkipped
-		res.warnings = append(res.warnings, jWarns...)
+		nsWarns.AddAll(jWarns)
 		if jTrunc {
 			res.truncated = true
 			res.truncatedCount += len(jobsInNS)
@@ -800,41 +1035,53 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 			res.strayCount = len(jobsInNS)
 		} else if apierrors.IsForbidden(jErr) {
 			res.forbidden = true
-			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs)", core.SanitizeText(ns)))
+			nsWarns.Add(fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs)", core.SanitizeText(ns)))
 		} else if errors.Is(jErr, context.DeadlineExceeded) || errors.Is(jErr, context.Canceled) || ctx.Err() != nil {
 			res.timedOut = true
 		} else {
 			res.partialErr = true
-			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: jobs list failed: %s", core.SanitizeText(ns), sanitizeK8sErr(jErr)))
+			nsWarns.Add(fmt.Sprintf("k8s namespace %s: jobs list failed: %s", core.SanitizeText(ns), sanitizeK8sErr(jErr)))
 		}
 		return res
 	}
 
-	// 2. List batch/v1 Jobs in ns for run history (K-5, K-6, K-7).
-	jobsInNS, jTrunc, jSkipped, jWarns, jErr := listK8sJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxJobsNS)
-	res.skippedCount += jSkipped
-	res.warnings = append(res.warnings, jWarns...)
-	if jTrunc {
-		res.truncated = true
-		res.truncatedCount += len(jobsInNS)
-	}
-	if jSkipped > 0 {
-		res.partialErr = true
-	}
+	// 2. List batch/v1 Jobs in ns for run history (bounded by remaining global Jobs budget; K-5, K-6, K-7, K1).
+	var jobsInNS []k8sSafeJob
+	var jTrunc bool
+	var jSkipped int
+	var jWarns []string
+	var jErr error
 	jobsHistoryUncovered := false
-	if jErr != nil {
+	if maxJobsBudget <= 0 {
 		jobsHistoryUncovered = true
-		if apierrors.IsForbidden(jErr) {
-			res.forbidden = true
-			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs; run history unavailable)", core.SanitizeText(ns)))
-		} else if errors.Is(jErr, context.DeadlineExceeded) || errors.Is(jErr, context.Canceled) || ctx.Err() != nil {
-			res.timedOut = true
-		} else {
-			res.partialErr = true
-			res.warnings = append(res.warnings, fmt.Sprintf("k8s namespace %s: jobs list failed: %s", core.SanitizeText(ns), sanitizeK8sErr(jErr)))
-		}
+		res.jobsCappedGlobal = true
+		res.truncated = true
 	} else {
-		res.historyCovered = true
+		jobsInNS, jTrunc, jSkipped, jWarns, jErr = listK8sJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxJobsBudget)
+		res.loadedJobsCount = len(jobsInNS)
+		res.skippedCount += jSkipped
+		nsWarns.AddAll(jWarns)
+		if jTrunc {
+			res.truncated = true
+			res.truncatedCount += len(jobsInNS)
+		}
+		if jSkipped > 0 {
+			res.partialErr = true
+		}
+		if jErr != nil {
+			jobsHistoryUncovered = true
+			if apierrors.IsForbidden(jErr) {
+				res.forbidden = true
+				nsWarns.Add(fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs; run history unavailable)", core.SanitizeText(ns)))
+			} else if errors.Is(jErr, context.DeadlineExceeded) || errors.Is(jErr, context.Canceled) || ctx.Err() != nil {
+				res.timedOut = true
+			} else {
+				res.partialErr = true
+				nsWarns.Add(fmt.Sprintf("k8s namespace %s: jobs list failed: %s", core.SanitizeText(ns), sanitizeK8sErr(jErr)))
+			}
+		} else {
+			res.historyCovered = true
+		}
 	}
 	// K-6/K-10: if Jobs list was truncated or any Job object failed strict decoding,
 	// history coverage for this namespace is incomplete and must not claim pruned/empty.
@@ -876,9 +1123,8 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 		}
 	}
 
-	// 4. Build declarative JobSpecs from safe CronJob metadata (K-1..K-4, K-6, K-9, K-11).
+	// 4. Build declarative JobSpecs from safe CronJob metadata (K-1..K-4, K-6, K-9, K-11, K2).
 	sort.Slice(cronJobs, func(i, j int) bool { return cronJobs[i].Name < cronJobs[j].Name })
-	// Rebuild UID->sorted index map? We already matched using original indices, so preserve runs via UID!
 	runsByUID := make(map[string][]core.RunRecord, len(runsByCJIdx))
 	for uid, origIdx := range cjIndexByUID {
 		if r := runsByCJIdx[origIdx]; len(r) > 0 {
@@ -887,9 +1133,13 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 	}
 
 	res.jobs = make([]core.JobSpec, 0, len(cronJobs))
-	for _, cj := range cronJobs {
+	for i, cj := range cronJobs {
+		if i&63 == 0 && ctx.Err() != nil {
+			res.timedOut = true
+			break
+		}
 		spec, warns, dropped := p.buildCronJobSpec(cj, runsByUID[cj.UID], jobsHistoryIncomplete, now)
-		res.warnings = append(res.warnings, warns...)
+		nsWarns.AddAll(warns)
 		res.perJobDropped += dropped
 		res.jobs = append(res.jobs, spec)
 	}
@@ -1049,58 +1299,42 @@ func makeK8sJobID(ns, name string) string {
 	return core.TruncateUTF8Bytes(raw, core.MaxJobKeyBytes-len(suffix)) + suffix
 }
 
-func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxCJs int, remainingCJs *atomic.Int64, globalCapHit *atomic.Bool) (out []k8sSafeCronJob, truncated bool, skipped int, warnings []string, err error) {
+func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxCJs int) (out []k8sSafeCronJob, truncated bool, cappedByBudget bool, skipped int, warnings []string, err error) {
 	warns := newK8sWarningCapper(maxK8sWarningsInline)
 	maxItems := maxK8sPageItems(pageSize)
 	cont := ""
 	for page := 0; page < maxPages; page++ {
 		if ctx.Err() != nil {
-			return out, len(out) > 0, skipped, warns.Slice(), ctx.Err()
-		}
-		if remainingCJs != nil && remainingCJs.Load() <= 0 {
-			if globalCapHit != nil {
-				globalCapHit.Store(true)
-			}
-			return out, true, skipped, warns.Slice(), nil
+			return out, len(out) > 0, false, skipped, warns.Slice(), ctx.Err()
 		}
 		raw, getErr := doK8sRawList(ctx, batchClient, ns, "cronjobs", pageSize, cont)
 		if getErr != nil {
-			return out, len(out) > 0, skipped, warns.Slice(), getErr
+			return out, len(out) > 0, false, skipped, warns.Slice(), getErr
 		}
 		if len(raw) > maxK8sResponseBytes {
 			warns.Add(fmt.Sprintf("k8s namespace %s: cronjobs page exceeded %d-byte cap", core.SanitizeText(ns), maxK8sResponseBytes))
-			return out, true, skipped, warns.Slice(), nil
+			return out, true, false, skipped, warns.Slice(), nil
 		}
-		var env k8sRawListEnvelope
-		if uErr := json.Unmarshal(raw, &env); uErr != nil {
-			return out, len(out) > 0, skipped, warns.Slice(), fmt.Errorf("malformed CronJobList JSON: %w", uErr)
+		pageObj, uErr := decodeK8sListPageBounded(ctx, raw, "batch/v1", "CronJobList", maxItems)
+		if uErr != nil {
+			if errors.Is(uErr, context.DeadlineExceeded) || errors.Is(uErr, context.Canceled) || ctx.Err() != nil {
+				return out, true, false, skipped, warns.Slice(), ctx.Err()
+			}
+			return out, len(out) > 0, false, skipped, warns.Slice(), fmt.Errorf("malformed CronJobList JSON: %w", uErr)
 		}
 		// K-10: reject API/kind skew rather than guess-parsing.
-		if (env.APIVersion != "" && env.APIVersion != "batch/v1") || (env.Kind != "" && env.Kind != "CronJobList") {
-			warns.Add(fmt.Sprintf("k8s namespace %s: unsupported CronJobList version/kind %q/%q (expected batch/v1 CronJobList)", core.SanitizeText(ns), core.SanitizeText(env.APIVersion), core.SanitizeText(env.Kind)))
-			return out, len(out) > 0, skipped + len(env.Items), warns.Slice(), nil
+		if pageObj.VersionKindMismatch {
+			warns.Add(fmt.Sprintf("k8s namespace %s: unsupported CronJobList version/kind %q/%q (expected batch/v1 CronJobList)", core.SanitizeText(ns), core.SanitizeText(pageObj.APIVersion), core.SanitizeText(pageObj.Kind)))
+			return out, len(out) > 0, false, skipped + max(1, len(pageObj.Items)), warns.Slice(), nil
 		}
-		items := env.Items
-		if len(items) > maxItems {
+		if pageObj.ExceededItemCap {
 			truncated = true
-			skipped += len(items) - maxItems
-			warns.Add(fmt.Sprintf("k8s namespace %s: cronjobs page exceeded %d-item cap (%d returned); truncating", core.SanitizeText(ns), maxItems, len(items)))
-			items = items[:maxItems]
+			skipped++
+			warns.Add(fmt.Sprintf("k8s namespace %s: cronjobs page exceeded %d-item cap; truncating", core.SanitizeText(ns), maxItems))
 		}
-		for i, rawItem := range items {
+		for i, rawItem := range pageObj.Items {
 			if i&63 == 0 && ctx.Err() != nil {
-				return out, true, skipped, warns.Slice(), ctx.Err()
-			}
-			if maxCJs > 0 && len(out) >= maxCJs {
-				truncated = true
-				warns.Add(fmt.Sprintf("k8s namespace %s: cronjobs capped at %d", core.SanitizeText(ns), maxCJs))
-				return out, truncated, skipped, warns.Slice(), nil
-			}
-			if remainingCJs != nil && remainingCJs.Load() <= 0 {
-				if globalCapHit != nil {
-					globalCapHit.Store(true)
-				}
-				return out, true, skipped, warns.Slice(), nil
+				return out, true, false, skipped, warns.Slice(), ctx.Err()
 			}
 			cj, decWarn, ok := decodeStrictCronJob(rawItem, ns)
 			if decWarn != "" {
@@ -1110,29 +1344,31 @@ func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns str
 				skipped++
 				continue
 			}
-			if remainingCJs != nil && remainingCJs.Add(-1) < 0 {
-				if globalCapHit != nil {
-					globalCapHit.Store(true)
-				}
-				return out, true, skipped, warns.Slice(), nil
+			// Only flag budget truncation when a valid (maxCJs+1)-th CronJob exists (K1).
+			if maxCJs > 0 && len(out) >= maxCJs {
+				return out, true, true, skipped, warns.Slice(), nil
 			}
 			out = append(out, cj)
 		}
-		if env.Metadata.Continue == "" {
-			return out, truncated, skipped, warns.Slice(), nil
+		if pageObj.ExceededItemCap || pageObj.Continue == "" {
+			return out, truncated, false, skipped, warns.Slice(), nil
 		}
-		if env.Metadata.Continue == cont {
+		if maxCJs > 0 && len(out) >= maxCJs {
+			// Server has another page of CronJobs after our budget is already full.
+			return out, true, true, skipped, warns.Slice(), nil
+		}
+		if pageObj.Continue == cont {
 			truncated = true
 			warns.Add(fmt.Sprintf("k8s namespace %s: cronjobs pagination token repeated; stopping", core.SanitizeText(ns)))
-			return out, truncated, skipped, warns.Slice(), nil
+			return out, truncated, false, skipped, warns.Slice(), nil
 		}
-		cont = env.Metadata.Continue
+		cont = pageObj.Continue
 	}
 	if cont != "" {
 		truncated = true
 		warns.Add(fmt.Sprintf("k8s namespace %s: cronjobs pagination cap (%d pages) reached", core.SanitizeText(ns), maxPages))
 	}
-	return out, truncated, skipped, warns.Slice(), nil
+	return out, truncated, false, skipped, warns.Slice(), nil
 }
 
 func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxJobs int) (out []k8sSafeJob, truncated bool, skipped int, warnings []string, err error) {
@@ -1151,30 +1387,26 @@ func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string,
 			warns.Add(fmt.Sprintf("k8s namespace %s: jobs page exceeded %d-byte cap", core.SanitizeText(ns), maxK8sResponseBytes))
 			return out, true, skipped, warns.Slice(), nil
 		}
-		var env k8sRawListEnvelope
-		if uErr := json.Unmarshal(raw, &env); uErr != nil {
+		pageObj, uErr := decodeK8sListPageBounded(ctx, raw, "batch/v1", "JobList", maxItems)
+		if uErr != nil {
+			if errors.Is(uErr, context.DeadlineExceeded) || errors.Is(uErr, context.Canceled) || ctx.Err() != nil {
+				return out, true, skipped, warns.Slice(), ctx.Err()
+			}
 			return out, len(out) > 0, skipped, warns.Slice(), fmt.Errorf("malformed JobList JSON: %w", uErr)
 		}
 		// K-10: reject API/kind skew rather than guess-parsing.
-		if (env.APIVersion != "" && env.APIVersion != "batch/v1") || (env.Kind != "" && env.Kind != "JobList") {
-			warns.Add(fmt.Sprintf("k8s namespace %s: unsupported JobList version/kind %q/%q (expected batch/v1 JobList)", core.SanitizeText(ns), core.SanitizeText(env.APIVersion), core.SanitizeText(env.Kind)))
-			return out, false, skipped + len(env.Items), warns.Slice(), nil
+		if pageObj.VersionKindMismatch {
+			warns.Add(fmt.Sprintf("k8s namespace %s: unsupported JobList version/kind %q/%q (expected batch/v1 JobList)", core.SanitizeText(ns), core.SanitizeText(pageObj.APIVersion), core.SanitizeText(pageObj.Kind)))
+			return out, false, skipped + max(1, len(pageObj.Items)), warns.Slice(), nil
 		}
-		items := env.Items
-		if len(items) > maxItems {
+		if pageObj.ExceededItemCap {
 			truncated = true
-			skipped += len(items) - maxItems
-			warns.Add(fmt.Sprintf("k8s namespace %s: jobs page exceeded %d-item cap (%d returned); truncating", core.SanitizeText(ns), maxItems, len(items)))
-			items = items[:maxItems]
+			skipped++
+			warns.Add(fmt.Sprintf("k8s namespace %s: jobs page exceeded %d-item cap; truncating", core.SanitizeText(ns), maxItems))
 		}
-		for i, rawItem := range items {
+		for i, rawItem := range pageObj.Items {
 			if i&63 == 0 && ctx.Err() != nil {
 				return out, true, skipped, warns.Slice(), ctx.Err()
-			}
-			if len(out) >= maxJobs {
-				truncated = true
-				warns.Add(fmt.Sprintf("k8s namespace %s: job history truncated at %d Jobs", core.SanitizeText(ns), maxJobs))
-				return out, truncated, skipped, warns.Slice(), nil
 			}
 			job, decWarn, ok := decodeStrictJob(rawItem, ns)
 			if decWarn != "" {
@@ -1184,17 +1416,27 @@ func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string,
 				skipped++
 				continue
 			}
+			if len(out) >= maxJobs {
+				truncated = true
+				warns.Add(fmt.Sprintf("k8s namespace %s: job history truncated at %d Jobs", core.SanitizeText(ns), maxJobs))
+				return out, truncated, skipped, warns.Slice(), nil
+			}
 			out = append(out, job)
 		}
-		if env.Metadata.Continue == "" {
+		if pageObj.ExceededItemCap || pageObj.Continue == "" {
 			return out, truncated, skipped, warns.Slice(), nil
 		}
-		if env.Metadata.Continue == cont {
+		if len(out) >= maxJobs {
+			truncated = true
+			warns.Add(fmt.Sprintf("k8s namespace %s: job history truncated at %d Jobs", core.SanitizeText(ns), maxJobs))
+			return out, truncated, skipped, warns.Slice(), nil
+		}
+		if pageObj.Continue == cont {
 			truncated = true
 			warns.Add(fmt.Sprintf("k8s namespace %s: jobs pagination token repeated; stopping", core.SanitizeText(ns)))
 			return out, truncated, skipped, warns.Slice(), nil
 		}
-		cont = env.Metadata.Continue
+		cont = pageObj.Continue
 	}
 	if cont != "" {
 		truncated = true

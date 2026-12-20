@@ -163,11 +163,9 @@ func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest,
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, mcpProposalToolTimeout)
-		defer cancel()
-	}
+	// P1: Enforce an unconditional upper bound on proposal tool execution time.
+	ctx, cancel := context.WithTimeout(ctx, mcpProposalToolTimeout)
+	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return nil, ProposeJobOutput{}, err
 	}
@@ -187,7 +185,7 @@ func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest,
 	}
 
 	proposer := proposerIdentityFromRequest(req)
-	prop, err := store.Propose(core.ProposeInput{
+	prop, err := store.ProposeContext(ctx, core.ProposeInput{
 		Title:         in.Title,
 		Command:       in.Command,
 		ScheduleKind:  kind,
@@ -228,8 +226,8 @@ func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest,
 	return nil, out, nil
 }
 
-func summarizeProposalWithOpts(ctx context.Context, p core.Proposal, opts core.ExportOptions) ProposalSummaryItem {
-	drift, _ := core.CheckDrift(ctx, p, opts)
+func summarizeProposalWithChecker(ctx context.Context, p core.Proposal, checker *core.DriftChecker) ProposalSummaryItem {
+	drift, _ := checker.Check(ctx, p)
 	item := ProposalSummaryItem{
 		ProposalID:  core.SanitizeText(p.ID),
 		Title:       core.SanitizeText(p.Job.Title),
@@ -277,11 +275,9 @@ func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolReque
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, mcpProposalToolTimeout)
-		defer cancel()
-	}
+	// P1: Enforce an unconditional upper bound on proposal tool execution time.
+	ctx, cancel := context.WithTimeout(ctx, mcpProposalToolTimeout)
+	defer cancel()
 	store, err := s.ensureProposalStore()
 	if err != nil {
 		return nil, ListProposalsOutput{}, fmt.Errorf("proposals store unavailable: %w", err)
@@ -295,13 +291,13 @@ func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolReque
 	}
 	stateFilter := strings.ToLower(strings.TrimSpace(in.State))
 
-	all, warns, err := store.List()
+	all, warns, err := store.ListContext(ctx)
 	if err != nil {
 		return nil, ListProposalsOutput{}, err
 	}
 
 	// P1: Filter and apply limit BEFORE running drift subprocesses, and read
-	// user crontab at most once per list_proposals call.
+	// user crontab at most once per list_proposals call via scoped DriftChecker.
 	selected := make([]core.Proposal, 0, min(len(all), limit))
 	total := 0
 	for _, p := range all {
@@ -315,13 +311,13 @@ func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolReque
 	}
 	truncated := total > len(selected)
 
-	cachedOpts := core.WithCachedCrontabRead(core.ExportOptions{})
+	checker := core.NewDriftChecker(core.ExportOptions{})
 	matched := make([]ProposalSummaryItem, 0, len(selected))
 	for _, p := range selected {
 		if err := ctx.Err(); err != nil {
 			return nil, ListProposalsOutput{}, fmt.Errorf("list_proposals timed out: %w", err)
 		}
-		matched = append(matched, summarizeProposalWithOpts(ctx, p, cachedOpts))
+		matched = append(matched, summarizeProposalWithChecker(ctx, p, checker))
 	}
 	out := ListProposalsOutput{
 		SchemaVersion: core.CurrentJobSpecSchemaVersion,
@@ -337,16 +333,14 @@ func (s *Server) handleGetProposal(ctx context.Context, req *mcp.CallToolRequest
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, mcpProposalToolTimeout)
-		defer cancel()
-	}
+	// P1: Enforce an unconditional upper bound on proposal tool execution time.
+	ctx, cancel := context.WithTimeout(ctx, mcpProposalToolTimeout)
+	defer cancel()
 	store, err := s.ensureProposalStore()
 	if err != nil {
 		return nil, GetProposalOutput{}, fmt.Errorf("proposals store unavailable: %w", err)
 	}
-	prop, err := store.Get(strings.TrimSpace(in.ProposalID))
+	prop, err := store.GetContext(ctx, strings.TrimSpace(in.ProposalID))
 	if err != nil {
 		return nil, GetProposalOutput{}, err
 	}
@@ -358,7 +352,7 @@ func (s *Server) handleGetProposal(ctx context.Context, req *mcp.CallToolRequest
 	}
 	out := GetProposalOutput{
 		SchemaVersion: core.CurrentJobSpecSchemaVersion,
-		Proposal:      summarizeProposalWithOpts(ctx, prop, core.ExportOptions{}),
+		Proposal:      summarizeProposalWithChecker(ctx, prop, core.NewDriftChecker(core.ExportOptions{})),
 		HumanSchedule: core.HumanScheduleSummary(prop.Job),
 		NextRuns:      runStrs,
 		History:       sanitizeAuditHistory(prop.History),

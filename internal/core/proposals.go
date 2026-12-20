@@ -756,12 +756,25 @@ func (s *ProposalStore) saveLocked(proposals []Proposal) error {
 }
 
 func (s *ProposalStore) withLock(fn func() error) error {
+	return s.withLockContext(context.Background(), fn)
+}
+
+func (s *ProposalStore) withLockContext(ctx context.Context, fn func() error) error {
 	if s == nil {
 		return errors.New("proposal store is nil")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	unlockFile, err := acquireProposalsFileLock(s.path)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	unlockFile, err := acquireProposalsFileLockContext(ctx, s.path)
 	if err != nil {
 		return err
 	}
@@ -805,10 +818,26 @@ func checkProposalCaps(ps []Proposal, proposer string) error {
 // List returns all proposals (sorted newest-first) and any non-fatal store warnings.
 // Read-only: avoids creating directories or lock files when proposals.json does not exist (L2).
 func (s *ProposalStore) List() ([]Proposal, []string, error) {
+	return s.ListContext(context.Background())
+}
+
+// ListContext is like List but honors ctx cancellation before loading the store (P1).
+func (s *ProposalStore) ListContext(ctx context.Context) ([]Proposal, []string, error) {
 	if s == nil {
 		return nil, nil, errors.New("proposal store is nil")
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
 	s.mu.Lock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return nil, nil, err
+		}
+	}
 	ps, warns, err := s.loadLocked()
 	s.mu.Unlock()
 	if err != nil {
@@ -824,13 +853,29 @@ func (s *ProposalStore) List() ([]Proposal, []string, error) {
 
 // Get returns a single proposal by ID without creating directories or lock files (L2).
 func (s *ProposalStore) Get(id string) (Proposal, error) {
+	return s.GetContext(context.Background(), id)
+}
+
+// GetContext is like Get but honors ctx cancellation before loading the store (P1).
+func (s *ProposalStore) GetContext(ctx context.Context, id string) (Proposal, error) {
 	if s == nil {
 		return Proposal{}, errors.New("proposal store is nil")
 	}
 	if err := validateProposalID(id); err != nil {
 		return Proposal{}, err
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return Proposal{}, err
+		}
+	}
 	s.mu.Lock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return Proposal{}, err
+		}
+	}
 	ps, _, err := s.loadLocked()
 	s.mu.Unlock()
 	if err != nil {
@@ -848,6 +893,18 @@ func (s *ProposalStore) Get(id string) (Proposal, error) {
 // its target, injection guards, and pending caps) and appends it as "pending".
 // Propose NEVER performs any system export or approval side effect (EB-1).
 func (s *ProposalStore) Propose(in ProposeInput) (Proposal, error) {
+	return s.ProposeContext(context.Background(), in)
+}
+
+// ProposeContext is like Propose but honors ctx cancellation/deadline across
+// validation, cap pre-check, preview rendering, and store locking (P1).
+func (s *ProposalStore) ProposeContext(ctx context.Context, in ProposeInput) (Proposal, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Proposal{}, err
+	}
 	if err := ValidateExportTarget(in.Target); err != nil {
 		return Proposal{}, err
 	}
@@ -871,20 +928,6 @@ func (s *ProposalStore) Propose(in ProposeInput) (Proposal, error) {
 	}
 	if len(proposer) > maxProposalActorBytes {
 		proposer = TruncateUTF8Bytes(proposer, maxProposalActorBytes)
-	}
-
-	// Fast cap pre-check BEFORE expensive schedule/91-day equivalence rendering (P1).
-	// Authoritative check still runs under the exclusive file lock before saving.
-	if s != nil {
-		s.mu.Lock()
-		prePS, _, preErr := s.loadLocked()
-		s.mu.Unlock()
-		if preErr != nil {
-			return Proposal{}, preErr
-		}
-		if capErr := checkProposalCaps(prePS, proposer); capErr != nil {
-			return Proposal{}, capErr
-		}
 	}
 
 	reason := strings.TrimSpace(in.Reason)
@@ -982,6 +1025,24 @@ func (s *ProposalStore) Propose(in ProposeInput) (Proposal, error) {
 		k8sNS, k8sImg, k8sOut = "", "", ""
 	}
 
+	// Fast cap pre-check AFTER all input validation (so invalid inputs fail without
+	// parsing proposals.json) and BEFORE expensive 91-day equivalence rendering (P1).
+	// Authoritative check still runs under the exclusive file lock before saving.
+	if err := ctx.Err(); err != nil {
+		return Proposal{}, err
+	}
+	if s != nil {
+		s.mu.Lock()
+		prePS, _, preErr := s.loadLocked()
+		s.mu.Unlock()
+		if preErr != nil {
+			return Proposal{}, preErr
+		}
+		if capErr := checkProposalCaps(prePS, proposer); capErr != nil {
+			return Proposal{}, capErr
+		}
+	}
+
 	id, err := generateProposalID()
 	if err != nil {
 		return Proposal{}, err
@@ -1025,6 +1086,9 @@ func (s *ProposalStore) Propose(in ProposeInput) (Proposal, error) {
 
 	// Prove schedule fidelity and artifact renderability upfront so unrepresentable
 	// targets are refused immediately at proposal time with a named reason (EB-11, EB-12).
+	if err := ctx.Err(); err != nil {
+		return Proposal{}, err
+	}
 	if _, err := RenderProposalPreview(prop, ExportOptions{}, now); err != nil {
 		return Proposal{}, err
 	}
@@ -1042,7 +1106,10 @@ func (s *ProposalStore) Propose(in ProposeInput) (Proposal, error) {
 		Detail:      fmt.Sprintf("target=%s", in.Target),
 	})
 
-	err = s.withLock(func() error {
+	err = s.withLockContext(ctx, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		ps, _, loadErr := s.loadLocked()
 		if loadErr != nil {
 			return loadErr
@@ -1128,13 +1195,16 @@ func NextProposalRunsForProposal(p Proposal, now time.Time, count int) ([]time.T
 	return NextProposalRuns(p.Job, now, count)
 }
 
-// CheckDrift evaluates the on-disk drift status for an exported or partially-exported proposal (EB-9, L5).
+// CheckDrift evaluates the on-disk drift status for an exported or partially-exported proposal (EB-9, L5, P1).
 func CheckDrift(ctx context.Context, p Proposal, opts ExportOptions) (DriftState, string) {
 	if (p.State != ProposalExported && p.State != ProposalExportFailed) || p.Export == nil {
 		return DriftNone, ""
 	}
 	if p.State == ProposalExportFailed && len(p.Export.WrittenPaths) == 0 && len(p.Export.ArtifactIDs) == 0 {
 		return DriftNone, ""
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return DriftDrifted, "drift check canceled or timed out"
 	}
 	switch p.Target {
 	case ExportTargetSystemd:

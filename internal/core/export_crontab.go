@@ -85,9 +85,31 @@ func defaultCrontabExportIO() CrontabExportIO {
 	}
 }
 
-// WithCachedCrontabRead returns a copy of opts whose CrontabIO.Read caches the
-// first `crontab -l` snapshot for the lifetime of a batch drift check (P1, L8).
-func WithCachedCrontabRead(opts ExportOptions) ExportOptions {
+// DriftChecker performs read-only drift checks across a batch of proposals while
+// caching the `crontab -l` snapshot at most once for its lifetime. Because it
+// only exposes Check (never Approve/Export/Remove), callers cannot accidentally
+// pass a stale crontab cache into mutating export paths (P1, L8).
+type DriftChecker struct {
+	opts ExportOptions
+}
+
+// NewDriftChecker creates a read-only DriftChecker backed by a once-cached
+// crontab snapshot derived from opts.
+func NewDriftChecker(opts ExportOptions) *DriftChecker {
+	return &DriftChecker{opts: withCachedCrontabRead(opts)}
+}
+
+// Check evaluates on-disk drift for p using the checker's scoped read-only options.
+func (d *DriftChecker) Check(ctx context.Context, p Proposal) (DriftState, string) {
+	if d == nil {
+		return CheckDrift(ctx, p, ExportOptions{})
+	}
+	return CheckDrift(ctx, p, d.opts)
+}
+
+// withCachedCrontabRead returns a copy of opts whose CrontabIO.Read caches the
+// first `crontab -l` snapshot for the lifetime of a read-only batch drift check.
+func withCachedCrontabRead(opts ExportOptions) ExportOptions {
 	base := opts.CrontabIO
 	if base.Read == nil {
 		def := defaultCrontabExportIO()
@@ -104,6 +126,9 @@ func WithCachedCrontabRead(opts ExportOptions) ExportOptions {
 	)
 	opts.CrontabIO = CrontabExportIO{
 		Read: func(ctx context.Context) (string, bool, error) {
+			if ctx != nil && ctx.Err() != nil {
+				return "", false, ctx.Err()
+			}
 			once.Do(func() {
 				raw, exists, err = base.Read(ctx)
 			})

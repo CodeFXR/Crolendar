@@ -167,9 +167,9 @@ func runProposalsList(ctx context.Context, prog string, args []string, stdout, s
 		fmt.Fprintln(stdout, "No proposals.")
 		return 0
 	}
-	cachedOpts := core.WithCachedCrontabRead(core.ExportOptions{})
+	checker := core.NewDriftChecker(core.ExportOptions{})
 	for _, p := range ps {
-		drift, _ := core.CheckDrift(ctx, p, cachedOpts)
+		drift, _ := checker.Check(ctx, p)
 		status := core.SanitizeText(core.UIStatusLabel(p.State, drift))
 		hashShort := core.SanitizeText(p.ContentHash)
 		if len(hashShort) > 12 {

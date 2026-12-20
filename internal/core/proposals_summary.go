@@ -91,12 +91,9 @@ func ReadProposalsSummary(ctx context.Context, proposalsPath string, opts Export
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-	}
-	cachedOpts := WithCachedCrontabRead(opts)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	driftChecker := NewDriftChecker(opts)
 
 	// Sort newest-first deterministically before capping.
 	sort.SliceStable(ps, func(i, j int) bool {
@@ -106,47 +103,65 @@ func ReadProposalsSummary(ctx context.Context, proposalsPath string, opts Export
 		return ps[i].CreatedAt.After(ps[j].CreatedAt)
 	})
 
-	pendingItems := make([]DumpProposalItem, 0, min(len(ps), MaxDumpProposalSummaries))
-	otherActionable := make([]DumpProposalItem, 0)
+	// Pass 1 (in-memory, zero subprocesses): count all pending proposals and capture
+	// up to MaxDumpProposalSummaries+1 pending items. If pending items already fill
+	// the entire summary cap, skip drift subprocesses completely (P1).
+	pendingItems := make([]DumpProposalItem, 0, min(len(ps), MaxDumpProposalSummaries+1))
 	pendingTotal := 0
-	timedOut := false
-
 	for _, p := range ps {
-		if ctx.Err() != nil {
-			timedOut = true
-			break
-		}
-		var drift DriftState
-		if p.State == ProposalExported {
-			drift, _ = CheckDrift(ctx, p, cachedOpts)
-		}
-		uiStatus := UIStatusLabel(p.State, drift)
-
-		if p.State == ProposalPending {
-			pendingTotal++
-		}
-
-		// Surface pending ("waiting on you"), drifted, missing (IN-7), and failed proposals.
-		actionable := p.State == ProposalPending ||
-			p.State == ProposalExportFailed ||
-			(p.State == ProposalExported && (drift == DriftDrifted || drift == DriftMissing))
-		if !actionable {
+		if p.State != ProposalPending {
 			continue
 		}
-
-		item := DumpProposalItem{
-			ID:        truncateUTF8Bytes(SanitizeText(p.ID), maxDumpProposalIDBytes),
-			Title:     truncateUTF8Bytes(SanitizeText(p.Job.Title), maxDumpProposalTitleBytes),
-			Target:    p.Target,
-			Schedule:  truncateUTF8Bytes(SanitizeText(formatProposalSummarySchedule(p)), maxDumpProposalSchedBytes),
-			UIStatus:  truncateUTF8Bytes(SanitizeText(uiStatus), maxDumpProposalStateBytes),
-			Drift:     drift,
-			CreatedAt: p.CreatedAt.UTC(),
+		pendingTotal++
+		if len(pendingItems) <= MaxDumpProposalSummaries {
+			pendingItems = append(pendingItems, DumpProposalItem{
+				ID:        truncateUTF8Bytes(SanitizeText(p.ID), maxDumpProposalIDBytes),
+				Title:     truncateUTF8Bytes(SanitizeText(p.Job.Title), maxDumpProposalTitleBytes),
+				Target:    p.Target,
+				Schedule:  truncateUTF8Bytes(SanitizeText(formatProposalSummarySchedule(p)), maxDumpProposalSchedBytes),
+				UIStatus:  truncateUTF8Bytes(SanitizeText(UIStatusLabel(p.State, DriftNone)), maxDumpProposalStateBytes),
+				CreatedAt: p.CreatedAt.UTC(),
+			})
 		}
-		if p.State == ProposalPending {
-			pendingItems = append(pendingItems, item)
-		} else {
-			otherActionable = append(otherActionable, item)
+	}
+
+	otherActionable := make([]DumpProposalItem, 0)
+	timedOut := false
+	// Pass 2: only check drift on exported/failed proposals while room remains in
+	// the summary cap (plus 1 slot to detect Truncated accurately; P1).
+	if len(pendingItems) <= MaxDumpProposalSummaries {
+		for _, p := range ps {
+			if p.State == ProposalPending {
+				continue
+			}
+			if len(pendingItems)+len(otherActionable) > MaxDumpProposalSummaries {
+				break
+			}
+			if ctx.Err() != nil {
+				timedOut = true
+				break
+			}
+			var drift DriftState
+			if p.State == ProposalExported || p.State == ProposalExportFailed {
+				drift, _ = driftChecker.Check(ctx, p)
+			}
+			uiStatus := UIStatusLabel(p.State, drift)
+
+			// Surface drifted, missing (IN-7), and failed proposals.
+			actionable := p.State == ProposalExportFailed ||
+				(p.State == ProposalExported && (drift == DriftDrifted || drift == DriftMissing))
+			if !actionable {
+				continue
+			}
+			otherActionable = append(otherActionable, DumpProposalItem{
+				ID:        truncateUTF8Bytes(SanitizeText(p.ID), maxDumpProposalIDBytes),
+				Title:     truncateUTF8Bytes(SanitizeText(p.Job.Title), maxDumpProposalTitleBytes),
+				Target:    p.Target,
+				Schedule:  truncateUTF8Bytes(SanitizeText(formatProposalSummarySchedule(p)), maxDumpProposalSchedBytes),
+				UIStatus:  truncateUTF8Bytes(SanitizeText(uiStatus), maxDumpProposalStateBytes),
+				Drift:     drift,
+				CreatedAt: p.CreatedAt.UTC(),
+			})
 		}
 	}
 

@@ -791,3 +791,112 @@ func TestMCPStep7ProposeAndStatusReadbackEB1(t *testing.T) {
 		t.Fatalf("P1 expected 1 returned out of 3 pending with Truncated=true, got %+v", limited)
 	}
 }
+
+func TestAuditR2_P1_ListProposalsSpyCrontabSpawnCount(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := core.NewProposalStore(filepath.Join(dir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build 5 exported crontab proposals using in-memory CrontabIO, then 2 newer pending proposals.
+	liveCrontab := ""
+	crontabIO := core.CrontabExportIO{
+		Read: func(ctx context.Context) (string, bool, error) {
+			return liveCrontab, liveCrontab != "", nil
+		},
+		Install: func(ctx context.Context, tempPath string) error {
+			b, rErr := os.ReadFile(tempPath)
+			if rErr != nil {
+				return rErr
+			}
+			liveCrontab = string(b)
+			return nil
+		},
+	}
+	approver, err := core.NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		p, err := store.Propose(core.ProposeInput{
+			Title:        fmt.Sprintf("Crontab exported %d", i),
+			Command:      fmt.Sprintf("/usr/bin/true %d", i),
+			ScheduleExpr: fmt.Sprintf("%d 2 * * *", i),
+			Target:       core.ExportTargetCrontab,
+			Proposer:     "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, core.ExportOptions{CrontabIO: crontabIO}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(5 * time.Millisecond)
+	for i := 0; i < 2; i++ {
+		if _, err := store.Propose(core.ProposeInput{
+			Title:        fmt.Sprintf("Pending newest %d", i),
+			Command:      "/usr/bin/true",
+			ScheduleExpr: "0 3 * * *",
+			Target:       core.ExportTargetCrontab,
+			Proposer:     "user",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Install a spy `crontab` binary on PATH that records every invocation.
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	spyCountFile := filepath.Join(dir, "crontab_spawns.log")
+	spyTabFile := filepath.Join(dir, "live.crontab")
+	if err := os.WriteFile(spyTabFile, []byte(liveCrontab), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spyScript := fmt.Sprintf("#!/bin/sh\necho x >> %q\ncat %q\n", spyCountFile, spyTabFile)
+	if err := os.WriteFile(filepath.Join(binDir, "crontab"), []byte(spyScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	countSpawns := func() int {
+		b, err := os.ReadFile(spyCountFile)
+		if err != nil {
+			return 0
+		}
+		return len(strings.Split(strings.TrimSpace(string(b)), "\n"))
+	}
+
+	srv := NewServer(Options{
+		Version:       "0.2.0-test",
+		Loader:        core.NewProviderLoader(nil),
+		ProposalStore: store,
+		NowFn:         func() time.Time { return time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC) },
+	})
+	session, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	// 1. Listing limit=1 (newest is pending) MUST spawn crontab 0 times.
+	res1 := callToolJSON[ListProposalsOutput](t, session, "list_proposals", map[string]any{"limit": 1})
+	if len(res1.Proposals) != 1 || res1.Proposals[0].State != "pending" {
+		t.Fatalf("unexpected limit=1 result: %+v", res1)
+	}
+	if spawns := countSpawns(); spawns != 0 {
+		t.Fatalf("P1: list_proposals(limit=1) on pending proposal spawned crontab %d times (expected 0)", spawns)
+	}
+
+	// 2. Listing all 5 exported crontab proposals MUST spawn crontab at most ONCE (cached DriftChecker).
+	resExp := callToolJSON[ListProposalsOutput](t, session, "list_proposals", map[string]any{"state": "exported", "limit": 5})
+	if len(resExp.Proposals) != 5 {
+		t.Fatalf("expected 5 exported proposals, got %d", len(resExp.Proposals))
+	}
+	if spawns := countSpawns(); spawns != 1 {
+		t.Fatalf("P1: list_proposals(state=exported, limit=5) spawned crontab %d times (expected exactly 1)", spawns)
+	}
+}
