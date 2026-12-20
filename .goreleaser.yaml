@@ -94,7 +94,7 @@ nfpms:
     vendor: CodeFXR
     homepage: https://github.com/CodeFXR/Crolendar
     maintainer: CodeFXR <CodeFXR@proton.me>
-    description: Read-only calendar for scheduled jobs across cron, systemd, SSH, and Kubernetes
+    description: Multi-host calendar for scheduled jobs across cron, systemd, SSH, and Kubernetes with hash-bound native exports and stdio MCP
     license: AGPL-3.0-only
     formats:
       - deb

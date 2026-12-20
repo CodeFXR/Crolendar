@@ -155,9 +155,9 @@ crolendar host init --label prod-db prod-1
 
 Or open the TUI, press `6` (Hosts), and press `a` (Add Host) or `i` (Setup on an existing host). Both paths share the same 4-step workflow:
 
-1. **Silent strict probe:** Runs `BatchMode=yes`, `StrictHostKeyChecking=yes`, and `UpdateHostKeys=no`. If the host already works, save immediately with zero prompts. Because `UpdateHostKeys=no` is enforced on every authenticating OpenSSH invocation (`ssh` and `ssh-copy-id`; local/read-only helpers like `ssh -G`, `ssh-keyscan`, `ssh-keygen`, and `ssh-add` do not authenticate or plant host keys), remote host-key rotation requires explicit re-onboarding or manual `known_hosts` update.
-2. **Host-key check:** Unknown hosts display **all** scanned SHA-256 fingerprints untruncated (and block `[y]` trust if the terminal is too small to show every key) before appending atomically to `~/.ssh/known_hosts` (on Unix/Linux: `0600`, `flock`-serialized via private cache/config lock dir, `dirFD` + `O_NOFOLLOW` symlink-refusing, foreign-group-writable-refusing). Changed host keys hard-stop with no override (`TR-1`). `ProxyJump`/`ProxyCommand` targets route through interactive OpenSSH verification (`StrictHostKeyChecking=ask`, `UpdateHostKeys=no`).
-3. **OpenSSH key handover:** If key authentication is not yet set up, Crolendar hands your terminal directly to OpenSSH `ssh-copy-id -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no` (or `ssh-keygen -t ed25519` if no local key exists, with `SSH_ASKPASS*` stripped). Passwords, passphrases, and 2FA go straight to OpenSSH and never transit Crolendar.
+1. **Silent strict probe:** Runs `BatchMode=yes`, `StrictHostKeyChecking=yes`, `UpdateHostKeys=no`, and `PermitLocalCommand=no`. If the host already works, save immediately with zero prompts. Because `UpdateHostKeys=no` and `PermitLocalCommand=no` are enforced on every authenticating OpenSSH invocation (`ssh` and `ssh-copy-id`; local/read-only helpers like `ssh -G`, `ssh-keyscan`, `ssh-keygen`, and `ssh-add` do not authenticate or plant host keys), remote host-key rotation requires explicit re-onboarding or manual `known_hosts` update.
+2. **Host-key check:** Unknown hosts display **all** scanned SHA-256 fingerprints untruncated, require an interactive terminal (TTY) before trusting on CLI (`crolendar host init`) and block `[y]` trust in the TUI if the terminal is too small to show every key, before appending atomically to `~/.ssh/known_hosts` (on Unix/Linux: `0600`, `flock`-serialized via private cache/config lock dir, `dirFD` + `O_NOFOLLOW` symlink-refusing, foreign-group-writable-refusing). Every trust decision is also recorded durably in `$XDG_CONFIG_HOME/crolendar/host_trust_audit.jsonl` (`0600`, `O_NOFOLLOW`, 1 MiB rotation, public key types and SHA-256 fingerprints only). Changed host keys hard-stop with no override (`TR-1`). `ProxyJump`/`ProxyCommand` targets route through interactive OpenSSH verification (`StrictHostKeyChecking=ask`, `UpdateHostKeys=no`, `PermitLocalCommand=no`).
+3. **OpenSSH key handover:** If key authentication is not yet set up, Crolendar hands your terminal directly to OpenSSH `ssh-copy-id -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o PermitLocalCommand=no -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no` (or `ssh-keygen -t ed25519` if no local key exists, with `SSH_ASKPASS*` stripped). Passwords, passphrases, and 2FA go straight to OpenSSH and never transit Crolendar.
 4. **Probe & `crolendar-core` check:** Re-tests on the strict production path. If `crolendar-core` is missing (exit `127`), Crolendar detects the remote OS/architecture (`uname -sm`) and prints the exact SHA-256 verified `/usr/local/bin/crolendar-core` install command to run on that server; press `t` to retry once installed.
 
 ---
@@ -165,7 +165,7 @@ Or open the TUI, press `6` (Hosts), and press `a` (Add Host) or `i` (Setup on an
 <a id="kubernetes-rbac"></a>
 ## Least-Privilege Kubernetes RBAC
 
-Crolendar only needs read-only `get` and `list` on `batch/v1` `cronjobs` and `jobs` (no pods or secrets read; nothing installed on cluster nodes):
+Crolendar only needs read-only `get` and `list` on `batch/v1` `cronjobs` and `jobs`, plus `list` on `namespaces` for cluster-wide namespace discovery (omitting `namespaces` cleanly falls back to the kubeconfig context's default namespace; no pods or secrets are read and nothing is installed on cluster nodes):
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -173,6 +173,9 @@ kind: ClusterRole
 metadata:
   name: crolendar-readonly
 rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["list"]
   - apiGroups: ["batch"]
     resources: ["cronjobs", "jobs"]
     verbs: ["get", "list"]
@@ -208,9 +211,11 @@ Crolendar never runs jobs and never runs a background daemon. Approved proposals
 
 - **`systemd`** — user-scope units (`~/.config/systemd/user/crolendar-<id>.{service,timer}`) with `Persistent=false` (first run is the next scheduled occurrence, never run on enable).
 - **`crontab`** — a marker-delimited managed block in your user crontab, preserving all other bytes verbatim and keeping a one-time `crontab.backup` in your config directory.
-- **`k8s_yaml`** — writes a `batch/v1` `CronJob` YAML file to an operator-confirmed local path (**file export only**; Crolendar never writes to the Kubernetes API — apply manually with `kubectl`).
+- **`k8s_yaml`** — writes a `batch/v1` `CronJob` YAML file to a local path confirmed interactively via `set-k8s-output` or TUI `[o]` (**file export only**; Crolendar never writes to the Kubernetes API — apply manually with `kubectl`). Exported `systemd` timers and `crontab` blocks are read live from their OS schedulers (not duplicated under `crolendar` own jobs), while file-only `k8s_yaml` exports appear under `crolendar` marked `projected:k8s_yaml:<path>`.
 
-Every export requires explicit review of the unmasked command, schedule, next 3 runs, and exact generated artifact, bound to its SHA-256 content hash (including the proposal ID). Inconsistent tampering between stored proposal fields and the approved hash is detected and voids approval (note that a same-user process with direct write access to `proposals.json` operates within the OS user trust boundary and could recompute hashes or edit crontabs directly). On the CLI (`crolendar` and `crolendar-inbox`), `approve --hash`, `remove-export`, and `set-k8s-output` require an interactive terminal (TTY) and typing `yes` (no CLI bypass flag exists). Note honestly: TTY confirmation is a local friction guard, not cryptographic proof of human presence (any same-user process with shell access could allocate a PTY or edit your crontab directly; the enforced boundary is that `crolendar mcp` cannot approve or export).
+Every export requires explicit review of the unmasked command, schedule, next 3 runs, and exact generated artifact, bound to its SHA-256 content hash (including the proposal ID). Inconsistent tampering between stored proposal fields and the approved hash is detected and voids approval (note that a same-user process with direct write access to `proposals.json` operates within the OS user trust boundary and could recompute hashes or edit crontabs directly). On the CLI (`crolendar` and `crolendar-inbox`), `approve --hash`, `remove-export`, and `set-k8s-output` require an interactive terminal (TTY), print the sanitized target, destination, command, schedule, hash, and `--force-drift` state directly in the confirmation prompt, and require typing `yes` (no CLI bypass flag exists); `reject` and `withdraw` have no TTY gate and remain operator-only by policy. Note honestly: TTY confirmation is a local friction guard, not cryptographic proof of human presence (any same-user process with shell access could allocate a PTY or edit your crontab directly; the enforced boundary is that `crolendar mcp` cannot approve or export).
+
+- **Local `cron` auto-skip parity:** On systemd-only Linux hosts where the `crontab` binary is absent (and no explicit `--crontab` file is given), the local `cron` source auto-skips cleanly as `unavailable` (matching `systemd` auto-discovery). If `crontab` previously succeeded in the same process and later disappears, Crolendar surfaces an error rather than failing silently. The `unavailable` state propagates across `--dump` (`statuses[].unavailable`), remote SSH host statuses (`unavailable_sources`), and MCP `list_sources` (`status: "unavailable"`).
 
 ### Subject-side approvals (`crolendar-inbox`) and remote Inbox pull model
 
@@ -229,7 +234,7 @@ On remote Linux servers where jobs are proposed and approved locally, install `c
   1. Run `crolendar proposals` (or open TUI Inbox `7` / Alerts `8`) to see the quarantined proposal ID or `#index` and reason.
   2. Back up the store (`cp -p ~/.config/crolendar/proposals.json ~/.config/crolendar/proposals.json.bak`).
   3. Clean up any live scheduler artifacts left by the broken entry (`systemd` units, `crontab -e` block, or `k8s_yaml` file) if no longer wanted.
-  4. Repair or delete the broken object in `~/.config/crolendar/proposals.json` (for example, `jq 'del(.proposals[] | select(.id == "<id>"))' ~/.config/crolendar/proposals.json > /tmp/proposals.fixed && chmod 600 /tmp/proposals.fixed && mv /tmp/proposals.fixed ~/.config/crolendar/proposals.json`).
+  4. Repair or delete the broken object in `~/.config/crolendar/proposals.json` using a private same-directory temporary file (for example, `(umask 077 && tmp=$(mktemp ~/.config/crolendar/.proposals.fix.XXXXXX) && jq 'del(.proposals[] | select(.id == "<id>"))' ~/.config/crolendar/proposals.json > "$tmp" && mv "$tmp" ~/.config/crolendar/proposals.json)`).
   5. Re-run `crolendar proposals` to confirm zero quarantine warnings; store writes resume automatically.
 - **Same-user store scope:** Both `crolendar-core` and `crolendar-inbox` operate on the invoking user's `$XDG_CONFIG_HOME/crolendar/proposals.json` (`~/.config/crolendar/proposals.json`). Run both as the same SSH user; Crolendar does not use setuid, sudo, or cross-user store access.
 
@@ -263,18 +268,18 @@ crolendar remove-export <proposal-id>
 
 ### Tools exposed
 
-- `list_sources` — active sources, health, warnings, and history coverage (`readOnlyHint: true`)
-- `list_jobs` — bounded job list with source, namespace, and suspended filters (`readOnlyHint: true`)
+- `list_sources` — active sources, health (`ok`, `warning`, `unavailable`, `error`), `unavailable_sources` on SSH hosts, warnings, and history coverage (`readOnlyHint: true`)
+- `list_jobs` — bounded job list with `source`, `host`, `cluster`, `namespace`, and `text` filters (`readOnlyHint: true`)
 - `next_runs` — upcoming chronological occurrences from the core engine (`readOnlyHint: true`)
 - `get_run_history` — recent run outcomes and durations where supported (`readOnlyHint: true`)
-- `propose_job` — create a `pending` proposal in `proposals.json` (zero system effect; approval requires hash-bound interactive terminal confirmation in TUI Inbox `7` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
+- `propose_job` — create a `pending` proposal in `proposals.json` (no scheduler artifact written; approval requires hash-bound interactive terminal confirmation in TUI Inbox `7` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
 - `list_proposals` / `get_proposal` — read back proposal status (`waiting on you`, `done`, `rejected`, `failed`, `withdrawn`, `drifted`, `missing`, `unknown`) and append-only audit history (`readOnlyHint: true`)
 
 ### MCP security model
 
 - **Untrusted data:** job titles, commands, labels, and warnings come from local files, remote SSH hosts, and Kubernetes objects; treat all returned text as untrusted data, with provenance identified by each record's `source` field.
 - **No MCP approval path:** `crolendar mcp` binds no network ports and exposes zero approval, rejection, export, or execution tools, so an MCP-only agent cannot approve. Exporting requires interactive terminal confirmation of the unmasked command, schedule, and exact generated file bound to its SHA-256 content hash (a friction guard against casual scripting, not proof of a human).
-- **Credentials in commands:** crontabs and scripts may contain inline tokens or passwords; Crolendar strips terminal control characters and bounds payload sizes, but does not redact command text. Audit history records hashes and metadata, never command text.
+- **Credentials in commands (`THR-02` / `NT-1`):** Vixie crontab entries have no separate label field, so `JobSpec.Title` carries the sanitized crontab command (up to 1024 bytes) to both the TUI and MCP tools (`list_jobs`, `next_runs`, `get_run_history`) as an accepted local-trust exposure. Crolendar strips terminal control characters and bounds payload sizes, but does not redact command text; avoid placing inline tokens or passwords in crontab command arguments (use protected env/credential files or systemd `LoadCredential=`). Audit history and export failure records store hashes and redacted metadata, never raw command text or raw subprocess stderr.
 - **Downstream retention:** anything sent to an AI agent host is subject to that host's context, logging, and retention policies.
 
 ---

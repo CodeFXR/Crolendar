@@ -297,6 +297,9 @@ func parseCrontabFull(content, sourceRef string) ([]JobSpec, []string, int) {
 			sched = NewNoneSchedule()
 		}
 
+		// Accepted NT-1 / THR-02 design choice: Vixie crontab lines have no separate
+		// label field, so JobSpec.Title carries the sanitized command line (<=1024B)
+		// for TUI and local-trust MCP inspection (documented in docs/SECURITY.md).
 		boundedTitle := truncateUTF8Bytes(cleanCmd, maxJobSpecTitleBytes)
 		boundedRef := truncateUTF8Bytes(sanitizeText(sourceRef), maxJobSpecRawSourceRefBytes)
 		boundedSchedLabel := truncateUTF8Bytes(schedLabel, maxJobSpecScheduleLabelBytes)

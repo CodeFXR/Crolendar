@@ -49,6 +49,28 @@ jobs:
       - name: Run race-enabled test suite
         run: go test -count=1 -race ./...
 
+      - name: Cross-compile Linux binaries and verify core/inbox import boundaries
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/crolendar
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/crolendar-core ./cmd/crolendar-core
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-core
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/crolendar-inbox ./cmd/crolendar-inbox
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-inbox
+          for bin in /tmp/crolendar-core /tmp/crolendar-inbox; do
+            if go version -m "$bin" | grep -iE 'charmbracelet|bubbletea|lipgloss|bubbles|modelcontextprotocol|k8s\.io'; then
+              echo "$bin binary must not depend on TUI, MCP, or Kubernetes modules"
+              exit 1
+            fi
+          done
+          for pkg in ./cmd/crolendar-core ./cmd/crolendar-inbox; do
+            if go list -f '{{.Deps}}' "$pkg" | grep -E 'internal/(sshinit|tui|mcp|k8s)'; then
+              echo "$pkg must not import sshinit, tui, mcp, or k8s packages"
+              exit 1
+            fi
+          done
+          rm -f /tmp/crolendar-core /tmp/crolendar-inbox
+
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
@@ -58,7 +80,7 @@ jobs:
           import pathlib, re, sys
           pat = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
           hits = []
-          for ext in ("*.go", "*.md"):
+          for ext in ("*.go", "*.md", "*.html", "*.css", "*.js", "*.py"):
               for p in sorted(pathlib.Path(".").rglob(ext)):
                   rel = p.as_posix()
                   if rel == "internal/tui/ui_test.go" or ".git/" in rel:
@@ -70,6 +92,54 @@ jobs:
               print("\n".join(hits))
               sys.exit(1)
           '
+
+      - name: Check release version, tag, and download-page consistency
+        run: python3 scripts/check_release_versions.py
+
+      - name: Verify static site build
+        run: |
+          TMP_OUT="$(mktemp -d)"
+          TMP_SANDBOX="$(mktemp -d)"
+          trap 'rm -rf "$TMP_OUT" "$TMP_SANDBOX"' EXIT
+          sh site/build.sh "$TMP_OUT/site-out"
+          sh site/build.sh "$TMP_OUT/site-out"
+          test -f "$TMP_OUT/site-out/.crolendar-site-build"
+          test ! -L "$TMP_OUT/site-out/.crolendar-site-build"
+
+          mkdir -p "$TMP_SANDBOX/repo/docs/assets" "$TMP_SANDBOX/repo/internal/assets" "$TMP_SANDBOX/fake-home" "$TMP_SANDBOX/userdata" "$TMP_SANDBOX/sym-marker-dir"
+          cp -R site skills llms.txt "$TMP_SANDBOX/repo/"
+          cp docs/assets/crolendar-agenda.gif docs/assets/crolendar-views.gif docs/assets/crolendar-inbox.gif "$TMP_SANDBOX/repo/docs/assets/"
+          cp internal/assets/crolendar.png "$TMP_SANDBOX/repo/internal/assets/"
+          touch "$TMP_SANDBOX/repo/docs/keep-docs.txt" "$TMP_SANDBOX/fake-home/keep-home.txt" "$TMP_SANDBOX/userdata/keep.txt" "$TMP_SANDBOX/sym-marker-dir/keep.txt" "$TMP_SANDBOX/real-target-file"
+          ln -s "$TMP_SANDBOX/real-target-file" "$TMP_SANDBOX/sym-marker-dir/.crolendar-site-build"
+          ln -s "$TMP_SANDBOX/repo/site" "$TMP_SANDBOX/sym-site"
+          ln -s "$TMP_SANDBOX/fake-home" "$TMP_SANDBOX/sym-home"
+          for bad in \
+            "--help" \
+            "." \
+            "site" \
+            "$TMP_SANDBOX/repo/site" \
+            "$TMP_SANDBOX/repo/docs" \
+            "$TMP_SANDBOX/repo/site/index.html" \
+            "$TMP_SANDBOX/nonexistent/../../repo/site" \
+            "$TMP_SANDBOX/fake-home/" \
+            "$TMP_SANDBOX/sym-home" \
+            "$TMP_SANDBOX/sym-site" \
+            "$TMP_SANDBOX/sym-site/nested" \
+            "$TMP_SANDBOX/userdata" \
+            "$TMP_SANDBOX/sym-marker-dir"
+          do
+            err_file="$TMP_SANDBOX/neg.stderr"
+            if (cd "$TMP_SANDBOX/repo" && HOME="$TMP_SANDBOX/fake-home" sh site/build.sh "$bad" 2>"$err_file"); then
+              echo "site/build.sh failed to reject unsafe path: $bad"
+              exit 1
+            fi
+            if ! grep -q "site/build.sh error: refusing" "$err_file"; then
+              echo "site/build.sh rejected $bad for wrong reason (expected guard refusal):"
+              cat "$err_file"
+              exit 1
+            fi
+          done
 
       - name: Validate GoReleaser config
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0

@@ -19,9 +19,9 @@ const (
 var mcpProposalToolTimeout = 5 * time.Second
 
 // registerProposalTools registers ONLY agent-safe proposal submission (pending
-// state only, zero system effect) and status read-back tools. Approval,
-// rejection, withdrawal, export, and removal exist exclusively in operator
-// clients (TUI and CLI; EB-1).
+// state in proposals.json only; no scheduler artifact written) and status
+// read-back tools. Approval, rejection, withdrawal, export, and removal exist
+// exclusively in operator clients (TUI and CLI; EB-1).
 func (s *Server) registerProposalTools(srv *mcp.Server) {
 	boolFalse := false
 
@@ -48,7 +48,7 @@ func (s *Server) registerProposalTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_proposals",
 		Title:       "List Job Proposals",
-		Description: "List job proposals and their lifecycle states (waiting on you, done, rejected, failed, withdrawn, drifted, missing) so an agent can observe approval progress.",
+		Description: "List job proposals and their lifecycle states (waiting on you, done, rejected, failed, withdrawn, drifted, missing, unknown) so an agent can observe approval progress.",
 		Annotations: readProposalsAnn,
 	}, s.handleListProposals)
 

@@ -71,7 +71,7 @@ jobs:
           import pathlib, re, sys
           pat = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
           hits = []
-          for ext in ("*.go", "*.md", "*.html", "*.css", "*.js"):
+          for ext in ("*.go", "*.md", "*.html", "*.css", "*.js", "*.py"):
               for p in sorted(pathlib.Path(".").rglob(ext)):
                   rel = p.as_posix()
                   if rel == "internal/tui/ui_test.go" or ".git/" in rel:
@@ -84,6 +84,9 @@ jobs:
               sys.exit(1)
           '
 
+      - name: Check release version and download-page consistency
+        run: python3 scripts/check_release_versions.py
+
       - name: Verify static site build
         run: |
           TMP_OUT="$(mktemp -d)"
@@ -95,12 +98,15 @@ jobs:
           test ! -L "$TMP_OUT/site-out/.crolendar-site-build"
 
           # Sandboxed negative path tests (G-07): run against a disposable repo copy
-          # and fake HOME so a future regression can never touch the runner's real
-          # $HOME or source tree.
+          # with all build assets present and a fake HOME so a future regression can
+          # never touch the runner's real $HOME or source tree, and assert every case
+          # fails specifically on site/build.sh's refusal guard.
           TMP_SANDBOX="$(mktemp -d)"
           trap 'rm -rf "$TMP_OUT" "$TMP_SANDBOX"' EXIT
-          mkdir -p "$TMP_SANDBOX/repo/docs" "$TMP_SANDBOX/fake-home" "$TMP_SANDBOX/userdata" "$TMP_SANDBOX/sym-marker-dir"
+          mkdir -p "$TMP_SANDBOX/repo/docs/assets" "$TMP_SANDBOX/repo/internal/assets" "$TMP_SANDBOX/fake-home" "$TMP_SANDBOX/userdata" "$TMP_SANDBOX/sym-marker-dir"
           cp -R site skills llms.txt "$TMP_SANDBOX/repo/"
+          cp docs/assets/crolendar-agenda.gif docs/assets/crolendar-views.gif docs/assets/crolendar-inbox.gif "$TMP_SANDBOX/repo/docs/assets/"
+          cp internal/assets/crolendar.png "$TMP_SANDBOX/repo/internal/assets/"
           touch "$TMP_SANDBOX/repo/docs/keep-docs.txt"
           touch "$TMP_SANDBOX/fake-home/keep-home.txt"
           touch "$TMP_SANDBOX/userdata/keep.txt"
@@ -125,8 +131,14 @@ jobs:
             "$TMP_SANDBOX/userdata" \
             "$TMP_SANDBOX/sym-marker-dir"
           do
-            if (cd "$TMP_SANDBOX/repo" && HOME="$TMP_SANDBOX/fake-home" sh site/build.sh "$bad" 2>/dev/null); then
+            err_file="$TMP_SANDBOX/neg.stderr"
+            if (cd "$TMP_SANDBOX/repo" && HOME="$TMP_SANDBOX/fake-home" sh site/build.sh "$bad" 2>"$err_file"); then
               echo "site/build.sh failed to reject unsafe path: $bad"
+              exit 1
+            fi
+            if ! grep -q "site/build.sh error: refusing" "$err_file"; then
+              echo "site/build.sh rejected $bad for wrong reason (expected guard refusal):"
+              cat "$err_file"
               exit 1
             fi
           done

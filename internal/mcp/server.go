@@ -166,7 +166,7 @@ func NewServer(opts Options) *Server {
 
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "crolendar",
-		Title:   "Crolendar Read-Only Timeline Server",
+		Title:   "Crolendar Schedule Timeline & Proposal Server",
 		Version: ver,
 	}, nil)
 
@@ -930,6 +930,9 @@ func sanitizeJobSpecForMCP(j core.JobSpec) (core.JobSpec, bool) {
 	if j.ID == "" || j.Source == "" {
 		return core.JobSpec{}, false
 	}
+	// Accepted NT-1 / THR-02 local-trust tradeoff: crontab entries lack a separate
+	// label field, so Title carries the sanitized command line (<=1024B). Documented
+	// in docs/SECURITY.md and docs/REFERENCE.md (advise against inline argv secrets).
 	j.Title = truncateBytes(core.SanitizeText(j.Title), 1024)
 	if j.Title == "" {
 		// M-2: an all-control-character hostile title must never break JobSpec.MarshalJSON.
