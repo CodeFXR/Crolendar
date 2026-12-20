@@ -116,6 +116,14 @@ func TranslateScheduleToSystemd(job JobSpec, now time.Time) ([]string, error) {
 				return nil, fmt.Errorf("invalid OnCalendar expression %q: %s", SanitizeText(clean), SanitizeText(warn))
 			}
 			if rule.tzName == "" && explicitTZ != "" {
+				if rule.hasExplicitLocal {
+					// Strip trailing literal "Local" token before appending explicitTZ
+					// so systemd never receives a malformed "... Local <TZ>" expression (M1).
+					fields := strings.Fields(clean)
+					if len(fields) > 1 && fields[len(fields)-1] == "Local" {
+						clean = strings.Join(fields[:len(fields)-1], " ")
+					}
+				}
 				clean = clean + " " + explicitTZ
 			}
 			exprs = append(exprs, clean)

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -101,9 +102,72 @@ func openPrivateSSHDir(dir string) (int, error) {
 	return dirFD, nil
 }
 
-func acquireKnownHostsLock(dirFD int, base string, euid, egid uint32, suppGroups []int) (func(), error) {
+// knownHostsHashCheckRunner is used to invoke `ssh-keygen -F` when checking
+// hashed known_hosts files; tests may override it cleanly.
+var knownHostsHashCheckRunner = defaultRunner
+
+func checkLockFileOwnershipAndMode(mode, uid, euid uint32, label string) error {
+	if mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("refusing symlink or non-regular %s lock file", label)
+	}
+	if uid != euid {
+		return fmt.Errorf("refusing %s lock file not owned by current user", label)
+	}
+	if mode&0o002 != 0 {
+		return fmt.Errorf("refusing world-writable %s lock file", label)
+	}
+	if mode&0o020 != 0 {
+		return fmt.Errorf("refusing group-writable %s lock file", label)
+	}
+	return nil
+}
+
+// openKnownHostsLockDir opens a private 0700 directory outside ~/.ssh (preferring
+// XDG cache/config dir) so Crolendar does not leave lock dotfiles inside ~/.ssh.
+// Returns (-1, false, nil) if no external private dir can be resolved, in which
+// case acquireKnownHostsLock falls back to the validated SSH dirFD.
+func openKnownHostsLockDir() (int, bool) {
+	var candidates []string
+	if dir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(dir) != "" {
+		candidates = append(candidates, filepath.Join(dir, "crolendar", "locks"))
+	}
+	if dir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
+		candidates = append(candidates, filepath.Join(dir, "crolendar", "locks"))
+	}
+	for _, lockDir := range candidates {
+		fd, err := openPrivateSSHDir(lockDir)
+		if errors.Is(err, os.ErrNotExist) {
+			if mkErr := os.MkdirAll(lockDir, 0o700); mkErr == nil {
+				fd, err = openPrivateSSHDir(lockDir)
+			}
+		}
+		if err == nil {
+			return fd, true
+		}
+	}
+	return -1, false
+}
+
+func acquireKnownHostsLock(dirFD int, knownHostsPath, base string, euid uint32) (func(), error) {
+	lockDirFD := dirFD
+	closeLockDir := false
 	lockName := "." + base + ".crolendar.lock"
-	lockFD, err := unix.Openat(dirFD, lockName, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+
+	if extFD, ok := openKnownHostsLockDir(); ok {
+		lockDirFD = extFD
+		closeLockDir = true
+		canonical := filepath.Clean(knownHostsPath)
+		if abs, err := filepath.Abs(canonical); err == nil {
+			canonical = abs
+		}
+		sum := sha256.Sum256([]byte(canonical))
+		lockName = "known_hosts." + hex.EncodeToString(sum[:8]) + ".lock"
+	}
+
+	lockFD, err := unix.Openat(lockDirFD, lockName, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if closeLockDir {
+		_ = unix.Close(lockDirFD)
+	}
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
 			return nil, errors.New("refusing symlinked known_hosts lock file")
@@ -115,7 +179,7 @@ func acquireKnownHostsLock(dirFD int, base string, euid, egid uint32, suppGroups
 		_ = unix.Close(lockFD)
 		return nil, fmt.Errorf("cannot stat known_hosts lock file: %w", err)
 	}
-	if err := checkKnownHostsOwnershipAndMode(uint32(st.Mode), st.Uid, st.Gid, euid, egid, suppGroups); err != nil {
+	if err := checkLockFileOwnershipAndMode(uint32(st.Mode), st.Uid, euid, "known_hosts"); err != nil {
 		_ = unix.Close(lockFD)
 		return nil, err
 	}
@@ -175,12 +239,15 @@ func knownHostsHasExistingPattern(existing []byte, knownHostsPath, expectedPatte
 	if hasHashed {
 		cctx, cancel := context.WithTimeout(context.Background(), defaultCommandTimeout)
 		defer cancel()
-		stdout, stderr, exitCode, runErr := defaultRunner(cctx, nil, "ssh-keygen", "-F", expectedPattern, "-f", knownHostsPath)
+		stdout, stderr, exitCode, runErr := knownHostsHashCheckRunner(cctx, nil, "ssh-keygen", "-F", expectedPattern, "-f", knownHostsPath)
 		if exitCode == 0 && strings.TrimSpace(string(stdout)) != "" {
 			return fmt.Errorf("existing hashed host key for %s appeared in %s before trust (refusing to overwrite; TR-1)", expectedPattern, knownHostsPath)
 		}
-		if runErr != nil && !errors.Is(runErr, exec.ErrNotFound) && (exitCode != 1 || strings.TrimSpace(string(stderr)) != "") {
-			return fmt.Errorf("failed to re-verify hashed known_hosts %s before trust", knownHostsPath)
+		// F3 fail-closed: only ssh-keygen -F exit code 1 with empty stderr proves
+		// the hashed entry is absent. Missing ssh-keygen (exec.ErrNotFound), non-1
+		// exits, or stderr output MUST refuse appending.
+		if errors.Is(runErr, exec.ErrNotFound) || exitCode != 1 || strings.TrimSpace(string(stderr)) != "" {
+			return fmt.Errorf("failed to re-verify hashed known_hosts %s before trust (ssh-keygen -F required)", knownHostsPath)
 		}
 	}
 	return nil
@@ -213,7 +280,7 @@ func appendKnownHostsAtomic(path string, expectedPattern string, lines []string)
 	egid := uint32(os.Getegid())
 	suppGroups := processSupplementaryGroups()
 
-	unlock, lockErr := acquireKnownHostsLock(dirFD, base, euid, egid, suppGroups)
+	unlock, lockErr := acquireKnownHostsLock(dirFD, path, base, euid)
 	if lockErr != nil {
 		return lockErr
 	}

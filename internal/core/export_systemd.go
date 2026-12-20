@@ -208,6 +208,9 @@ func checkSystemdDrift(p Proposal, unitDir string) (DriftState, string) {
 	if p.Export == nil {
 		return DriftNone, ""
 	}
+	if err := verifyProposalApprovedIntegrity(p); err != nil {
+		return DriftDrifted, "proposal content/ID hash no longer matches approved hash"
+	}
 	serviceName, timerName := systemdUnitNames(p.ID)
 	marker := systemdManagedMarker(p.ID)
 	svcPath := filepath.Join(unitDir, serviceName)
@@ -219,16 +222,35 @@ func checkSystemdDrift(p Proposal, unitDir string) (DriftState, string) {
 		return DriftDrifted, "cannot read on-disk systemd unit files cleanly"
 	}
 	if !svcExists && !tmrExists {
+		if p.State == ProposalExportFailed {
+			return DriftNone, ""
+		}
 		return DriftMissing, "exported systemd unit files are missing from disk"
 	}
-	if !svcExists || !tmrExists {
-		return DriftDrifted, "one of the exported systemd unit files is missing"
-	}
-	if !svcManaged || !tmrManaged {
+	if (svcExists && !svcManaged) || (tmrExists && !tmrManaged) {
 		return DriftDrifted, "systemd unit file no longer carries Crolendar managed marker"
 	}
+	_, expectedSvc, _, expectedTmr, expectedHash, rErr := RenderSystemdUnits(p, exportRefTime(p))
+	if rErr != nil {
+		return DriftDrifted, "cannot derive expected systemd unit artifacts from proposal"
+	}
+	if !svcExists || !tmrExists {
+		// Partial single-file write during export_failed (SEC-52): allow clean
+		// recovery/removal when the lone written unit still matches the derived
+		// artifact verbatim, but flag drift if it was hand-edited on disk.
+		if p.State == ProposalExportFailed {
+			if (svcExists && svcText != expectedSvc) || (tmrExists && tmrText != expectedTmr) {
+				return DriftDrifted, "partial systemd unit file was modified on disk after export"
+			}
+			return DriftNone, ""
+		}
+		return DriftDrifted, "one of the exported systemd unit files is missing"
+	}
+	if p.Export.ArtifactHash == "" || !isValidSHA256Hex(p.Export.ArtifactHash) {
+		return DriftDrifted, "recorded systemd artifact hash is missing or invalid"
+	}
 	gotHash := hashSystemdArtifacts(serviceName, svcText, timerName, tmrText)
-	if p.Export.ArtifactHash != "" && gotHash != p.Export.ArtifactHash {
+	if gotHash != expectedHash || gotHash != p.Export.ArtifactHash {
 		return DriftDrifted, "systemd unit files were modified on disk after export"
 	}
 	return DriftClean, ""
@@ -266,11 +288,9 @@ func exportToSystemd(ctx context.Context, p Proposal, opts ExportOptions, now ti
 	}
 
 	// EB-9: Refuse overwriting drifted Crolendar units unless explicitly confirmed.
-	// Also enforce drift check on retries (ProposalApproved/ProposalExportFailed) when
-	// both unit files already exist on disk, while still allowing partial single-file
-	// recovery/cleanup (SEC-52).
-	checkDrift := p.Export != nil && p.Export.ArtifactHash != "" && (p.State == ProposalExported || (svcExists && tmrExists))
-	if checkDrift {
+	// Also enforce drift check on retries (ProposalApproved/ProposalExportFailed) whenever
+	// any Crolendar unit file already exists on disk (M2, L5, SEC-52).
+	if p.Export != nil && (p.State == ProposalExported || svcExists || tmrExists) {
 		drift, reason := checkSystemdDrift(p, unitDir)
 		if drift == DriftDrifted && !opts.ForceDrift {
 			return ExportRecord{}, "drift_detected", fmt.Errorf("exported systemd units drifted (%s); confirm drift overwrite explicitly (EB-9)", reason)
@@ -342,7 +362,7 @@ func removeSystemdExport(ctx context.Context, p Proposal, opts ExportOptions) (s
 
 	var drift DriftState
 	var reason string
-	if p.State == ProposalExported || (p.State == ProposalExportFailed && svcExists && tmrExists && p.Export != nil && p.Export.ArtifactHash != "") {
+	if p.State == ProposalExported || (p.State == ProposalExportFailed && p.Export != nil && (svcExists || tmrExists)) {
 		drift, reason = checkSystemdDrift(p, unitDir)
 		if drift == DriftDrifted && !opts.ForceDrift {
 			return "", fmt.Errorf("exported systemd units drifted (%s); confirm drift removal explicitly (EB-9)", reason)

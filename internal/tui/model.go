@@ -1350,8 +1350,14 @@ func (m Model) handleHostsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.view.hostTestGen++
 			return m, testSSHHostCmd(m.appCtx, m.hostTester, m.view.hostTestGen, m.view.hostsDraftTarget)
 		case "y":
-			// Strictly allowed ONLY when host key is genuinely unknown (never on HostKeyChanged, TR-1).
+			// Strictly allowed ONLY when host key is genuinely unknown (never on HostKeyChanged, TR-1)
+			// AND the terminal is large enough to render every scanned fingerprint untruncated (F1).
 			if m.view.hostsKeyInsp != nil && m.view.hostsKeyInsp.State == sshinit.HostKeyUnknown && !m.view.hostsInitBusy {
+				bodyHeight, availWidth := m.layoutDimensions()
+				if _, fits := hostsUnknownKeyCanTrust(m, availWidth, bodyHeight); !fits {
+					m.view.hostsInitErr = fmt.Sprintf("Terminal too small to display all %d host-key fingerprint(s) untruncated; enlarge terminal before trusting.", len(m.view.hostsKeyInsp.Keys))
+					return m, nil
+				}
 				m.view.hostsInitBusy = true
 				m.view.hostsInitErr = ""
 				m.view.hostsInitNotice = "Appending host key to known_hosts..."
@@ -1840,7 +1846,10 @@ func (m Model) renderFooter() string {
 		if m.view.hostsState == 3 {
 			hints = []footerHint{}
 			if m.view.hostsKeyInsp != nil && m.view.hostsKeyInsp.State == sshinit.HostKeyUnknown {
-				hints = append(hints, footerHint{label: "trust key", key: "y"})
+				bodyHeight, availWidth := m.layoutDimensions()
+				if _, fits := hostsUnknownKeyCanTrust(m, availWidth, bodyHeight); fits {
+					hints = append(hints, footerHint{label: "trust key", key: "y"})
+				}
 			} else if m.view.hostsKeyInsp != nil && m.view.hostsKeyInsp.State == sshinit.HostKeyViaProxy {
 				hints = append(hints, footerHint{label: "verify ssh", key: "o"})
 			} else if m.view.hostsTestResult != nil && m.view.hostsTestResult.Kind == core.SSHTestAuthFailed && m.view.hostsLocalKeys != nil {

@@ -271,3 +271,85 @@ func TestAuditF1_TUIShowsAllScannedFingerprintsBeforeTrust(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditR2_F1_SmallTerminalBlocksTrustAndLongFingerprintsWrapUntruncated(t *testing.T) {
+	trusted := false
+	m := NewModel(context.Background(), core.NewAppState(nil, nil))
+	m.view.width = minTermWidth   // 44
+	m.view.height = minTermHeight // 14
+	m.view.ready = true
+	m.view.state = viewHosts
+	m.view.focusGrid = true
+	m.view.hostsState = 3
+	m.view.hostsDraftTarget = "prod-small"
+	m.view.hostsTestResult = &core.SSHTestResult{Target: "prod-small", Kind: core.SSHTestHostKey, Summary: "host-key: unknown"}
+	m.view.hostsKeyInsp = &sshinit.HostKeyInspection{
+		Target:         "prod-small",
+		State:          sshinit.HostKeyUnknown,
+		KnownHostsPath: "/tmp/known_hosts",
+		Keys: []sshinit.ScannedKey{
+			{KeyType: "ssh-ed25519", Fingerprint: "SHA256:KeyOneEd25519Fingerprint111111111111111111", Line: "prod-small ssh-ed25519 AAAA"},
+			{KeyType: "ecdsa-sha2-nistp256", Fingerprint: "SHA256:KeyTwoEcdsaFingerprint2222222222222222222", Line: "prod-small ecdsa-sha2-nistp256 AAAA"},
+			{KeyType: "ssh-rsa", Fingerprint: "SHA256:KeyThreeRsaFingerprint3333333333333333333", Line: "prod-small ssh-rsa AAAA"},
+		},
+	}
+	m.hostKeyTruster = func(insp sshinit.HostKeyInspection) error {
+		trusted = true
+		return nil
+	}
+
+	// At minimum terminal 44x14, all 3 fingerprints cannot fit untruncated:
+	// [y] Trust must be hidden and pressing 'y' MUST block trust with a resize error.
+	bodyH, availW := m.layoutDimensions()
+	smallView := renderHostsView(m, availW, bodyH)
+	if strings.Contains(smallView, "[y] Trust") {
+		t.Fatalf("F1: expected [y] Trust hidden at small terminal 44x14, got:\n%s", smallView)
+	}
+	if !strings.Contains(strings.ToLower(smallView), "resize terminal") {
+		t.Fatalf("F1: expected resize prompt at 44x14, got:\n%s", smallView)
+	}
+	m2, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = m2.(Model)
+	if cmd != nil || trusted {
+		t.Fatalf("F1: expected 'y' trust to be blocked at 44x14 (cmd=%v trusted=%v)", cmd != nil, trusted)
+	}
+	if !strings.Contains(strings.ToLower(m.view.hostsInitErr), "too small") {
+		t.Fatalf("F1: expected hostsInitErr resize message after blocked 'y', got %q", m.view.hostsInitErr)
+	}
+
+	// Enlarge terminal so wrapped fingerprints fit cleanly: every character of every
+	// fingerprint appears untruncated (even on narrow width where wrapping occurs) and 'y' succeeds.
+	m.view.width = 76
+	m.view.height = 30
+	m.view.hostsInitErr = ""
+	bodyH, availW = m.layoutDimensions()
+	wrappedView := renderHostsView(m, availW, bodyH)
+	if strings.Contains(wrappedView, "…") && strings.Contains(wrappedView, "SHA256:") {
+		// Ensure no fingerprint line was truncated with ellipsis.
+		for _, line := range strings.Split(wrappedView, "\n") {
+			if strings.Contains(line, "SHA256:") && strings.Contains(line, "…") {
+				t.Fatalf("F1: fingerprint line was truncated with ellipsis: %q", line)
+			}
+		}
+	}
+	// Strip whitespace/box borders so wrapped tails are verified verbatim.
+	compactText := strings.NewReplacer("\n", "", " ", "", "│", "").Replace(wrappedView)
+	for _, want := range []string{
+		"KeyOneEd25519Fingerprint111111111111111111",
+		"KeyTwoEcdsaFingerprint2222222222222222222",
+		"KeyThreeRsaFingerprint3333333333333333333",
+	} {
+		if !strings.Contains(compactText, want) {
+			t.Fatalf("F1: expected full untruncated fingerprint %q in wrapped view:\n%s", want, wrappedView)
+		}
+	}
+	m2, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = m2.(Model)
+	if cmd == nil {
+		t.Fatalf("F1: expected 'y' to proceed once terminal is large enough (err=%q)", m.view.hostsInitErr)
+	}
+	_ = cmd()
+	if !trusted {
+		t.Fatal("F1: expected hostKeyTruster to run after terminal enlarged")
+	}
+}

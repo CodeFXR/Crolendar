@@ -262,6 +262,50 @@ func rejectControlOrNewline(field, s string) error {
 	return nil
 }
 
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func exportRefTime(p Proposal) time.Time {
+	if p.Export != nil && !p.Export.ExportedAt.IsZero() {
+		return p.Export.ExportedAt
+	}
+	if !p.CreatedAt.IsZero() {
+		return p.CreatedAt
+	}
+	return time.Now().UTC()
+}
+
+// verifyProposalApprovedIntegrity re-computes the canonical content hash (which
+// binds Proposal.ID, JobSpec, Command, Target, and K8s metadata) and verifies
+// it against ApprovedHash and ContentHash so tampered store entries cannot
+// redirect drift checks, re-exports, or artifact removals (M2, EB-2).
+func verifyProposalApprovedIntegrity(p Proposal) error {
+	computed, err := ComputeProposalContentHash(p)
+	if err != nil {
+		return err
+	}
+	if p.ApprovedHash == "" || !isValidSHA256Hex(p.ApprovedHash) {
+		return fmt.Errorf("proposal %s lacks a valid approved content hash (EB-2)", p.ID)
+	}
+	if computed != p.ApprovedHash {
+		return fmt.Errorf("proposal %s content/ID hash does not match approved hash; refusing operation (EB-2)", p.ID)
+	}
+	if p.ContentHash != "" && computed != p.ContentHash {
+		return fmt.Errorf("proposal %s stored content_hash does not match computed hash (EB-2)", p.ID)
+	}
+	return nil
+}
+
 func validateStoredProposal(p Proposal) error {
 	if err := validateProposalID(p.ID); err != nil {
 		return fmt.Errorf("corrupt proposal id in store: %w", err)
@@ -275,11 +319,79 @@ func validateStoredProposal(p Proposal) error {
 	if err := ValidateExportTarget(p.Target); err != nil {
 		return fmt.Errorf("proposal %s: %w", p.ID, err)
 	}
+	if p.ContentHash != "" && !isValidSHA256Hex(p.ContentHash) {
+		return fmt.Errorf("proposal %s has invalid content_hash format", p.ID)
+	}
+	if p.ApprovedHash != "" && !isValidSHA256Hex(p.ApprovedHash) {
+		return fmt.Errorf("proposal %s has invalid approved_hash format", p.ID)
+	}
+	if (p.State == ProposalApproved || p.State == ProposalExported) && p.ApprovedHash == "" {
+		return fmt.Errorf("proposal %s in state %q is missing approved_hash", p.ID, p.State)
+	}
+	if len(p.ApprovedBy) > maxProposalActorBytes {
+		return fmt.Errorf("proposal %s approved_by exceeds %d-byte limit", p.ID, maxProposalActorBytes)
+	}
+	if p.ApprovedBy != "" {
+		if err := rejectControlOrNewline("proposal approved_by", p.ApprovedBy); err != nil {
+			return fmt.Errorf("proposal %s: %w", p.ID, err)
+		}
+	}
 	if len(p.Job.Title) > maxJobSpecTitleBytes {
 		return fmt.Errorf("proposal %s title exceeds %d-byte limit", p.ID, maxJobSpecTitleBytes)
 	}
 	if err := rejectControlOrNewline("proposal title", p.Job.Title); err != nil {
 		return fmt.Errorf("proposal %s: %w", p.ID, err)
+	}
+	if len(p.Job.RawSchedule) > maxJobSpecRawScheduleBytes {
+		return fmt.Errorf("proposal %s raw_schedule exceeds %d-byte limit", p.ID, maxJobSpecRawScheduleBytes)
+	}
+	if p.Job.RawSchedule != "" {
+		if err := rejectControlOrNewline("proposal raw_schedule", p.Job.RawSchedule); err != nil {
+			return fmt.Errorf("proposal %s: %w", p.ID, err)
+		}
+	}
+	if len(p.Job.TimeZone) > 128 {
+		return fmt.Errorf("proposal %s timezone exceeds 128-byte limit", p.ID)
+	}
+	if p.Job.TimeZone != "" {
+		if err := rejectControlOrNewline("proposal timezone", p.Job.TimeZone); err != nil {
+			return fmt.Errorf("proposal %s: %w", p.ID, err)
+		}
+	}
+	if len(p.Job.Schedule.TimeZone) > 128 {
+		return fmt.Errorf("proposal %s schedule timezone exceeds 128-byte limit", p.ID)
+	}
+	if p.Job.Schedule.TimeZone != "" {
+		if err := rejectControlOrNewline("proposal schedule timezone", p.Job.Schedule.TimeZone); err != nil {
+			return fmt.Errorf("proposal %s: %w", p.ID, err)
+		}
+	}
+	switch p.Job.Schedule.Kind {
+	case ScheduleCron, ScheduleCalendar, ScheduleOnce, ScheduleNone:
+	default:
+		return fmt.Errorf("proposal %s has unsupported schedule kind %q", p.ID, SanitizeText(string(p.Job.Schedule.Kind)))
+	}
+	if len(p.Job.Schedule.CronExpr) > 512 {
+		return fmt.Errorf("proposal %s cron_expr exceeds 512-byte limit", p.ID)
+	}
+	if p.Job.Schedule.CronExpr != "" {
+		if err := rejectControlOrNewline("proposal cron_expr", p.Job.Schedule.CronExpr); err != nil {
+			return fmt.Errorf("proposal %s: %w", p.ID, err)
+		}
+	}
+	if len(p.Job.Schedule.Calendars) > 64 {
+		return fmt.Errorf("proposal %s calendars exceeds 64-entry limit", p.ID)
+	}
+	for _, cal := range p.Job.Schedule.Calendars {
+		if len(cal) > 512 {
+			return fmt.Errorf("proposal %s calendar expression exceeds 512-byte limit", p.ID)
+		}
+		if err := rejectControlOrNewline("proposal calendar expression", cal); err != nil {
+			return fmt.Errorf("proposal %s: %w", p.ID, err)
+		}
+	}
+	if len(p.Job.Schedule.Instants) > 64 {
+		return fmt.Errorf("proposal %s instants exceeds 64-entry limit", p.ID)
 	}
 	if err := validateExportCommand(p.Command, p.Target); err != nil {
 		return fmt.Errorf("proposal %s: %w", p.ID, err)
@@ -298,6 +410,41 @@ func validateStoredProposal(p Proposal) error {
 	if p.Proposer != "" {
 		if err := rejectControlOrNewline("proposal proposer", p.Proposer); err != nil {
 			return fmt.Errorf("proposal %s: %w", p.ID, err)
+		}
+	}
+	if len(p.History) > maxProposalHistoryItems {
+		return fmt.Errorf("proposal %s history exceeds %d-entry limit", p.ID, maxProposalHistoryItems)
+	}
+	for _, ev := range p.History {
+		if len(ev.Action) > 64 {
+			return fmt.Errorf("proposal %s history action exceeds 64-byte limit", p.ID)
+		}
+		if ev.Action != "" {
+			if err := rejectControlOrNewline("proposal history action", ev.Action); err != nil {
+				return fmt.Errorf("proposal %s: %w", p.ID, err)
+			}
+		}
+		if len(ev.Actor) > maxProposalActorBytes {
+			return fmt.Errorf("proposal %s history actor exceeds %d-byte limit", p.ID, maxProposalActorBytes)
+		}
+		if ev.Actor != "" {
+			if err := rejectControlOrNewline("proposal history actor", ev.Actor); err != nil {
+				return fmt.Errorf("proposal %s: %w", p.ID, err)
+			}
+		}
+		if len(ev.Detail) > 512 {
+			return fmt.Errorf("proposal %s history detail exceeds 512-byte limit", p.ID)
+		}
+		if ev.Detail != "" {
+			if err := rejectControlOrNewline("proposal history detail", ev.Detail); err != nil {
+				return fmt.Errorf("proposal %s: %w", p.ID, err)
+			}
+		}
+		if ev.ContentHash != "" && !isValidSHA256Hex(ev.ContentHash) {
+			return fmt.Errorf("proposal %s history has invalid content_hash format", p.ID)
+		}
+		if ev.ArtifactHash != "" && !isValidSHA256Hex(ev.ArtifactHash) {
+			return fmt.Errorf("proposal %s history has invalid artifact_hash format", p.ID)
 		}
 	}
 	if p.Target == ExportTargetK8sYAML {
@@ -320,23 +467,93 @@ func validateStoredProposal(p Proposal) error {
 			}
 		}
 	}
+	if p.State == ProposalExported && p.Export == nil {
+		return fmt.Errorf("proposal %s is exported but missing export record", p.ID)
+	}
 	if p.Export != nil {
 		if p.Export.Target != "" && p.Export.Target != p.Target {
 			return fmt.Errorf("proposal %s export target %q does not match proposal target %q", p.ID, SanitizeText(string(p.Export.Target)), p.Target)
 		}
+		if p.Export.ArtifactHash != "" && !isValidSHA256Hex(p.Export.ArtifactHash) {
+			return fmt.Errorf("proposal %s export has invalid artifact_hash format", p.ID)
+		}
+		if p.State == ProposalExported && p.Export.ArtifactHash == "" {
+			return fmt.Errorf("proposal %s exported record is missing artifact_hash", p.ID)
+		}
+		if len(p.Export.FailedStep) > 64 {
+			return fmt.Errorf("proposal %s export failed_step exceeds 64-byte limit", p.ID)
+		}
+		if p.Export.FailedStep != "" {
+			if err := rejectControlOrNewline("export failed_step", p.Export.FailedStep); err != nil {
+				return fmt.Errorf("proposal %s: %w", p.ID, err)
+			}
+		}
+		if len(p.Export.FailureError) > 512 {
+			return fmt.Errorf("proposal %s export failure_error exceeds 512-byte limit", p.ID)
+		}
+		if p.Export.FailureError != "" {
+			if err := rejectControlOrNewline("export failure_error", p.Export.FailureError); err != nil {
+				return fmt.Errorf("proposal %s: %w", p.ID, err)
+			}
+		}
 		if len(p.Export.WrittenPaths) > 8 || len(p.Export.ArtifactIDs) > 8 {
 			return fmt.Errorf("proposal %s export record exceeds artifact bounds", p.ID)
 		}
-		if p.Target == ExportTargetK8sYAML && len(p.Export.WrittenPaths) > 0 {
-			if strings.TrimSpace(p.K8sOutputPath) == "" {
-				return fmt.Errorf("proposal %s export has written_paths without k8s_output_path", p.ID)
+		for _, aid := range p.Export.ArtifactIDs {
+			if len(aid) > 512 {
+				return fmt.Errorf("proposal %s export artifact_id exceeds 512-byte limit", p.ID)
 			}
-			expectedPath, err := normalizeK8sOutputPath(p.K8sOutputPath)
-			if err != nil {
+			if err := rejectControlOrNewline("export artifact_id", aid); err != nil {
 				return fmt.Errorf("proposal %s: %w", p.ID, err)
 			}
-			if p.Export.WrittenPaths[0] != expectedPath {
-				return fmt.Errorf("proposal %s export written_paths does not match k8s_output_path", p.ID)
+		}
+		for _, wp := range p.Export.WrittenPaths {
+			if strings.TrimSpace(wp) == "" || len(wp) > 1024 {
+				return fmt.Errorf("proposal %s export written_path out of bounds", p.ID)
+			}
+			if err := rejectControlOrNewline("export written_path", wp); err != nil {
+				return fmt.Errorf("proposal %s: %w", p.ID, err)
+			}
+			if _, err := validateConfigPath(wp); err != nil {
+				return fmt.Errorf("proposal %s export written_path invalid: %w", p.ID, err)
+			}
+		}
+		switch p.Target {
+		case ExportTargetK8sYAML:
+			if len(p.Export.WrittenPaths) > 1 {
+				return fmt.Errorf("proposal %s k8s_yaml export has unexpected extra written_paths", p.ID)
+			}
+			if len(p.Export.WrittenPaths) == 1 {
+				if strings.TrimSpace(p.K8sOutputPath) == "" {
+					return fmt.Errorf("proposal %s export has written_paths without k8s_output_path", p.ID)
+				}
+				expectedPath, err := normalizeK8sOutputPath(p.K8sOutputPath)
+				if err != nil {
+					return fmt.Errorf("proposal %s: %w", p.ID, err)
+				}
+				if p.Export.WrittenPaths[0] != expectedPath {
+					return fmt.Errorf("proposal %s export written_paths does not match k8s_output_path", p.ID)
+				}
+			}
+		case ExportTargetCrontab:
+			if len(p.Export.WrittenPaths) > 0 {
+				return fmt.Errorf("proposal %s crontab export must not record written_paths", p.ID)
+			}
+		case ExportTargetSystemd:
+			if len(p.Export.WrittenPaths) > 2 {
+				return fmt.Errorf("proposal %s systemd export exceeds 2 written_paths", p.ID)
+			}
+			svcName, tmrName := systemdUnitNames(p.ID)
+			seenUnits := make(map[string]struct{}, 2)
+			for _, wp := range p.Export.WrittenPaths {
+				base := filepath.Base(wp)
+				if base != svcName && base != tmrName {
+					return fmt.Errorf("proposal %s systemd export written_path %q does not match proposal unit names", p.ID, SanitizeText(base))
+				}
+				if _, dup := seenUnits[base]; dup {
+					return fmt.Errorf("proposal %s systemd export contains duplicate written_path %q", p.ID, SanitizeText(base))
+				}
+				seenUnits[base] = struct{}{}
 			}
 		}
 	}
@@ -911,9 +1128,12 @@ func NextProposalRunsForProposal(p Proposal, now time.Time, count int) ([]time.T
 	return NextProposalRuns(p.Job, now, count)
 }
 
-// CheckDrift evaluates the on-disk drift status for an exported proposal (EB-9).
+// CheckDrift evaluates the on-disk drift status for an exported or partially-exported proposal (EB-9, L5).
 func CheckDrift(ctx context.Context, p Proposal, opts ExportOptions) (DriftState, string) {
-	if p.State != ProposalExported || p.Export == nil {
+	if (p.State != ProposalExported && p.State != ProposalExportFailed) || p.Export == nil {
+		return DriftNone, ""
+	}
+	if p.State == ProposalExportFailed && len(p.Export.WrittenPaths) == 0 && len(p.Export.ArtifactIDs) == 0 {
 		return DriftNone, ""
 	}
 	switch p.Target {
@@ -1432,6 +1652,12 @@ func (s *ProposalStore) RemoveExport(ctx context.Context, approver HumanApprover
 		hasRecordedArtifacts := p.Export != nil && (len(p.Export.WrittenPaths) > 0 || len(p.Export.ArtifactIDs) > 0)
 		if p.State != ProposalExported && p.State != ProposalExportFailed && !hasRecordedArtifacts {
 			return fmt.Errorf("proposal %s has no exported artifact to remove (state: %s)", p.ID, p.State)
+		}
+		// M2 / EB-2: Re-verify content/ID/destination hash against ApprovedHash before
+		// touching any on-disk artifact so hand-mutating K8sOutputPath+WrittenPaths or
+		// renaming ID+Job.ID in proposals.json can never redirect remove-export.
+		if err := verifyProposalApprovedIntegrity(*p); err != nil {
+			return fmt.Errorf("refusing to remove export: %w", err)
 		}
 
 		configDir := filepath.Dir(s.path)

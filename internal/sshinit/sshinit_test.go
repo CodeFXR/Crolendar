@@ -340,3 +340,25 @@ func TestFormatCoreInstallInfo(t *testing.T) {
 		t.Fatalf("expected unsupported note for Darwin, got %+v", mac)
 	}
 }
+
+func TestAuditR2_F2_DetectRemoteArchEnforcesUpdateHostKeysNo(t *testing.T) {
+	var gotName string
+	var gotArgs []string
+	info := detectRemoteArchWithRunner(context.Background(), "prod-1", "0.2.0", func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, []byte, int, error) {
+		gotName = name
+		gotArgs = append([]string(nil), args...)
+		return []byte("Linux x86_64\n"), nil, 0, nil
+	})
+	if gotName != "ssh" {
+		t.Fatalf("expected ssh binary, got %q", gotName)
+	}
+	joined := strings.Join(gotArgs, " ")
+	for _, want := range []string{"BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "-- prod-1"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("F2: detectRemoteArch missing %q in argv: %v", want, gotArgs)
+		}
+	}
+	if info.OS != "linux" || info.Arch != "amd64" {
+		t.Fatalf("expected linux/amd64 arch info, got %+v", info)
+	}
+}

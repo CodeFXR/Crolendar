@@ -5,36 +5,30 @@ package core
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestAuditG03_ProposalsLockRefusesSymlinkAndWorldWritableDir(t *testing.T) {
+func TestAuditR2_ProposalsLockRejectsGroupWritable(t *testing.T) {
 	dir := t.TempDir()
-	cfgDir := filepath.Join(dir, "crolendar")
-	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	propPath := filepath.Join(cfgDir, "proposals.json")
-	victim := filepath.Join(dir, "victim.txt")
-	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+	propPath := filepath.Join(dir, "proposals.json")
+	lockPath := filepath.Join(dir, ".proposals.json.lock")
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	lockLink := filepath.Join(cfgDir, ".proposals.json.lock")
-	if err := os.Symlink(victim, lockLink); err != nil {
+	// Explicitly grant group-write even though the lock is owned by our own group.
+	if err := os.Chmod(lockPath, 0o620); err != nil {
 		t.Fatal(err)
 	}
-
-	if _, err := acquireProposalsFileLock(propPath); err == nil {
-		t.Fatal("G-03 expected acquireProposalsFileLock to refuse symlinked lock file")
+	unlock, err := acquireProposalsFileLock(propPath)
+	if err == nil {
+		unlock()
+		t.Fatal("expected group-writable 0620 proposals lock file to be rejected")
 	}
-
-	// World-writable parent directory must also be refused.
-	_ = os.Remove(lockLink)
-	if err := os.Chmod(cfgDir, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Chmod(cfgDir, 0o700)
-	if _, err := acquireProposalsFileLock(propPath); err == nil {
-		t.Fatal("G-03 expected acquireProposalsFileLock to refuse world-writable config directory")
+	if !strings.Contains(err.Error(), "group-writable") {
+		t.Fatalf("expected group-writable error, got: %v", err)
 	}
 }

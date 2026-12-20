@@ -1017,3 +1017,37 @@ func TestJournalJ1AntiForgeryTrustedFields(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditR2_J1_UserScopeRequiresPIDAndSystemdUnit(t *testing.T) {
+	curUID := strconv.Itoa(os.Getuid())
+	t0 := time.Now().UTC().Add(-2 * time.Minute)
+	events := []journalEvent{
+		{
+			Comm: "systemd", UID: curUID, PID: "", SystemdUnit: "user@" + curUID + ".service", SystemdUserUnit: "init.scope",
+			UserUnit: "nightly.service", MessageID: sdMsgUnitFailed, UnitResult: "exit-code", InvocationID: "no-pid", Realtime: t0,
+		},
+		{
+			Comm: "systemd", UID: curUID, PID: "1234", SystemdUnit: "", SystemdUserUnit: "",
+			UserUnit: "nightly.service", MessageID: sdMsgUnitFailed, UnitResult: "exit-code", InvocationID: "no-unit", Realtime: t0.Add(time.Second),
+		},
+		{
+			Comm: "systemd", UID: curUID, PID: "0", SystemdUnit: "user@" + curUID + ".service", SystemdUserUnit: "init.scope",
+			UserUnit: "nightly.service", MessageID: sdMsgUnitFailed, UnitResult: "exit-code", InvocationID: "zero-pid", Realtime: t0.Add(2 * time.Second),
+		},
+	}
+	runs := buildSystemdUnitRuns(events, "user", curUID)
+	if len(runs["nightly.service"]) != 0 {
+		t.Fatalf("J1: expected user-scope events without valid _PID or _SYSTEMD_UNIT to be rejected, got %+v", runs["nightly.service"])
+	}
+	// Positive control: valid user manager event with _PID + _SYSTEMD_UNIT=user@<uid>.service is accepted.
+	valid := []journalEvent{
+		{
+			Comm: "systemd", UID: curUID, PID: "1234", SystemdUnit: "user@" + curUID + ".service", SystemdUserUnit: "init.scope",
+			UserUnit: "nightly.service", MessageID: sdMsgUnitFailed, UnitResult: "exit-code", InvocationID: "ok-1", Realtime: t0,
+		},
+	}
+	okRuns := buildSystemdUnitRuns(valid, "user", curUID)
+	if len(okRuns["nightly.service"]) != 1 {
+		t.Fatalf("J1: expected valid user manager event to be accepted, got %+v", okRuns["nightly.service"])
+	}
+}

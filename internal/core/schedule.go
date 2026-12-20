@@ -599,22 +599,23 @@ func (r usecStepRange) firstIn(lo, hi int64) (int64, bool) {
 }
 
 type calendarRule struct {
-	mode          domDowMode
-	domWild       bool            // Vixie cron: true when DOM is * or */n
-	dowWild       bool            // Vixie cron: true when DOW is * or */n
-	yearBits      [4]uint64       // bits 0..229 -> years 1970..2199 (when hasYearFilter)
-	hasYearFilter bool            // false means wildcard * (all years)
-	enforceSysYr  bool            // true for systemd rules (1970..2199 bounds)
-	month         uint16          // bits 1..12
-	dom           uint32          // bits 1..31 (1 = first day of month)
-	domRev        uint32          // bits 1..28 (1 = last day of month, ~01)
-	dow           uint8           // bits 0..6 (Go time.Weekday: Sun=0..Sat=6)
-	hour          uint32          // bits 0..23
-	minute        uint64          // bits 0..59
-	second        uint64          // bits 0..59 (used when len(secFrac) == 0)
-	secFrac       []usecStepRange // non-empty when fractional seconds/steps are used
-	loc           *time.Location
-	tzName        string
+	mode             domDowMode
+	domWild          bool            // Vixie cron: true when DOM is * or */n
+	dowWild          bool            // Vixie cron: true when DOW is * or */n
+	yearBits         [4]uint64       // bits 0..229 -> years 1970..2199 (when hasYearFilter)
+	hasYearFilter    bool            // false means wildcard * (all years)
+	enforceSysYr     bool            // true for systemd rules (1970..2199 bounds)
+	month            uint16          // bits 1..12
+	dom              uint32          // bits 1..31 (1 = first day of month)
+	domRev           uint32          // bits 1..28 (1 = last day of month, ~01)
+	dow              uint8           // bits 0..6 (Go time.Weekday: Sun=0..Sat=6)
+	hour             uint32          // bits 0..23
+	minute           uint64          // bits 0..59
+	second           uint64          // bits 0..59 (used when len(secFrac) == 0)
+	secFrac          []usecStepRange // non-empty when fractional seconds/steps are used
+	loc              *time.Location
+	tzName           string
+	hasExplicitLocal bool
 }
 
 func (r *calendarRule) effectiveLoc(fallback *time.Location) *time.Location {
@@ -1474,6 +1475,7 @@ func parseSystemdCalendarRule(raw string) (calendarRule, string, error) {
 			// Treat literal "Local" as host-local (inherits Schedule/JobSpec TZ under TR-7).
 			rule.loc = nil
 			rule.tzName = ""
+			rule.hasExplicitLocal = true
 		} else if loaded, err := loadCachedLocation(tzTok); err == nil {
 			rule.loc = loaded
 			rule.tzName = tzTok

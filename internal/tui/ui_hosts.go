@@ -90,7 +90,7 @@ func formatHostStatusSummary(r hostRow) (string, lipgloss.Style, string) {
 	return "○", mutedTextStyle, "pending load"
 }
 
-func renderHostsView(m Model, availWidth, bodyHeight int) string {
+func buildHostsTopBlocks(m Model, availWidth, bodyHeight int) ([]string, bool, int) {
 	compact := bodyHeight < 22
 	headerPad := 1
 	if compact {
@@ -101,7 +101,6 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 		PaddingTop(headerPad).
 		PaddingBottom(headerPad).
 		Render(truncateWidth("Sources & Remote SSH Hosts", availWidth))
-	headerLines := lipgloss.Height(header)
 
 	maxLineWidth := availWidth - 4
 	if maxLineWidth < 12 {
@@ -147,23 +146,93 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 	} else if m.view.hostsNotice != "" {
 		topBlocks = append(topBlocks, okTextStyle.PaddingLeft(2).Render(truncateWidth(m.view.hostsNotice, maxLineWidth)))
 	}
+	return topBlocks, compact, maxLineWidth
+}
+
+func hostsWizardCardWidths(availWidth int, compact bool) (cardW, innerW int) {
+	cardW = availWidth - 4
+	if compact {
+		cardW = availWidth - 2
+	}
+	if cardW > 78 {
+		cardW = 78
+	}
+	if cardW < 20 {
+		cardW = availWidth
+	}
+	innerW = cardW - 4
+	if innerW < 10 {
+		innerW = 10
+	}
+	return cardW, innerW
+}
+
+// wrapHostFingerprintLines wraps every scanned key type + SHA-256 fingerprint
+// across lines without truncating a single character (F1).
+func wrapHostFingerprintLines(keys []sshinit.ScannedKey, innerW int) []string {
+	wrapW := innerW - 2
+	if wrapW < 8 {
+		wrapW = 8
+	}
+	var out []string
+	for _, k := range keys {
+		raw := fmt.Sprintf("%s %s", core.SanitizeText(k.KeyType), core.SanitizeText(k.Fingerprint))
+		wrapped := wrapHostCardText(raw, wrapW)
+		if len(wrapped) == 0 {
+			out = append(out, "  "+raw)
+			continue
+		}
+		for _, wl := range wrapped {
+			out = append(out, "  "+wl)
+		}
+	}
+	return out
+}
+
+// hostsUnknownKeyCanTrust checks whether every scanned fingerprint renders
+// untruncated inside the visible viewport at (availWidth, bodyHeight). If the
+// terminal is too small and MaxHeight would clip any fingerprint, trust via [y]
+// must be blocked until the terminal is enlarged (F1).
+func hostsUnknownKeyCanTrust(m Model, availWidth, bodyHeight int) ([]string, bool) {
+	insp := m.view.hostsKeyInsp
+	if insp == nil || insp.State != sshinit.HostKeyUnknown || len(insp.Keys) == 0 {
+		return nil, false
+	}
+	topBlocks, compact, _ := buildHostsTopBlocks(m, availWidth, bodyHeight)
+	_, innerW := hostsWizardCardWidths(availWidth, compact)
+	fpLines := wrapHostFingerprintLines(insp.Keys, innerW)
+	if innerW < 16 || availWidth < 20 {
+		return fpLines, false
+	}
+	topHeight := lipgloss.Height(lipgloss.JoinVertical(lipgloss.Left, topBlocks...))
+	// Count exact card lines in state 3 for HostKeyUnknown:
+	// header (1 compact / 3 normal) + target/label (1 compact / 3 normal) +
+	// optional initErr + optional initNotice + status (1) + prompt (1) +
+	// fpLines + optional known_hosts path (0 compact / 1 normal) +
+	// optional blank (0 compact / 1 normal) + actionHint (1) + border (2).
+	cardContentLines := 1 + 1 + 1 + 1 + len(fpLines) + 1
+	gapLines := 0
+	if !compact {
+		cardContentLines = 3 + 3 + 1 + 1 + len(fpLines) + 1 + 1 + 1
+		gapLines = 1
+	}
+	if m.view.hostsInitErr != "" {
+		cardContentLines++
+	}
+	if m.view.hostsInitNotice != "" {
+		cardContentLines++
+	}
+	totalHeight := topHeight + gapLines + cardContentLines + 2
+	return fpLines, totalHeight <= bodyHeight
+}
+
+func renderHostsView(m Model, availWidth, bodyHeight int) string {
+	topBlocks, compact, maxLineWidth := buildHostsTopBlocks(m, availWidth, bodyHeight)
+	headerLines := lipgloss.Height(topBlocks[0])
 
 	// Add-host wizard panel (steps 1..3)
 	if m.view.hostsState >= 1 && m.view.hostsState <= 3 {
-		cardW := availWidth - 4
-		if compact {
-			cardW = availWidth - 2
-		}
-		if cardW > 78 {
-			cardW = 78
-		}
-		if cardW < 20 {
-			cardW = availWidth
-		}
-		innerW := cardW - 4
-		if innerW < 10 {
-			innerW = 10
-		}
+		cardW, innerW := hostsWizardCardWidths(availWidth, compact)
 
 		cardTitle := "Add SSH Host (alias, hostname, IP, or user@host)"
 		if m.view.hostsInitExisting {
@@ -261,21 +330,30 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 									formLines = append(formLines, mutedTextStyle.Render(l))
 								}
 							case sshinit.HostKeyUnknown:
-								formLines = append(formLines,
-									warnTextStyle.Render(truncateWidth("Unknown host key. Verify ALL fingerprints out-of-band:", innerW)),
-								)
-								for _, k := range insp.Keys {
+								fpLines, fits := hostsUnknownKeyCanTrust(m, availWidth, bodyHeight)
+								if !fits {
 									formLines = append(formLines,
-										lipgloss.NewStyle().Foreground(softWhite).Render(truncateWidth(fmt.Sprintf("  %s %s", k.KeyType, k.Fingerprint), innerW)),
+										errorTextStyle.Bold(true).Render(truncateWidth("Resize terminal", innerW)),
+										warnTextStyle.Render(truncateWidth(fmt.Sprintf("Enlarge to show %d keys", len(insp.Keys)), innerW)),
 									)
-								}
-								if !compact {
-									formLines = append(formLines, mutedTextStyle.Render(truncateWidth("Will append to: "+insp.KnownHostsPath, innerW)))
-								}
-								if len(insp.Keys) > 1 {
-									actionHint = fmt.Sprintf("[y] Trust all %d keys  [t] Retry  [Enter] Save  [Esc] Cancel", len(insp.Keys))
+									actionHint = "[t] Retry  [Enter] Save  [Esc] Cancel"
 								} else {
-									actionHint = "[y] Trust key  [t] Retry  [Enter] Save  [Esc] Cancel"
+									formLines = append(formLines,
+										warnTextStyle.Render(truncateWidth("Unknown host key. Verify ALL fingerprints out-of-band:", innerW)),
+									)
+									for _, fl := range fpLines {
+										formLines = append(formLines,
+											lipgloss.NewStyle().Foreground(softWhite).Render(fl),
+										)
+									}
+									if !compact {
+										formLines = append(formLines, mutedTextStyle.Render(truncateWidth("Will append to: "+insp.KnownHostsPath, innerW)))
+									}
+									if len(insp.Keys) > 1 {
+										actionHint = fmt.Sprintf("[y] Trust all %d keys  [t] Retry  [Enter] Save  [Esc] Cancel", len(insp.Keys))
+									} else {
+										actionHint = "[y] Trust key  [t] Retry  [Enter] Save  [Esc] Cancel"
+									}
 								}
 							case sshinit.HostKeyViaProxy:
 								formLines = append(formLines,

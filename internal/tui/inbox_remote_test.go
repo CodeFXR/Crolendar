@@ -2,6 +2,9 @@ package tui
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -78,7 +81,7 @@ func TestInboxRemoteAggregatedViewAndReadOnlyBoundary(t *testing.T) {
 	}
 	detailOut := renderInboxView(m, 95, 34)
 	for _, want := range []string{
-		"ssh rocky",
+		"ssh -o UpdateHostKeys=no rocky",
 		"crolendar-inbox show-proposal p-123456789abc",
 		"crolendar-inbox approve --hash <hash-from-show-proposal> p-123456789abc",
 	} {
@@ -120,5 +123,101 @@ func TestInboxSidebarShowsUnknownWhenOnlyOldCoreHostExists(t *testing.T) {
 	m := NewModel(context.Background(), app)
 	if lbl := m.inboxSidebarLabel(); lbl != "Inbox(?)" {
 		t.Fatalf("IN-3 VIOLATION: expected Inbox(?) for unknown-only remote, got %q", lbl)
+	}
+}
+
+func TestAuditR2_L5_TUIExportFailedDriftedEntersConfirmDrift(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := core.NewProposalStore(filepath.Join(dir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unitDir := filepath.Join(dir, "units")
+	failEnable := true
+	opts := core.ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner: func(ctx context.Context, args ...string) (string, error) {
+			if failEnable && len(args) >= 2 && args[1] == "enable" {
+				return "enable failed", errors.New("exit status 1")
+			}
+			return "", nil
+		},
+	}
+	p, err := store.Propose(core.ProposeInput{
+		Title:        "L5 TUI drift",
+		Command:      "/usr/bin/true",
+		ScheduleExpr: "0 5 * * *",
+		Target:       core.ExportTargetSystemd,
+		Proposer:     "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approver, err := core.NewHumanApprover("tui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedProp, err := store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, opts)
+	if err == nil || failedProp.State != core.ProposalExportFailed {
+		t.Fatalf("expected export_failed, state=%q err=%v", failedProp.State, err)
+	}
+	// Hand-edit the written timer unit while keeping the marker.
+	tmrPath := filepath.Join(unitDir, "crolendar-"+p.ID+".timer")
+	orig, err := os.ReadFile(tmrPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmrPath, append(orig, []byte("# edited by hand\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	failEnable = false
+
+	app := core.NewAppState(nil, nil)
+	app.ProposalStore = store
+	m := NewModel(context.Background(), app)
+	m.exportOpts = opts
+	m.view.width = 100
+	m.view.height = 34
+	m.view.ready = true
+	m.view.state = viewInbox
+	m.view.focusGrid = true
+
+	// Load proposals via loadProposalsCmd -> must record DriftDrifted for export_failed.
+	loadCmd := loadProposalsCmd(context.Background(), store, opts)
+	m2, _ := m.Update(loadCmd())
+	m = m2.(Model)
+	if m.view.proposalDrifts[p.ID] != core.DriftDrifted {
+		t.Fatalf("L5: expected loadProposalsCmd to record DriftDrifted for export_failed, got %q", m.view.proposalDrifts[p.ID])
+	}
+
+	// Open review screen and press 'a' -> must open inboxModeConfirmDrift (action="export").
+	m.openProposalReview(0)
+	m2, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = m2.(Model)
+	if cmd != nil || m.view.inboxState != inboxModeConfirmDrift || m.view.inboxDriftAction != "export" {
+		t.Fatalf("L5: expected 'a' on drifted export_failed to open inboxModeConfirmDrift(export), got state=%d action=%q", m.view.inboxState, m.view.inboxDriftAction)
+	}
+	// Cancel and press 'd' -> must open inboxModeConfirmDrift (action="remove").
+	m2, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = m2.(Model)
+	m2, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = m2.(Model)
+	if cmd != nil || m.view.inboxState != inboxModeConfirmDrift || m.view.inboxDriftAction != "remove" {
+		t.Fatalf("L5: expected 'd' on drifted export_failed to open inboxModeConfirmDrift(remove), got state=%d action=%q", m.view.inboxState, m.view.inboxDriftAction)
+	}
+	// Confirm 'y' -> runs ForceDrift removal cleanly.
+	m2, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = m2.(Model)
+	if cmd == nil {
+		t.Fatal("L5: expected confirmation 'y' to dispatch ForceDrift remove cmd")
+	}
+	resMsg := cmd()
+	m2, _ = m.Update(resMsg)
+	m = m2.(Model)
+	if m.view.inboxError != "" {
+		t.Fatalf("L5: expected ForceDrift removal to succeed, got error: %q", m.view.inboxError)
 	}
 }

@@ -145,6 +145,9 @@ func checkK8sYAMLDrift(p Proposal) (DriftState, string) {
 	if p.Export == nil || len(p.Export.WrittenPaths) == 0 {
 		return DriftNone, ""
 	}
+	if err := verifyProposalApprovedIntegrity(p); err != nil {
+		return DriftDrifted, "proposal content/ID hash no longer matches approved hash"
+	}
 	outPath, err := expectedK8sExportPath(p)
 	if err != nil {
 		return DriftDrifted, err.Error()
@@ -154,13 +157,24 @@ func checkK8sYAMLDrift(p Proposal) (DriftState, string) {
 		return DriftDrifted, "cannot read exported Kubernetes YAML file"
 	}
 	if !exists {
+		if p.State == ProposalExportFailed {
+			return DriftNone, ""
+		}
 		return DriftMissing, "exported Kubernetes YAML file is missing from disk"
 	}
 	if !managed {
 		return DriftDrifted, "Kubernetes YAML file no longer carries Crolendar managed marker"
 	}
+	if p.Export.ArtifactHash == "" || !isValidSHA256Hex(p.Export.ArtifactHash) {
+		return DriftDrifted, "recorded Kubernetes YAML artifact hash is missing or invalid"
+	}
+	_, expectedHash, rErr := RenderK8sCronJobYAML(p, exportRefTime(p))
+	if rErr != nil {
+		return DriftDrifted, "cannot derive expected Kubernetes YAML from proposal"
+	}
 	sum := sha256.Sum256([]byte(text))
-	if p.Export.ArtifactHash != "" && hex.EncodeToString(sum[:]) != p.Export.ArtifactHash {
+	gotHash := hex.EncodeToString(sum[:])
+	if gotHash != expectedHash || gotHash != p.Export.ArtifactHash {
 		return DriftDrifted, "Kubernetes YAML file was modified on disk after export"
 	}
 	return DriftClean, ""
@@ -218,7 +232,7 @@ func exportToK8sYAML(p Proposal, opts ExportOptions, now time.Time) (ExportRecor
 	}
 
 	// EB-9: Refuse overwriting drifted Crolendar file unless explicitly confirmed.
-	if p.Export != nil && p.Export.ArtifactHash != "" {
+	if p.Export != nil && len(p.Export.WrittenPaths) > 0 {
 		drift, reason := checkK8sYAMLDrift(p)
 		if drift == DriftDrifted && !opts.ForceDrift {
 			return ExportRecord{}, "drift_detected", fmt.Errorf("exported Kubernetes YAML drifted (%s); confirm drift overwrite explicitly (EB-9)", reason)

@@ -71,7 +71,7 @@ func loadProposalsCmd(ctx context.Context, store *core.ProposalStore, opts core.
 		}
 		drifts := make(map[string]core.DriftState, len(ps))
 		for _, p := range ps {
-			if p.State == core.ProposalExported {
+			if p.State == core.ProposalExported || p.State == core.ProposalExportFailed {
 				d, _ := core.CheckDrift(ctx, p, opts)
 				if d != core.DriftNone {
 					drifts[p.ID] = d
@@ -629,7 +629,7 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.view.inboxError = "Press [o] to set and confirm the Kubernetes YAML output file path before approving"
 			return m, nil
 		}
-		if p.State == core.ProposalExported && drift == core.DriftDrifted {
+		if (p.State == core.ProposalExported || p.State == core.ProposalExportFailed) && drift == core.DriftDrifted {
 			m.view.inboxDriftAction = "export"
 			m.view.inboxState = inboxModeConfirmDrift
 			return m, nil
@@ -817,7 +817,7 @@ func renderInboxView(m Model, width, height int) string {
 		appendWrappedPlain(&detailLines, "Command text and SHA-256 content hash are intentionally omitted from remote --dump summaries (IN-1, IN-2).", innerW)
 		appendWrappedPlain(&detailLines, "Review the unmasked artifact and approve directly on the subject host:", innerW)
 		detailLines = append(detailLines, "")
-		appendWrappedStyled(&detailLines, "  ssh "+host, lipgloss.NewStyle().Foreground(softWhite).Bold(true), innerW)
+		appendWrappedStyled(&detailLines, "  ssh -o UpdateHostKeys=no "+host, lipgloss.NewStyle().Foreground(softWhite).Bold(true), innerW)
 		appendWrappedStyled(&detailLines, "  crolendar-inbox show-proposal "+core.SanitizeText(it.ID), lipgloss.NewStyle().Foreground(softWhite).Bold(true), innerW)
 		appendWrappedStyled(&detailLines, "  crolendar-inbox approve --hash <hash-from-show-proposal> "+core.SanitizeText(it.ID), lipgloss.NewStyle().Foreground(softWhite).Bold(true), innerW)
 		detailLines = append(detailLines, "")

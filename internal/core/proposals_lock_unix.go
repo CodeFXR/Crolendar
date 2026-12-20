@@ -50,6 +50,10 @@ func acquireProposalsFileLock(proposalsPath string) (func(), error) {
 		_ = unix.Close(fd)
 		return nil, errors.New("refusing non-regular proposals lock file")
 	}
+	if uint32(st.Mode)&0o020 != 0 {
+		_ = unix.Close(fd)
+		return nil, errors.New("refusing group-writable proposals lock file")
+	}
 	if _, modeErr := checkPrivateFileOwnershipAndMode(
 		uint32(st.Mode), st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), processSupplementaryGroups(), "locking",
 	); modeErr != nil {

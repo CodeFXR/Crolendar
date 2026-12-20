@@ -729,6 +729,18 @@ func (r *pendingSystemdRun) toRecord() RunRecord {
 	return rec
 }
 
+func isPositiveDecimalPID(s string) bool {
+	if s == "" || len(s) > 16 || s == "0" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // isTrustedSystemdManagerEvent verifies kernel-authenticated journald sender
 // fields (_COMM, _UID, _PID, _SYSTEMD_UNIT, _SYSTEMD_USER_UNIT) so unprivileged
 // local processes cannot inject forged UNIT/USER_UNIT lifecycle records (J1).
@@ -749,7 +761,10 @@ func isTrustedSystemdManagerEvent(ev journalEvent, scope, currentUID string) boo
 		if ev.UID == "" || (currentUID != "" && ev.UID != currentUID) {
 			return false
 		}
-		if ev.SystemdUnit != "" && ev.SystemdUnit != "user@"+ev.UID+".service" {
+		if !isPositiveDecimalPID(ev.PID) {
+			return false
+		}
+		if ev.SystemdUnit != "user@"+ev.UID+".service" {
 			return false
 		}
 		if ev.SystemdUserUnit != "" && ev.SystemdUserUnit != "init.scope" {

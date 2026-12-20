@@ -1495,3 +1495,269 @@ func TestAuditM2M4L5_HashCoversIDStrictLoadValidationBidiRejectionAndSystemdFail
 		t.Fatalf("L5 expected ForceDrift remove-export to succeed, got: %v", err)
 	}
 }
+
+func TestAuditR2_M2_RemoveExportDriftAndLoaderIntegrity(t *testing.T) {
+	ctx := context.Background()
+	approver, err := NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Paired mutation of K8sOutputPath + WrittenPaths[0] in proposals.json MUST be
+	// refused by RemoveExport and NEVER delete the victim file even with a forged marker.
+	t.Run("k8s_paired_path_mutation_refused", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		origOut := filepath.Join(dir, "orig.yaml")
+		victimOut := filepath.Join(dir, "victim.yaml")
+
+		p, err := store.Propose(ProposeInput{
+			Title:         "K8s M2 test",
+			Command:       "/usr/bin/true",
+			ScheduleExpr:  "15 3 * * *",
+			Target:        ExportTargetK8sYAML,
+			K8sOutputPath: origOut,
+			Proposer:      "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exported, err := store.ApproveAndExport(ctx, approver, p.ID, p.ContentHash, ExportOptions{K8sOutputPath: origOut})
+		if err != nil {
+			t.Fatalf("export failed: %v", err)
+		}
+		if err := os.WriteFile(victimOut, []byte(k8sYAMLMarker(p.ID)+"\nforged victim\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Tamper proposals.json: redirect BOTH K8sOutputPath and WrittenPaths[0] to victimOut.
+		raw, err := os.ReadFile(store.Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var env proposalsFileEnvelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatal(err)
+		}
+		env.Proposals[0].K8sOutputPath = victimOut
+		env.Proposals[0].Export.WrittenPaths = []string{victimOut}
+		mutated, _ := json.MarshalIndent(env, "", "  ")
+		if err := os.WriteFile(store.Path(), mutated, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, _, err := store.RemoveExport(ctx, approver, exported.ID, ExportOptions{ForceDrift: true}); err == nil {
+			t.Fatal("M2: expected RemoveExport to refuse paired K8sOutputPath+WrittenPaths mutation")
+		}
+		if _, err := os.Stat(victimOut); err != nil {
+			t.Fatalf("M2: victim file was deleted despite hash mismatch: %v", err)
+		}
+	})
+
+	// (b) Paired ID + Job.ID rename in proposals.json MUST be refused by RemoveExport
+	// and reported as DriftDrifted by CheckDrift on systemd and crontab targets.
+	t.Run("paired_id_rename_refused_systemd_and_crontab", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		unitDir := filepath.Join(dir, "units")
+		sysOpts := ExportOptions{
+			SystemdUnitDir: unitDir,
+			SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+		}
+		p, err := store.Propose(ProposeInput{
+			Title:        "Systemd M2 rename",
+			Command:      "/usr/bin/true",
+			ScheduleExpr: "10 4 * * *",
+			Target:       ExportTargetSystemd,
+			Proposer:     "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ApproveAndExport(ctx, approver, p.ID, p.ContentHash, sysOpts); err != nil {
+			t.Fatal(err)
+		}
+
+		// Tamper proposals.json: rename ID + Job.ID + WrittenPaths basenames consistently
+		// while leaving ApprovedHash untouched.
+		raw, _ := os.ReadFile(store.Path())
+		var env proposalsFileEnvelope
+		_ = json.Unmarshal(raw, &env)
+		fakeID := "p-ffffffffffff"
+		fakeSvc, fakeTmr := systemdUnitNames(fakeID)
+		env.Proposals[0].ID = fakeID
+		env.Proposals[0].Job.ID = fakeID
+		env.Proposals[0].Export.WrittenPaths = []string{filepath.Join(unitDir, fakeSvc), filepath.Join(unitDir, fakeTmr)}
+		mutated, _ := json.MarshalIndent(env, "", "  ")
+		_ = os.WriteFile(store.Path(), mutated, 0o600)
+
+		if d, _ := CheckDrift(ctx, env.Proposals[0], sysOpts); d != DriftDrifted {
+			t.Fatalf("M2: expected DriftDrifted on renamed proposal, got %q", d)
+		}
+		if _, _, err := store.RemoveExport(ctx, approver, fakeID, ExportOptions{SystemdUnitDir: unitDir, SystemdRunner: sysOpts.SystemdRunner, ForceDrift: true}); err == nil {
+			t.Fatal("M2: expected RemoveExport to refuse paired ID+Job.ID rename")
+		}
+	})
+
+	// (c) Clearing or forging Export.ArtifactHash MUST never read DriftClean; loader rejects empty/bad ArtifactHash.
+	t.Run("cleared_or_forged_artifact_hash_never_clean", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		unitDir := filepath.Join(dir, "units")
+		sysOpts := ExportOptions{
+			SystemdUnitDir: unitDir,
+			SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+		}
+		p, err := store.Propose(ProposeInput{
+			Title:        "Drift hash check",
+			Command:      "/usr/bin/true",
+			ScheduleExpr: "0 6 * * *",
+			Target:       ExportTargetSystemd,
+			Proposer:     "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exp, err := store.ApproveAndExport(ctx, approver, p.ID, p.ContentHash, sysOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Hand-edit unit on disk AND clear ArtifactHash in memory -> must STILL report DriftDrifted.
+		_, tmrName := systemdUnitNames(exp.ID)
+		tmrPath := filepath.Join(unitDir, tmrName)
+		orig, _ := os.ReadFile(tmrPath)
+		_ = os.WriteFile(tmrPath, append(orig, []byte("# modified\n")...), 0o600)
+
+		cleared := exp
+		expCopy := *exp.Export
+		expCopy.ArtifactHash = ""
+		cleared.Export = &expCopy
+		if d, _ := CheckDrift(ctx, cleared, sysOpts); d != DriftDrifted {
+			t.Fatalf("M2: cleared ArtifactHash returned %q instead of DriftDrifted", d)
+		}
+		// Also forge ArtifactHash to match the modified on-disk bytes -> re-derived hash MUST still catch drift!
+		svcName, _ := systemdUnitNames(exp.ID)
+		svcBytes, _ := os.ReadFile(filepath.Join(unitDir, svcName))
+		modTmrBytes, _ := os.ReadFile(tmrPath)
+		forged := exp
+		forgedExp := *exp.Export
+		forgedExp.ArtifactHash = hashSystemdArtifacts(svcName, string(svcBytes), tmrName, string(modTmrBytes))
+		forged.Export = &forgedExp
+		if d, _ := CheckDrift(ctx, forged, sysOpts); d != DriftDrifted {
+			t.Fatalf("M2: forged ArtifactHash matching modified disk bytes bypassed re-derived drift check (got %q)", d)
+		}
+	})
+
+	// (d) Loader rejects poisoned fields (WrittenPaths[1:], invalid hash format, oversized History,
+	// oversized Calendars) and fails closed without clobbering proposals.json.
+	t.Run("loader_validation_bounds_and_poisoned_store", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		p, err := store.Propose(ProposeInput{
+			Title:        "Valid baseline",
+			Command:      "/usr/bin/true",
+			ScheduleExpr: "0 7 * * *",
+			Target:       ExportTargetSystemd,
+			Proposer:     "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name   string
+			mutate func(*Proposal)
+		}{
+			{"bad_content_hash", func(x *Proposal) { x.ContentHash = "not-a-sha256" }},
+			{"missing_approved_hash", func(x *Proposal) { x.State = ProposalApproved; x.ApprovedHash = "" }},
+			{"exported_missing_artifact_hash", func(x *Proposal) {
+				x.State = ProposalExported
+				x.ApprovedHash = x.ContentHash
+				x.Export = &ExportRecord{Target: ExportTargetSystemd, ArtifactHash: ""}
+			}},
+			{"systemd_foreign_written_path_1", func(x *Proposal) {
+				x.State = ProposalExported
+				x.ApprovedHash = x.ContentHash
+				svc, _ := systemdUnitNames(x.ID)
+				x.Export = &ExportRecord{
+					Target:       ExportTargetSystemd,
+					ArtifactHash: x.ContentHash,
+					WrittenPaths: []string{filepath.Join(dir, svc), filepath.Join(dir, "foreign.service")},
+				}
+			}},
+			{"bad_history_hash", func(x *Proposal) {
+				x.History = append(x.History, ProposalAuditEvent{Action: "tampered", Actor: "x", ContentHash: "xyz"})
+			}},
+			{"oversized_calendars", func(x *Proposal) {
+				x.Job.Schedule.Kind = ScheduleCalendar
+				x.Job.Schedule.Calendars = make([]string, 65)
+			}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				bad := p
+				bad.History = append([]ProposalAuditEvent(nil), p.History...)
+				tc.mutate(&bad)
+				env := proposalsFileEnvelope{SchemaVersion: currentProposalsSchemaVersion, Proposals: []Proposal{bad}}
+				data, _ := json.MarshalIndent(env, "", "  ")
+				if err := os.WriteFile(store.Path(), data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := store.List(); err == nil {
+					t.Fatalf("M2 (%s): expected poisoned proposals.json to fail load", tc.name)
+				}
+				// Verify store fails closed on write and preserves the on-disk bytes untouched.
+				if _, err := store.Propose(ProposeInput{
+					Title: "Should fail", Command: "/usr/bin/true", ScheduleExpr: "0 8 * * *", Target: ExportTargetSystemd, Proposer: "user",
+				}); err == nil {
+					t.Fatalf("M2 (%s): expected write to fail closed on poisoned store", tc.name)
+				}
+				after, _ := os.ReadFile(store.Path())
+				if string(after) != string(data) {
+					t.Fatalf("M2 (%s): poisoned proposals.json was modified on failed write", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestAuditR2_M1_OnCalendarLocalWithExplicitTZ(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+	approver, err := NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prop, err := store.Propose(ProposeInput{
+		Title:        "Calendar Local + explicit TZ",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCalendar,
+		Calendars:    []string{"Mon *-*-* 09:00:00 Local"},
+		TimeZone:     "Europe/Berlin",
+		Target:       ExportTargetSystemd,
+		Proposer:     "user",
+	})
+	if err != nil {
+		t.Fatalf("M1 Local+TZ propose failed: %v", err)
+	}
+	reloaded, err := store.Get(prop.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, err := RenderProposalPreview(reloaded, ExportOptions{}, time.Now())
+	if err != nil {
+		t.Fatalf("M1 Local+TZ preview after reload failed: %v", err)
+	}
+	if strings.Contains(prev.ArtifactText, "Local Europe/Berlin") {
+		t.Fatalf("M1 malformed double-TZ in rendered timer:\n%s", prev.ArtifactText)
+	}
+	if !strings.Contains(prev.ArtifactText, "OnCalendar=Mon *-*-* 09:00:00 Europe/Berlin") {
+		t.Fatalf("M1 expected clean Europe/Berlin OnCalendar, got:\n%s", prev.ArtifactText)
+	}
+	unitDir := filepath.Join(dir, "units")
+	exported, err := store.ApproveAndExport(context.Background(), approver, reloaded.ID, reloaded.ContentHash, ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+	})
+	if err != nil {
+		t.Fatalf("M1 Local+TZ ApproveAndExport failed: %v", err)
+	}
+	if exported.State != ProposalExported {
+		t.Fatalf("expected exported state, got %q", exported.State)
+	}
+}
