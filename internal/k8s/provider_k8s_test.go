@@ -1560,3 +1560,129 @@ func TestAuditR4_K1_ExactBudgetHonesty(t *testing.T) {
 		}
 	})
 }
+
+func TestPreV030_K8sWarningHandlerAndInsecureTLSWarning(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Warning", `299 - "batch/v1beta1 deprecated \x1b[31mINJECT\x1b[0m"`)
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[{"metadata":{"name":"ns-a"}}]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/ns-a/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[]}`)
+	})
+	mux.HandleFunc("/apis/batch/v1/namespaces/ns-a/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cfg := &rest.Config{
+		Host:            srv.URL,
+		TLSClientConfig: rest.TLSClientConfig{Insecure: true},
+	}
+	kp, err := NewK8sProviderFromRESTConfig("insecure-ctx", "ns-a", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kp.restCfg.WarningHandler == nil {
+		t.Fatal("expected non-nil sanitizing WarningHandler on K8sProvider restCfg")
+	}
+
+	// Also verify ResolveKubeConfig sets a non-nil WarningHandler so client-go never falls back to klog stderr.
+	kcPath := filepath.Join(t.TempDir(), "kubeconfig")
+	kcBody := fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: test-ctx
+clusters:
+- name: c1
+  cluster:
+    server: %s
+    insecure-skip-tls-verify: true
+contexts:
+- name: test-ctx
+  context:
+    cluster: c1
+    user: u1
+users:
+- name: u1
+  user:
+    token: test-token
+`, srv.URL)
+	if err := os.WriteFile(kcPath, []byte(kcBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resolvedCfg, _, _, ok, err := ResolveKubeConfig(kcPath, "test-ctx")
+	if err != nil || !ok || resolvedCfg == nil || resolvedCfg.WarningHandler == nil {
+		t.Fatalf("expected ResolveKubeConfig to set non-nil WarningHandler, ok=%v err=%v cfg=%+v", ok, err, resolvedCfg)
+	}
+
+	res, err := kp.ListJobs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(res.Warnings, "\n")
+	if !strings.Contains(joined, "insecure-skip-tls-verify=true") {
+		t.Fatalf("expected insecure-skip-tls-verify warning in ProviderResult.Warnings, got %v", res.Warnings)
+	}
+	if !strings.Contains(joined, "API warning (299)") || strings.Contains(joined, "\x1b") {
+		t.Fatalf("expected sanitized API Warning header captured in ProviderResult.Warnings without raw escapes, got %v", res.Warnings)
+	}
+}
+
+func TestPreV030_K1_ExactBudgetProbeFailureAndVersionMismatchNotFalseClean(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		nsBStatus int
+		nsBBody   string
+	}{
+		{
+			name:      "probe_403_forbidden",
+			nsBStatus: http.StatusForbidden,
+			nsBBody:   `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`,
+		},
+		{
+			name:      "probe_version_kind_mismatch",
+			nsBStatus: http.StatusOK,
+			nsBBody:   `{"apiVersion":"batch/v1beta1","kind":"CronJobList","items":[]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[{"metadata":{"name":"ns-a"}},{"metadata":{"name":"ns-b"}}]}`)
+			})
+			mux.HandleFunc("/apis/batch/v1/namespaces/ns-a/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[{"metadata":{"name":"cj-1","namespace":"ns-a","uid":"u1"},"spec":{"schedule":"0 1 * * *"}}]}`)
+			})
+			mux.HandleFunc("/apis/batch/v1/namespaces/ns-a/jobs", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+			})
+			mux.HandleFunc("/apis/batch/v1/namespaces/ns-b/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, tc.nsBStatus, tc.nsBBody)
+			})
+			mux.HandleFunc("/apis/batch/v1/namespaces/ns-b/jobs", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[]}`)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			p, err := NewK8sProviderFromRESTConfig("probe-fail", "ns-a", &rest.Config{Host: srv.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.workers = 1
+			p.maxCronJobsTotal = 1
+
+			res, err := p.ListJobs(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.History == nil || !res.History.Truncated {
+				t.Fatalf("K1 (%s): expected Truncated=true when exact-budget probe could not verify ns-b empty, got hist=%+v warnings=%v", tc.name, res.History, res.Warnings)
+			}
+			if !strings.Contains(strings.Join(res.Warnings, "\n"), "could not verify") {
+				t.Fatalf("K1 (%s): expected explicit unverified-namespace warning, got %v", tc.name, res.Warnings)
+			}
+		})
+	}
+}

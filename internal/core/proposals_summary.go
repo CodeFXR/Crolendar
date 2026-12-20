@@ -136,10 +136,10 @@ func ReadProposalsSummary(ctx context.Context, proposalsPath string, opts Export
 	timedOut := false
 	driftChecksTruncated := false
 	// Pass 2: only check drift on exported/failed proposals while room remains in
-	// the summary cap AND cap total drift checks per summary call to
-	// MaxDumpProposalSummaries so hundreds of clean exported proposals never
-	// perform unbounded file/subprocess checks on --dump (P1).
-	if len(pendingItems) <= MaxDumpProposalSummaries {
+	// the summary cap (< MaxDumpProposalSummaries) AND cap total drift checks per
+	// summary call to MaxDumpProposalSummaries so hundreds of clean exported
+	// proposals never perform unbounded file/subprocess checks on --dump (P1).
+	if len(pendingItems) < MaxDumpProposalSummaries {
 		driftChecked := 0
 		for _, p := range ps {
 			if p.State == ProposalPending {
@@ -191,6 +191,16 @@ func ReadProposalsSummary(ctx context.Context, proposalsPath string, opts Export
 				Drift:     drift,
 				CreatedAt: p.CreatedAt.UTC(),
 			})
+		}
+	} else {
+		// Pending items already fill all MaxDumpProposalSummaries slots: skip drift
+		// subprocesses completely, and honestly mark truncated if any non-pending
+		// exported/failed entries were skipped unchecked.
+		for _, p := range ps {
+			if p.State == ProposalExportFailed || p.Export != nil {
+				driftChecksTruncated = true
+				break
+			}
 		}
 	}
 

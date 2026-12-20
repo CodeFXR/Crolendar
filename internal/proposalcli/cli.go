@@ -224,12 +224,12 @@ func runProposalsList(ctx context.Context, prog string, args []string, stdout, s
 	}
 	store, err := core.NewProposalStore(*propPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s proposals error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s proposals error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	ps, warns, err := store.ListContext(ctx)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s proposals error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s proposals error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	for _, w := range warns {
@@ -281,7 +281,7 @@ func runProposeCLI(prog string, args []string, stdout, stderr io.Writer) int {
 	}
 	store, err := core.NewProposalStore(*propPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s propose error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s propose error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	kind := core.ScheduleCron
@@ -308,7 +308,7 @@ func runProposeCLI(prog string, args []string, stdout, stderr io.Writer) int {
 		Reason:        *reason,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "%s propose error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s propose error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	fmt.Fprintf(stdout, "Created pending proposal %s (status: %s, hash: %s)\n",
@@ -334,17 +334,17 @@ func runShowProposalCLI(prog string, args []string, stdout, stderr io.Writer) in
 	}
 	store, err := core.NewProposalStore(*propPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s show-proposal error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s show-proposal error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	prop, err := store.Get(fs.Arg(0))
 	if err != nil {
-		fmt.Fprintf(stderr, "%s show-proposal error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s show-proposal error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	prev, err := core.RenderProposalPreview(prop, core.ExportOptions{K8sOutputPath: *k8sOut}, time.Now())
 	if err != nil {
-		fmt.Fprintf(stderr, "%s show-proposal error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s show-proposal error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	fmt.Fprintf(stdout, "ID:       %s\n", core.SanitizeText(prop.ID))
@@ -410,17 +410,17 @@ func runSetK8sOutputCLI(prog string, args []string, opts IOOptions) int {
 	}
 	store, err := core.NewProposalStore(*propPath)
 	if err != nil {
-		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	approver, err := core.NewHumanApprover("cli")
 	if err != nil {
-		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	prop, err := store.SetK8sOutputPath(approver, propID, outPath)
 	if err != nil {
-		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	fmt.Fprintf(opts.Stdout, "Set k8s_output_path for %s -> %s (updated hash: %s)\n",
@@ -458,12 +458,12 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 	}
 	store, err := core.NewProposalStore(*propPath)
 	if err != nil {
-		fmt.Fprintf(opts.Stderr, "%s approve error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s approve error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	approver, err := core.NewHumanApprover("cli")
 	if err != nil {
-		fmt.Fprintf(opts.Stderr, "%s approve error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s approve error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	exportOpts := core.ExportOptions{
@@ -475,7 +475,7 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 	// destination, schedule, hash, and force-drift state).
 	propToConfirm, err := store.GetContext(ctx, propID)
 	if err != nil {
-		fmt.Fprintf(opts.Stderr, "%s approve error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s approve error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	var prevPtr *core.ProposalPreview
@@ -488,7 +488,7 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 	}
 	prop, err := store.ApproveAndExport(ctx, approver, propID, hashClean, exportOpts)
 	if err != nil {
-		fmt.Fprintf(opts.Stderr, "%s approve/export failed: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s approve/export failed: %s\n", prog, core.FormatSafeError(err))
 		if prop.Export != nil && prop.Export.FailedStep != "" {
 			fmt.Fprintf(opts.Stderr, "failed step: %s\n", core.SanitizeText(prop.Export.FailedStep))
 			if len(prop.Export.WrittenPaths) > 0 {
@@ -523,17 +523,17 @@ func runRejectCLI(prog string, args []string, stdout, stderr io.Writer) int {
 	}
 	store, err := core.NewProposalStore(*propPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s reject error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s reject error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	approver, err := core.NewHumanApprover("cli")
 	if err != nil {
-		fmt.Fprintf(stderr, "%s reject error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s reject error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	prop, err := store.Reject(approver, fs.Arg(0), *reason)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s reject error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s reject error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	fmt.Fprintf(stdout, "Rejected %s (status: %s)\n", core.SanitizeText(prop.ID), core.SanitizeText(core.UIStatusLabel(prop.State, core.DriftNone)))
@@ -556,17 +556,17 @@ func runWithdrawCLI(prog string, args []string, stdout, stderr io.Writer) int {
 	}
 	store, err := core.NewProposalStore(*propPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s withdraw error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s withdraw error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	approver, err := core.NewHumanApprover("cli")
 	if err != nil {
-		fmt.Fprintf(stderr, "%s withdraw error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s withdraw error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	prop, err := store.Withdraw(approver, fs.Arg(0))
 	if err != nil {
-		fmt.Fprintf(stderr, "%s withdraw error: %v\n", prog, err)
+		fmt.Fprintf(stderr, "%s withdraw error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	fmt.Fprintf(stdout, "Withdrew %s (status: %s)\n", core.SanitizeText(prop.ID), core.SanitizeText(core.UIStatusLabel(prop.State, core.DriftNone)))
@@ -595,17 +595,17 @@ func runRemoveExportCLI(ctx context.Context, prog string, args []string, opts IO
 	}
 	store, err := core.NewProposalStore(*propPath)
 	if err != nil {
-		fmt.Fprintf(opts.Stderr, "%s remove-export error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s remove-export error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	approver, err := core.NewHumanApprover("cli")
 	if err != nil {
-		fmt.Fprintf(opts.Stderr, "%s remove-export error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s remove-export error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	propToRemove, err := store.GetContext(ctx, propID)
 	if err != nil {
-		fmt.Fprintf(opts.Stderr, "%s remove-export error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s remove-export error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	prompt := formatRemoveExportConfirmPrompt(propToRemove, *forceDrift)
@@ -614,7 +614,7 @@ func runRemoveExportCLI(ctx context.Context, prog string, args []string, opts IO
 	}
 	_, summary, err := store.RemoveExport(ctx, approver, propID, core.ExportOptions{ForceDrift: *forceDrift})
 	if err != nil {
-		fmt.Fprintf(opts.Stderr, "%s remove-export error: %v\n", prog, err)
+		fmt.Fprintf(opts.Stderr, "%s remove-export error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	fmt.Fprintln(opts.Stdout, core.SanitizeText(summary))

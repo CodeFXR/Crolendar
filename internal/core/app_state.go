@@ -519,7 +519,7 @@ func BuildProvidersWithOptions(opts ProviderBuildOptions) ([]JobProvider, error)
 	}
 
 	ownEnabled := !opts.DisableOwnJobs
-	if ownEnabled && strings.TrimSpace(opts.CrontabPath) != "" && strings.TrimSpace(opts.JobsPath) == "" {
+	if ownEnabled && strings.TrimSpace(opts.CrontabPath) != "" && strings.TrimSpace(opts.JobsPath) == "" && strings.TrimSpace(opts.ProposalsPath) == "" {
 		ownEnabled = false
 	}
 	if ownEnabled {

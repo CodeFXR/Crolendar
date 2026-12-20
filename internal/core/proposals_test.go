@@ -2513,3 +2513,316 @@ func TestPreV030_RejectTimezoneLocalInProposalsAndExporters(t *testing.T) {
 		t.Fatalf("expected mutated Local proposal to be quarantined, listed=%d warns=%v", len(listed), warns)
 	}
 }
+
+func TestPreV030_OwnJobsDedupeAndProjectedK8sYAML(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+	approver, err := NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unitDir := filepath.Join(dir, "units")
+	k8sOut := filepath.Join(dir, "cronjob.yaml")
+	liveTab := ""
+	tabIO := CrontabExportIO{
+		Read: func(ctx context.Context) (string, bool, error) { return liveTab, liveTab != "", nil },
+		Install: func(ctx context.Context, tmp string) error {
+			b, err := os.ReadFile(tmp)
+			if err != nil {
+				return err
+			}
+			liveTab = string(b)
+			return nil
+		},
+	}
+
+	pSys, err := store.Propose(ProposeInput{
+		Title: "Sys Export", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 1 * * *", Target: ExportTargetSystemd, Proposer: "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveAndExport(context.Background(), approver, pSys.ID, pSys.ContentHash, ExportOptions{
+		SystemdUnitDir: unitDir,
+		SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pCron, err := store.Propose(ProposeInput{
+		Title: "Cron Export", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 2 * * *", Target: ExportTargetCrontab, Proposer: "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveAndExport(context.Background(), approver, pCron.ID, pCron.ContentHash, ExportOptions{CrontabIO: tabIO}); err != nil {
+		t.Fatal(err)
+	}
+
+	pK8s, err := store.Propose(ProposeInput{
+		Title: "K8s Export", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 3 * * *", Target: ExportTargetK8sYAML, K8sOutputPath: k8sOut, Proposer: "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveAndExport(context.Background(), approver, pK8s.ID, pK8s.ContentHash, ExportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only k8s_yaml should project into OwnJobsProvider (systemd and crontab are read live
+	// by their OS providers and must not appear as phantom duplicates).
+	jobsPath := filepath.Join(dir, "jobs.json")
+	res, err := NewOwnJobsProviderWithProposals(jobsPath, store.Path()).ListJobs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Jobs) != 1 || res.Jobs[0].ID != pK8s.ID {
+		t.Fatalf("expected ONLY projected k8s_yaml proposal in OwnJobsProvider (no systemd/crontab duplicates), got %+v", res.Jobs)
+	}
+	if !strings.HasPrefix(res.Jobs[0].RawSourceRef, "projected:k8s_yaml:") {
+		t.Fatalf("expected projected:k8s_yaml: marker on RawSourceRef, got %q", res.Jobs[0].RawSourceRef)
+	}
+}
+
+func TestPreV030_M2_StripExportBypassBlockedByHistoryOnRejectAndWithdraw(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+	approver, err := NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k8sOut := filepath.Join(dir, "stranded.yaml")
+	p, err := store.Propose(ProposeInput{
+		Title: "Strip export test", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 5 * * *", Target: ExportTargetK8sYAML, K8sOutputPath: k8sOut, Proposer: "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, ExportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tamper proposals.json: flip state -> pending AND strip export -> null, leaving history["exported"].
+	raw, err := os.ReadFile(store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env proposalsFileEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatal(err)
+	}
+	env.Proposals[0].State = ProposalPending
+	env.Proposals[0].ApprovedHash = ""
+	env.Proposals[0].ApprovedAt = nil
+	env.Proposals[0].Export = nil
+	mutated, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.Path(), mutated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.Reject(approver, p.ID, "try strand"); err == nil {
+		t.Fatal("M2: Reject must refuse when history records an un-removed export even if Export field was stripped")
+	}
+	if _, err := store.Withdraw(approver, p.ID); err == nil {
+		t.Fatal("M2: Withdraw must refuse when history records an un-removed export even if Export field was stripped")
+	}
+}
+
+func TestPreV030_QuarantineDuplicateJSONKeyInSingleEntryDoesNotBrickStore(t *testing.T) {
+	store, _ := newTestProposalStore(t)
+	good, err := store.Propose(ProposeInput{
+		Title: "Valid survivor", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 6 * * *", Target: ExportTargetCrontab, Proposer: "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodBytes, err := json.Marshal(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// One entry has duplicate JSON keys ("id" twice); outer envelope is valid.
+	dupEntry := `{"id":"p-dup111111111","id":"p-dup222222222","state":"pending","target":"crontab"}`
+	payload := fmt.Sprintf(`{"schema_version":1,"proposals":[%s,%s]}`, string(goodBytes), dupEntry)
+	if err := os.WriteFile(store.Path(), []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ps, warns, err := store.ListContext(context.Background())
+	if err != nil {
+		t.Fatalf("quarantine read must not brick on single duplicate-key entry, got err=%v", err)
+	}
+	if len(ps) != 1 || ps[0].ID != good.ID {
+		t.Fatalf("expected valid proposal %s to survive quarantine, got %+v", good.ID, ps)
+	}
+	if len(warns) == 0 || !strings.Contains(strings.Join(warns, "\n"), "quarantined") {
+		t.Fatalf("expected quarantine warning for duplicate-key entry, got %v", warns)
+	}
+	// Mutating write MUST still refuse while quarantined entry exists (EB-18).
+	if _, err := store.Propose(ProposeInput{
+		Title: "Blocked write", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 7 * * *", Target: ExportTargetCrontab, Proposer: "user",
+	}); err == nil {
+		t.Fatal("expected mutating Propose to fail closed while duplicate-key quarantined entry exists")
+	}
+
+	// Duplicate key on the OUTER envelope MUST still fail closed on read.
+	outerDup := fmt.Sprintf(`{"schema_version":1,"schema_version":1,"proposals":[%s]}`, string(goodBytes))
+	if err := os.WriteFile(store.Path(), []byte(outerDup), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ListContext(context.Background()); err == nil {
+		t.Fatal("expected duplicate key on outer envelope to fail closed")
+	}
+}
+
+func TestPreV030_P1_ReadProposalsSummaryCapsAndCachesCrontabSpawns(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX spy crontab binary test skipped on Windows")
+	}
+	// Case 1: 55 exported crontab proposals -> ReadProposalsSummary MUST spawn `crontab` at most ONCE.
+	t.Run("exported_55_spawns_once", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		approver, _ := NewHumanApprover("cli")
+		liveTab := ""
+		tabIO := CrontabExportIO{
+			Read: func(ctx context.Context) (string, bool, error) { return liveTab, liveTab != "", nil },
+			Install: func(ctx context.Context, tmp string) error {
+				b, err := os.ReadFile(tmp)
+				if err != nil {
+					return err
+				}
+				liveTab = string(b)
+				return nil
+			},
+		}
+		for i := 0; i < 55; i++ {
+			p, err := store.Propose(ProposeInput{
+				Title: fmt.Sprintf("Exp %d", i), Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: fmt.Sprintf("%d 1 * * *", i%60), Target: ExportTargetCrontab, Proposer: fmt.Sprintf("agent-%d", i/5),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, ExportOptions{CrontabIO: tabIO}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		binDir := filepath.Join(dir, "bin")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		spyCount := filepath.Join(dir, "spawns.log")
+		spyTab := filepath.Join(dir, "tab.txt")
+		if err := os.WriteFile(spyTab, []byte(liveTab), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		script := fmt.Sprintf("#!/bin/sh\necho x >> %q\ncat %q\n", spyCount, spyTab)
+		if err := os.WriteFile(filepath.Join(binDir, "crontab"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		sum := ReadProposalsSummary(context.Background(), store.Path(), ExportOptions{})
+		if sum == nil || sum.State != ProposalsSummaryOK || !sum.Truncated || sum.TotalCount != 55 || len(sum.Items) != 0 {
+			t.Fatalf("P1: unexpected summary: %+v", sum)
+		}
+		rawLog, err := os.ReadFile(spyCount)
+		if err != nil {
+			t.Fatalf("expected spy crontab log: %v", err)
+		}
+		spawns := len(strings.Split(strings.TrimSpace(string(rawLog)), "\n"))
+		if spawns != 1 {
+			t.Fatalf("P1: ReadProposalsSummary across 55 exported crontab proposals spawned crontab %d times (expected exactly 1)", spawns)
+		}
+	})
+
+	// Case 2: 50 pending proposals + 5 exported crontab proposals -> pending fills budget,
+	// so ReadProposalsSummary MUST spawn `crontab` ZERO times.
+	t.Run("pending_fills_cap_spawns_zero", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		approver, _ := NewHumanApprover("cli")
+		liveTab := ""
+		tabIO := CrontabExportIO{
+			Read: func(ctx context.Context) (string, bool, error) { return liveTab, liveTab != "", nil },
+			Install: func(ctx context.Context, tmp string) error {
+				b, err := os.ReadFile(tmp)
+				if err != nil {
+					return err
+				}
+				liveTab = string(b)
+				return nil
+			},
+		}
+		for i := 0; i < 5; i++ {
+			p, err := store.Propose(ProposeInput{
+				Title: fmt.Sprintf("Old Exp %d", i), Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: fmt.Sprintf("%d 2 * * *", i), Target: ExportTargetCrontab, Proposer: "user",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, ExportOptions{CrontabIO: tabIO}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 0; i < 50; i++ {
+			if _, err := store.Propose(ProposeInput{
+				Title: fmt.Sprintf("Pend %d", i), Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 3 * * *", Target: ExportTargetCrontab, Proposer: fmt.Sprintf("p-%d", i/5),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		binDir := filepath.Join(dir, "bin2")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		spyCount := filepath.Join(dir, "spawns2.log")
+		script := fmt.Sprintf("#!/bin/sh\necho x >> %q\nexit 0\n", spyCount)
+		if err := os.WriteFile(filepath.Join(binDir, "crontab"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		sum := ReadProposalsSummary(context.Background(), store.Path(), ExportOptions{})
+		if sum == nil || sum.State != ProposalsSummaryOK || sum.PendingCount != 50 {
+			t.Fatalf("P1: unexpected pending-heavy summary: %+v", sum)
+		}
+		if _, err := os.Stat(spyCount); !os.IsNotExist(err) {
+			t.Fatalf("P1: ReadProposalsSummary spawned crontab even though 50 pending proposals already filled the summary budget")
+		}
+	})
+}
+
+type panicEnricher struct{ msg string }
+
+func (p panicEnricher) EnrichJobs(ctx context.Context, jobs []JobSpec) ([]JobSpec, HistorySummary) {
+	panic(p.msg)
+}
+
+func TestPreV030_FailureErrorRedactionAndPanicAndErrorSanitization(t *testing.T) {
+	// 1. sanitizeExportErr must redact raw crontab/systemctl stderr containing secrets.
+	got := sanitizeExportErr(`"/tmp/crontab.x":5: errors in crontab file: 0 2 * * * curl -u admin:SUPERSECRET_TOKEN https://example`, errors.New("exit status 1"))
+	if strings.Contains(got, "SUPERSECRET_TOKEN") {
+		t.Fatalf("Dread F-03: sanitizeExportErr leaked raw crontab stderr secret: %q", got)
+	}
+	if !strings.Contains(got, "redacted") {
+		t.Fatalf("Dread F-03: expected redacted category, got %q", got)
+	}
+
+	// 2. FormatSafeError strips ANSI/bidi/C1 controls and caps length at 512B.
+	longBad := "\x1b[31mRED\x1b[0m \u202Ebidi\u009B31m " + strings.Repeat("a", 700)
+	safe := FormatSafeError(errors.New(longBad))
+	for _, bad := range []string{"\x1b", "\u202E", "\u009B"} {
+		if strings.Contains(safe, bad) {
+			t.Fatalf("FormatSafeError leaked %q in %q", bad, safe)
+		}
+	}
+	if len(safe) > 512 {
+		t.Fatalf("FormatSafeError exceeded 512B cap: len=%d", len(safe))
+	}
+
+	// 3. providers.go panic recovery sanitizes ANSI/bidi escapes from panic payloads.
+	_, hist := enrichJobsSafe(context.Background(), panicEnricher{msg: "boom \x1b[31mANSI\x1b[0m \u202Ebidi"}, nil)
+	if len(hist.Warnings) != 1 || strings.Contains(hist.Warnings[0], "\x1b") || strings.Contains(hist.Warnings[0], "\u202E") {
+		t.Fatalf("expected sanitized enrichJobsSafe panic warning, got %+v", hist.Warnings)
+	}
+}

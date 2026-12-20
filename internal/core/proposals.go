@@ -811,18 +811,68 @@ func (s *ProposalStore) loadLockedContext(ctx context.Context, allowQuarantine b
 	return decodeProposalsStoreBytes(ctx, data, dirWarns, allowQuarantine)
 }
 
+// rejectOuterEnvelopeDuplicateJSONKeys enforces case-insensitive key uniqueness
+// on the top-level proposals.json envelope object without descending into
+// individual elements of the "proposals" array, so duplicate JSON keys inside
+// one poisoned proposal entry can be quarantined per entry instead of bricking
+// the entire store read.
+func rejectOuterEnvelopeDuplicateJSONKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("expected JSON object at top level")
+	}
+	seen := make(map[string]struct{}, 4)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected string key in JSON object")
+		}
+		norm := strings.ToLower(key)
+		if _, dup := seen[norm]; dup {
+			return fmt.Errorf("duplicate JSON key %q", SanitizeText(key))
+		}
+		seen[norm] = struct{}{}
+		if norm == "proposals" {
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := checkJSONValueUniqueKeys(dec, 1, maxDumpJSONDepth); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected trailing JSON token")
+	}
+	return nil
+}
+
 // decodeProposalsStoreBytes decodes proposals.json with strict outer-envelope
 // validation and per-entry raw-JSON decoding so a single decode-poisoned entry
-// (unknown field, type error, oversized JobSpec, legacy schema_version) or
-// validation-poisoned entry quarantines individually on read paths while
-// keeping mutating paths (allowQuarantine == false) strictly fail-closed.
+// (duplicate JSON keys, unknown field, type error, oversized JobSpec, legacy
+// schema_version) or validation-poisoned entry quarantines individually on read
+// paths while keeping mutating paths (allowQuarantine == false) strictly fail-closed.
 func decodeProposalsStoreBytes(ctx context.Context, data []byte, dirWarns []string, allowQuarantine bool) ([]Proposal, []string, map[string]string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, dirWarns, nil, err
 		}
 	}
-	if err := rejectDuplicateJSONKeys(data, maxDumpJSONDepth); err != nil {
+	if err := rejectOuterEnvelopeDuplicateJSONKeys(data); err != nil {
 		return nil, dirWarns, nil, fmt.Errorf("parse proposals store: %w", err)
 	}
 
@@ -857,14 +907,18 @@ func decodeProposalsStoreBytes(ctx context.Context, data []byte, dirWarns []stri
 		}
 		var p Proposal
 		var entryErr error
-		entryDec := json.NewDecoder(bytes.NewReader(rawEntry))
-		entryDec.DisallowUnknownFields()
-		if err := entryDec.Decode(&p); err != nil {
-			entryErr = fmt.Errorf("decode proposal entry #%d: %w", i, err)
+		if dupErr := rejectDuplicateJSONKeys(rawEntry, maxDumpJSONDepth); dupErr != nil {
+			entryErr = fmt.Errorf("decode proposal entry #%d: %w", i, dupErr)
 		} else {
-			var extra any
-			if err := entryDec.Decode(&extra); err != io.EOF {
-				entryErr = fmt.Errorf("proposal entry #%d contains trailing data", i)
+			entryDec := json.NewDecoder(bytes.NewReader(rawEntry))
+			entryDec.DisallowUnknownFields()
+			if err := entryDec.Decode(&p); err != nil {
+				entryErr = fmt.Errorf("decode proposal entry #%d: %w", i, err)
+			} else {
+				var extra any
+				if err := entryDec.Decode(&extra); err != io.EOF {
+					entryErr = fmt.Errorf("proposal entry #%d contains trailing data", i)
+				}
 			}
 		}
 		if entryErr == nil {
@@ -1500,7 +1554,10 @@ func (s *ProposalStore) approveLocked(ps []Proposal, idx int, approver HumanAppr
 			ContentHash: computed,
 			Detail:      "content hash mismatch during approval (EB-2)",
 		})
-		_ = s.saveLocked(ps)
+		if saveErr := s.saveLocked(ps); saveErr != nil {
+			return fmt.Errorf("proposal %s content changed before approval (expected %s, actual %s); approval refused (additionally failed to persist approval_voided: %v; EB-2)",
+				p.ID, expectedHash[:min(12, len(expectedHash))], computed[:min(12, len(computed))], saveErr)
+		}
 		return fmt.Errorf("proposal %s content changed before approval (expected %s, actual %s); approval refused (EB-2)", p.ID, expectedHash[:min(12, len(expectedHash))], computed[:min(12, len(computed))])
 	}
 
@@ -1586,7 +1643,13 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 	}
 
 	if exportErr != nil {
-		// EB-7: Partial export is a first-class state with failing step & written artifacts preserved.
+		// EB-7 / EB-17: Partial export is a first-class state with failing step & written artifacts preserved.
+		// Never echo the proposal command or raw subprocess stderr lines into FailureError.
+		safeErrMsg := SanitizeText(exportErr.Error())
+		if cmdClean := SanitizeText(p.Command); cmdClean != "" && len(cmdClean) >= 4 {
+			safeErrMsg = strings.ReplaceAll(safeErrMsg, cmdClean, "[command redacted]")
+		}
+		safeErrMsg = TruncateUTF8Bytes(safeErrMsg, 256)
 		// If export refused before writing (e.g. drift_detected or foreign_collision), preserve any
 		// existing ExportRecord metadata so drift detection and remove-export never lose track of
 		// previously written artifacts.
@@ -1594,12 +1657,12 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 			preserved := *p.Export
 			preserved.Target = p.Target
 			preserved.FailedStep = failedStep
-			preserved.FailureError = TruncateUTF8Bytes(SanitizeText(exportErr.Error()), 256)
+			preserved.FailureError = safeErrMsg
 			rec = preserved
 		} else {
 			rec.Target = p.Target
 			rec.FailedStep = failedStep
-			rec.FailureError = TruncateUTF8Bytes(SanitizeText(exportErr.Error()), 256)
+			rec.FailureError = safeErrMsg
 		}
 		p.State = ProposalExportFailed
 		p.Export = &rec
@@ -1768,21 +1831,40 @@ func (s *ProposalStore) ApproveAndExport(ctx context.Context, approver HumanAppr
 }
 
 // proposalHasLiveOrRecordedExport reports whether p carries an Export record
-// indicating live or previously exported artifacts (including state-flipped
-// proposals or cleared WrittenPaths/ArtifactIDs), so Reject and Withdraw refuse
-// to strand scheduler artifacts on disk (EB-7, M2).
+// OR un-removed export history events indicating live or partial exported
+// artifacts (including state-flipped proposals or stripped Export/WrittenPaths/
+// ArtifactIDs), so Reject and Withdraw refuse to strand scheduler artifacts on
+// disk (EB-7, M2).
 func proposalHasLiveOrRecordedExport(p Proposal) bool {
-	if p.Export == nil {
-		return false
+	if p.Export != nil {
+		if p.State != ProposalExportFailed {
+			return true
+		}
+		if len(p.Export.WrittenPaths) > 0 ||
+			len(p.Export.ArtifactIDs) > 0 ||
+			p.Export.ArtifactHash != "" ||
+			!p.Export.ExportedAt.IsZero() ||
+			p.Export.FailedStep == "" {
+			return true
+		}
 	}
-	if p.State != ProposalExportFailed {
-		return true
+	// M2: Even if a store edit stripped Export to null while flipping state,
+	// audit history showing an export (or partial write) after the last
+	// export_removed still blocks Reject/Withdraw from stranding artifacts.
+	hasUnremovedExport := false
+	for _, ev := range p.History {
+		switch ev.Action {
+		case "exported":
+			hasUnremovedExport = true
+		case "export_failed":
+			if strings.Contains(ev.Detail, "written=") && !strings.Contains(ev.Detail, "written=0") {
+				hasUnremovedExport = true
+			}
+		case "export_removed":
+			hasUnremovedExport = false
+		}
 	}
-	return len(p.Export.WrittenPaths) > 0 ||
-		len(p.Export.ArtifactIDs) > 0 ||
-		p.Export.ArtifactHash != "" ||
-		!p.Export.ExportedAt.IsZero() ||
-		p.Export.FailedStep == ""
+	return hasUnremovedExport
 }
 
 // Reject transitions a pending or export_failed proposal to rejected (operator TUI/CLI; EB-1).
@@ -1961,15 +2043,22 @@ func (s *ProposalStore) RemoveExport(ctx context.Context, approver HumanApprover
 	return updated, summary, err
 }
 
-// LoadExportedProposalJobs loads read-only JobSpecs for all exported proposals
-// in proposalsPath so they surface in the own-jobs ("crolendar") view with
-// their export target shown, while leaving jobs.json untouched (EB-18).
+// LoadExportedProposalJobs loads read-only projected JobSpecs for exported
+// proposals that have no live local OS scheduler provider (k8s_yaml file
+// exports only). Exported systemd timers and user crontab blocks are read live
+// by SystemdProvider and CronProvider directly, preventing phantom duplicates
+// or stale projected entries when artifacts are modified or removed externally.
 func LoadExportedProposalJobs(proposalsPath string) ([]JobSpec, []string) {
+	return LoadExportedProposalJobsContext(context.Background(), proposalsPath)
+}
+
+// LoadExportedProposalJobsContext is like LoadExportedProposalJobs but honors ctx.
+func LoadExportedProposalJobsContext(ctx context.Context, proposalsPath string) ([]JobSpec, []string) {
 	store, err := NewProposalStore(proposalsPath)
 	if err != nil {
 		return nil, []string{fmt.Sprintf("proposals store path invalid: %s", SanitizeText(err.Error()))}
 	}
-	ps, warns, err := store.List()
+	ps, warns, err := store.ListContext(ctx)
 	if err != nil {
 		return nil, append(warns, fmt.Sprintf("proposals store unavailable: %s", SanitizeText(err.Error())))
 	}
@@ -1978,12 +2067,20 @@ func LoadExportedProposalJobs(proposalsPath string) ([]JobSpec, []string) {
 		if p.State != ProposalExported || p.Export == nil {
 			continue
 		}
+		// Live OS scheduler targets (systemd, crontab) are already loaded from
+		// their authoritative OS sources by SystemdProvider and CronProvider.
+		// Project only file-only k8s_yaml exports, explicitly marked projected.
+		if p.Target != ExportTargetK8sYAML {
+			continue
+		}
 		j := p.Job
 		j.Source = OwnJobsSource
 		j.Owner = OwnJobsSource
-		targetRef := fmt.Sprintf("exported:%s", p.Target)
-		if len(p.Export.ArtifactIDs) > 0 {
-			targetRef = fmt.Sprintf("exported:%s:%s", p.Target, p.Export.ArtifactIDs[0])
+		targetRef := "projected:k8s_yaml"
+		if outPath := strings.TrimSpace(p.K8sOutputPath); outPath != "" {
+			targetRef = "projected:k8s_yaml:" + outPath
+		} else if len(p.Export.WrittenPaths) > 0 {
+			targetRef = "projected:k8s_yaml:" + p.Export.WrittenPaths[0]
 		}
 		j.RawSourceRef = truncateUTF8Bytes(SanitizeText(targetRef), maxJobSpecRawSourceRefBytes)
 		out = append(out, j)

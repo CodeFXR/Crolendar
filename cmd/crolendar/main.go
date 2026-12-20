@@ -46,7 +46,7 @@ func runMCP(args []string) int {
 
 	opts, err := mcpserver.NewFromConfigWithProposals(core.ResolveVersion(version), *cfgPath, *jobsPath, *proposalsPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "crolendar mcp error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
 
@@ -55,7 +55,7 @@ func runMCP(args []string) int {
 
 	srv := mcpserver.NewServer(opts)
 	if err := srv.RunStdio(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "crolendar mcp error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
 	return 0
@@ -96,13 +96,13 @@ func run() (exitCode int) {
 
 	trimmedKubeCtx, err := core.ValidateCommonDumpFlags(*systemdScope, *kubeContext, *demo)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
 
 	normalizedHosts, err := core.NormalizeSSHHosts(sshHosts)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
 	if *dumpMode && len(normalizedHosts) > 0 {
@@ -133,16 +133,17 @@ func run() (exitCode int) {
 				KubeContext:    trimmedKubeCtx,
 				K8sFactory:     k8sFactory,
 				JobsPath:       strings.TrimSpace(*jobsPath),
+				ProposalsPath:  strings.TrimSpace(*proposalsPath),
 			})
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
+				fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
 				return 1
 			}
 		}
 		if err := core.RunDumpWithOptions(appCtx, providers, *demo, core.DumpOptions{
 			ProposalsPath: strings.TrimSpace(*proposalsPath),
 		}, os.Stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "crolendar dump error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "crolendar dump error: %s\n", core.FormatSafeError(err))
 			return 1
 		}
 		return 0
@@ -164,7 +165,7 @@ func run() (exitCode int) {
 		if ps, psErr := core.NewProposalStore(app.ProposalsPath); psErr == nil {
 			app.ProposalStore = ps
 		} else if app.ProposalsPath != "" {
-			fmt.Fprintf(os.Stderr, "crolendar proposals error: %v\n", psErr)
+			fmt.Fprintf(os.Stderr, "crolendar proposals error: %s\n", core.FormatSafeError(psErr))
 			return 1
 		}
 	}
@@ -176,7 +177,7 @@ func run() (exitCode int) {
 		resolvedPath, err := core.ResolveConfigPath(*configPath)
 		if err != nil {
 			if explicitConfig {
-				fmt.Fprintf(os.Stderr, "crolendar config error: %v\n", err)
+				fmt.Fprintf(os.Stderr, "crolendar config error: %s\n", core.FormatSafeError(err))
 				return 1
 			}
 			app.ConfigLoadFailed = true
@@ -185,7 +186,7 @@ func run() (exitCode int) {
 			store, err := core.NewConfigStore(resolvedPath)
 			if err != nil {
 				if explicitConfig {
-					fmt.Fprintf(os.Stderr, "crolendar config error: %v\n", err)
+					fmt.Fprintf(os.Stderr, "crolendar config error: %s\n", core.FormatSafeError(err))
 					return 1
 				}
 				app.ConfigLoadFailed = true
@@ -202,14 +203,14 @@ func run() (exitCode int) {
 	}
 	if !*demo {
 		if err := app.RebuildProviders(); err != nil {
-			fmt.Fprintf(os.Stderr, "crolendar error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
 			return 1
 		}
 	}
 	defer func() {
 		if configStore != nil {
 			if err := configStore.CloseAndFlush(); err != nil {
-				fmt.Fprintf(os.Stderr, "crolendar config save error: %v\n", err)
+				fmt.Fprintf(os.Stderr, "crolendar config save error: %s\n", core.FormatSafeError(err))
 				if exitCode == 0 {
 					exitCode = 1
 				}
@@ -218,7 +219,7 @@ func run() (exitCode int) {
 	}()
 
 	if err := tui.Run(appCtx, app); err != nil {
-		fmt.Fprintf(os.Stderr, "Error running Crolendar: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error running Crolendar: %s\n", core.FormatSafeError(err))
 		return 1
 	}
 	return 0

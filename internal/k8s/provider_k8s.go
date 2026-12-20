@@ -202,19 +202,77 @@ func ResolveKubeConfig(kubeconfigPath, requestedContext string) (restCfg *rest.C
 	if restCfg.Burst == 0 {
 		restCfg.Burst = 50
 	}
+	// Never leave client-go WarningHandler nil (which falls back to klog -> raw stderr).
+	if restCfg.WarningHandler == nil {
+		restCfg.WarningHandler = rest.NoWarnings{}
+	}
 	return restCfg, contextName, defaultNS, true, nil
+}
+
+type k8sSanitizingWarningHandler struct {
+	ctxName string
+	mu      sync.Mutex
+	capper  *k8sWarningCapper
+}
+
+func newK8sSanitizingWarningHandler(ctxName string) *k8sSanitizingWarningHandler {
+	return &k8sSanitizingWarningHandler{
+		ctxName: ctxName,
+		capper:  newK8sWarningCapper(maxK8sWarningsInline),
+	}
+}
+
+func (h *k8sSanitizingWarningHandler) HandleWarningHeader(code int, _ string, text string) {
+	if h == nil {
+		return
+	}
+	clean := core.TruncateUTF8Bytes(core.SanitizeText(text), 256)
+	if clean == "" {
+		return
+	}
+	h.mu.Lock()
+	if h.capper == nil {
+		h.capper = newK8sWarningCapper(maxK8sWarningsInline)
+	}
+	h.capper.Add(fmt.Sprintf("k8s context %s: API warning (%d): %s", core.SanitizeText(h.ctxName), code, clean))
+	h.mu.Unlock()
+}
+
+func (h *k8sSanitizingWarningHandler) Reset() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.capper = newK8sWarningCapper(maxK8sWarningsInline)
+	h.mu.Unlock()
+}
+
+func (h *k8sSanitizingWarningHandler) Drain() []string {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	var out []string
+	if h.capper != nil {
+		out = h.capper.Slice()
+		h.capper = newK8sWarningCapper(maxK8sWarningsInline)
+	}
+	h.mu.Unlock()
+	return out
 }
 
 // K8sProvider is a read-only JobProvider that lists batch/v1 CronJobs and owned
 // batch/v1 Jobs from one Kubernetes kubeconfig context (one cluster = one source).
 type K8sProvider struct {
-	contextName    string
-	defaultNS      string
-	kubeconfigPath string
-	restCfg        *rest.Config
-	initErr        error
-	pluginWarning  string
-	nowFn          func() time.Time
+	contextName        string
+	defaultNS          string
+	kubeconfigPath     string
+	restCfg            *rest.Config
+	initErr            error
+	pluginWarning      string
+	insecureTLSWarning string
+	warningHandler     *k8sSanitizingWarningHandler
+	nowFn              func() time.Time
 
 	// Overridable limits for deterministic testing (zero uses production defaults).
 	maxNamespaces    int
@@ -305,13 +363,24 @@ func NewK8sProviderFromRESTConfig(contextName, defaultNS string, restCfg *rest.C
 	if ns == "" {
 		ns = "default"
 	}
+	warnHandler := newK8sSanitizingWarningHandler(ctxName)
+	cfgCopy.WarningHandler = warnHandler
 	return &K8sProvider{
-		contextName:   ctxName,
-		defaultNS:     ns,
-		restCfg:       cfgCopy,
-		pluginWarning: kubeCredentialPluginWarning(ctxName, cfgCopy),
-		nowFn:         time.Now,
+		contextName:        ctxName,
+		defaultNS:          ns,
+		restCfg:            cfgCopy,
+		pluginWarning:      kubeCredentialPluginWarning(ctxName, cfgCopy),
+		insecureTLSWarning: kubeInsecureTLSWarning(ctxName, cfgCopy),
+		warningHandler:     warnHandler,
+		nowFn:              time.Now,
 	}, nil
+}
+
+func kubeInsecureTLSWarning(ctxName string, restCfg *rest.Config) string {
+	if restCfg == nil || !restCfg.TLSClientConfig.Insecure {
+		return ""
+	}
+	return fmt.Sprintf("k8s context %s: kubeconfig sets insecure-skip-tls-verify=true (TLS certificate verification disabled)", core.SanitizeText(ctxName))
 }
 
 func kubeCredentialPluginWarning(ctxName string, restCfg *rest.Config) string {
@@ -349,6 +418,12 @@ func (p *K8sProvider) ensureClients() (coreClient, batchClient rest.Interface, e
 		return nil, nil, p.initErr
 	}
 	p.clientOnce.Do(func() {
+		if p.restCfg != nil && p.restCfg.WarningHandler == nil {
+			if p.warningHandler == nil {
+				p.warningHandler = newK8sSanitizingWarningHandler(p.contextName)
+			}
+			p.restCfg.WarningHandler = p.warningHandler
+		}
 		cs, cErr := kubernetes.NewForConfig(p.restCfg)
 		if cErr != nil {
 			p.clientErr = fmt.Errorf("create kubernetes client: %w", cErr)
@@ -692,10 +767,20 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 	}
 	coreClient, batchClient, err := p.ensureClients()
 	if err != nil {
+		var initWarns []string
 		if p.pluginWarning != "" {
-			return core.ProviderResult{Warnings: []string{p.pluginWarning}}, err
+			initWarns = append(initWarns, p.pluginWarning)
+		}
+		if p.insecureTLSWarning != "" {
+			initWarns = append(initWarns, p.insecureTLSWarning)
+		}
+		if len(initWarns) > 0 {
+			return core.ProviderResult{Warnings: core.SanitizeAndCapWarnings(initWarns)}, err
 		}
 		return core.ProviderResult{}, err
+	}
+	if p.warningHandler != nil {
+		p.warningHandler.Reset()
 	}
 
 	// Reserve a small margin before ProviderLoader's hard deadline so large/slow clusters
@@ -720,6 +805,9 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 	if p.pluginWarning != "" {
 		topWarnings = append(topWarnings, p.pluginWarning)
 	}
+	if p.insecureTLSWarning != "" {
+		topWarnings = append(topWarnings, p.insecureTLSWarning)
+	}
 	topTruncated := false
 	topTruncatedCount := 0
 	topPartialErr := false
@@ -742,10 +830,16 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 			topWarnings = append(topWarnings, fmt.Sprintf("k8s: cluster-wide namespace list forbidden; falling back to namespace %s", core.SanitizeText(p.defaultNS)))
 			namespaces = []string{p.defaultNS}
 		} else {
+			if p.warningHandler != nil {
+				topWarnings = append(topWarnings, p.warningHandler.Drain()...)
+			}
 			return core.ProviderResult{Warnings: core.SanitizeAndCapWarnings(topWarnings)}, fmt.Errorf("k8s context %s: %s", core.SanitizeText(p.contextName), sanitizeK8sErr(nsErr))
 		}
 	}
 	if len(namespaces) == 0 {
+		if p.warningHandler != nil {
+			topWarnings = append(topWarnings, p.warningHandler.Drain()...)
+		}
 		return core.ProviderResult{
 			Warnings:     core.SanitizeAndCapWarnings(topWarnings),
 			SkippedCount: topSkipped,
@@ -811,6 +905,10 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 				timedOutNS += pTimedOut
 				forbiddenNS += pForbidden
 				partialErrNS += pPartial
+				if unverified := pTimedOut + pForbidden + pPartial; unverified > 0 {
+					truncated = true
+					warnings = append(warnings, fmt.Sprintf("k8s: reached %d CronJobs cap; could not verify %d remaining namespace(s) empty", maxCJs, unverified))
+				}
 			}
 			break
 		}
@@ -958,6 +1056,9 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 		coveredSources = []string{"kubernetes"}
 	}
 
+	if p.warningHandler != nil {
+		warnings = append(warnings, p.warningHandler.Drain()...)
+	}
 	cleanWarnings := core.SanitizeAndCapWarnings(warnings)
 	histSummary := &core.HistorySummary{
 		Availability:            histAvail,
@@ -1117,11 +1218,14 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 				}
 			} else if apierrors.IsForbidden(pErr) {
 				res.forbidden = true
+				res.truncated = true
 				nsWarns.Add(fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs)", core.SanitizeText(ns)))
 			} else if errors.Is(pErr, context.DeadlineExceeded) || errors.Is(pErr, context.Canceled) || ctx.Err() != nil {
 				res.timedOut = true
+				res.truncated = true
 			} else {
 				res.partialErr = true
+				res.truncated = true
 				nsWarns.Add(fmt.Sprintf("k8s namespace %s: jobs list failed: %s", core.SanitizeText(ns), sanitizeK8sErr(pErr)))
 			}
 			return res
@@ -1177,6 +1281,7 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 			}
 		} else {
 			jobsHistoryUncovered = true
+			res.truncated = true
 			if apierrors.IsForbidden(pErr) {
 				res.forbidden = true
 				nsWarns.Add(fmt.Sprintf("k8s namespace %s: forbidden (RBAC denied listing jobs; run history unavailable)", core.SanitizeText(ns)))
@@ -1651,8 +1756,9 @@ func probeK8sHasMoreCronJobs(ctx context.Context, batchClient rest.Interface, ns
 			return false, warns.Slice(), streamErr
 		}
 		if pageObj.VersionKindMismatch {
-			warns.Add(fmt.Sprintf("k8s namespace %s: unsupported CronJobList version/kind %q/%q (expected batch/v1 CronJobList)", core.SanitizeText(ns), core.SanitizeText(pageObj.APIVersion), core.SanitizeText(pageObj.Kind)))
-			return false, warns.Slice(), nil
+			msg := fmt.Sprintf("unsupported CronJobList version/kind %q/%q (expected batch/v1 CronJobList)", core.SanitizeText(pageObj.APIVersion), core.SanitizeText(pageObj.Kind))
+			warns.Add(fmt.Sprintf("k8s namespace %s: %s", core.SanitizeText(ns), msg))
+			return false, warns.Slice(), errors.New(msg)
 		}
 		if pageObj.ExceededItemCap {
 			warns.Add(fmt.Sprintf("k8s namespace %s: cronjobs page exceeded %d-item cap; truncating", core.SanitizeText(ns), maxItems))
@@ -1793,8 +1899,9 @@ func probeK8sHasMoreJobs(ctx context.Context, batchClient rest.Interface, ns, st
 			return false, warns.Slice(), streamErr
 		}
 		if pageObj.VersionKindMismatch {
-			warns.Add(fmt.Sprintf("k8s namespace %s: unsupported JobList version/kind %q/%q (expected batch/v1 JobList)", core.SanitizeText(ns), core.SanitizeText(pageObj.APIVersion), core.SanitizeText(pageObj.Kind)))
-			return false, warns.Slice(), nil
+			msg := fmt.Sprintf("unsupported JobList version/kind %q/%q (expected batch/v1 JobList)", core.SanitizeText(pageObj.APIVersion), core.SanitizeText(pageObj.Kind))
+			warns.Add(fmt.Sprintf("k8s namespace %s: %s", core.SanitizeText(ns), msg))
+			return false, warns.Slice(), errors.New(msg)
 		}
 		if pageObj.ExceededItemCap {
 			warns.Add(fmt.Sprintf("k8s namespace %s: jobs page exceeded %d-item cap; truncating", core.SanitizeText(ns), maxItems))

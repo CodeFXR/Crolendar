@@ -125,7 +125,7 @@ func runSkillInstallIO(args []string, ver string, homeFn func() (string, error),
 		fmt.Fprintf(stderr, "warning: %s\n", core.SanitizeText(w))
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "crolendar skill install error: %v\n", err)
+		fmt.Fprintf(stderr, "crolendar skill install error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
 	for _, r := range results {

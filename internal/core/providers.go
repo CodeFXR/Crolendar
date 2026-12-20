@@ -390,7 +390,7 @@ func enrichJobsSafe(ctx context.Context, enricher HistoryEnricher, jobs []JobSpe
 			enriched = jobs
 			summary = HistorySummary{
 				Availability: HistoryPartial,
-				Warnings:     []string{fmt.Sprintf("history enricher panic: %v", r)},
+				Warnings:     []string{"history enricher panic: " + truncateUTF8Bytes(sanitizeText(fmt.Sprintf("%v", r)), 256)},
 			}
 		}
 	}()
@@ -468,7 +468,7 @@ func loadSingleProviderSafe(ctx context.Context, s *providerSlot, idx int, nameC
 	defer func() {
 		if r := recover(); r != nil {
 			out.items = nil
-			out.err = fmt.Errorf("provider panic: %v", r)
+			out.err = fmt.Errorf("provider panic: %s", truncateUTF8Bytes(sanitizeText(fmt.Sprintf("%v", r)), 256))
 		}
 	}()
 	if n := sanitizeText(s.provider.Name()); n != "" {

@@ -458,3 +458,56 @@ exec env PATH="$REMOTE_BIN_DIR:%s:/usr/bin:/bin" HOME=%q XDG_CONFIG_HOME=%q KUBE
 		t.Fatalf("expected SSHTestNoCrolendar for bare remote, got kind=%q summary=%q err=%v", testRes.Kind, testRes.Summary, testRes.Err)
 	}
 }
+
+func TestPreV030_DumpCustomProposalsPathNoSplitBrain(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "custom")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	propPath := filepath.Join(cfgDir, "proposals.json")
+	k8sOut := filepath.Join(tmp, "job.yaml")
+	store, err := core.NewProposalStore(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approver, _ := core.NewHumanApprover("cli")
+	p, err := store.Propose(core.ProposeInput{
+		Title: "Custom Store K8s Job", Command: "/usr/bin/true", ScheduleKind: core.ScheduleCron, ScheduleExpr: "0 4 * * *", Target: core.ExportTargetK8sYAML, K8sOutputPath: k8sOut, Proposer: "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, core.ExportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Isolate XDG_CONFIG_HOME to an empty dir so default proposals.json is empty;
+	// --proposals <custom> must supply BOTH OwnJobsProvider AND DumpProposalsSummary.
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "empty-xdg"))
+	emptyCron := filepath.Join(tmp, "empty.crontab")
+	if err := os.WriteFile(emptyCron, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	rc := run([]string{"--dump", "--crontab", emptyCron, "--systemd", "off", "--proposals", propPath}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("crolendar-core --dump --proposals failed rc=%d stderr=%q", rc, stderr.String())
+	}
+	env, err := core.DecodeDumpEnvelope(stdout.Bytes())
+	if err != nil {
+		t.Fatalf("DecodeDumpEnvelope failed: %v", err)
+	}
+	if env.Proposals == nil || env.Proposals.TotalCount != 1 {
+		t.Fatalf("expected custom proposals summary TotalCount=1, got %+v", env.Proposals)
+	}
+	foundOwn := false
+	for _, j := range env.Jobs {
+		if j.Source == core.OwnJobsSource && j.ID == p.ID {
+			foundOwn = true
+		}
+	}
+	if !foundOwn {
+		t.Fatalf("expected custom --proposals exported k8s_yaml job to appear in OwnJobsProvider dump jobs (no split-brain), got %+v", env.Jobs)
+	}
+}

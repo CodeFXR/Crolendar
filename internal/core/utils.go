@@ -87,6 +87,16 @@ func isCleanASCII(s string) bool {
 	return true
 }
 
+// FormatSafeError formats err for user-facing CLI stderr output by stripping
+// terminal escape sequences, bidi overrides, and control characters and capping
+// the rendered length to 512 UTF-8 bytes.
+func FormatSafeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return TruncateUTF8Bytes(SanitizeText(err.Error()), 512)
+}
+
 // SanitizeText strips terminal escape sequences, control characters (Cc), and
 // unsafe Unicode format characters (Cf: bidi overrides, zero-width spaces),
 // collapsing whitespace runs into single spaces while preserving ZWJ graphemes.

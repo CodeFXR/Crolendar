@@ -98,7 +98,7 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 
 	target := strings.TrimSpace(core.SanitizeText(fs.Arg(0)))
 	if err := core.ValidateSSHHost(target); err != nil {
-		fmt.Fprintf(deps.stderr, "crolendar host init error: %v\n", err)
+		fmt.Fprintf(deps.stderr, "crolendar host init error: %s\n", core.FormatSafeError(err))
 		return 2
 	}
 	cleanLabel := strings.TrimSpace(core.SanitizeText(*label))
@@ -136,7 +136,7 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 				return 1
 			}
 			if err := deps.hostKeyTruster(insp); err != nil {
-				fmt.Fprintf(deps.stderr, "crolendar host init error: %v\n", err)
+				fmt.Fprintf(deps.stderr, "crolendar host init error: %s\n", core.FormatSafeError(err))
 				return 1
 			}
 			fmt.Fprintln(deps.stdout, "Host key saved. Re-probing...")
@@ -145,7 +145,7 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 			fmt.Fprintf(deps.stdout, "%s uses ProxyJump/ProxyCommand. Handing off to OpenSSH to verify host key...\n", target)
 			cmd, err := sshinit.BuildInteractiveHostKeyCmd(target)
 			if err != nil {
-				fmt.Fprintf(deps.stderr, "crolendar host init error: %v\n", err)
+				fmt.Fprintf(deps.stderr, "crolendar host init error: %s\n", core.FormatSafeError(err))
 				return 1
 			}
 			_ = deps.runInteractive(cmd)
@@ -167,11 +167,11 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 			}
 			kgCmd, err := sshinit.BuildKeygenCmd(lk.DefaultPath)
 			if err != nil {
-				fmt.Fprintf(deps.stderr, "crolendar host init error: %v\n", err)
+				fmt.Fprintf(deps.stderr, "crolendar host init error: %s\n", core.FormatSafeError(err))
 				return 1
 			}
 			if err := deps.runInteractive(kgCmd); err != nil {
-				fmt.Fprintf(deps.stderr, "crolendar host init error: ssh-keygen failed: %v\n", err)
+				fmt.Fprintf(deps.stderr, "crolendar host init error: ssh-keygen failed: %s\n", core.FormatSafeError(err))
 				return 1
 			}
 			lk = deps.localKeyInspector(ctx, target)
@@ -187,11 +187,11 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 		}
 		copyCmd, err := sshinit.BuildCopyIDCmd(target, pubPath)
 		if err != nil {
-			fmt.Fprintf(deps.stderr, "crolendar host init error: %v\n", err)
+			fmt.Fprintf(deps.stderr, "crolendar host init error: %s\n", core.FormatSafeError(err))
 			return 1
 		}
 		if err := deps.runInteractive(copyCmd); err != nil {
-			fmt.Fprintf(deps.stderr, "crolendar host init error: ssh-copy-id failed: %v\n", err)
+			fmt.Fprintf(deps.stderr, "crolendar host init error: ssh-copy-id failed: %s\n", core.FormatSafeError(err))
 			return 1
 		}
 		fmt.Fprintln(deps.stdout, "Re-probing with strict BatchMode=yes...")
@@ -225,7 +225,7 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 	}
 
 	if err := saveInitializedHost(*configPath, target, cleanLabel); err != nil {
-		fmt.Fprintf(deps.stderr, "crolendar host init error: %v\n", err)
+		fmt.Fprintf(deps.stderr, "crolendar host init error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
 	fmt.Fprintf(deps.stdout, "Saved host %s to Crolendar config.\n", target)

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -187,21 +188,40 @@ func readSystemdUnitChecked(path, expectedMarker string) (content string, exists
 		return "", false, false, openErr
 	}
 	defer f.Close()
-	buf := make([]byte, maxSystemdUnitBytes+1)
-	n, readErr := f.Read(buf)
-	if readErr != nil && readErr.Error() != "EOF" {
+	data, readErr := io.ReadAll(io.LimitReader(f, maxSystemdUnitBytes+1))
+	if readErr != nil {
 		return "", true, false, readErr
 	}
-	if n > maxSystemdUnitBytes {
+	if len(data) > maxSystemdUnitBytes {
 		return "", true, false, fmt.Errorf("unit file %s exceeds size limit", filepath.Base(path))
 	}
-	text := string(buf[:n])
+	text := string(data)
 	firstLine := text
 	if idx := strings.IndexByte(text, '\n'); idx >= 0 {
 		firstLine = text[:idx]
 	}
 	managed := strings.TrimSpace(firstLine) == expectedMarker
 	return text, true, managed, nil
+}
+
+// removeFileInDirNoFollow removes the target file anchored strictly within its
+// parent directory via os.OpenRoot so symlink swaps along the parent path
+// cannot redirect removal outside the verified directory.
+func removeFileInDirNoFollow(path string) error {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+	if rmErr := root.Remove(base); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return rmErr
+	}
+	return nil
 }
 
 func checkSystemdDrift(ctx context.Context, p Proposal, unitDir string) (DriftState, string) {
@@ -409,7 +429,7 @@ func removeSystemdExport(ctx context.Context, p Proposal, opts ExportOptions) (s
 	}
 
 	for _, rmPath := range []string{tmrPath, svcPath} {
-		if rmErr := os.Remove(rmPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		if rmErr := removeFileInDirNoFollow(rmPath); rmErr != nil {
 			return "", fmt.Errorf("remove %s: %w", filepath.Base(rmPath), rmErr)
 		}
 	}
@@ -426,10 +446,41 @@ func removeSystemdExport(ctx context.Context, p Proposal, opts ExportOptions) (s
 	return fmt.Sprintf("disabled %s and removed %s, %s", timerName, timerName, serviceName), nil
 }
 
+// sanitizeExportErr classifies operational subprocess errors without persisting
+// arbitrary raw stderr lines into proposals.json or MCP responses, so inline
+// crontab commands/tokens or unit contents echoed by failing tools never leak
+// into FailureError (Dread F-03 / EB-17).
 func sanitizeExportErr(stderr string, err error) string {
-	s := strings.TrimSpace(SanitizeText(stderr))
-	if s != "" {
-		return TruncateUTF8Bytes(s, 200)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timed out"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	if errors.Is(err, exec.ErrNotFound) {
+		return "command not found"
+	}
+	low := strings.ToLower(strings.TrimSpace(SanitizeText(stderr)))
+	switch {
+	case strings.Contains(low, "permission denied"), strings.Contains(low, "access denied"), strings.Contains(low, "operation not permitted"):
+		return "permission denied"
+	case strings.Contains(low, "failed to connect to bus"), strings.Contains(low, "no medium found"), strings.Contains(low, "not been booted with systemd"):
+		return "systemd user bus unavailable"
+	case strings.Contains(low, "errors in crontab"), strings.Contains(low, "bad minute"), strings.Contains(low, "bad hour"), strings.Contains(low, "bad day"), strings.Contains(low, "bad command"), strings.Contains(low, "syntax error"):
+		return "crontab syntax rejected (stderr redacted)"
+	case strings.Contains(low, "no space left"):
+		return "no space left on device"
+	case strings.Contains(low, "read-only file system"):
+		return "read-only filesystem"
+	case strings.Contains(low, "unit file"), strings.Contains(low, "invalid argument"), strings.Contains(low, "failed to enable"), strings.Contains(low, "failed to parse"):
+		return "unit or argument rejected (stderr redacted)"
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return fmt.Sprintf("exit status %d (stderr redacted)", exitErr.ExitCode())
+	}
+	if low != "" {
+		return "command failed (stderr redacted)"
 	}
 	if err != nil {
 		return TruncateUTF8Bytes(SanitizeText(err.Error()), 200)

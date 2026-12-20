@@ -108,10 +108,10 @@ func (p *OwnJobsProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 		now = p.nowFn()
 	}
 	jobs, skipped, warns := LoadOwnJobs(resolved, now)
-	// Surface exported Step 7 proposals in the "crolendar" own-jobs view when
-	// using default XDG paths or an explicit proposalsPath, without touching jobs.json.
+	// Surface projected k8s_yaml exported proposals in the "crolendar" own-jobs view
+	// when using default XDG paths or an explicit proposalsPath, without touching jobs.json.
 	if p.path == "" || p.proposalsPath != "" {
-		expJobs, expWarns := LoadExportedProposalJobs(p.proposalsPath)
+		expJobs, expWarns := LoadExportedProposalJobsContext(ctx, p.proposalsPath)
 		if len(expWarns) > 0 {
 			warns = append(warns, expWarns...)
 		}

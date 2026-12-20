@@ -47,7 +47,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if _, err := core.ParseSystemdScope(*systemdScope); err != nil {
-		fmt.Fprintf(stderr, "crolendar-core error: %v\n", err)
+		fmt.Fprintf(stderr, "crolendar-core error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
 
@@ -58,12 +58,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if !*demo {
 		var err error
 		providers, err = core.BuildProvidersWithOptions(core.ProviderBuildOptions{
-			CrontabPath:  *crontabPath,
-			SystemdScope: *systemdScope,
-			JobsPath:     strings.TrimSpace(*jobsPath),
+			CrontabPath:   *crontabPath,
+			SystemdScope:  *systemdScope,
+			JobsPath:      strings.TrimSpace(*jobsPath),
+			ProposalsPath: strings.TrimSpace(*proposalsPath),
 		})
 		if err != nil {
-			fmt.Fprintf(stderr, "crolendar-core error: %v\n", err)
+			fmt.Fprintf(stderr, "crolendar-core error: %s\n", core.FormatSafeError(err))
 			return 1
 		}
 	}
@@ -71,7 +72,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err := core.RunDumpWithOptions(ctx, providers, *demo, core.DumpOptions{
 		ProposalsPath: strings.TrimSpace(*proposalsPath),
 	}, stdout); err != nil {
-		fmt.Fprintf(stderr, "crolendar-core dump error: %v\n", err)
+		fmt.Fprintf(stderr, "crolendar-core dump error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
 	return 0

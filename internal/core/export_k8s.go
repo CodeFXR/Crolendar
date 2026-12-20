@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -304,7 +303,7 @@ func removeK8sYAMLExport(ctx context.Context, p Proposal, opts ExportOptions) (s
 	if !exists {
 		return fmt.Sprintf("exported local YAML file %s was already missing; cleaned proposal record (note: Crolendar cannot un-apply resources already applied to a Kubernetes cluster; run kubectl delete cronjob if applied)", outPath), nil
 	}
-	if rmErr := os.Remove(outPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+	if rmErr := removeFileInDirNoFollow(outPath); rmErr != nil {
 		return "", fmt.Errorf("remove exported Kubernetes YAML: %w", rmErr)
 	}
 	return fmt.Sprintf("removed local YAML file %s; note: Crolendar cannot un-apply resources already applied to a Kubernetes cluster (run kubectl delete cronjob if applied)", outPath), nil
