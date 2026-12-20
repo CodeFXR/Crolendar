@@ -119,6 +119,7 @@ type ProviderResult struct {
 	Jobs         []JobSpec
 	Warnings     []string
 	SkippedCount int
+	Unavailable  bool // true when an optional local scheduler binary/subsystem is absent in auto mode
 	History      *HistorySummary
 	Proposals    *DumpProposalsSummary
 }

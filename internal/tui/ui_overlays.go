@@ -99,8 +99,9 @@ func (m Model) sourceEntries() []sourceEntry {
 	}
 
 	for _, st := range m.app.ProviderStatuses {
-		// Hide empty own-jobs source from sidebar until jobs, warnings, or errors exist.
-		if st.Name == core.OwnJobsSource && st.Count == 0 && st.Err == nil && len(st.Warnings) == 0 {
+		// Hide empty own-jobs or unavailable local schedulers (e.g. cron on a
+		// systemd-only host) from sidebar until jobs, warnings, or errors exist.
+		if (st.Name == core.OwnJobsSource || st.Unavailable) && st.Count == 0 && st.Err == nil && len(st.Warnings) == 0 {
 			continue
 		}
 		e := addOrGet(st.Name)
@@ -180,7 +181,7 @@ func (m Model) schedulerEntries() []sourceEntry {
 			}
 			continue
 		}
-		if st.Name == core.OwnJobsSource && st.Count == 0 && st.Err == nil && len(st.Warnings) == 0 {
+		if (st.Name == core.OwnJobsSource || st.Unavailable) && st.Count == 0 && st.Err == nil && len(st.Warnings) == 0 {
 			continue
 		}
 		e := addOrGet(core.SanitizeText(st.Name))

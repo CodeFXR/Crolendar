@@ -399,7 +399,7 @@ func TestHardeningTimeoutWarningCapNilCtxAndDense2000Render(t *testing.T) {
 		t.Fatalf("expected nil ctx file load to succeed cleanly, got jobs=%d err=%v", len(res.Jobs), err)
 	}
 	// Also test readSystemCrontab(nil) does not panic even if crontab binary missing/empty.
-	_, _ = readSystemCrontab(nilCtx)
+	_, _, _ = readSystemCrontab(nilCtx)
 
 	// 4. Dense 2,000 * * * * * jobs over 42-day Agenda and 7-day Week must use the
 	// zero-allocation HasOccurrenceInRange fast path cleanly without wall-clock flakiness.
@@ -688,5 +688,30 @@ func TestProviderLoaderHardeningBlockingNameNoAccumulationAndWarningCap(t *testi
 	}
 	if merged[0].Title != "new-k1" || merged[1].ID != "k2" {
 		t.Fatalf("expected fresh k1 plus retained k2, got %+v", merged)
+	}
+}
+
+func TestCronProviderMissingBinaryAutoSkipsCleanly(t *testing.T) {
+	// Point PATH to an empty directory so `crontab` is not found (matching a systemd-only Linux host).
+	emptyBin := t.TempDir()
+	t.Setenv("PATH", emptyBin)
+
+	res, err := NewCronProvider("").ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("expected missing crontab binary in auto mode to skip without error, got: %v", err)
+	}
+	if !res.Unavailable || len(res.Jobs) != 0 || len(res.Warnings) != 0 {
+		t.Fatalf("expected Unavailable=true with 0 jobs and 0 warnings, got %+v", res)
+	}
+
+	// Verify ProviderLoader propagates Unavailable cleanly onto ProviderStatus.
+	loaded := LoadProviders(context.Background(), []JobProvider{NewCronProvider("")})
+	if len(loaded.Statuses) != 1 || loaded.Statuses[0].Err != nil || !loaded.Statuses[0].Unavailable {
+		t.Fatalf("expected ProviderStatus.Unavailable=true and Err=nil, got %+v", loaded.Statuses)
+	}
+
+	// Explicit --crontab file path MUST still fail when missing.
+	if _, err := NewCronProvider(filepath.Join(emptyBin, "missing.cron")).ListJobs(context.Background()); err == nil {
+		t.Fatal("expected explicit missing --crontab file to return an error")
 	}
 }

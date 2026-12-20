@@ -50,16 +50,20 @@ func (p CronProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		ctx = context.Background()
 	}
 	var raw string
+	var unavail bool
 	var err error
 	sourceRef := "crontab -l"
 	if p.FilePath != "" {
 		sourceRef = p.FilePath
 		raw, err = readCrontabFile(ctx, p.FilePath)
 	} else {
-		raw, err = readSystemCrontab(ctx)
+		raw, unavail, err = readSystemCrontab(ctx)
 	}
 	if err != nil {
 		return ProviderResult{}, err
+	}
+	if unavail {
+		return ProviderResult{Unavailable: true}, nil
 	}
 	items, warnings, skipped := parseCrontabFull(raw, sourceRef)
 	return ProviderResult{
@@ -94,7 +98,7 @@ func readCrontabFile(ctx context.Context, path string) (string, error) {
 	return string(data), nil
 }
 
-func readSystemCrontab(ctx context.Context) (string, error) {
+func readSystemCrontab(ctx context.Context) (string, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -110,24 +114,27 @@ func readSystemCrontab(ctx context.Context) (string, error) {
 	err := cmd.Run()
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("crontab timed out: %w", ctx.Err())
+			return "", false, fmt.Errorf("crontab timed out: %w", ctx.Err())
 		}
 		if errors.Is(err, exec.ErrNotFound) {
-			return "", errors.New("crontab command not found")
+			// Match SystemdProvider auto-mode: when crontab is not installed on a
+			// systemd-only host (and no explicit --crontab file was requested),
+			// cleanly skip as unavailable instead of raising a permanent error.
+			return "", true, nil
 		}
 		errMsg := strings.ToLower(strings.TrimSpace(stderr.String()))
 		if isNoCrontabStderr(errMsg) {
-			return "", nil
+			return "", false, nil
 		}
 		if errMsg != "" {
-			return "", fmt.Errorf("crontab -l failed: %s", sanitizeText(errMsg))
+			return "", false, fmt.Errorf("crontab -l failed: %s", sanitizeText(errMsg))
 		}
-		return "", fmt.Errorf("crontab -l failed: %w", err)
+		return "", false, fmt.Errorf("crontab -l failed: %w", err)
 	}
 	if stdout.Len() > maxCrontabBytes {
-		return "", errors.New("crontab output exceeds 1 MiB limit")
+		return "", false, errors.New("crontab output exceeds 1 MiB limit")
 	}
-	return stdout.String(), nil
+	return stdout.String(), false, nil
 }
 
 // isNoCrontabStderr matches standard "empty/no user crontab" stderr output from

@@ -1589,3 +1589,48 @@ func TestAuditR2_W1_AlertCollectionCachingAndNonWarningCaps(t *testing.T) {
 		t.Fatalf("W1: host relabel left stale alert title cached: %+v", afterRelabel)
 	}
 }
+
+func TestSidebarHidesUnavailableCronUnlessRemoteCronJobsExist(t *testing.T) {
+	app := core.NewAppState(nil, nil)
+	app.ProviderStatuses = []core.ProviderStatus{
+		{Name: "cron", Kind: core.SourceKindLocal, Count: 0, Unavailable: true},
+		{Name: "systemd", Kind: core.SourceKindLocal, Count: 1},
+	}
+	app.Jobs = []core.JobSpec{
+		{ID: "user:backup.timer", Source: "systemd", Title: "backup.timer"},
+	}
+	m := NewModel(context.Background(), app)
+	m.view.loading = false
+
+	// 1. No alerts and `cron` omitted from sidebar SOURCES when unavailable locally and 0 remote cron jobs.
+	if alerts := m.activeAlerts(); len(alerts) != 0 {
+		t.Fatalf("expected 0 alerts for unavailable cron, got %+v", alerts)
+	}
+	entries := m.schedulerEntries()
+	for _, e := range entries {
+		if e.Name == "cron" {
+			t.Fatalf("expected unavailable cron hidden from sidebar SOURCES when no remote cron jobs exist, got %+v", entries)
+		}
+	}
+
+	// 2. Adding a remote SSH cron job surfaces `cron` cleanly (green, count 1, no error).
+	m.app.Jobs = append(m.app.Jobs, core.JobSpec{
+		ID:     "remote-cron-1",
+		Source: "ssh:prod-1",
+		Owner:  "cron:root",
+		Title:  "remote-cron",
+	})
+	entriesWithRemote := m.schedulerEntries()
+	foundCron := false
+	for _, e := range entriesWithRemote {
+		if e.Name == "cron" {
+			foundCron = true
+			if e.Count != 1 || e.HasErr || e.HasWarn {
+				t.Fatalf("expected healthy cron count=1 from remote SSH job, got %+v", e)
+			}
+		}
+	}
+	if !foundCron {
+		t.Fatalf("expected cron to appear in sidebar SOURCES when remote SSH host has cron jobs, got %+v", entriesWithRemote)
+	}
+}

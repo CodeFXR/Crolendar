@@ -58,9 +58,9 @@ exit 1
 			t.Fatal(err)
 		}
 		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-		raw, err := readSystemCrontab(context.Background())
-		if err != nil || raw != "" {
-			t.Fatalf("expected LC_ALL=C child env to classify empty crontab cleanly under fr_FR parent locale, got raw=%q err=%v", raw, err)
+		raw, unavail, err := readSystemCrontab(context.Background())
+		if err != nil || unavail || raw != "" {
+			t.Fatalf("expected LC_ALL=C child env to classify empty crontab cleanly under fr_FR parent locale, got raw=%q unavail=%v err=%v", raw, unavail, err)
 		}
 	}
 }

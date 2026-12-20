@@ -202,7 +202,7 @@ func (p *SystemdProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 			return ProviderResult{Warnings: warnings, SkippedCount: skippedTotal}, firstUnavailErr
 		}
 		if unavailableScopes == len(scopes) && !p.Explicit {
-			return ProviderResult{Warnings: warnings, SkippedCount: skippedTotal}, nil
+			return ProviderResult{Warnings: warnings, SkippedCount: skippedTotal, Unavailable: true}, nil
 		}
 	} else {
 		if firstRealErr != nil && !warnedRealErr {

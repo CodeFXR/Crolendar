@@ -24,6 +24,7 @@ type ProviderStatus struct {
 	Kind         SourceKind
 	Count        int
 	SkippedCount int
+	Unavailable  bool
 	Warnings     []string
 	Err          error
 	History      *HistorySummary
@@ -43,6 +44,7 @@ type singleProviderOutcome struct {
 	items        []JobSpec
 	warnings     []string
 	skippedCount int
+	unavailable  bool
 	err          error
 	history      *HistorySummary
 	proposals    *DumpProposalsSummary
@@ -368,6 +370,7 @@ func assembleProviderOutcomes(outcomes []singleProviderOutcome) ProviderLoadResu
 			Kind:         ClassifySourceKind(sourceName),
 			Count:        added,
 			SkippedCount: out.skippedCount,
+			Unavailable:  out.unavailable,
 			Warnings:     warnings,
 			History:      out.history,
 			Proposals:    CloneDumpProposalsSummary(out.proposals),
@@ -477,6 +480,7 @@ func loadSingleProviderSafe(ctx context.Context, s *providerSlot, idx int, nameC
 	out.items = res.Jobs
 	out.warnings = res.Warnings
 	out.skippedCount = res.SkippedCount
+	out.unavailable = res.Unavailable
 	out.history = res.History
 	out.proposals = res.Proposals
 	out.err = err
