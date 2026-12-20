@@ -135,6 +135,22 @@
         }
       }
     });
+
+    // W-01: Close the mobile drawer and restore background interactivity if the
+    // viewport widens across the desktop breakpoint while the drawer is open.
+    if (typeof window.matchMedia === "function") {
+      var desktopMQ = window.matchMedia("(min-width: 48rem)");
+      var closeOnDesktop = function (e) {
+        if (e.matches && overlay.getAttribute("data-open") === "true") {
+          setOpen(false, false);
+        }
+      };
+      if (typeof desktopMQ.addEventListener === "function") {
+        desktopMQ.addEventListener("change", closeOnDesktop);
+      } else if (typeof desktopMQ.addListener === "function") {
+        desktopMQ.addListener(closeOnDesktop);
+      }
+    }
   }
 
   function initTablists() {

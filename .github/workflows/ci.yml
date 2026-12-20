@@ -88,6 +88,12 @@ jobs:
         run: |
           sh site/build.sh /tmp/crolendar-site-ci
           rm -rf /tmp/crolendar-site-ci
+          for bad in "--help" "." "site" "$(pwd -P)/site" "$(pwd -P)/docs" "$(pwd -P)/site/index.html"; do
+            if sh site/build.sh "$bad" 2>/dev/null; then
+              echo "site/build.sh failed to reject unsafe path: $bad"
+              exit 1
+            fi
+          done
 
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...

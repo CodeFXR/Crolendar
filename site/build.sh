@@ -3,27 +3,83 @@ set -eu
 
 OUT_DIR="${1:-_site}"
 
-# G-07: Refuse unsafe or repository-source output paths before touching the filesystem.
+# G-07: Reject empty, option-like (-*), symlink, regular-file, or protected paths
+# BEFORE creating or removing anything on disk.
 case "$OUT_DIR" in
-  ""|"/"|"."|".."|"./"|"../"|site|site/*|docs|docs/*|cmd|cmd/*|internal|internal/*|skills|skills/*|.git|.git/*|.github|.github/*)
+  ""|-*|"/"|"."|".."|"./"|"../")
     echo "site/build.sh error: refusing unsafe output directory: $OUT_DIR" >&2
     exit 1
     ;;
 esac
 
-REPO_ROOT="$(pwd -P)"
-RESOLVED_PARENT="$(dirname "$OUT_DIR")"
-if [ -d "$OUT_DIR" ]; then
-  RESOLVED_OUT="$(cd "$OUT_DIR" && pwd -P)"
-  if [ "$RESOLVED_OUT" = "/" ] || [ "$RESOLVED_OUT" = "$REPO_ROOT" ] || [ "$RESOLVED_OUT" = "$HOME" ]; then
-    echo "site/build.sh error: refusing to overwrite protected directory: $RESOLVED_OUT" >&2
-    exit 1
-  fi
+if [ -L "$OUT_DIR" ]; then
+  echo "site/build.sh error: refusing symlink output path: $OUT_DIR" >&2
+  exit 1
+fi
+if [ -e "$OUT_DIR" ] && [ ! -d "$OUT_DIR" ]; then
+  echo "site/build.sh error: refusing non-directory output path: $OUT_DIR" >&2
+  exit 1
 fi
 
-mkdir -p "$RESOLVED_PARENT"
+REPO_ROOT="$(pwd -P)"
+
+resolve_canonical_path() {
+  target="$1"
+  if [ -d "$target" ]; then
+    (cd -- "$target" && pwd -P)
+    return 0
+  fi
+  cur="$target"
+  suffix=""
+  while [ ! -d "$cur" ]; do
+    base="$(basename -- "$cur")"
+    parent="$(dirname -- "$cur")"
+    if [ "$parent" = "$cur" ]; then
+      break
+    fi
+    if [ -n "$suffix" ]; then
+      suffix="$base/$suffix"
+    else
+      suffix="$base"
+    fi
+    cur="$parent"
+  done
+  if [ -d "$cur" ]; then
+    canon_parent="$(cd -- "$cur" && pwd -P)"
+    if [ "$canon_parent" = "/" ]; then
+      printf '/%s\n' "$suffix"
+    elif [ -n "$suffix" ]; then
+      printf '%s/%s\n' "$canon_parent" "$suffix"
+    else
+      printf '%s\n' "$canon_parent"
+    fi
+  else
+    printf '%s\n' "$target"
+  fi
+}
+
+RESOLVED_OUT="$(resolve_canonical_path "$OUT_DIR")"
+
+# Refuse protected system/home/repo paths AND any path inside the repository tree
+# other than the dedicated $REPO_ROOT/_site build directory (closes absolute-path
+# and relative-traversal bypasses like $PWD/site or ./site/../docs).
+if [ "$RESOLVED_OUT" = "/" ] || [ "$RESOLVED_OUT" = "$REPO_ROOT" ] || [ -n "${HOME:-}" -a "$RESOLVED_OUT" = "$HOME" ]; then
+  echo "site/build.sh error: refusing to overwrite protected directory: $RESOLVED_OUT" >&2
+  exit 1
+fi
+case "$RESOLVED_OUT" in
+  "$REPO_ROOT"/*)
+    if [ "$RESOLVED_OUT" != "$REPO_ROOT/_site" ]; then
+      echo "site/build.sh error: refusing output path inside repository source tree: $RESOLVED_OUT (only _site or an external path is allowed)" >&2
+      exit 1
+    fi
+    ;;
+esac
+
+RESOLVED_PARENT="$(dirname -- "$RESOLVED_OUT")"
+mkdir -p -- "$RESOLVED_PARENT"
 STAGE_DIR="$(mktemp -d "$RESOLVED_PARENT/.crolendar-site-stage.XXXXXX")"
-trap 'rm -rf "$STAGE_DIR"' EXIT
+trap 'rm -rf -- "$STAGE_DIR"' EXIT
 
 mkdir -p "$STAGE_DIR/assets/fonts" "$STAGE_DIR/docs" "$STAGE_DIR/download" "$STAGE_DIR/styles" "$STAGE_DIR/scripts"
 
@@ -32,7 +88,11 @@ cp site/404.html "$STAGE_DIR/404.html"
 cp site/CNAME "$STAGE_DIR/CNAME"
 cp site/favicon.ico "$STAGE_DIR/favicon.ico"
 cp site/robots.txt "$STAGE_DIR/robots.txt"
-cp site/sitemap.xml "$STAGE_DIR/sitemap.xml"
+LASTMOD="$(git log -1 --format=%cs -- site/ 2>/dev/null || true)"
+if [ -z "$LASTMOD" ]; then
+  LASTMOD="$(date -u +%Y-%m-%d)"
+fi
+sed "s|<lastmod>[^<]*</lastmod>|<lastmod>${LASTMOD}</lastmod>|g" site/sitemap.xml > "$STAGE_DIR/sitemap.xml"
 cp site/docs/index.html "$STAGE_DIR/docs/index.html"
 cp site/download/index.html "$STAGE_DIR/download/index.html"
 cp site/styles/tokens.css "$STAGE_DIR/styles/tokens.css"
@@ -70,6 +130,6 @@ cp llms.txt "$STAGE_DIR/llms.txt"
 cp skills/crolendar/SKILL.md "$STAGE_DIR/SKILL.md"
 touch "$STAGE_DIR/.nojekyll"
 
-rm -rf "$OUT_DIR"
-mv "$STAGE_DIR" "$OUT_DIR"
+rm -rf -- "$RESOLVED_OUT"
+mv -- "$STAGE_DIR" "$RESOLVED_OUT"
 trap - EXIT
