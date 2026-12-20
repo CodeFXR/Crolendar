@@ -99,11 +99,11 @@ case "$RESOLVED_OUT" in
 esac
 
 # Marker guard: never rm -rf a pre-existing non-empty directory unless it was
-# produced by site/build.sh (.crolendar-site-build marker), preventing accidental
-# deletion of user directories such as $HOME/.ssh.
-if [ -d "$RESOLVED_OUT" ] && [ ! -f "$RESOLVED_OUT/.crolendar-site-build" ]; then
+# produced by site/build.sh (regular non-symlink .crolendar-site-build marker),
+# preventing accidental deletion of user directories such as $HOME/.ssh.
+if [ -d "$RESOLVED_OUT" ] && { [ -L "$RESOLVED_OUT/.crolendar-site-build" ] || [ ! -f "$RESOLVED_OUT/.crolendar-site-build" ]; }; then
   if [ -n "$(ls -A -- "$RESOLVED_OUT")" ]; then
-    echo "site/build.sh error: refusing to overwrite non-empty directory without .crolendar-site-build marker: $RESOLVED_OUT" >&2
+    echo "site/build.sh error: refusing to overwrite non-empty directory without regular .crolendar-site-build marker: $RESOLVED_OUT" >&2
     exit 1
   fi
 fi
