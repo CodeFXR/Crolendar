@@ -86,14 +86,36 @@ jobs:
 
       - name: Verify static site build
         run: |
+          rm -rf /tmp/crolendar-site-ci
+          sh site/build.sh /tmp/crolendar-site-ci
+          # Rebuild over existing marker-tagged output directory must succeed
           sh site/build.sh /tmp/crolendar-site-ci
           rm -rf /tmp/crolendar-site-ci
-          for bad in "--help" "." "site" "$(pwd -P)/site" "$(pwd -P)/docs" "$(pwd -P)/site/index.html"; do
+          # Negative path tests: flags, repo paths, .. in nonexistent suffix, trailing-slash $HOME, symlinks, non-empty unmarked dir
+          TMP_NEG="$(mktemp -d)"
+          trap 'rm -rf "$TMP_NEG"' EXIT
+          ln -s "$(pwd -P)/site" "$TMP_NEG/sym-site"
+          mkdir -p "$TMP_NEG/userdata"
+          touch "$TMP_NEG/userdata/keep.txt"
+          for bad in \
+            "--help" \
+            "." \
+            "site" \
+            "$(pwd -P)/site" \
+            "$(pwd -P)/docs" \
+            "$(pwd -P)/site/index.html" \
+            "$TMP_NEG/nonexistent/../../site" \
+            "$HOME/" \
+            "$TMP_NEG/sym-site" \
+            "$TMP_NEG/sym-site/nested" \
+            "$TMP_NEG/userdata"
+          do
             if sh site/build.sh "$bad" 2>/dev/null; then
               echo "site/build.sh failed to reject unsafe path: $bad"
               exit 1
             fi
           done
+          test -f "$TMP_NEG/userdata/keep.txt"
 
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
