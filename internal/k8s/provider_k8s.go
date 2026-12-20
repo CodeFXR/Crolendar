@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
@@ -84,6 +85,10 @@ func (w *k8sWarningCapper) Slice() []string {
 	return w.items
 }
 
+// maxK8sPageItems sets a hard upper bound on items decoded from a single list
+// page when a hostile API server ignores ?limit=200. The 1000-item floor ensures
+// small custom pageSize overrides in tests/configs do not prematurely truncate
+// normal pages while still bounding memory and CPU on hostile responses (K2).
 func maxK8sPageItems(pageSize int) int {
 	n := pageSize * maxK8sItemsPerPageMult
 	if n < 1000 {
@@ -396,7 +401,48 @@ type k8sBoundedListPage struct {
 	VersionKindMismatch bool
 }
 
-func skipK8sJSONValue(dec *json.Decoder) error {
+const (
+	maxK8sSkipDepth     = 64
+	maxK8sContinueBytes = 1024
+)
+
+var errK8sPageTooLarge = errors.New("kubernetes list page exceeded byte cap")
+
+type k8sCountingLimitReader struct {
+	r        io.Reader
+	limit    int64
+	n        int64
+	exceeded bool
+}
+
+func (l *k8sCountingLimitReader) Read(p []byte) (int, error) {
+	if l.exceeded {
+		return 0, errK8sPageTooLarge
+	}
+	rem := l.limit + 1 - l.n
+	if rem <= 0 {
+		l.exceeded = true
+		return 0, errK8sPageTooLarge
+	}
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := l.r.Read(p)
+	l.n += int64(n)
+	if l.n > l.limit {
+		l.exceeded = true
+		return 0, errK8sPageTooLarge
+	}
+	return n, err
+}
+
+func skipK8sJSONValue(ctx context.Context, dec *json.Decoder, depth int) error {
+	if depth > maxK8sSkipDepth {
+		return errors.New("JSON nesting depth exceeded")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -407,19 +453,29 @@ func skipK8sJSONValue(dec *json.Decoder) error {
 	}
 	switch delim {
 	case '{':
+		n := 0
 		for dec.More() {
+			if n&63 == 0 && ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			n++
 			if _, err := dec.Token(); err != nil {
 				return err
 			}
-			if err := skipK8sJSONValue(dec); err != nil {
+			if err := skipK8sJSONValue(ctx, dec, depth+1); err != nil {
 				return err
 			}
 		}
 		_, err := dec.Token()
 		return err
 	case '[':
+		n := 0
 		for dec.More() {
-			if err := skipK8sJSONValue(dec); err != nil {
+			if n&63 == 0 && ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			n++
+			if err := skipK8sJSONValue(ctx, dec, depth+1); err != nil {
 				return err
 			}
 		}
@@ -429,16 +485,19 @@ func skipK8sJSONValue(dec *json.Decoder) error {
 	return nil
 }
 
-// decodeK8sListPageBounded streams a Kubernetes *List JSON response and bounds
-// item materialization AT decode time to maxItems while periodically checking
-// ctx.Err() so a hostile server returning millions of empty items inside an
-// 8 MiB page cannot allocate unbounded json.RawMessage slices or outrun the
-// provider deadline (K2).
+// decodeK8sListPageBounded decodes a bounded page from an in-memory slice (used by tests).
 func decodeK8sListPageBounded(ctx context.Context, raw []byte, expectedAPI, expectedKind string, maxItems int) (k8sBoundedListPage, error) {
+	return decodeK8sListPageBoundedReader(ctx, bytes.NewReader(raw), expectedAPI, expectedKind, maxItems)
+}
+
+// decodeK8sListPageBoundedReader streams a Kubernetes *List JSON response directly
+// from r (without buffering an entire 8 MiB page in memory first) and bounds item
+// materialization AT decode time to maxItems while periodically checking ctx.Err() (K2).
+func decodeK8sListPageBoundedReader(ctx context.Context, r io.Reader, expectedAPI, expectedKind string, maxItems int) (k8sBoundedListPage, error) {
 	if maxItems <= 0 {
 		maxItems = 1
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec := json.NewDecoder(r)
 	tok, err := dec.Token()
 	if err != nil {
 		return k8sBoundedListPage{}, err
@@ -477,13 +536,48 @@ func decodeK8sListPageBounded(ctx context.Context, raw []byte, expectedAPI, expe
 				page.VersionKindMismatch = true
 			}
 		case "metadata":
-			var meta struct {
-				Continue string `json:"continue"`
-			}
-			if err := dec.Decode(&meta); err != nil {
+			metaTok, err := dec.Token()
+			if err != nil {
 				return page, err
 			}
-			page.Continue = meta.Continue
+			if metaTok == nil {
+				continue
+			}
+			metaDelim, ok := metaTok.(json.Delim)
+			if !ok || metaDelim != '{' {
+				return page, errors.New("expected metadata object")
+			}
+			for dec.More() {
+				if ctx != nil && ctx.Err() != nil {
+					return page, ctx.Err()
+				}
+				mkTok, err := dec.Token()
+				if err != nil {
+					return page, err
+				}
+				mk, ok := mkTok.(string)
+				if !ok {
+					return page, errors.New("expected string key in metadata")
+				}
+				if mk == "continue" {
+					var c string
+					if err := dec.Decode(&c); err != nil {
+						return page, err
+					}
+					if len(c) > maxK8sContinueBytes {
+						page.ExceededItemCap = true
+						return page, nil
+					}
+					page.Continue = c
+				} else {
+					if err := skipK8sJSONValue(ctx, dec, 1); err != nil {
+						return page, err
+					}
+				}
+			}
+			if _, err := dec.Token(); err != nil {
+				return page, err
+			}
 		case "items":
 			if page.VersionKindMismatch {
 				// Avoid decoding any items when APIVersion/Kind already failed K-10 check.
@@ -519,7 +613,7 @@ func decodeK8sListPageBounded(ctx context.Context, raw []byte, expectedAPI, expe
 				return page, err
 			}
 		default:
-			if err := skipK8sJSONValue(dec); err != nil {
+			if err := skipK8sJSONValue(ctx, dec, 1); err != nil {
 				return page, err
 			}
 		}
@@ -665,10 +759,10 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 	sort.Strings(namespaces)
 
 	// 2. Query CronJobs + Jobs per namespace in deterministic sorted waves of `workers`
-	// namespaces with shared global CronJob and Job budgets (K-7, K-8, K1).
-	// Committing wave results in sorted namespace order guarantees deterministic
-	// survivor selection and prevents false "cluster has more" when the cluster
-	// hits exact maxCJs with zero remaining items.
+	// namespaces with shared atomic global Jobs budget and bounded in-wave CronJob
+	// concurrency (K-7, K-8, K1). Committing wave results in sorted namespace order
+	// preserves deterministic CronJob survivor selection while guaranteeing total
+	// loaded Jobs never exceed maxJobsCluster even with workers > 1.
 	if workers > len(namespaces) {
 		workers = len(namespaces)
 	}
@@ -689,11 +783,13 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 	coveredNS := 0
 	perJobDroppedTotal := 0
 	jobCapReached := false
-	jobsBudgetHit := false
-	remainingJobs := maxJobsCluster
 	unscannedNS := 0
 
-	for waveStart := 0; waveStart < len(namespaces); waveStart += workers {
+	var remainingJobsAtom atomic.Int64
+	remainingJobsAtom.Store(int64(maxJobsCluster))
+	var globalJobsHit atomic.Bool
+
+	for waveStart := 0; waveStart < len(namespaces); {
 		if workCtx.Err() != nil {
 			timedOutNS += len(namespaces) - waveStart
 			break
@@ -707,23 +803,26 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 			break
 		}
 
-		waveEnd := waveStart + workers
+		// Bound wave width to remainingCJs when remainingCJs < workers so we do
+		// not launch excess namespace fetches past the remaining CronJob budget (K1).
+		waveWidth := workers
+		if remainingCJs < waveWidth {
+			waveWidth = remainingCJs
+		}
+		waveEnd := waveStart + waveWidth
 		if waveEnd > len(namespaces) {
 			waveEnd = len(namespaces)
 		}
 		waveLen := waveEnd - waveStart
 		waveResults := make([]k8sNSResult, waveLen)
-		// Allow each namespace in the wave at most remainingCJs + 1? No: pass exact
-		// remainingCJs so listK8sCronJobsInNS stops at remainingCJs and flags
-		// cjCappedByBudget ONLY if a (remainingCJs+1)-th item or continue token exists.
-		waveJobsCap := maxJobsNS
-		if remainingJobs < waveJobsCap {
-			waveJobsCap = remainingJobs
-		}
-		if waveJobsCap < 0 {
-			waveJobsCap = 0
-		}
 
+		// Per-namespace CronJob work cap within the wave: split evenly when a
+		// wave has multiple namespaces? No — a single namespace may legitimately
+		// hold all remainingCJs while siblings hold 0. Bounding waveWidth to
+		// min(workers, remainingCJs) and using an in-wave atomic work ceiling
+		// (remainingCJs + waveLen - 1? No: exact remainingCJs per namespace,
+		// capped at maxCJs) keeps work bounded to at most workers * remainingCJs
+		// while never falsely dropping CronJobs from the first namespace.
 		var wg sync.WaitGroup
 		for i := 0; i < waveLen; i++ {
 			idx := i
@@ -735,16 +834,18 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 					waveResults[idx] = k8sNSResult{namespace: ns, timedOut: true}
 					return
 				}
-				waveResults[idx] = p.loadNamespace(workCtx, batchClient, ns, pageSize, maxPages, remainingCJs, waveJobsCap, now)
+				waveResults[idx] = p.loadNamespace(workCtx, batchClient, ns, pageSize, maxPages, remainingCJs, maxJobsNS, &remainingJobsAtom, &globalJobsHit, now)
 			}()
 		}
 		wg.Wait()
+		waveStart = waveEnd
 
-		// Commit wave results strictly in sorted namespace order (K1 determinism).
+		// Commit wave results strictly in sorted namespace order (K1 determinism),
+		// preserving warnings even from namespaces after the CronJob cap is hit.
 		stopWaves := false
-		for i, r := range waveResults {
+		for _, r := range waveResults {
+			warnings = append(warnings, r.warnings...)
 			if len(allJobs) >= maxCJs {
-				// Budget already filled by an earlier namespace in this wave.
 				if len(r.jobs) > 0 || r.cjCappedByBudget {
 					if !jobCapReached {
 						jobCapReached = true
@@ -753,15 +854,11 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 						warnings = append(warnings, fmt.Sprintf("k8s: truncated at %d CronJobs (cluster has more)", maxCJs))
 					}
 					stopWaves = true
-					break
 				}
-				// Later namespace in the same wave had 0 CronJobs; keep scanning if
-				// there are still later namespaces in this wave, or finish cleanly.
 				continue
 			}
 
 			skipped += r.skippedCount
-			warnings = append(warnings, r.warnings...)
 			if r.timedOut {
 				timedOutNS++
 			}
@@ -776,7 +873,7 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 				truncatedCount += r.truncatedCount
 			}
 			if r.jobsCappedGlobal {
-				jobsBudgetHit = true
+				globalJobsHit.Store(true)
 				truncated = true
 			}
 			if r.historyCovered {
@@ -786,13 +883,6 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 			if r.strayCount > 0 {
 				unattributedTotal += r.strayCount
 				unattributedByNS[r.namespace] = r.strayCount
-			}
-			remainingJobs -= r.loadedJobsCount
-			if remainingJobs <= 0 && r.loadedJobsCount > 0 {
-				remainingJobs = 0
-				if r.truncated {
-					jobsBudgetHit = true
-				}
 			}
 
 			for _, j := range r.jobs {
@@ -814,11 +904,6 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 				truncatedCount += len(allJobs)
 				warnings = append(warnings, fmt.Sprintf("k8s: truncated at %d CronJobs (cluster has more)", maxCJs))
 				stopWaves = true
-				break
-			}
-			if stopWaves {
-				_ = i
-				break
 			}
 		}
 		if stopWaves {
@@ -832,7 +917,7 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 		truncatedCount += len(allJobs)
 		warnings = append(warnings, fmt.Sprintf("k8s: reached %d CronJob cap; %d remaining namespace(s) not scanned", maxCJs, unscannedNS))
 	}
-	if jobsBudgetHit {
+	if globalJobsHit.Load() {
 		truncated = true
 		warnings = append(warnings, fmt.Sprintf("k8s: global Job history cap (%d) reached; remaining namespaces omitted Job history", maxJobsCluster))
 	}
@@ -900,21 +985,12 @@ func listK8sNamespaces(ctx context.Context, coreClient rest.Interface, pageSize,
 			}
 			return nil, false, skipped, warns.Slice(), ctx.Err()
 		}
-		raw, getErr := doK8sRawList(ctx, coreClient, "", "namespaces", pageSize, cont)
-		if getErr != nil {
-			if len(namespaces) > 0 {
-				warns.Add(fmt.Sprintf("k8s: namespace pagination stopped early: %s", sanitizeK8sErr(getErr)))
-				truncated = true
-				return namespaces, truncated, skipped, warns.Slice(), nil
+		pageObj, streamErr := streamK8sListPage(ctx, coreClient, "", "namespaces", pageSize, cont, "v1", "NamespaceList", maxItems)
+		if streamErr != nil {
+			if errors.Is(streamErr, errK8sPageTooLarge) {
+				return nil, false, skipped, warns.Slice(), fmt.Errorf("namespace list response exceeds %d-byte cap", maxK8sResponseBytes)
 			}
-			return nil, false, skipped, warns.Slice(), getErr
-		}
-		if len(raw) > maxK8sResponseBytes {
-			return nil, false, skipped, warns.Slice(), fmt.Errorf("namespace list response exceeds %d-byte cap", maxK8sResponseBytes)
-		}
-		pageObj, uErr := decodeK8sListPageBounded(ctx, raw, "v1", "NamespaceList", maxItems)
-		if uErr != nil {
-			if errors.Is(uErr, context.DeadlineExceeded) || errors.Is(uErr, context.Canceled) || ctx.Err() != nil {
+			if errors.Is(streamErr, context.DeadlineExceeded) || errors.Is(streamErr, context.Canceled) || ctx.Err() != nil {
 				if len(namespaces) > 0 {
 					truncated = true
 					warns.Add(fmt.Sprintf("k8s: namespace discovery timed out at %d namespaces", len(namespaces)))
@@ -922,7 +998,12 @@ func listK8sNamespaces(ctx context.Context, coreClient rest.Interface, pageSize,
 				}
 				return nil, false, skipped, warns.Slice(), ctx.Err()
 			}
-			return nil, false, skipped, warns.Slice(), fmt.Errorf("invalid namespace list JSON: %w", uErr)
+			if len(namespaces) > 0 {
+				warns.Add(fmt.Sprintf("k8s: namespace pagination stopped early: %s", sanitizeK8sErr(streamErr)))
+				truncated = true
+				return namespaces, truncated, skipped, warns.Slice(), nil
+			}
+			return nil, false, skipped, warns.Slice(), streamErr
 		}
 		if pageObj.VersionKindMismatch {
 			return nil, false, skipped, warns.Slice(), fmt.Errorf("unexpected namespace list version/kind %q/%q", core.SanitizeText(pageObj.APIVersion), core.SanitizeText(pageObj.Kind))
@@ -977,7 +1058,7 @@ func listK8sNamespaces(ctx context.Context, coreClient rest.Interface, pageSize,
 	return namespaces, truncated, skipped, warns.Slice(), nil
 }
 
-func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxCJs, maxJobsBudget int, now time.Time) (res k8sNSResult) {
+func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxCJs, maxJobsNS int, remainingJobs *atomic.Int64, globalJobsHit *atomic.Bool, now time.Time) (res k8sNSResult) {
 	res = k8sNSResult{namespace: ns}
 	nsWarns := newK8sWarningCapper(maxK8sWarningsInline)
 	defer func() {
@@ -1013,13 +1094,13 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 		}
 	}
 	if len(cronJobs) == 0 {
-		if maxJobsBudget <= 0 {
+		if remainingJobs != nil && remainingJobs.Load() <= 0 {
 			res.jobsCappedGlobal = true
 			res.truncated = true
 			return res
 		}
-		// Still inspect Jobs (within global Job budget) to count stray Jobs and surface partial RBAC/skew errors.
-		jobsInNS, jTrunc, jSkipped, jWarns, jErr := listK8sJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxJobsBudget)
+		// Still inspect Jobs (within shared global Job budget) to count stray Jobs and surface partial RBAC/skew errors.
+		jobsInNS, jTrunc, jSkipped, jWarns, jErr := listK8sJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxJobsNS, remainingJobs, globalJobsHit)
 		res.loadedJobsCount = len(jobsInNS)
 		res.skippedCount += jSkipped
 		nsWarns.AddAll(jWarns)
@@ -1045,19 +1126,19 @@ func (p *K8sProvider) loadNamespace(ctx context.Context, batchClient rest.Interf
 		return res
 	}
 
-	// 2. List batch/v1 Jobs in ns for run history (bounded by remaining global Jobs budget; K-5, K-6, K-7, K1).
+	// 2. List batch/v1 Jobs in ns for run history (bounded by shared global Jobs budget; K-5, K-6, K-7, K1).
 	var jobsInNS []k8sSafeJob
 	var jTrunc bool
 	var jSkipped int
 	var jWarns []string
 	var jErr error
 	jobsHistoryUncovered := false
-	if maxJobsBudget <= 0 {
+	if remainingJobs != nil && remainingJobs.Load() <= 0 {
 		jobsHistoryUncovered = true
 		res.jobsCappedGlobal = true
 		res.truncated = true
 	} else {
-		jobsInNS, jTrunc, jSkipped, jWarns, jErr = listK8sJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxJobsBudget)
+		jobsInNS, jTrunc, jSkipped, jWarns, jErr = listK8sJobsInNS(ctx, batchClient, ns, pageSize, maxPages, maxJobsNS, remainingJobs, globalJobsHit)
 		res.loadedJobsCount = len(jobsInNS)
 		res.skippedCount += jSkipped
 		nsWarns.AddAll(jWarns)
@@ -1307,20 +1388,16 @@ func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns str
 		if ctx.Err() != nil {
 			return out, len(out) > 0, false, skipped, warns.Slice(), ctx.Err()
 		}
-		raw, getErr := doK8sRawList(ctx, batchClient, ns, "cronjobs", pageSize, cont)
-		if getErr != nil {
-			return out, len(out) > 0, false, skipped, warns.Slice(), getErr
-		}
-		if len(raw) > maxK8sResponseBytes {
-			warns.Add(fmt.Sprintf("k8s namespace %s: cronjobs page exceeded %d-byte cap", core.SanitizeText(ns), maxK8sResponseBytes))
-			return out, true, false, skipped, warns.Slice(), nil
-		}
-		pageObj, uErr := decodeK8sListPageBounded(ctx, raw, "batch/v1", "CronJobList", maxItems)
-		if uErr != nil {
-			if errors.Is(uErr, context.DeadlineExceeded) || errors.Is(uErr, context.Canceled) || ctx.Err() != nil {
+		pageObj, streamErr := streamK8sListPage(ctx, batchClient, ns, "cronjobs", pageSize, cont, "batch/v1", "CronJobList", maxItems)
+		if streamErr != nil {
+			if errors.Is(streamErr, errK8sPageTooLarge) {
+				warns.Add(fmt.Sprintf("k8s namespace %s: cronjobs page exceeded %d-byte cap", core.SanitizeText(ns), maxK8sResponseBytes))
+				return out, true, false, skipped, warns.Slice(), nil
+			}
+			if errors.Is(streamErr, context.DeadlineExceeded) || errors.Is(streamErr, context.Canceled) || ctx.Err() != nil {
 				return out, true, false, skipped, warns.Slice(), ctx.Err()
 			}
-			return out, len(out) > 0, false, skipped, warns.Slice(), fmt.Errorf("malformed CronJobList JSON: %w", uErr)
+			return out, len(out) > 0, false, skipped, warns.Slice(), streamErr
 		}
 		// K-10: reject API/kind skew rather than guess-parsing.
 		if pageObj.VersionKindMismatch {
@@ -1371,7 +1448,7 @@ func listK8sCronJobsInNS(ctx context.Context, batchClient rest.Interface, ns str
 	return out, truncated, false, skipped, warns.Slice(), nil
 }
 
-func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxJobs int) (out []k8sSafeJob, truncated bool, skipped int, warnings []string, err error) {
+func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string, pageSize, maxPages, maxJobs int, remainingJobs *atomic.Int64, globalJobsHit *atomic.Bool) (out []k8sSafeJob, truncated bool, skipped int, warnings []string, err error) {
 	warns := newK8sWarningCapper(maxK8sWarningsInline)
 	maxItems := maxK8sPageItems(pageSize)
 	cont := ""
@@ -1379,20 +1456,16 @@ func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string,
 		if ctx.Err() != nil {
 			return out, len(out) > 0, skipped, warns.Slice(), ctx.Err()
 		}
-		raw, getErr := doK8sRawList(ctx, batchClient, ns, "jobs", pageSize, cont)
-		if getErr != nil {
-			return out, len(out) > 0, skipped, warns.Slice(), getErr
-		}
-		if len(raw) > maxK8sResponseBytes {
-			warns.Add(fmt.Sprintf("k8s namespace %s: jobs page exceeded %d-byte cap", core.SanitizeText(ns), maxK8sResponseBytes))
-			return out, true, skipped, warns.Slice(), nil
-		}
-		pageObj, uErr := decodeK8sListPageBounded(ctx, raw, "batch/v1", "JobList", maxItems)
-		if uErr != nil {
-			if errors.Is(uErr, context.DeadlineExceeded) || errors.Is(uErr, context.Canceled) || ctx.Err() != nil {
+		pageObj, streamErr := streamK8sListPage(ctx, batchClient, ns, "jobs", pageSize, cont, "batch/v1", "JobList", maxItems)
+		if streamErr != nil {
+			if errors.Is(streamErr, errK8sPageTooLarge) {
+				warns.Add(fmt.Sprintf("k8s namespace %s: jobs page exceeded %d-byte cap", core.SanitizeText(ns), maxK8sResponseBytes))
+				return out, true, skipped, warns.Slice(), nil
+			}
+			if errors.Is(streamErr, context.DeadlineExceeded) || errors.Is(streamErr, context.Canceled) || ctx.Err() != nil {
 				return out, true, skipped, warns.Slice(), ctx.Err()
 			}
-			return out, len(out) > 0, skipped, warns.Slice(), fmt.Errorf("malformed JobList JSON: %w", uErr)
+			return out, len(out) > 0, skipped, warns.Slice(), streamErr
 		}
 		// K-10: reject API/kind skew rather than guess-parsing.
 		if pageObj.VersionKindMismatch {
@@ -1421,6 +1494,18 @@ func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string,
 				warns.Add(fmt.Sprintf("k8s namespace %s: job history truncated at %d Jobs", core.SanitizeText(ns), maxJobs))
 				return out, truncated, skipped, warns.Slice(), nil
 			}
+			// K1: Claim 1 slot from the shared global Jobs budget across concurrent
+			// workers BEFORE retaining the Job so a wave never overshoots maxJobsTotal.
+			if remainingJobs != nil {
+				if remainingJobs.Add(-1) < 0 {
+					remainingJobs.Add(1)
+					truncated = true
+					if globalJobsHit != nil {
+						globalJobsHit.Store(true)
+					}
+					return out, truncated, skipped, warns.Slice(), nil
+				}
+			}
 			out = append(out, job)
 		}
 		if pageObj.ExceededItemCap || pageObj.Continue == "" {
@@ -1429,6 +1514,13 @@ func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string,
 		if len(out) >= maxJobs {
 			truncated = true
 			warns.Add(fmt.Sprintf("k8s namespace %s: job history truncated at %d Jobs", core.SanitizeText(ns), maxJobs))
+			return out, truncated, skipped, warns.Slice(), nil
+		}
+		if remainingJobs != nil && remainingJobs.Load() <= 0 {
+			truncated = true
+			if globalJobsHit != nil {
+				globalJobsHit.Store(true)
+			}
 			return out, truncated, skipped, warns.Slice(), nil
 		}
 		if pageObj.Continue == cont {
@@ -1445,7 +1537,10 @@ func listK8sJobsInNS(ctx context.Context, batchClient rest.Interface, ns string,
 	return out, truncated, skipped, warns.Slice(), nil
 }
 
-func doK8sRawList(ctx context.Context, client rest.Interface, ns, resource string, limit int, cont string) ([]byte, error) {
+// streamK8sListPage streams a single paginated Kubernetes *List response directly
+// through a byte-capped reader into decodeK8sListPageBoundedReader so the full
+// 8 MiB response is never buffered before item-cap enforcement (K2).
+func streamK8sListPage(ctx context.Context, client rest.Interface, ns, resource string, limit int, cont, expectedAPI, expectedKind string, maxItems int) (k8sBoundedListPage, error) {
 	req := client.Get().Resource(resource).Param("limit", strconv.Itoa(limit))
 	if ns != "" {
 		req = req.Namespace(ns)
@@ -1455,14 +1550,18 @@ func doK8sRawList(ctx context.Context, client rest.Interface, ns, resource strin
 	}
 	rc, err := req.Stream(ctx)
 	if err != nil {
-		return nil, err
+		return k8sBoundedListPage{}, err
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(io.LimitReader(rc, maxK8sResponseBytes+1))
-	if err != nil {
-		return nil, err
+	lr := &k8sCountingLimitReader{r: rc, limit: maxK8sResponseBytes}
+	page, decErr := decodeK8sListPageBoundedReader(ctx, lr, expectedAPI, expectedKind, maxItems)
+	if decErr != nil {
+		if lr.exceeded || errors.Is(decErr, errK8sPageTooLarge) {
+			return k8sBoundedListPage{}, errK8sPageTooLarge
+		}
+		return k8sBoundedListPage{}, decErr
 	}
-	return data, nil
+	return page, nil
 }
 
 func checkItemVersionKind(raw []byte, expectedAPI, expectedKind string) (nameHint string, err error) {

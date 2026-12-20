@@ -112,6 +112,7 @@ const (
 	DriftClean   DriftState = "clean"
 	DriftDrifted DriftState = "drifted"
 	DriftMissing DriftState = "missing"
+	DriftUnknown DriftState = "unknown"
 )
 
 // HumanApprover is a sealed capability proving that an approval, rejection,
@@ -251,9 +252,22 @@ func ResolveProposalsPath(override string) (string, error) {
 }
 
 // rejectControlOrNewline rejects NUL, CR, LF, ESC, ASCII C0/DEL, C1 controls,
-// BiDi overrides/isolates, zero-width spoofing runes, and invalid UTF-8 in fields
-// that land in systemd units, crontabs, YAML, or approval previews (EB-3, EB-4).
+// BiDi overrides/isolates, and blocked invisible format runes in prose fields
+// (Title, Reason, Proposer, ApprovedBy, History), preserving ZWNJ (\u200C) and
+// ZWJ (\u200D) consistently with TUI IsBlockedControlRune for joined scripts.
 func rejectControlOrNewline(field, s string) error {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || IsBlockedControlRune(r) {
+			return fmt.Errorf("%s contains forbidden control, bidi, or invisible format character (EB-3/EB-4)", field)
+		}
+	}
+	return nil
+}
+
+// rejectCommandControlOrSpoof additionally rejects ZWNJ (\u200C) and ZWJ (\u200D)
+// in executable commands, schedule expressions, and file paths so invisible
+// joiners cannot visually spoof exported artifacts (M4, EB-3/EB-4).
+func rejectCommandControlOrSpoof(field, s string) error {
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f || IsBlockedControlRune(r) || r == '\u200C' || r == '\u200D' {
 			return fmt.Errorf("%s contains forbidden control, bidi, or invisible format character (EB-3/EB-4)", field)
@@ -342,11 +356,19 @@ func validateStoredProposal(p Proposal) error {
 	if err := rejectControlOrNewline("proposal title", p.Job.Title); err != nil {
 		return fmt.Errorf("proposal %s: %w", p.ID, err)
 	}
+	// Cap auxiliary JobSpec metadata fields so no single stored string can
+	// inflate unchecked up to the 4 MiB file limit (M2).
+	if len(p.Job.Source) > maxJobKeyBytes || len(p.Job.Owner) > maxJobSpecOwnerBytes ||
+		len(p.Job.Namespace) > maxJobSpecOwnerBytes || len(p.Job.ScheduleLabel) > maxJobSpecScheduleLabelBytes ||
+		len(p.Job.RawSourceRef) > maxJobSpecRawSourceRefBytes || len(p.Job.TargetUnit) > 255 ||
+		len(p.Job.Color) > maxJobSpecColorBytes || len(p.Job.ConcurrencyPolicy) > 32 {
+		return fmt.Errorf("proposal %s auxiliary job metadata exceeds field bounds", p.ID)
+	}
 	if len(p.Job.RawSchedule) > maxJobSpecRawScheduleBytes {
 		return fmt.Errorf("proposal %s raw_schedule exceeds %d-byte limit", p.ID, maxJobSpecRawScheduleBytes)
 	}
 	if p.Job.RawSchedule != "" {
-		if err := rejectControlOrNewline("proposal raw_schedule", p.Job.RawSchedule); err != nil {
+		if err := rejectCommandControlOrSpoof("proposal raw_schedule", p.Job.RawSchedule); err != nil {
 			return fmt.Errorf("proposal %s: %w", p.ID, err)
 		}
 	}
@@ -523,6 +545,9 @@ func validateStoredProposal(p Proposal) error {
 			if len(p.Export.WrittenPaths) > 1 {
 				return fmt.Errorf("proposal %s k8s_yaml export has unexpected extra written_paths", p.ID)
 			}
+			if p.State == ProposalExported && len(p.Export.WrittenPaths) != 1 {
+				return fmt.Errorf("proposal %s exported k8s_yaml record must include exactly 1 written_path", p.ID)
+			}
 			if len(p.Export.WrittenPaths) == 1 {
 				if strings.TrimSpace(p.K8sOutputPath) == "" {
 					return fmt.Errorf("proposal %s export has written_paths without k8s_output_path", p.ID)
@@ -542,6 +567,9 @@ func validateStoredProposal(p Proposal) error {
 		case ExportTargetSystemd:
 			if len(p.Export.WrittenPaths) > 2 {
 				return fmt.Errorf("proposal %s systemd export exceeds 2 written_paths", p.ID)
+			}
+			if p.State == ProposalExported && len(p.Export.WrittenPaths) != 2 {
+				return fmt.Errorf("proposal %s exported systemd record must include 2 written_paths", p.ID)
 			}
 			svcName, tmrName := systemdUnitNames(p.ID)
 			seenUnits := make(map[string]struct{}, 2)
@@ -586,7 +614,7 @@ func validateExportCommand(cmd string, target ExportTargetKind) error {
 	if len(cmd) > maxProposalCommandBytes {
 		return fmt.Errorf("job command exceeds %d-byte limit (EB-14)", maxProposalCommandBytes)
 	}
-	if err := rejectControlOrNewline("job command", cmd); err != nil {
+	if err := rejectCommandControlOrSpoof("job command", cmd); err != nil {
 		return err
 	}
 	// EB-4: Unforgeable crontab block markers — reject any marker substring regardless of spacing.
@@ -645,12 +673,40 @@ func ComputeProposalContentHash(p Proposal) (string, error) {
 }
 
 // ProposalStore manages the proposals.json system of record under ConfigStore
-// security rules (held-dirFD O_NOFOLLOW, 0600 atomic write, corruption pauses
-// writes, and serialized in-process + advisory file locking; EB-15, EB-18).
+// security rules (held-dirFD O_NOFOLLOW, 0600 atomic write, corruption/quarantine
+// pauses writes, and context-cancelable in-process + advisory file locking; EB-15, EB-18).
 type ProposalStore struct {
-	path  string
-	nowFn func() time.Time
-	mu    sync.Mutex
+	path   string
+	nowFn  func() time.Time
+	muOnce sync.Once
+	muCh   chan struct{}
+}
+
+func (s *ProposalStore) initMu() {
+	s.muOnce.Do(func() {
+		s.muCh = make(chan struct{}, 1)
+	})
+}
+
+func (s *ProposalStore) lockCtx(ctx context.Context) error {
+	s.initMu()
+	if ctx == nil {
+		s.muCh <- struct{}{}
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case s.muCh <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *ProposalStore) unlock() {
+	<-s.muCh
 }
 
 // NewProposalStore creates a ProposalStore bound to path (or default XDG path if empty).
@@ -659,10 +715,12 @@ func NewProposalStore(path string) (*ProposalStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ProposalStore{
+	s := &ProposalStore{
 		path:  resolved,
 		nowFn: time.Now,
-	}, nil
+	}
+	s.initMu()
+	return s, nil
 }
 
 // Path returns the resolved proposals.json file path.
@@ -680,60 +738,117 @@ func (s *ProposalStore) now() time.Time {
 	return time.Now().UTC()
 }
 
-// loadLocked reads and strictly validates proposals.json. Missing files return
-// an empty slice with nil error. Corrupt/unsafe files return an error so all
-// mutations refuse and never clobber the user's file (EB-18).
+// loadLocked reads and strictly validates proposals.json for mutating operations.
+// Any structural corruption or quarantined invalid proposal pauses writes so
+// proposals.json is never clobbered (EB-18).
 func (s *ProposalStore) loadLocked() ([]Proposal, []string, error) {
+	ps, warns, quarantinedIDs, err := s.loadLockedContext(context.Background(), false)
+	_ = quarantinedIDs
+	return ps, warns, err
+}
+
+// loadLockedContext reads proposals.json honoring ctx cancellation.
+// Structural file/JSON/schema errors always fail closed. When allowQuarantine is
+// true (read paths: ListContext/GetContext), individual invalid proposals are
+// quarantined with loud sanitized warnings instead of bricking the entire store,
+// while mutating paths (allowQuarantine == false) still refuse writes until
+// quarantined entries are repaired so proposals.json is never clobbered (EB-18).
+func (s *ProposalStore) loadLockedContext(ctx context.Context, allowQuarantine bool) ([]Proposal, []string, map[string]string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
+	}
 	f, dirWarns, err := openConfigFileReadOnlyWithLimit(s.path, maxProposalsFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, dirWarns, nil
+			return nil, dirWarns, nil, nil
 		}
-		return nil, dirWarns, fmt.Errorf("open proposals store: %w", err)
+		return nil, dirWarns, nil, fmt.Errorf("open proposals store: %w", err)
 	}
 	defer f.Close()
 
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, dirWarns, nil, err
+		}
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxProposalsFileBytes+1))
 	if err != nil {
-		return nil, dirWarns, fmt.Errorf("read proposals store: %w", err)
+		return nil, dirWarns, nil, fmt.Errorf("read proposals store: %w", err)
 	}
 	if len(data) > maxProposalsFileBytes {
-		return nil, dirWarns, fmt.Errorf("proposals store exceeds %d-byte limit", maxProposalsFileBytes)
+		return nil, dirWarns, nil, fmt.Errorf("proposals store exceeds %d-byte limit", maxProposalsFileBytes)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return nil, dirWarns, errors.New("proposals store is empty/corrupt; refusing writes (EB-18)")
+		return nil, dirWarns, nil, errors.New("proposals store is empty/corrupt; refusing writes (EB-18)")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, dirWarns, nil, err
+		}
 	}
 	if err := rejectDuplicateJSONKeys(data, maxDumpJSONDepth); err != nil {
-		return nil, dirWarns, fmt.Errorf("parse proposals store: %w", err)
+		return nil, dirWarns, nil, fmt.Errorf("parse proposals store: %w", err)
 	}
 
 	var env proposalsFileEnvelope
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&env); err != nil {
-		return nil, dirWarns, fmt.Errorf("parse proposals store: %w", err)
+		return nil, dirWarns, nil, fmt.Errorf("parse proposals store: %w", err)
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, dirWarns, errors.New("proposals store contains trailing data")
+		return nil, dirWarns, nil, errors.New("proposals store contains trailing data")
 	}
 	if env.SchemaVersion != currentProposalsSchemaVersion {
-		return nil, dirWarns, fmt.Errorf("unsupported proposals store schema_version %d", env.SchemaVersion)
+		return nil, dirWarns, nil, fmt.Errorf("unsupported proposals store schema_version %d", env.SchemaVersion)
 	}
 	if len(env.Proposals) > MaxTotalProposals {
-		return nil, dirWarns, fmt.Errorf("proposals store exceeds %d proposal cap", MaxTotalProposals)
+		return nil, dirWarns, nil, fmt.Errorf("proposals store exceeds %d proposal cap", MaxTotalProposals)
 	}
+
+	valid := make([]Proposal, 0, len(env.Proposals))
+	warns := append([]string(nil), dirWarns...)
+	quarantined := make(map[string]string)
 	seenID := make(map[string]struct{}, len(env.Proposals))
-	for _, p := range env.Proposals {
-		if err := validateStoredProposal(p); err != nil {
-			return nil, dirWarns, err
+	firstErr := error(nil)
+	for i, p := range env.Proposals {
+		if i&63 == 0 && ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, warns, quarantined, err
+			}
 		}
-		if _, dup := seenID[p.ID]; dup {
-			return nil, dirWarns, fmt.Errorf("duplicate proposal id %q in store", p.ID)
+		var entryErr error
+		if err := validateStoredProposal(p); err != nil {
+			entryErr = err
+		} else if _, dup := seenID[p.ID]; dup {
+			entryErr = fmt.Errorf("duplicate proposal id %q in store", p.ID)
+		}
+		if entryErr != nil {
+			if !allowQuarantine {
+				return nil, warns, quarantined, entryErr
+			}
+			if firstErr == nil {
+				firstErr = entryErr
+			}
+			key := SanitizeText(p.ID)
+			if key == "" {
+				key = fmt.Sprintf("#%d", i)
+			}
+			msg := TruncateUTF8Bytes(SanitizeText(entryErr.Error()), 240)
+			quarantined[key] = msg
+			if len(warns) < maxProviderWarnings {
+				warns = append(warns, fmt.Sprintf("proposals store: quarantined invalid proposal %s (%s)", key, msg))
+			}
+			continue
 		}
 		seenID[p.ID] = struct{}{}
+		valid = append(valid, p)
 	}
-	return env.Proposals, dirWarns, nil
+	_ = firstErr
+	return valid, warns, quarantined, nil
 }
 
 func (s *ProposalStore) saveLocked(proposals []Proposal) error {
@@ -766,11 +881,10 @@ func (s *ProposalStore) withLockContext(ctx context.Context, fn func() error) er
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := s.lockCtx(ctx); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -821,25 +935,18 @@ func (s *ProposalStore) List() ([]Proposal, []string, error) {
 	return s.ListContext(context.Background())
 }
 
-// ListContext is like List but honors ctx cancellation before loading the store (P1).
+// ListContext is like List but honors ctx cancellation across mutex wait and
+// store load (P1) and quarantines individual invalid entries with warnings so
+// one poisoned/legacy proposal never blinds reads of valid entries.
 func (s *ProposalStore) ListContext(ctx context.Context) ([]Proposal, []string, error) {
 	if s == nil {
 		return nil, nil, errors.New("proposal store is nil")
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
+	if err := s.lockCtx(ctx); err != nil {
+		return nil, nil, err
 	}
-	s.mu.Lock()
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			s.mu.Unlock()
-			return nil, nil, err
-		}
-	}
-	ps, warns, err := s.loadLocked()
-	s.mu.Unlock()
+	ps, warns, _, err := s.loadLockedContext(ctx, true)
+	s.unlock()
 	if err != nil {
 		return nil, warns, err
 	}
@@ -856,7 +963,7 @@ func (s *ProposalStore) Get(id string) (Proposal, error) {
 	return s.GetContext(context.Background(), id)
 }
 
-// GetContext is like Get but honors ctx cancellation before loading the store (P1).
+// GetContext is like Get but honors ctx cancellation across mutex wait and store load (P1).
 func (s *ProposalStore) GetContext(ctx context.Context, id string) (Proposal, error) {
 	if s == nil {
 		return Proposal{}, errors.New("proposal store is nil")
@@ -864,20 +971,11 @@ func (s *ProposalStore) GetContext(ctx context.Context, id string) (Proposal, er
 	if err := validateProposalID(id); err != nil {
 		return Proposal{}, err
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return Proposal{}, err
-		}
+	if err := s.lockCtx(ctx); err != nil {
+		return Proposal{}, err
 	}
-	s.mu.Lock()
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			s.mu.Unlock()
-			return Proposal{}, err
-		}
-	}
-	ps, _, err := s.loadLocked()
-	s.mu.Unlock()
+	ps, _, quarantined, err := s.loadLockedContext(ctx, true)
+	s.unlock()
 	if err != nil {
 		return Proposal{}, err
 	}
@@ -885,6 +983,9 @@ func (s *ProposalStore) GetContext(ctx context.Context, id string) (Proposal, er
 		if p.ID == id {
 			return p, nil
 		}
+	}
+	if reason, bad := quarantined[id]; bad {
+		return Proposal{}, fmt.Errorf("proposal %q is quarantined due to invalid store record: %s", id, reason)
 	}
 	return Proposal{}, fmt.Errorf("proposal %q not found", id)
 }
@@ -1032,9 +1133,11 @@ func (s *ProposalStore) ProposeContext(ctx context.Context, in ProposeInput) (Pr
 		return Proposal{}, err
 	}
 	if s != nil {
-		s.mu.Lock()
-		prePS, _, preErr := s.loadLocked()
-		s.mu.Unlock()
+		if err := s.lockCtx(ctx); err != nil {
+			return Proposal{}, err
+		}
+		prePS, _, _, preErr := s.loadLockedContext(ctx, false)
+		s.unlock()
 		if preErr != nil {
 			return Proposal{}, preErr
 		}
@@ -1089,7 +1192,7 @@ func (s *ProposalStore) ProposeContext(ctx context.Context, in ProposeInput) (Pr
 	if err := ctx.Err(); err != nil {
 		return Proposal{}, err
 	}
-	if _, err := RenderProposalPreview(prop, ExportOptions{}, now); err != nil {
+	if _, err := RenderProposalPreviewContext(ctx, prop, ExportOptions{}, now); err != nil {
 		return Proposal{}, err
 	}
 
@@ -1126,9 +1229,20 @@ func (s *ProposalStore) ProposeContext(ctx context.Context, in ProposeInput) (Pr
 	return prop, nil
 }
 
-// RenderProposalPreview generates the complete human approval preview (human
+// RenderProposalPreview generates the complete approval preview (human
 // schedule, next 3 runs, past-first-run flag, exact artifact text, and drift status).
 func RenderProposalPreview(p Proposal, opts ExportOptions, now time.Time) (ProposalPreview, error) {
+	return RenderProposalPreviewContext(context.Background(), p, opts, now)
+}
+
+// RenderProposalPreviewContext is like RenderProposalPreview but honors ctx cancellation (P1).
+func RenderProposalPreviewContext(ctx context.Context, p Proposal, opts ExportOptions, now time.Time) (ProposalPreview, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ProposalPreview{}, err
+	}
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -1151,7 +1265,7 @@ func RenderProposalPreview(p Proposal, opts ExportOptions, now time.Time) (Propo
 		prev.ArtifactHash = artHash
 		if p.Export != nil {
 			if unitDir, dErr := ResolveSystemdUserUnitDir(opts.SystemdUnitDir); dErr == nil {
-				prev.Drift, prev.DriftDetail = checkSystemdDrift(p, unitDir)
+				prev.Drift, prev.DriftDetail = checkSystemdDrift(ctx, p, unitDir)
 			}
 		}
 	case ExportTargetCrontab:
@@ -1167,7 +1281,7 @@ func RenderProposalPreview(p Proposal, opts ExportOptions, now time.Time) (Propo
 			if ioImpl.Read == nil || ioImpl.Install == nil {
 				ioImpl = defaultCrontabExportIO()
 			}
-			prev.Drift, prev.DriftDetail = checkCrontabDrift(context.Background(), p, ioImpl)
+			prev.Drift, prev.DriftDetail = checkCrontabDrift(ctx, p, ioImpl)
 		}
 	case ExportTargetK8sYAML:
 		yamlBody, artHash, err := RenderK8sCronJobYAML(p, now)
@@ -1182,7 +1296,7 @@ func RenderProposalPreview(p Proposal, opts ExportOptions, now time.Time) (Propo
 		prev.ArtifactText = yamlBody
 		prev.ArtifactHash = artHash
 		if p.Export != nil {
-			prev.Drift, prev.DriftDetail = checkK8sYAMLDrift(p)
+			prev.Drift, prev.DriftDetail = checkK8sYAMLDrift(ctx, p)
 		}
 	default:
 		return ProposalPreview{}, ValidateExportTarget(p.Target)
@@ -1195,16 +1309,17 @@ func NextProposalRunsForProposal(p Proposal, now time.Time, count int) ([]time.T
 	return NextProposalRuns(p.Job, now, count)
 }
 
-// CheckDrift evaluates the on-disk drift status for an exported or partially-exported proposal (EB-9, L5, P1).
+// CheckDrift evaluates the on-disk drift status for any proposal carrying an
+// Export record (exported, export_failed, or state-flipped approved; EB-9, L5, M2, P1).
 func CheckDrift(ctx context.Context, p Proposal, opts ExportOptions) (DriftState, string) {
-	if (p.State != ProposalExported && p.State != ProposalExportFailed) || p.Export == nil {
+	if p.Export == nil {
 		return DriftNone, ""
 	}
 	if p.State == ProposalExportFailed && len(p.Export.WrittenPaths) == 0 && len(p.Export.ArtifactIDs) == 0 {
 		return DriftNone, ""
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return DriftDrifted, "drift check canceled or timed out"
+		return DriftUnknown, "drift check canceled or timed out"
 	}
 	switch p.Target {
 	case ExportTargetSystemd:
@@ -1212,7 +1327,7 @@ func CheckDrift(ctx context.Context, p Proposal, opts ExportOptions) (DriftState
 		if err != nil {
 			return DriftDrifted, "cannot resolve systemd user directory"
 		}
-		return checkSystemdDrift(p, unitDir)
+		return checkSystemdDrift(ctx, p, unitDir)
 	case ExportTargetCrontab:
 		ioImpl := opts.CrontabIO
 		if ioImpl.Read == nil || ioImpl.Install == nil {
@@ -1220,7 +1335,7 @@ func CheckDrift(ctx context.Context, p Proposal, opts ExportOptions) (DriftState
 		}
 		return checkCrontabDrift(ctx, p, ioImpl)
 	case ExportTargetK8sYAML:
-		return checkK8sYAMLDrift(p)
+		return checkK8sYAMLDrift(ctx, p)
 	default:
 		return DriftNone, ""
 	}
@@ -1738,7 +1853,7 @@ func (s *ProposalStore) RemoveExport(ctx context.Context, approver HumanApprover
 		case ExportTargetCrontab:
 			summary, rmErr = removeCrontabExport(ctx, *p, opts, configDir)
 		case ExportTargetK8sYAML:
-			summary, rmErr = removeK8sYAMLExport(*p, opts)
+			summary, rmErr = removeK8sYAMLExport(ctx, *p, opts)
 		default:
 			rmErr = ValidateExportTarget(p.Target)
 		}

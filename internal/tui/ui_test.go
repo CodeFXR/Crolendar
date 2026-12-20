@@ -1554,4 +1554,38 @@ func TestAuditR2_W1_AlertCollectionCachingAndNonWarningCaps(t *testing.T) {
 	if m.view.alertsCache.computes != 2 {
 		t.Fatalf("W1: expected cache recompute on dismiss (computes=2), got %d", m.view.alertsCache.computes)
 	}
+
+	// Relabeling a host in Hosts (6) MUST invalidate the alerts cache immediately
+	// so alert titles update without waiting for a reload (W1).
+	m.app.DismissedAlerts = nil
+	if _, err := m.app.UpsertConfigHost("prod-1", "OldName"); err != nil {
+		t.Fatal(err)
+	}
+	m.view.alertsGen++
+	beforeRelabel := m.activeAlerts()
+	foundOld := false
+	for _, a := range beforeRelabel {
+		if strings.Contains(a.Title, "OldName") {
+			foundOld = true
+		}
+	}
+	if !foundOld {
+		t.Fatalf("W1: expected OldName in alert title before relabel, got %+v", beforeRelabel)
+	}
+	m.view.state = viewHosts
+	m.view.hostsState = 4
+	m.view.hostsDraftTarget = "prod-1"
+	m.view.input.SetValue("NewProdLabel")
+	m2, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = m2.(Model)
+	afterRelabel := m.activeAlerts()
+	foundNew := false
+	for _, a := range afterRelabel {
+		if strings.Contains(a.Title, "NewProdLabel") {
+			foundNew = true
+		}
+	}
+	if !foundNew {
+		t.Fatalf("W1: host relabel left stale alert title cached: %+v", afterRelabel)
+	}
 }

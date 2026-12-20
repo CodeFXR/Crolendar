@@ -1431,6 +1431,7 @@ func (m Model) handleHostsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					m.view.hostsError = core.SanitizeText(err.Error())
 					return m, nil
 				}
+				m.view.alertsGen++
 			}
 			m.view.hostsState = 0
 			m.view.hostsDraftTarget = ""
@@ -1514,6 +1515,7 @@ func (m Model) handleHostsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.view.hostsError = core.SanitizeText(err.Error())
 				return m, nil
 			}
+			m.view.alertsGen++
 			m.view.hostsState = 0
 			m.view.hostsDraftTarget = ""
 			m.view.hostsDraftLabel = ""
@@ -1641,6 +1643,7 @@ func (m Model) handleHostsListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		delete(m.view.hostLastResults, r.Target)
 		if removed {
 			m.view.dataGen++
+			m.view.alertsGen++
 			m.reconcileSourceFilter()
 			newRows := m.hostRows()
 			if len(newRows) == 0 {

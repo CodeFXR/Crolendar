@@ -14,8 +14,9 @@ import (
 const (
 	defaultListProposalsLimit = 50
 	maxListProposalsLimit     = 200
-	mcpProposalToolTimeout    = 5 * time.Second
 )
+
+var mcpProposalToolTimeout = 5 * time.Second
 
 // registerProposalTools registers ONLY agent-safe proposal submission (pending
 // state only, zero system effect) and status read-back tools. Approval,

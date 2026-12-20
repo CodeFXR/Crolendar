@@ -279,11 +279,17 @@ func checkCrontabDrift(ctx context.Context, p Proposal, ioImpl CrontabExportIO) 
 	if p.Export == nil {
 		return DriftNone, ""
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return DriftUnknown, "drift check canceled or timed out"
+	}
 	if err := verifyProposalApprovedIntegrity(p); err != nil {
 		return DriftDrifted, "proposal content/ID hash no longer matches approved hash"
 	}
 	raw, exists, err := ioImpl.Read(ctx)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return DriftUnknown, "crontab drift check canceled or timed out"
+		}
 		return DriftDrifted, "cannot read current crontab"
 	}
 	if !exists {
@@ -450,11 +456,13 @@ func removeCrontabExport(ctx context.Context, p Proposal, opts ExportOptions, co
 	if !strings.Contains(span.existingBlock, expectedHeader) {
 		return "", fmt.Errorf("refusing to remove foreign crontab block for %s (missing Crolendar header; EB-6)", p.ID)
 	}
-	if p.Export != nil && !opts.ForceDrift {
+	// M2: Check drift on removal whenever a managed crontab block exists,
+	// regardless of stored Proposal.State.
+	if !opts.ForceDrift {
 		_, expectedHash, rErr := RenderCrontabBlock(p, span.priorCRONTZ, exportRefTime(p))
 		sum := sha256.Sum256([]byte(span.existingBlock))
 		gotHash := hex.EncodeToString(sum[:])
-		if rErr != nil || p.Export.ArtifactHash == "" || !isValidSHA256Hex(p.Export.ArtifactHash) || gotHash != expectedHash || gotHash != p.Export.ArtifactHash {
+		if rErr != nil || p.Export == nil || p.Export.ArtifactHash == "" || !isValidSHA256Hex(p.Export.ArtifactHash) || gotHash != expectedHash || gotHash != p.Export.ArtifactHash {
 			return "", errors.New("managed crontab block drifted on disk; confirm drift removal explicitly (EB-9)")
 		}
 	}

@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	maxAlertSourceBytes  = 96
-	maxAlertTitleBytes   = 128
-	maxAlertMessageBytes = 512
+	maxAlertSourceBytes      = 96
+	maxAlertTitleBytes       = 128
+	maxAlertMessageBytes     = 512
+	maxAlertPreSanitizeBytes = 4 * maxAlertMessageBytes // cap before regex/rune scan (W1)
 )
 
 type alertsCacheKey struct {
@@ -93,9 +94,9 @@ func (m Model) collectRawAlerts() []alertItem {
 	var out []alertItem
 	seen := make(map[string]struct{})
 	add := func(sev alertSeverity, source, title, msg string) {
-		source = core.TruncateUTF8Bytes(core.SanitizeText(source), maxAlertSourceBytes)
-		title = core.TruncateUTF8Bytes(core.SanitizeText(title), maxAlertTitleBytes)
-		msg = core.TruncateUTF8Bytes(core.SanitizeText(msg), maxAlertMessageBytes)
+		source = core.TruncateUTF8Bytes(core.SanitizeText(core.TruncateUTF8Bytes(source, maxAlertPreSanitizeBytes)), maxAlertSourceBytes)
+		title = core.TruncateUTF8Bytes(core.SanitizeText(core.TruncateUTF8Bytes(title, maxAlertPreSanitizeBytes)), maxAlertTitleBytes)
+		msg = core.TruncateUTF8Bytes(core.SanitizeText(core.TruncateUTF8Bytes(msg, maxAlertPreSanitizeBytes)), maxAlertMessageBytes)
 		if msg == "" {
 			return
 		}

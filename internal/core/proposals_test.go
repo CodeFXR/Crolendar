@@ -1406,8 +1406,11 @@ func TestAuditM2M4L5_HashCoversIDStrictLoadValidationBidiRejectionAndSystemdFail
 	if err := os.WriteFile(storeM2.Path(), []byte(tamperedState), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := storeM2.List(); err == nil {
-		t.Fatal("M2 expected loadLocked to reject invalid proposal state")
+	if ps, warns, err := storeM2.List(); err != nil || len(ps) != 0 || len(warns) == 0 {
+		t.Fatalf("M2 expected List() to quarantine invalid proposal state (ps=%d warns=%v err=%v)", len(ps), warns, err)
+	}
+	if _, _, err := storeM2.loadLocked(); err == nil {
+		t.Fatal("M2 expected mutating loadLocked() to refuse invalid proposal state")
 	}
 
 	// Tamper Export.WrittenPaths[0] to point at another file -> loadLocked AND removeK8sYAMLExport must refuse!
@@ -1429,8 +1432,8 @@ func TestAuditM2M4L5_HashCoversIDStrictLoadValidationBidiRejectionAndSystemdFail
 	if err := os.WriteFile(storeM2.Path(), []byte(tamperedPath), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := storeM2.List(); err == nil {
-		t.Fatal("M2 expected loadLocked to reject Export.WrittenPaths mismatch against K8sOutputPath")
+	if ps, warns, err := storeM2.List(); err != nil || len(ps) != 0 || len(warns) == 0 {
+		t.Fatalf("M2 expected loadLocked to quarantine Export.WrittenPaths mismatch against K8sOutputPath (ps=%d warns=%v err=%v)", len(ps), warns, err)
 	}
 	exportedTampered := exported
 	exportedTampered.Export = &ExportRecord{
@@ -1438,7 +1441,7 @@ func TestAuditM2M4L5_HashCoversIDStrictLoadValidationBidiRejectionAndSystemdFail
 		WrittenPaths: []string{victimPath},
 		ArtifactHash: exported.Export.ArtifactHash,
 	}
-	if _, err := removeK8sYAMLExport(exportedTampered, ExportOptions{ForceDrift: true}); err == nil {
+	if _, err := removeK8sYAMLExport(context.Background(), exportedTampered, ExportOptions{ForceDrift: true}); err == nil {
 		t.Fatal("M2 expected removeK8sYAMLExport to refuse mismatched WrittenPaths")
 	}
 	if _, err := os.Stat(victimPath); err != nil {
@@ -1684,9 +1687,11 @@ func TestAuditR2_M2_RemoveExportDriftAndLoaderIntegrity(t *testing.T) {
 			{"bad_history_hash", func(x *Proposal) {
 				x.History = append(x.History, ProposalAuditEvent{Action: "tampered", Actor: "x", ContentHash: "xyz"})
 			}},
-			{"oversized_calendars", func(x *Proposal) {
-				x.Job.Schedule.Kind = ScheduleCalendar
-				x.Job.Schedule.Calendars = make([]string, 65)
+			{"oversized_history", func(x *Proposal) {
+				x.History = make([]ProposalAuditEvent, maxProposalHistoryItems+1)
+				for i := range x.History {
+					x.History[i] = ProposalAuditEvent{Action: "x", Actor: "u"}
+				}
 			}},
 		}
 		for _, tc := range cases {
@@ -1695,24 +1700,43 @@ func TestAuditR2_M2_RemoveExportDriftAndLoaderIntegrity(t *testing.T) {
 				bad.History = append([]ProposalAuditEvent(nil), p.History...)
 				tc.mutate(&bad)
 				env := proposalsFileEnvelope{SchemaVersion: currentProposalsSchemaVersion, Proposals: []Proposal{bad}}
-				data, _ := json.MarshalIndent(env, "", "  ")
+				data, mErr := json.MarshalIndent(env, "", "  ")
+				if mErr != nil {
+					t.Fatalf("marshal fixture failed: %v", mErr)
+				}
 				if err := os.WriteFile(store.Path(), data, 0o600); err != nil {
 					t.Fatal(err)
 				}
-				if _, _, err := store.List(); err == nil {
-					t.Fatalf("M2 (%s): expected poisoned proposals.json to fail load", tc.name)
+				ps, warns, err := store.List()
+				if err != nil {
+					t.Fatalf("M2 (%s): expected quarantine read (not brick) on single invalid entry, got err: %v", tc.name, err)
+				}
+				if len(ps) != 0 || len(warns) == 0 || !strings.Contains(warns[0], "quarantined") {
+					t.Fatalf("M2 (%s): expected poisoned entry quarantined with warning, got ps=%d warns=%v", tc.name, len(ps), warns)
 				}
 				// Verify store fails closed on write and preserves the on-disk bytes untouched.
 				if _, err := store.Propose(ProposeInput{
 					Title: "Should fail", Command: "/usr/bin/true", ScheduleExpr: "0 8 * * *", Target: ExportTargetSystemd, Proposer: "user",
 				}); err == nil {
-					t.Fatalf("M2 (%s): expected write to fail closed on poisoned store", tc.name)
+					t.Fatalf("M2 (%s): expected write to fail closed on quarantined store", tc.name)
 				}
 				after, _ := os.ReadFile(store.Path())
 				if string(after) != string(data) {
 					t.Fatalf("M2 (%s): poisoned proposals.json was modified on failed write", tc.name)
 				}
 			})
+		}
+		// Direct validateStoredProposal checks for fields that JobSpec.MarshalJSON already caps on encode.
+		badCals := p
+		badCals.Job.Schedule.Kind = ScheduleCalendar
+		badCals.Job.Schedule.Calendars = make([]string, 65)
+		if err := validateStoredProposal(badCals); err == nil {
+			t.Fatal("M2: expected validateStoredProposal to reject >64 calendars")
+		}
+		badAux := p
+		badAux.Job.ScheduleLabel = strings.Repeat("a", maxJobSpecScheduleLabelBytes+1)
+		if err := validateStoredProposal(badAux); err == nil {
+			t.Fatal("M2: expected validateStoredProposal to reject oversized auxiliary ScheduleLabel")
 		}
 	})
 }
@@ -1835,5 +1859,162 @@ func TestAuditR2_P1_ProposeValidatesBeforeStoreParseAndSummarySkipsExcessDrift(t
 	}
 	if readCalls != 0 {
 		t.Fatalf("P1: expected ReadProposalsSummary to skip drift subprocesses when pending items fill cap, got %d crontab reads", readCalls)
+	}
+}
+
+func TestAuditR3_M2_StateFlipDriftK8sEmptyWrittenPathsAndQuarantine(t *testing.T) {
+	ctx := context.Background()
+	approver, _ := NewHumanApprover("cli")
+
+	// (a) State flip exported -> approved MUST NOT bypass systemd drift check on remove-export.
+	t.Run("state_flip_exported_to_approved_checks_drift", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		unitDir := filepath.Join(dir, "units")
+		sysOpts := ExportOptions{
+			SystemdUnitDir: unitDir,
+			SystemdRunner:  func(ctx context.Context, args ...string) (string, error) { return "", nil },
+		}
+		p, err := store.Propose(ProposeInput{
+			Title: "State flip test", Command: "/usr/bin/true", ScheduleExpr: "0 5 * * *", Target: ExportTargetSystemd, Proposer: "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exp, err := store.ApproveAndExport(ctx, approver, p.ID, p.ContentHash, sysOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Hand-edit timer unit on disk AND flip stored state exported -> approved.
+		_, tmrName := systemdUnitNames(exp.ID)
+		tmrPath := filepath.Join(unitDir, tmrName)
+		orig, _ := os.ReadFile(tmrPath)
+		_ = os.WriteFile(tmrPath, append(orig, []byte("# hand modified\n")...), 0o600)
+
+		raw, _ := os.ReadFile(store.Path())
+		var env proposalsFileEnvelope
+		_ = json.Unmarshal(raw, &env)
+		env.Proposals[0].State = ProposalApproved
+		mut, _ := json.MarshalIndent(env, "", "  ")
+		_ = os.WriteFile(store.Path(), mut, 0o600)
+
+		if d, _ := CheckDrift(ctx, env.Proposals[0], sysOpts); d != DriftDrifted {
+			t.Fatalf("M2: expected DriftDrifted on state-flipped approved proposal, got %q", d)
+		}
+		if _, _, err := store.RemoveExport(ctx, approver, exp.ID, sysOpts); err == nil || !strings.Contains(err.Error(), "drifted") {
+			t.Fatalf("M2: expected RemoveExport to block on drifted state-flipped proposal, got: %v", err)
+		}
+	})
+
+	// (b) Clearing WrittenPaths on exported k8s_yaml is quarantined on load AND CheckDrift/remove still inspect expectedK8sExportPath.
+	t.Run("k8s_cleared_written_paths_caught", func(t *testing.T) {
+		store, dir := newTestProposalStore(t)
+		outPath := filepath.Join(dir, "job.yaml")
+		p, err := store.Propose(ProposeInput{
+			Title: "K8s clear paths", Command: "/usr/bin/true", ScheduleExpr: "0 6 * * *", Target: ExportTargetK8sYAML, K8sOutputPath: outPath, Proposer: "user",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exp, err := store.ApproveAndExport(ctx, approver, p.ID, p.ContentHash, ExportOptions{K8sOutputPath: outPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Hand-edit YAML on disk and clear WrittenPaths in memory & on disk.
+		orig, _ := os.ReadFile(outPath)
+		_ = os.WriteFile(outPath, append(orig, []byte("# edited\n")...), 0o600)
+
+		cleared := exp
+		ec := *exp.Export
+		ec.WrittenPaths = nil
+		cleared.Export = &ec
+		if err := validateStoredProposal(cleared); err == nil {
+			t.Fatal("M2: expected validateStoredProposal to reject exported k8s_yaml with empty WrittenPaths")
+		}
+		if d, _ := CheckDrift(ctx, cleared, ExportOptions{}); d != DriftDrifted {
+			t.Fatalf("M2: expected CheckDrift to detect drift even with cleared WrittenPaths, got %q", d)
+		}
+		if _, err := removeK8sYAMLExport(ctx, cleared, ExportOptions{}); err == nil || !strings.Contains(err.Error(), "drifted") {
+			t.Fatalf("M2: expected removeK8sYAMLExport to detect drift instead of no-op, got: %v", err)
+		}
+	})
+
+	// (c) Per-proposal quarantine preserves readable valid proposals alongside a poisoned one,
+	// and ZWNJ is permitted in prose Title while rejected in executable Command.
+	t.Run("per_proposal_quarantine_and_zwnj_policy", func(t *testing.T) {
+		store, _ := newTestProposalStore(t)
+		// ZWNJ allowed in Title, rejected in Command.
+		if _, err := store.Propose(ProposeInput{
+			Title: "Valid\u200CTitle", Command: "/usr/bin/true", ScheduleExpr: "0 1 * * *", Target: ExportTargetSystemd, Proposer: "user",
+		}); err != nil {
+			t.Fatalf("expected ZWNJ in prose Title to be allowed, got: %v", err)
+		}
+		if _, err := store.Propose(ProposeInput{
+			Title: "Bad cmd", Command: "/usr/bin/tr\u200Cue", ScheduleExpr: "0 1 * * *", Target: ExportTargetSystemd, Proposer: "user",
+		}); err == nil {
+			t.Fatal("expected ZWNJ in executable Command to be rejected")
+		}
+
+		// Inject a second poisoned proposal into proposals.json alongside the valid one.
+		raw, _ := os.ReadFile(store.Path())
+		var env proposalsFileEnvelope
+		_ = json.Unmarshal(raw, &env)
+		bad := env.Proposals[0]
+		bad.ID = "p-bad000000001"
+		bad.Job.ID = bad.ID
+		bad.ContentHash = "not-valid-hex"
+		env.Proposals = append(env.Proposals, bad)
+		mut, _ := json.MarshalIndent(env, "", "  ")
+		_ = os.WriteFile(store.Path(), mut, 0o600)
+
+		ps, warns, err := store.List()
+		if err != nil {
+			t.Fatalf("expected quarantine read to return valid proposal without bricking store, got err: %v", err)
+		}
+		if len(ps) != 1 || ps[0].Job.Title != "Valid\u200CTitle" {
+			t.Fatalf("expected 1 valid proposal preserved, got %+v", ps)
+		}
+		if len(warns) == 0 || !strings.Contains(warns[0], "quarantined") {
+			t.Fatalf("expected quarantine warning surfaced, got %v", warns)
+		}
+		if _, err := store.Get(bad.ID); err == nil || !strings.Contains(err.Error(), "quarantined") {
+			t.Fatalf("expected Get(badID) to report quarantined error, got: %v", err)
+		}
+		if _, err := store.Propose(ProposeInput{
+			Title: "Blocked write", Command: "/usr/bin/true", ScheduleExpr: "0 2 * * *", Target: ExportTargetSystemd, Proposer: "user",
+		}); err == nil {
+			t.Fatal("expected mutations to pause while store has quarantined entries")
+		}
+	})
+}
+
+func TestAuditR3_P1_MutexContentionCancelDriftUnknownAndSummaryDriftCap(t *testing.T) {
+	// (a) In-process mutex contention MUST abort promptly on ctx deadline.
+	store, dir := newTestProposalStore(t)
+	if err := store.lockCtx(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer store.unlock()
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, _, err := store.ListContext(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("P1: expected context.DeadlineExceeded under contended store lock, got: %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("P1: contended ListContext blocked past short timeout")
+	}
+
+	// (b) Canceled ctx in CheckDrift returns DriftUnknown, NOT DriftDrifted.
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	p := Proposal{
+		ID:     "p-0000000000aa",
+		State:  ProposalExported,
+		Target: ExportTargetSystemd,
+		Export: &ExportRecord{Target: ExportTargetSystemd, ArtifactHash: strings.Repeat("a", 64)},
+	}
+	if d, _ := CheckDrift(cctx, p, ExportOptions{SystemdUnitDir: dir}); d != DriftUnknown {
+		t.Fatalf("P1: expected DriftUnknown on canceled CheckDrift, got %q", d)
 	}
 }

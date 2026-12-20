@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -141,9 +142,17 @@ func expectedK8sExportPath(p Proposal) (string, error) {
 	return cleanPath, nil
 }
 
-func checkK8sYAMLDrift(p Proposal) (DriftState, string) {
-	if p.Export == nil || len(p.Export.WrittenPaths) == 0 {
+func checkK8sYAMLDrift(ctx context.Context, p Proposal) (DriftState, string) {
+	if p.Export == nil {
 		return DriftNone, ""
+	}
+	// M2: Never return DriftNone when WrittenPaths was cleared on an exported
+	// k8s_yaml proposal — always derive and check expectedK8sExportPath(p).
+	if p.State != ProposalExported && len(p.Export.WrittenPaths) == 0 && strings.TrimSpace(p.K8sOutputPath) == "" {
+		return DriftNone, ""
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return DriftUnknown, "drift check canceled or timed out"
 	}
 	if err := verifyProposalApprovedIntegrity(p); err != nil {
 		return DriftDrifted, "proposal content/ID hash no longer matches approved hash"
@@ -151,6 +160,9 @@ func checkK8sYAMLDrift(p Proposal) (DriftState, string) {
 	outPath, err := expectedK8sExportPath(p)
 	if err != nil {
 		return DriftDrifted, err.Error()
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return DriftUnknown, "drift check canceled or timed out"
 	}
 	text, exists, managed, err := readSystemdUnitChecked(outPath, k8sYAMLMarker(p.ID))
 	if err != nil {
@@ -232,8 +244,8 @@ func exportToK8sYAML(p Proposal, opts ExportOptions, now time.Time) (ExportRecor
 	}
 
 	// EB-9: Refuse overwriting drifted Crolendar file unless explicitly confirmed.
-	if p.Export != nil && len(p.Export.WrittenPaths) > 0 {
-		drift, reason := checkK8sYAMLDrift(p)
+	if p.Export != nil && (p.State == ProposalExported || len(p.Export.WrittenPaths) > 0) {
+		drift, reason := checkK8sYAMLDrift(context.Background(), p)
 		if drift == DriftDrifted && !opts.ForceDrift {
 			return ExportRecord{}, "drift_detected", fmt.Errorf("exported Kubernetes YAML drifted (%s); confirm drift overwrite explicitly (EB-9)", reason)
 		}
@@ -253,8 +265,8 @@ func exportToK8sYAML(p Proposal, opts ExportOptions, now time.Time) (ExportRecor
 	return rec, "", nil
 }
 
-func removeK8sYAMLExport(p Proposal, opts ExportOptions) (string, error) {
-	if p.Export == nil || len(p.Export.WrittenPaths) == 0 {
+func removeK8sYAMLExport(ctx context.Context, p Proposal, opts ExportOptions) (string, error) {
+	if p.Export == nil && strings.TrimSpace(p.K8sOutputPath) == "" {
 		return "Kubernetes YAML exports cannot be un-applied from a cluster by Crolendar (file export only; delete from cluster with kubectl if applied)", nil
 	}
 	outPath, err := expectedK8sExportPath(p)
@@ -268,9 +280,12 @@ func removeK8sYAMLExport(p Proposal, opts ExportOptions) (string, error) {
 	if exists && !managed {
 		return "", fmt.Errorf("refusing to remove foreign file %s (missing Crolendar marker; EB-6)", filepath.Base(outPath))
 	}
-	drift, reason := checkK8sYAMLDrift(p)
+	drift, reason := checkK8sYAMLDrift(ctx, p)
 	if drift == DriftDrifted && !opts.ForceDrift {
 		return "", fmt.Errorf("exported Kubernetes YAML drifted (%s); confirm drift removal explicitly (EB-9)", reason)
+	}
+	if drift == DriftUnknown {
+		return "", fmt.Errorf("cannot verify Kubernetes YAML drift before removal (%s)", reason)
 	}
 	if !exists {
 		return fmt.Sprintf("exported local YAML file %s was already missing; cleaned proposal record (note: Crolendar cannot un-apply resources already applied to a Kubernetes cluster; run kubectl delete cronjob if applied)", outPath), nil

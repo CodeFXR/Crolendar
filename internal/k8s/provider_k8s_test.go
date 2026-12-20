@@ -1140,7 +1140,7 @@ func TestAuditR2_K2_StreamingDecodeAndSpecWarningCapper(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = coreClient
-	nsRes := p.loadNamespace(context.Background(), batchClient, "noisy", 200, 2, 200, 200, time.Now())
+	nsRes := p.loadNamespace(context.Background(), batchClient, "noisy", 200, 2, 200, 200, nil, nil, time.Now())
 	if len(nsRes.warnings) > maxK8sWarningsInline+1 {
 		t.Fatalf("K2: per-CronJob spec warnings bypassed capper: got %d warnings (limit %d+1)", len(nsRes.warnings), maxK8sWarningsInline)
 	}
@@ -1275,6 +1275,62 @@ func TestAuditR2_K1_ExactBudgetGlobalJobsCapAndDeterministicSurvivors(t *testing
 			if strings.Join(got, ",") != strings.Join(wantIDs, ",") {
 				t.Fatalf("K1 run %d: nondeterministic survivors got=%v want=%v", run, got, wantIDs)
 			}
+		}
+	})
+
+	// (d) Concurrent wave (workers = 4) MUST enforce global Jobs budget across all
+	// concurrent workers (old code fetched 4 * 5 = 20 > 7) AND preserve warnings.
+	t.Run("concurrent_wave_jobs_budget_workers_gt_1", func(t *testing.T) {
+		nsNames := []string{"ns-01", "ns-02", "ns-03", "ns-04", "ns-05", "ns-06", "ns-07", "ns-08"}
+		var nsItems []string
+		for _, n := range nsNames {
+			nsItems = append(nsItems, fmt.Sprintf(`{"metadata":{"name":%q}}`, n))
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+			writeK8sJSON(w, http.StatusOK, `{"apiVersion":"v1","kind":"NamespaceList","items":[`+strings.Join(nsItems, ",")+`]}`)
+		})
+		for _, n := range nsNames {
+			nsName := n
+			mux.HandleFunc("/apis/batch/v1/namespaces/"+nsName+"/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"CronJobList","items":[]}`)
+			})
+			mux.HandleFunc("/apis/batch/v1/namespaces/"+nsName+"/jobs", func(w http.ResponseWriter, r *http.Request) {
+				var jobItems []string
+				for j := 0; j < 5; j++ {
+					jobItems = append(jobItems, fmt.Sprintf(`{"metadata":{"name":"j-%d","namespace":%q,"creationTimestamp":"2026-01-01T00:00:00Z"}}`, j, nsName))
+				}
+				writeK8sJSON(w, http.StatusOK, `{"apiVersion":"batch/v1","kind":"JobList","items":[`+strings.Join(jobItems, ",")+`]}`)
+			})
+		}
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		p, _ := NewK8sProviderFromRESTConfig("concurrent-jobs-cap", "default", &rest.Config{Host: srv.URL})
+		p.workers = 4
+		p.maxJobsTotal = 7
+		res, err := p.ListJobs(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.History == nil || !res.History.Truncated {
+			t.Fatalf("K1 (workers=4): expected Truncated=true when global Jobs cap hit, got %+v", res.History)
+		}
+		if res.History.UnattributedRuns > 7 {
+			t.Fatalf("K1 (workers=4): concurrent wave overshot global Jobs budget 7: got %d", res.History.UnattributedRuns)
+		}
+	})
+
+	// (e) Streaming decoder rejects excessive nesting depth in unknown fields and oversized continue tokens.
+	t.Run("k2_skip_depth_and_continue_bounds", func(t *testing.T) {
+		deep := `{"apiVersion":"v1","kind":"NamespaceList","extra":` + strings.Repeat("[", 70) + strings.Repeat("]", 70) + `,"items":[]}`
+		if _, err := decodeK8sListPageBounded(context.Background(), []byte(deep), "v1", "NamespaceList", 10); err == nil {
+			t.Fatal("K2: expected excessive nesting depth in unknown field to fail")
+		}
+		hugeCont := `{"apiVersion":"v1","kind":"NamespaceList","metadata":{"continue":"` + strings.Repeat("c", maxK8sContinueBytes+10) + `"},"items":[]}`
+		pg, err := decodeK8sListPageBounded(context.Background(), []byte(hugeCont), "v1", "NamespaceList", 10)
+		if err != nil || !pg.ExceededItemCap || pg.Continue != "" {
+			t.Fatalf("K2: expected oversized continue token to stop cleanly with ExceededItemCap=true, got pg=%+v err=%v", pg, err)
 		}
 	})
 }

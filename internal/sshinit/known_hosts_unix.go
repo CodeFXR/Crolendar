@@ -123,10 +123,9 @@ func checkLockFileOwnershipAndMode(mode, uid, euid uint32, label string) error {
 }
 
 // openKnownHostsLockDir opens a private 0700 directory outside ~/.ssh (preferring
-// XDG cache/config dir) so Crolendar does not leave lock dotfiles inside ~/.ssh.
-// Returns (-1, false, nil) if no external private dir can be resolved, in which
-// case acquireKnownHostsLock falls back to the validated SSH dirFD.
-func openKnownHostsLockDir() (int, bool) {
+// XDG cache/config dir, then a user-owned private directory under os.TempDir())
+// so Crolendar NEVER leaves lock dotfiles inside ~/.ssh (F3).
+func openKnownHostsLockDir(euid uint32) (int, error) {
 	var candidates []string
 	if dir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(dir) != "" {
 		candidates = append(candidates, filepath.Join(dir, "crolendar", "locks"))
@@ -134,40 +133,45 @@ func openKnownHostsLockDir() (int, bool) {
 	if dir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
 		candidates = append(candidates, filepath.Join(dir, "crolendar", "locks"))
 	}
+	if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
+		candidates = append(candidates, filepath.Join(tmpDir, fmt.Sprintf("crolendar-locks-%d", euid)))
+	}
+	var lastErr error
 	for _, lockDir := range candidates {
 		fd, err := openPrivateSSHDir(lockDir)
 		if errors.Is(err, os.ErrNotExist) {
 			if mkErr := os.MkdirAll(lockDir, 0o700); mkErr == nil {
 				fd, err = openPrivateSSHDir(lockDir)
+			} else {
+				err = mkErr
 			}
 		}
 		if err == nil {
-			return fd, true
+			return fd, nil
 		}
+		lastErr = err
 	}
-	return -1, false
+	if lastErr == nil {
+		lastErr = errors.New("no private external lock directory available")
+	}
+	return -1, fmt.Errorf("cannot open private known_hosts lock directory outside ~/.ssh: %w", lastErr)
 }
 
-func acquireKnownHostsLock(dirFD int, knownHostsPath, base string, euid uint32) (func(), error) {
-	lockDirFD := dirFD
-	closeLockDir := false
-	lockName := "." + base + ".crolendar.lock"
-
-	if extFD, ok := openKnownHostsLockDir(); ok {
-		lockDirFD = extFD
-		closeLockDir = true
-		canonical := filepath.Clean(knownHostsPath)
-		if abs, err := filepath.Abs(canonical); err == nil {
-			canonical = abs
-		}
-		sum := sha256.Sum256([]byte(canonical))
-		lockName = "known_hosts." + hex.EncodeToString(sum[:8]) + ".lock"
+func acquireKnownHostsLock(knownHostsPath string, euid uint32) (func(), error) {
+	lockDirFD, err := openKnownHostsLockDir(euid)
+	if err != nil {
+		return nil, err
 	}
+	defer unix.Close(lockDirFD)
+
+	canonical := filepath.Clean(knownHostsPath)
+	if abs, err := filepath.Abs(canonical); err == nil {
+		canonical = abs
+	}
+	sum := sha256.Sum256([]byte(canonical))
+	lockName := "known_hosts." + hex.EncodeToString(sum[:8]) + ".lock"
 
 	lockFD, err := unix.Openat(lockDirFD, lockName, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
-	if closeLockDir {
-		_ = unix.Close(lockDirFD)
-	}
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
 			return nil, errors.New("refusing symlinked known_hosts lock file")
@@ -280,7 +284,7 @@ func appendKnownHostsAtomic(path string, expectedPattern string, lines []string)
 	egid := uint32(os.Getegid())
 	suppGroups := processSupplementaryGroups()
 
-	unlock, lockErr := acquireKnownHostsLock(dirFD, path, base, euid)
+	unlock, lockErr := acquireKnownHostsLock(path, euid)
 	if lockErr != nil {
 		return lockErr
 	}

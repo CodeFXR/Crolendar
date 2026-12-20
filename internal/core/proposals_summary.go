@@ -75,7 +75,7 @@ func ReadProposalsSummary(ctx context.Context, proposalsPath string, opts Export
 		}
 	}
 
-	ps, err := readProposalsStrictlyReadOnly(resolved)
+	ps, quarantinedWarns, err := readProposalsStrictlyReadOnly(resolved)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return &DumpProposalsSummary{
@@ -127,9 +127,13 @@ func ReadProposalsSummary(ctx context.Context, proposalsPath string, opts Export
 
 	otherActionable := make([]DumpProposalItem, 0)
 	timedOut := false
+	driftChecksTruncated := false
 	// Pass 2: only check drift on exported/failed proposals while room remains in
-	// the summary cap (plus 1 slot to detect Truncated accurately; P1).
+	// the summary cap AND cap total drift checks per summary call to
+	// MaxDumpProposalSummaries so hundreds of clean exported proposals never
+	// perform unbounded file/subprocess checks on --dump (P1).
 	if len(pendingItems) <= MaxDumpProposalSummaries {
+		driftChecked := 0
 		for _, p := range ps {
 			if p.State == ProposalPending {
 				continue
@@ -142,8 +146,17 @@ func ReadProposalsSummary(ctx context.Context, proposalsPath string, opts Export
 				break
 			}
 			var drift DriftState
-			if p.State == ProposalExported || p.State == ProposalExportFailed {
+			if p.Export != nil {
+				if driftChecked >= MaxDumpProposalSummaries {
+					driftChecksTruncated = true
+					break
+				}
+				driftChecked++
 				drift, _ = driftChecker.Check(ctx, p)
+				if drift == DriftUnknown {
+					timedOut = true
+					break
+				}
 			}
 			uiStatus := UIStatusLabel(p.State, drift)
 
@@ -169,10 +182,21 @@ func ReadProposalsSummary(ctx context.Context, proposalsPath string, opts Export
 	combined = append(combined, pendingItems...)
 	combined = append(combined, otherActionable...)
 
-	truncated := false
+	truncated := driftChecksTruncated
 	if len(combined) > MaxDumpProposalSummaries {
 		combined = combined[:MaxDumpProposalSummaries]
 		truncated = true
+	}
+
+	if len(quarantinedWarns) > 0 {
+		return &DumpProposalsSummary{
+			State:        ProposalsSummaryError,
+			PendingCount: pendingTotal,
+			TotalCount:   len(ps),
+			Truncated:    truncated,
+			Error:        truncateUTF8Bytes(SanitizeText(quarantinedWarns[0]), maxDumpProposalErrBytes),
+			Items:        combined,
+		}
 	}
 
 	if timedOut {
@@ -212,57 +236,68 @@ func formatProposalSummarySchedule(p Proposal) string {
 // readProposalsStrictlyReadOnly opens proposals.json with O_RDONLY|O_NOFOLLOW
 // (via openConfigFileReadOnlyWithLimit) without creating directories, files,
 // or lock files (IN-5).
-func readProposalsStrictlyReadOnly(path string) ([]Proposal, error) {
+func readProposalsStrictlyReadOnly(path string) ([]Proposal, []string, error) {
 	f, _, err := openConfigFileReadOnlyWithLimit(path, maxProposalsFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, os.ErrNotExist
+			return nil, nil, os.ErrNotExist
 		}
-		return nil, fmt.Errorf("open proposals store: %w", err)
+		return nil, nil, fmt.Errorf("open proposals store: %w", err)
 	}
 	defer f.Close()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxProposalsFileBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read proposals store: %w", err)
+		return nil, nil, fmt.Errorf("read proposals store: %w", err)
 	}
 	if len(data) > maxProposalsFileBytes {
-		return nil, fmt.Errorf("proposals store exceeds %d-byte limit", maxProposalsFileBytes)
+		return nil, nil, fmt.Errorf("proposals store exceeds %d-byte limit", maxProposalsFileBytes)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return nil, errors.New("proposals store is empty or corrupt")
+		return nil, nil, errors.New("proposals store is empty or corrupt")
 	}
 	if err := rejectDuplicateJSONKeys(data, maxDumpJSONDepth); err != nil {
-		return nil, fmt.Errorf("parse proposals store: %w", err)
+		return nil, nil, fmt.Errorf("parse proposals store: %w", err)
 	}
 
 	var env proposalsFileEnvelope
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&env); err != nil {
-		return nil, fmt.Errorf("parse proposals store: %w", err)
+		return nil, nil, fmt.Errorf("parse proposals store: %w", err)
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, errors.New("proposals store contains trailing data")
+		return nil, nil, errors.New("proposals store contains trailing data")
 	}
 	if env.SchemaVersion != currentProposalsSchemaVersion {
-		return nil, fmt.Errorf("unsupported proposals store schema_version %d", env.SchemaVersion)
+		return nil, nil, fmt.Errorf("unsupported proposals store schema_version %d", env.SchemaVersion)
 	}
 	if len(env.Proposals) > MaxTotalProposals {
-		return nil, fmt.Errorf("proposals store exceeds %d proposal cap", MaxTotalProposals)
+		return nil, nil, fmt.Errorf("proposals store exceeds %d proposal cap", MaxTotalProposals)
 	}
+	valid := make([]Proposal, 0, len(env.Proposals))
+	var quarantinedWarns []string
 	seenID := make(map[string]struct{}, len(env.Proposals))
-	for _, p := range env.Proposals {
+	for i, p := range env.Proposals {
+		var entryErr error
 		if err := validateStoredProposal(p); err != nil {
-			return nil, err
+			entryErr = err
+		} else if _, dup := seenID[p.ID]; dup {
+			entryErr = fmt.Errorf("duplicate proposal id %q in store", p.ID)
 		}
-		if _, dup := seenID[p.ID]; dup {
-			return nil, fmt.Errorf("duplicate proposal id %q in store", p.ID)
+		if entryErr != nil {
+			key := SanitizeText(p.ID)
+			if key == "" {
+				key = fmt.Sprintf("#%d", i)
+			}
+			quarantinedWarns = append(quarantinedWarns, fmt.Sprintf("quarantined invalid proposal %s: %s", key, SanitizeText(entryErr.Error())))
+			continue
 		}
 		seenID[p.ID] = struct{}{}
+		valid = append(valid, p)
 	}
-	return env.Proposals, nil
+	return valid, quarantinedWarns, nil
 }
 
 // sanitizeAndValidateDumpProposalsSummary defensively validates and sanitizes a

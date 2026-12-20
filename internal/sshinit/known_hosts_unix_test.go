@@ -71,4 +71,30 @@ func TestAuditR2_F3_HashedKnownHostsFailsClosedOnMissingSSHKeygenAndNoSSHDirLock
 	if err := checkLockFileOwnershipAndMode(0o100620, 1000, 1000, "known_hosts"); err == nil || !strings.Contains(err.Error(), "group-writable") {
 		t.Fatalf("expected 0620 lock file to be rejected as group-writable, got: %v", err)
 	}
+
+	// (d) Even when XDG_CACHE_HOME/XDG_CONFIG_HOME/HOME are unset, lock falls back to
+	// private os.TempDir()/crolendar-locks-<uid> and NEVER writes a lock inside sshDir (F3).
+	t.Setenv("XDG_CACHE_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", "")
+	tmpLocks := filepath.Join(tmp, "tmpdir")
+	if err := os.MkdirAll(tmpLocks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", tmpLocks)
+	khNoXDG := filepath.Join(sshDir, "known_hosts_no_xdg")
+	noXDGInsp := cleanInsp
+	noXDGInsp.KnownHostsPath = khNoXDG
+	if err := TrustHostKeys(noXDGInsp); err != nil {
+		t.Fatalf("F3: expected TrustHostKeys with unset XDG/HOME to use private temp lock dir, got: %v", err)
+	}
+	entries, err := os.ReadDir(sshDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".lock") {
+			t.Fatalf("F3: unexpected lock file written inside ssh dir: %s", e.Name())
+		}
+	}
 }

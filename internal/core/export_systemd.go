@@ -204,9 +204,12 @@ func readSystemdUnitChecked(path, expectedMarker string) (content string, exists
 	return text, true, managed, nil
 }
 
-func checkSystemdDrift(p Proposal, unitDir string) (DriftState, string) {
+func checkSystemdDrift(ctx context.Context, p Proposal, unitDir string) (DriftState, string) {
 	if p.Export == nil {
 		return DriftNone, ""
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return DriftUnknown, "drift check canceled or timed out"
 	}
 	if err := verifyProposalApprovedIntegrity(p); err != nil {
 		return DriftDrifted, "proposal content/ID hash no longer matches approved hash"
@@ -216,7 +219,13 @@ func checkSystemdDrift(p Proposal, unitDir string) (DriftState, string) {
 	svcPath := filepath.Join(unitDir, serviceName)
 	tmrPath := filepath.Join(unitDir, timerName)
 
+	if ctx != nil && ctx.Err() != nil {
+		return DriftUnknown, "drift check canceled or timed out"
+	}
 	svcText, svcExists, svcManaged, svcErr := readSystemdUnitChecked(svcPath, marker)
+	if ctx != nil && ctx.Err() != nil {
+		return DriftUnknown, "drift check canceled or timed out"
+	}
 	tmrText, tmrExists, tmrManaged, tmrErr := readSystemdUnitChecked(tmrPath, marker)
 	if svcErr != nil || tmrErr != nil {
 		return DriftDrifted, "cannot read on-disk systemd unit files cleanly"
@@ -291,7 +300,7 @@ func exportToSystemd(ctx context.Context, p Proposal, opts ExportOptions, now ti
 	// Also enforce drift check on retries (ProposalApproved/ProposalExportFailed) whenever
 	// any Crolendar unit file already exists on disk (M2, L5, SEC-52).
 	if p.Export != nil && (p.State == ProposalExported || svcExists || tmrExists) {
-		drift, reason := checkSystemdDrift(p, unitDir)
+		drift, reason := checkSystemdDrift(ctx, p, unitDir)
 		if drift == DriftDrifted && !opts.ForceDrift {
 			return ExportRecord{}, "drift_detected", fmt.Errorf("exported systemd units drifted (%s); confirm drift overwrite explicitly (EB-9)", reason)
 		}
@@ -360,12 +369,17 @@ func removeSystemdExport(ctx context.Context, p Proposal, opts ExportOptions) (s
 		return "", fmt.Errorf("refusing to remove foreign systemd unit %s (missing Crolendar marker; EB-6)", timerName)
 	}
 
+	// M2: Gate removal on drift consistently regardless of stored Proposal.State
+	// whenever an Export record or on-disk managed unit exists (closes exported->approved flip).
 	var drift DriftState
 	var reason string
-	if p.State == ProposalExported || (p.State == ProposalExportFailed && p.Export != nil && (svcExists || tmrExists)) {
-		drift, reason = checkSystemdDrift(p, unitDir)
+	if p.Export != nil || svcExists || tmrExists {
+		drift, reason = checkSystemdDrift(ctx, p, unitDir)
 		if drift == DriftDrifted && !opts.ForceDrift {
 			return "", fmt.Errorf("exported systemd units drifted (%s); confirm drift removal explicitly (EB-9)", reason)
+		}
+		if drift == DriftUnknown {
+			return "", fmt.Errorf("cannot verify systemd unit drift before removal (%s)", reason)
 		}
 	}
 

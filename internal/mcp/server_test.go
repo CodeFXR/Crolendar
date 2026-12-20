@@ -900,3 +900,73 @@ func TestAuditR2_P1_ListProposalsSpyCrontabSpawnCount(t *testing.T) {
 		t.Fatalf("P1: list_proposals(state=exported, limit=5) spawned crontab %d times (expected exactly 1)", spawns)
 	}
 }
+
+func TestAuditR3_P1_MCPDeadlineOverridesLongCallerDeadline(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := core.NewProposalStore(filepath.Join(dir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed one exported crontab proposal so list_proposals runs crontab -l.
+	liveTab := ""
+	tabIO := core.CrontabExportIO{
+		Read: func(ctx context.Context) (string, bool, error) { return liveTab, liveTab != "", nil },
+		Install: func(ctx context.Context, tmp string) error {
+			b, rErr := os.ReadFile(tmp)
+			if rErr != nil {
+				return rErr
+			}
+			liveTab = string(b)
+			return nil
+		},
+	}
+	approver, _ := core.NewHumanApprover("cli")
+	p, err := store.Propose(core.ProposeInput{
+		Title: "Slow crontab", Command: "/usr/bin/true", ScheduleExpr: "0 1 * * *", Target: core.ExportTargetCrontab, Proposer: "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, core.ExportOptions{CrontabIO: tabIO}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Install a slow spy `crontab` that sleeps 5s unless killed by ctx deadline.
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "crontab"), []byte("#!/bin/sh\nexec sleep 5\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	origTimeout := mcpProposalToolTimeout
+	mcpProposalToolTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { mcpProposalToolTimeout = origTimeout })
+
+	srv := NewServer(Options{
+		Version:       "0.2.0-test",
+		Loader:        core.NewProviderLoader(nil),
+		ProposalStore: store,
+		NowFn:         func() time.Time { return time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC) },
+	})
+
+	// Pass an explicit 1-hour caller deadline: old conditional code skipped
+	// mcpProposalToolTimeout whenever hasDeadline==true and hung for 5s.
+	longCtx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	start := time.Now()
+	_, out, err := srv.handleListProposals(longCtx, nil, ListProposalsInput{State: "exported", Limit: 5})
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("P1: handleListProposals ignored mcpProposalToolTimeout under 1h caller deadline (elapsed=%v)", elapsed)
+	}
+	// Either returned timeout error OR DriftUnknown (never DriftDrifted!).
+	if err == nil && len(out.Proposals) > 0 && out.Proposals[0].Drift == string(core.DriftDrifted) {
+		t.Fatalf("P1: timeout masqueraded as DriftDrifted: %+v", out.Proposals[0])
+	}
+}
