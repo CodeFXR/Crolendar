@@ -535,7 +535,7 @@ rules:
         <ul class="spec-list">
           <li><strong><code>systemd</code>:</strong> user-scope units (<code>~/.config/systemd/user/crolendar-&lt;id&gt;.{service,timer}</code>) with <code>Persistent=false</code> so the first run is the next scheduled occurrence, never on enable.</li>
           <li><strong><code>crontab</code>:</strong> a marker-delimited managed block in your user crontab, preserving all other bytes verbatim and keeping a one-time <code>crontab.backup</code> in your config directory.</li>
-          <li><strong><code>k8s_yaml</code>:</strong> writes a <code>batch/v1</code> <code>CronJob</code> YAML file to a human-confirmed local path. File export only; apply manually with <code>kubectl</code>.</li>
+          <li><strong><code>k8s_yaml</code>:</strong> writes a <code>batch/v1</code> <code>CronJob</code> YAML file to an operator-confirmed local path. File export only; apply manually with <code>kubectl</code>.</li>
         </ul>
 
         <div id="eb-lifecycle" class="code-block">
@@ -572,6 +572,14 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
           <li><strong>Local approval on the subject:</strong> Selecting a remote item in workstation Inbox shows the commands to run directly on that host (<code>ssh -o UpdateHostKeys=no &lt;host&gt;</code>, <code>crolendar-inbox show-proposal &lt;id&gt;</code>, <code>crolendar-inbox approve --hash &lt;hash-from-show-proposal&gt; &lt;id&gt;</code>). The workstation cannot approve remotely.</li>
           <li><strong>Interactive TTY confirmation:</strong> CLI <code>approve</code>, <code>remove-export</code>, and <code>set-k8s-output</code> require an interactive terminal (TTY) and typing <code>yes</code> (no CLI bypass flag exists). This TTY prompt is a local friction guard, not cryptographic proof of human presence; the enforced boundary is that <code>crolendar mcp</code> cannot approve or export.</li>
           <li><strong>Same-user store scope:</strong> Both <code>crolendar-core</code> and <code>crolendar-inbox</code> read and write the invoking user's <code>~/.config/crolendar/proposals.json</code>. Run both as the same SSH user; Crolendar never performs cross-user or setuid store access.</li>
+          <li><strong>Upgrade recovery (v0.2.0 hash binding):</strong> Because content hashes bind <code>Proposal.ID</code> alongside job and target fields, pre-existing <code>v0.2.0</code> hashes fail closed on upgrade:
+            <ul>
+              <li><em>Pending:</em> <code>show-proposal &lt;id&gt;</code> displays the stored legacy hash; the first <code>approve --hash</code> voids and rewrites the stored <code>content_hash</code> to the new format, so run <code>show-proposal &lt;id&gt;</code> again and approve with the updated hash (or reject/withdraw and re-propose).</li>
+              <li><em>Approved (not yet exported):</em> run <code>crolendar reject &lt;id&gt;</code> (or <code>crolendar-inbox reject &lt;id&gt;</code>) and re-propose.</li>
+              <li><em>Exported:</em> <code>remove-export</code> refuses even with <code>--force-drift</code>; remove the live OS artifact manually (disable/delete user systemd units + <code>daemon-reload</code>, delete the <code>crolendar:&lt;id&gt;</code> block in <code>crontab -e</code>, or delete the K8s YAML file), then remove that object from <code>~/.config/crolendar/proposals.json</code>.</li>
+            </ul>
+          </li>
+          <li><strong>Per-proposal quarantine:</strong> If a single entry in <code>proposals.json</code> fails decode or validation (such as unknown legacy fields, invalid hashes, or cleared <code>written_paths</code> on an exported entry), read paths stay operational and surface a warning in TUI Inbox (<code>7</code>), Alerts (<code>8</code>), CLI <code>proposals</code>, MCP <code>list_proposals</code>, and <code>--dump</code>, while all mutating writes pause so the store is never clobbered. Note that clearing <code>written_paths</code> on an exported entry strands its on-disk YAML or unit files until removed manually. To repair: back up <code>~/.config/crolendar/proposals.json</code>, remove any unwanted on-disk artifacts from the broken entry, fix or delete the offending entry from <code>proposals.json</code> while keeping <code>chmod 600</code>, and confirm <code>crolendar proposals</code> reports zero quarantine warnings.</li>
         </ul>
 
         <h3 id="eb-status" class="doc-h3">Proposal status vocabulary</h3>
@@ -589,6 +597,7 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
               <tr><td><code>exported</code> + <code>clean</code></td><td><code>done</code></td><td>Materialized and matches recorded SHA-256 hash</td></tr>
               <tr><td><code>exported</code> + <code>drifted</code></td><td><code>drifted</code></td><td>Edited externally on disk (or 1 of 2 systemd units removed)</td></tr>
               <tr><td><code>exported</code> + <code>missing</code></td><td><code>missing</code></td><td>Exported artifact or crontab block deleted externally</td></tr>
+              <tr><td><code>exported</code> + <code>unknown</code></td><td><code>unknown</code></td><td>Drift check timed out or was canceled before verification completed</td></tr>
               <tr><td><code>rejected</code></td><td><code>rejected</code></td><td>Rejected in TUI or CLI</td></tr>
               <tr><td><code>export_failed</code></td><td><code>failed</code></td><td>Export failed with recorded step and error details</td></tr>
               <tr><td><code>withdrawn</code></td><td><code>withdrawn</code></td><td>Withdrawn or cleanly removed via <code>remove-export</code></td></tr>
@@ -600,7 +609,7 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
       <section id="mcp-server-reference" class="doc-section" data-doc-section data-keywords="mcp model context protocol agent skill stdio propose_job list_sources list_jobs next_runs get_run_history">
         <h2 class="doc-h2">MCP Server Reference</h2>
         <p class="prose">
-          <code>crolendar mcp</code> runs a stdio-only Model Context Protocol server scoped strictly to your local user and configured sources (zero network ports). Agents can inspect schedules and submit pending proposals, but cannot approve, reject, export, or execute anything.
+          <code>crolendar mcp</code> runs a stdio-only Model Context Protocol server scoped strictly to your local user and configured sources (zero network ports). Through <code>crolendar mcp</code>, an MCP-only agent can inspect schedules and submit pending proposals, but cannot approve, reject, withdraw, export, or execute anything.
         </p>
 
         <h3 id="mcp-security" class="doc-h3">MCP security model</h3>
@@ -652,6 +661,11 @@ crolendar remove-export &lt;proposal-id&gt;</code></pre>
                 <td>Proposal <code>missing</code> vs <code>drifted</code></td>
                 <td><code>missing</code> means deleted externally; <code>drifted</code> means hand-edited or partial systemd unit missing</td>
                 <td>Inspect with <code>crolendar show-proposal &lt;id&gt;</code>. Recover <code>missing</code> directly with <code>approve --hash</code> or <code>remove-export</code>; confirm <code>drifted</code> with <code>--force-drift</code></td>
+              </tr>
+              <tr>
+                <td>Quarantined proposal in <code>proposals.json</code> (writes paused)</td>
+                <td>One entry failed JSON decode or validation (legacy fields, invalid hash, or cleared <code>written_paths</code>)</td>
+                <td>Check TUI Inbox (<code>7</code>), Alerts (<code>8</code>), or <code>crolendar proposals</code> for the quarantined ID, back up <code>~/.config/crolendar/proposals.json</code>, clean up any stranded on-disk artifacts if needed, fix or delete that entry (keeping <code>chmod 600</code>), then re-run <code>crolendar proposals</code></td>
               </tr>
               <tr>
                 <td>Non-split journald history</td>

@@ -117,12 +117,12 @@ const (
 	DriftUnknown DriftState = "unknown"
 )
 
-// HumanApprover is a sealed capability proving that an approval, rejection,
-// export, or removal was initiated by an operator client (TUI or CLI) and NEVER
-// by an MCP agent (EB-1). The unexported sealed field prevents struct-literal
-// forgery from outside internal/core, and NewHumanApprover only accepts "tui"
-// or "cli". CLI approve/remove-export/set-k8s-output additionally enforce an
-// interactive TTY confirmation as a local friction guard.
+// HumanApprover is an in-process type guard separating operator-client calls
+// ("tui" or "cli") from internal/mcp (EB-1). By itself NewHumanApprover only
+// validates its clientKind string; the actual MCP zero-approval boundary is
+// enforced jointly by call-site discipline and static AST/import boundary tests
+// guaranteeing internal/mcp never references HumanApprover or store mutators,
+// paired with the CLI interactive TTY confirmation friction guard.
 type HumanApprover struct {
 	actor  string
 	client string
@@ -224,7 +224,7 @@ type ExportOptions struct {
 	ForceDrift     bool                // explicit user confirmation to overwrite/remove drifted artifact (EB-9)
 }
 
-// ProposalPreview holds the exact human review payload displayed before confirming approval.
+// ProposalPreview holds the exact operator review payload displayed before confirming approval.
 type ProposalPreview struct {
 	Proposal      Proposal
 	HumanSchedule string
@@ -1527,7 +1527,8 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 		return Proposal{}, fmt.Errorf("proposal %s must be approved before export (current state: %s)", p.ID, p.State)
 	}
 
-	// EB-2: Re-compute content hash right before export; any mutation voids approval!
+	// EB-2: Re-compute content hash right before export; inconsistent tampering
+	// between stored proposal fields and ApprovedHash voids approval.
 	computed, err := ComputeProposalContentHash(*p)
 	if err != nil {
 		return Proposal{}, err
@@ -1623,7 +1624,7 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 	return *p, nil
 }
 
-// Approve binds a human approval strictly to expectedHash (EB-1, EB-2, EB-15).
+// Approve binds an operator approval strictly to expectedHash (EB-1, EB-2, EB-15).
 // Only pending or export_failed proposals may be approved.
 func (s *ProposalStore) Approve(approver HumanApprover, id string, expectedHash string) (Proposal, error) {
 	if err := approver.valid(); err != nil {

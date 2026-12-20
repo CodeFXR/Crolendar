@@ -218,11 +218,19 @@ On remote Linux servers where jobs are proposed and approved locally, install `c
 
 - **Pull on reload (no daemon):** `crolendar-core --dump` includes a bounded, read-only summary of pending, drifted, missing, or failed proposals (`id`, `title`, `target`, `schedule`, `ui_status`, `drift`, `created_at` — never raw command text or `content_hash`). Your workstation's Inbox (`7`) shows a read-only **Waiting on you (remote)** section updated when you reload (`r`). Older `crolendar-core` binaries without summary support display as `unknown`, never `0`.
 - **Local approval on the subject (`EB-1`):** Selecting a remote item in workstation Inbox (`7`) displays the exact commands to run on that host (`ssh -o UpdateHostKeys=no <host>`, `crolendar-inbox show-proposal <id>`, `crolendar-inbox approve --hash <hash-from-show-proposal> <id>`). The workstation never approves remotely.
-- **Upgrade note (proposal content-hash binding & manual recovery):** Because `ComputeProposalContentHash` binds `Proposal.ID` in addition to `JobSpec`, `Command`, `Target`, and `k8s_*` fields, pre-existing `v0.2.0` approvals void fail-closed on upgrade (including `remove-export`, even with `--force-drift`). For a `v0.2.0` pending proposal, re-run `show-proposal <id>` and approve using the new hash. To clean up a `v0.2.0` exported proposal manually before removing its entry from `~/.config/crolendar/proposals.json`:
-  - `systemd`: `systemctl --user disable --now crolendar-<id>.timer && rm -f ~/.config/systemd/user/crolendar-<id>.timer ~/.config/systemd/user/crolendar-<id>.service && systemctl --user daemon-reload`
-  - `crontab`: run `crontab -e` and delete the `# >>> crolendar:<id>` through `# <<< crolendar:<id>` block
-  - `k8s_yaml`: delete the exported YAML file at `k8s_output_path` (and delete from any cluster with `kubectl delete -f` if previously applied)
-  - Finally, remove the legacy proposal object from `~/.config/crolendar/proposals.json` (or archive the file if no newer proposals exist).
+- **Upgrade note (proposal content-hash binding & recovery for all three states):** Because `ComputeProposalContentHash` binds `Proposal.ID` in addition to `JobSpec`, `Command`, `Target`, and `k8s_*` fields, pre-existing `v0.2.0` hashes fail closed on upgrade:
+  - **`pending` `v0.2.0` proposal:** `show-proposal <id>` initially prints the stored legacy `content_hash`. Running `approve --hash <stored-hash> <id>` once fails closed while rewriting the stored `content_hash` to the new ID-bound hash; run `show-proposal <id>` a second time and approve with the updated hash (or `reject`/`withdraw` and re-propose).
+  - **`approved` (not yet exported) `v0.2.0` proposal:** `approve` refuses because the state is already `approved` and there is no standalone CLI export command. Run `crolendar reject <id>` (or `crolendar-inbox reject <id>`), which succeeds cleanly when no export record exists, then re-propose.
+  - **`exported` `v0.2.0` proposal:** `CheckDrift` reports `drifted` and `remove-export` refuses even with `--force-drift`. Remove the live OS artifacts manually first, then delete the legacy proposal object from `~/.config/crolendar/proposals.json` (preserving `chmod 600`) or archive the file if empty:
+    - `systemd`: `systemctl --user disable --now crolendar-<id>.timer && rm -f ~/.config/systemd/user/crolendar-<id>.timer ~/.config/systemd/user/crolendar-<id>.service && systemctl --user daemon-reload`
+    - `crontab`: run `crontab -e` and delete the `# >>> crolendar:<id>` through `# <<< crolendar:<id>` block
+    - `k8s_yaml`: delete the exported YAML file at `k8s_output_path` (and delete from any cluster with `kubectl delete -f` if previously applied)
+- **Per-proposal quarantine & repair (`proposals.json`):** If an individual entry in `proposals.json` fails JSON decode (unknown fields, wrong types, oversized `JobSpec`) or validation (invalid hash format, cleared `written_paths` on an exported `k8s_yaml`/`systemd` entry, duplicate ID), read paths (`crolendar proposals`, TUI Inbox `7`, TUI Alerts `8`, MCP `list_proposals`, and `--dump`) keep all valid entries readable and surface loud quarantine warnings, while ALL mutating writes pause fail-closed so `proposals.json` is never clobbered. Note: if an exported entry was quarantined after clearing `written_paths`, its exported YAML or unit files remain stranded on disk until removed manually. To repair:
+  1. Run `crolendar proposals` (or open TUI Inbox `7` / Alerts `8`) to see the quarantined proposal ID or `#index` and reason.
+  2. Back up the store (`cp -p ~/.config/crolendar/proposals.json ~/.config/crolendar/proposals.json.bak`).
+  3. Clean up any live scheduler artifacts left by the broken entry (`systemd` units, `crontab -e` block, or `k8s_yaml` file) if no longer wanted.
+  4. Repair or delete the broken object in `~/.config/crolendar/proposals.json` (for example, `jq 'del(.proposals[] | select(.id == "<id>"))' ~/.config/crolendar/proposals.json > /tmp/proposals.fixed && chmod 600 /tmp/proposals.fixed && mv /tmp/proposals.fixed ~/.config/crolendar/proposals.json`).
+  5. Re-run `crolendar proposals` to confirm zero quarantine warnings; store writes resume automatically.
 - **Same-user store scope:** Both `crolendar-core` and `crolendar-inbox` operate on the invoking user's `$XDG_CONFIG_HOME/crolendar/proposals.json` (`~/.config/crolendar/proposals.json`). Run both as the same SSH user; Crolendar does not use setuid, sudo, or cross-user store access.
 
 ```bash
@@ -251,7 +259,7 @@ crolendar remove-export <proposal-id>
 <a id="mcp-server-reference"></a>
 ## MCP Server Reference
 
-`crolendar mcp` runs a **stdio-only** Model Context Protocol server scoped strictly to your local user and configured sources (no network listener). Agents can inspect schedules and submit **pending** job proposals, but cannot approve, reject, export, or execute anything.
+`crolendar mcp` runs a **stdio-only** Model Context Protocol server scoped strictly to your local user and configured sources (no network listener). Through `crolendar mcp`, an MCP-only agent can inspect schedules and submit **pending** job proposals, but cannot approve, reject, withdraw, export, or execute anything.
 
 ### Tools exposed
 
@@ -260,7 +268,7 @@ crolendar remove-export <proposal-id>
 - `next_runs` — upcoming chronological occurrences from the core engine (`readOnlyHint: true`)
 - `get_run_history` — recent run outcomes and durations where supported (`readOnlyHint: true`)
 - `propose_job` — create a `pending` proposal in `proposals.json` (zero system effect; approval requires hash-bound interactive terminal confirmation in TUI Inbox `7` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
-- `list_proposals` / `get_proposal` — read back proposal status (`waiting on you`, `done`, `rejected`, `failed`, `withdrawn`, `drifted`, `missing`) and append-only audit history (`readOnlyHint: true`)
+- `list_proposals` / `get_proposal` — read back proposal status (`waiting on you`, `done`, `rejected`, `failed`, `withdrawn`, `drifted`, `missing`, `unknown`) and append-only audit history (`readOnlyHint: true`)
 
 ### MCP security model
 

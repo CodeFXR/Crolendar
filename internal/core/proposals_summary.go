@@ -38,7 +38,7 @@ const (
 //
 // Security invariants:
 //   - IN-1: NEVER includes raw command text.
-//   - IN-2: NEVER includes content_hash (human must run show-proposal on subject).
+//   - IN-2: NEVER includes content_hash (operator must run show-proposal on subject).
 //   - IN-4: Title and schedule are sanitized and length-bounded at producer and consumer.
 type DumpProposalItem struct {
 	ID        string           `json:"id"`

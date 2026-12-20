@@ -271,7 +271,7 @@
 
         <h2 id="workflow-heading" class="section-title">Propose anywhere. Approve only on the host.</h2>
         <p class="statement-lead">
-          <strong>An agent or script can propose a scheduled job, but nothing writes to disk until confirmed interactively on the host bound to its SHA-256 content hash.</strong>
+          <strong>An agent or script can record a pending proposal in <code>proposals.json</code>, but nothing writes to your OS scheduler or YAML output until confirmed interactively on the host bound to its SHA-256 content hash.</strong>
           Workstation Inbox pulls bounded status on reload without transmitting commands or hashes.
         </p>
 
@@ -293,7 +293,7 @@
 
           <button class="deck-card" type="button" data-deck-card data-slot="3">
             <span class="deck-title">Approve bound to the hash</span>
-            <span class="deck-desc">Any edit after review invalidates the hash and blocks export.</span>
+            <span class="deck-desc">Inconsistent edits to stored fields invalidate the hash and block export.</span>
           </button>
 
           <button class="deck-card" type="button" data-deck-card data-slot="4">
@@ -404,7 +404,7 @@
               <circle cx="12" cy="12" r="3" />
             </svg>
           </span>
-          <span class="feature-lead">Read-only by construction</span>
+          <span class="feature-lead">Read-only timelines</span>
         </li>
         <li class="feature-cell">
           <span class="feature-icon-box" aria-hidden="true">
