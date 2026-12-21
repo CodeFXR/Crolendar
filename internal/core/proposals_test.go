@@ -2949,3 +2949,68 @@ func TestRC5_LowTail_OwnJobsK8sDeleteCustomJobsRedactionCaseLocalAndCronTZRestor
 		t.Fatalf("Low-tail CRON_TZ restore: expected clean CRON_TZ= reset, got:\n%s", block)
 	}
 }
+
+func TestR3_CancelableStoreLocksAcrossRemoveExportAndMutators(t *testing.T) {
+	store, dir := newTestProposalStore(t)
+	approver, err := NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const dummyID = "p-000000000001"
+	dummyHash := strings.Repeat("a", 64)
+	k8sPath := filepath.Join(dir, "out.yaml")
+
+	// 1. Held in-process store lock: canceled ctx returns promptly for RemoveExport
+	//    AND all context-aware mutators (SetK8sOutputPathContext, ApproveContext,
+	//    RejectContext, WithdrawContext).
+	if err := store.lockCtx(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	if _, _, err := store.RemoveExport(canceledCtx, approver, dummyID, ExportOptions{}); !errors.Is(err, context.Canceled) {
+		store.unlock()
+		t.Fatalf("R3: RemoveExport did not return context.Canceled under held lock: %v", err)
+	}
+	if _, err := store.SetK8sOutputPathContext(canceledCtx, approver, dummyID, k8sPath); !errors.Is(err, context.Canceled) {
+		store.unlock()
+		t.Fatalf("R3: SetK8sOutputPathContext did not return context.Canceled under held lock: %v", err)
+	}
+	if _, err := store.ApproveContext(canceledCtx, approver, dummyID, dummyHash); !errors.Is(err, context.Canceled) {
+		store.unlock()
+		t.Fatalf("R3: ApproveContext did not return context.Canceled under held lock: %v", err)
+	}
+	if _, err := store.RejectContext(canceledCtx, approver, dummyID, "cancel test"); !errors.Is(err, context.Canceled) {
+		store.unlock()
+		t.Fatalf("R3: RejectContext did not return context.Canceled under held lock: %v", err)
+	}
+	if _, err := store.WithdrawContext(canceledCtx, approver, dummyID); !errors.Is(err, context.Canceled) {
+		store.unlock()
+		t.Fatalf("R3: WithdrawContext did not return context.Canceled under held lock: %v", err)
+	}
+	store.unlock()
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("R3: canceled mutators blocked for %v under held lock", elapsed)
+	}
+
+	// 2. Held OS advisory file lock (separate lock acquisition simulating another process):
+	//    short deadline returns context.DeadlineExceeded promptly on RemoveExport & RejectContext.
+	unlockFile, err := acquireProposalsFileLockContext(context.Background(), store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlockFile()
+
+	shortCtx, cancel2 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel2()
+	if _, _, err := store.RemoveExport(shortCtx, approver, dummyID, ExportOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("R3: RemoveExport did not honor ctx under held OS file lock: %v", err)
+	}
+	shortCtx2, cancel3 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel3()
+	if _, err := store.RejectContext(shortCtx2, approver, dummyID, "flock test"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("R3: RejectContext did not honor ctx under held OS file lock: %v", err)
+	}
+}

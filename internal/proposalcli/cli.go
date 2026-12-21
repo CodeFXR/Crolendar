@@ -80,17 +80,17 @@ func RunSubcommandWithOptions(ctx context.Context, prog, sub string, args []stri
 	case "proposals":
 		return runProposalsList(ctx, prog, args, opts.Stdout, opts.Stderr)
 	case "propose":
-		return runProposeCLI(prog, args, opts.Stdout, opts.Stderr)
+		return runProposeCLI(ctx, prog, args, opts.Stdout, opts.Stderr)
 	case "show-proposal":
-		return runShowProposalCLI(prog, args, opts.Stdout, opts.Stderr)
+		return runShowProposalCLI(ctx, prog, args, opts.Stdout, opts.Stderr)
 	case "set-k8s-output":
 		return runSetK8sOutputCLI(ctx, prog, args, opts)
 	case "approve":
 		return runApproveCLI(ctx, prog, args, opts)
 	case "reject":
-		return runRejectCLI(prog, args, opts.Stdout, opts.Stderr)
+		return runRejectCLI(ctx, prog, args, opts.Stdout, opts.Stderr)
 	case "withdraw":
-		return runWithdrawCLI(prog, args, opts.Stdout, opts.Stderr)
+		return runWithdrawCLI(ctx, prog, args, opts.Stdout, opts.Stderr)
 	case "remove-export":
 		return runRemoveExportCLI(ctx, prog, args, opts)
 	default:
@@ -323,7 +323,7 @@ func runProposalsList(ctx context.Context, prog string, args []string, stdout, s
 	return 0
 }
 
-func runProposeCLI(prog string, args []string, stdout, stderr io.Writer) int {
+func runProposeCLI(ctx context.Context, prog string, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("propose", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	propPath := fs.String("proposals", "", "Path to proposals.json")
@@ -358,7 +358,7 @@ func runProposeCLI(prog string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s propose error: unsupported --schedule-kind %q\n", prog, core.SanitizeText(*schedKind))
 		return 2
 	}
-	prop, err := store.Propose(core.ProposeInput{
+	prop, err := store.ProposeContext(ctx, core.ProposeInput{
 		Title:         *title,
 		Command:       *command,
 		ScheduleKind:  kind,
@@ -381,7 +381,7 @@ func runProposeCLI(prog string, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runShowProposalCLI(prog string, args []string, stdout, stderr io.Writer) int {
+func runShowProposalCLI(ctx context.Context, prog string, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("show-proposal", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	propPath := fs.String("proposals", "", "Path to proposals.json")
@@ -401,12 +401,12 @@ func runShowProposalCLI(prog string, args []string, stdout, stderr io.Writer) in
 		fmt.Fprintf(stderr, "%s show-proposal error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
-	prop, err := store.Get(fs.Arg(0))
+	prop, err := store.GetContext(ctx, fs.Arg(0))
 	if err != nil {
 		fmt.Fprintf(stderr, "%s show-proposal error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
-	prev, err := core.RenderProposalPreview(prop, core.ExportOptions{K8sOutputPath: *k8sOut}, time.Now())
+	prev, err := core.RenderProposalPreviewContext(ctx, prop, core.ExportOptions{K8sOutputPath: *k8sOut}, time.Now())
 	if err != nil {
 		fmt.Fprintf(stderr, "%s show-proposal error: %s\n", prog, core.FormatSafeError(err))
 		return 1
@@ -490,7 +490,7 @@ func runSetK8sOutputCLI(ctx context.Context, prog string, args []string, opts IO
 	if !requireInteractiveConfirm(prog, "set-k8s-output", prompt, opts) {
 		return 1
 	}
-	prop, err := store.SetK8sOutputPath(approver, propID, outPath)
+	prop, err := store.SetK8sOutputPathContext(ctx, approver, propID, outPath)
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %s\n", prog, core.FormatSafeError(err))
 		return 1
@@ -579,7 +579,7 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 	return 0
 }
 
-func runRejectCLI(prog string, args []string, stdout, stderr io.Writer) int {
+func runRejectCLI(ctx context.Context, prog string, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("reject", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	propPath := fs.String("proposals", "", "Path to proposals.json")
@@ -604,7 +604,7 @@ func runRejectCLI(prog string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s reject error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
-	prop, err := store.Reject(approver, fs.Arg(0), *reason)
+	prop, err := store.RejectContext(ctx, approver, fs.Arg(0), *reason)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s reject error: %s\n", prog, core.FormatSafeError(err))
 		return 1
@@ -613,7 +613,7 @@ func runRejectCLI(prog string, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runWithdrawCLI(prog string, args []string, stdout, stderr io.Writer) int {
+func runWithdrawCLI(ctx context.Context, prog string, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("withdraw", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	propPath := fs.String("proposals", "", "Path to proposals.json")
@@ -637,7 +637,7 @@ func runWithdrawCLI(prog string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s withdraw error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
-	prop, err := store.Withdraw(approver, fs.Arg(0))
+	prop, err := store.WithdrawContext(ctx, approver, fs.Arg(0))
 	if err != nil {
 		fmt.Fprintf(stderr, "%s withdraw error: %s\n", prog, core.FormatSafeError(err))
 		return 1

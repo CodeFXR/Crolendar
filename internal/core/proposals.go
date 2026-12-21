@@ -1465,6 +1465,12 @@ func CheckDrift(ctx context.Context, p Proposal, opts ExportOptions) (DriftState
 // ContentHash and voiding any prior approval so approval always binds to the
 // exact destination path (EB-2).
 func (s *ProposalStore) SetK8sOutputPath(approver HumanApprover, id, outPath string) (Proposal, error) {
+	return s.SetK8sOutputPathContext(context.Background(), approver, id, outPath)
+}
+
+// SetK8sOutputPathContext is like SetK8sOutputPath but honors ctx cancellation
+// while waiting on the store lock and reading proposals.json (R3).
+func (s *ProposalStore) SetK8sOutputPathContext(ctx context.Context, approver HumanApprover, id, outPath string) (Proposal, error) {
 	if err := approver.valid(); err != nil {
 		return Proposal{}, err
 	}
@@ -1477,8 +1483,8 @@ func (s *ProposalStore) SetK8sOutputPath(approver HumanApprover, id, outPath str
 	}
 
 	var updated Proposal
-	err = s.withLock(func() error {
-		ps, _, loadErr := s.loadLocked()
+	err = s.withLockContext(ctx, func() error {
+		ps, _, _, loadErr := s.loadLockedContext(ctx, false)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -1701,6 +1707,12 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 // Approve binds an operator approval strictly to expectedHash (EB-1, EB-2, EB-15).
 // Only pending or export_failed proposals may be approved.
 func (s *ProposalStore) Approve(approver HumanApprover, id string, expectedHash string) (Proposal, error) {
+	return s.ApproveContext(context.Background(), approver, id, expectedHash)
+}
+
+// ApproveContext is like Approve but honors ctx cancellation while waiting on
+// the store lock and reading proposals.json (R3).
+func (s *ProposalStore) ApproveContext(ctx context.Context, approver HumanApprover, id string, expectedHash string) (Proposal, error) {
 	if err := approver.valid(); err != nil {
 		return Proposal{}, err
 	}
@@ -1713,8 +1725,8 @@ func (s *ProposalStore) Approve(approver HumanApprover, id string, expectedHash 
 	}
 
 	var updated Proposal
-	err := s.withLock(func() error {
-		ps, _, loadErr := s.loadLocked()
+	err := s.withLockContext(ctx, func() error {
+		ps, _, _, loadErr := s.loadLockedContext(ctx, false)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -1872,6 +1884,12 @@ func proposalHasLiveOrRecordedExport(p Proposal) bool {
 
 // Reject transitions a pending or export_failed proposal to rejected (operator TUI/CLI; EB-1).
 func (s *ProposalStore) Reject(approver HumanApprover, id, reason string) (Proposal, error) {
+	return s.RejectContext(context.Background(), approver, id, reason)
+}
+
+// RejectContext is like Reject but honors ctx cancellation while waiting on the
+// store lock and reading proposals.json (R3).
+func (s *ProposalStore) RejectContext(ctx context.Context, approver HumanApprover, id, reason string) (Proposal, error) {
 	if err := approver.valid(); err != nil {
 		return Proposal{}, err
 	}
@@ -1880,8 +1898,8 @@ func (s *ProposalStore) Reject(approver HumanApprover, id, reason string) (Propo
 	}
 	cleanReason := TruncateUTF8Bytes(strings.TrimSpace(SanitizeText(reason)), maxProposalReasonBytes)
 	var updated Proposal
-	err := s.withLock(func() error {
-		ps, _, loadErr := s.loadLocked()
+	err := s.withLockContext(ctx, func() error {
+		ps, _, _, loadErr := s.loadLockedContext(ctx, false)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -1924,6 +1942,12 @@ func (s *ProposalStore) Reject(approver HumanApprover, id, reason string) (Propo
 
 // Withdraw marks a pending proposal as withdrawn (operator TUI/CLI; EB-1).
 func (s *ProposalStore) Withdraw(approver HumanApprover, id string) (Proposal, error) {
+	return s.WithdrawContext(context.Background(), approver, id)
+}
+
+// WithdrawContext is like Withdraw but honors ctx cancellation while waiting on
+// the store lock and reading proposals.json (R3).
+func (s *ProposalStore) WithdrawContext(ctx context.Context, approver HumanApprover, id string) (Proposal, error) {
 	if err := approver.valid(); err != nil {
 		return Proposal{}, err
 	}
@@ -1931,8 +1955,8 @@ func (s *ProposalStore) Withdraw(approver HumanApprover, id string) (Proposal, e
 		return Proposal{}, err
 	}
 	var updated Proposal
-	err := s.withLock(func() error {
-		ps, _, loadErr := s.loadLocked()
+	err := s.withLockContext(ctx, func() error {
+		ps, _, _, loadErr := s.loadLockedContext(ctx, false)
 		if loadErr != nil {
 			return loadErr
 		}

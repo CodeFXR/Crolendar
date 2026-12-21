@@ -120,24 +120,24 @@ func retryExportProposalCmd(ctx context.Context, store *core.ProposalStore, id, 
 	}
 }
 
-func rejectProposalCmd(store *core.ProposalStore, id, reason string) tea.Cmd {
+func rejectProposalCmd(ctx context.Context, store *core.ProposalStore, id, reason string) tea.Cmd {
 	return func() tea.Msg {
 		approver, err := core.NewHumanApprover("tui")
 		if err != nil {
 			return proposalActionMsg{action: "reject", err: err}
 		}
-		p, err := store.Reject(approver, id, reason)
+		p, err := store.RejectContext(ctx, approver, id, reason)
 		return proposalActionMsg{action: "reject", prop: p, summary: fmt.Sprintf("Rejected %s", id), err: err}
 	}
 }
 
-func withdrawProposalCmd(store *core.ProposalStore, id string) tea.Cmd {
+func withdrawProposalCmd(ctx context.Context, store *core.ProposalStore, id string) tea.Cmd {
 	return func() tea.Msg {
 		approver, err := core.NewHumanApprover("tui")
 		if err != nil {
 			return proposalActionMsg{action: "withdraw", err: err}
 		}
-		p, err := store.Withdraw(approver, id)
+		p, err := store.WithdrawContext(ctx, approver, id)
 		return proposalActionMsg{action: "withdraw", prop: p, summary: fmt.Sprintf("Withdrew %s", id), err: err}
 	}
 }
@@ -153,9 +153,9 @@ func removeExportProposalCmd(ctx context.Context, store *core.ProposalStore, id 
 	}
 }
 
-func createUserProposalCmd(store *core.ProposalStore, title, command, schedule string, target core.ExportTargetKind) tea.Cmd {
+func createUserProposalCmd(ctx context.Context, store *core.ProposalStore, title, command, schedule string, target core.ExportTargetKind) tea.Cmd {
 	return func() tea.Msg {
-		p, err := store.Propose(core.ProposeInput{
+		p, err := store.ProposeContext(ctx, core.ProposeInput{
 			Title:        title,
 			Command:      command,
 			ScheduleKind: core.ScheduleCron,
@@ -172,13 +172,13 @@ func createUserProposalCmd(store *core.ProposalStore, title, command, schedule s
 	}
 }
 
-func setK8sOutputPathCmd(store *core.ProposalStore, id, outPath string) tea.Cmd {
+func setK8sOutputPathCmd(ctx context.Context, store *core.ProposalStore, id, outPath string) tea.Cmd {
 	return func() tea.Msg {
 		approver, err := core.NewHumanApprover("tui")
 		if err != nil {
 			return proposalActionMsg{action: "k8s_path", err: err}
 		}
-		p, err := store.SetK8sOutputPath(approver, id, outPath)
+		p, err := store.SetK8sOutputPathContext(ctx, approver, id, outPath)
 		return proposalActionMsg{
 			action:  "k8s_path",
 			prop:    p,
@@ -450,7 +450,7 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					m.view.inboxWorking = true
 					m.view.inboxError = ""
 					m.view.inboxNotice = "Saving confirmed output path..."
-					return m, setK8sOutputPathCmd(m.app.ProposalStore, m.view.inboxPreview.Proposal.ID, val)
+					return m, setK8sOutputPathCmd(m.appCtx, m.app.ProposalStore, m.view.inboxPreview.Proposal.ID, val)
 				}
 				m.openProposalReview(m.view.inboxCursor)
 				return m, nil
@@ -500,7 +500,7 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.view.inboxState = inboxModeList
 				m.view.inboxWorking = true
 				m.view.inboxNotice = "Creating proposal..."
-				return m, createUserProposalCmd(m.app.ProposalStore, m.view.inboxDraftTitle, m.view.inboxDraftCmd, m.view.inboxDraftSched, target)
+				return m, createUserProposalCmd(m.appCtx, m.app.ProposalStore, m.view.inboxDraftTitle, m.view.inboxDraftCmd, m.view.inboxDraftSched, target)
 			}
 		}
 		if msg.Type == tea.KeyRunes {
@@ -735,7 +735,7 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.view.inboxWorking = true
 		m.view.inboxNotice = "Rejecting proposal..."
-		return m, rejectProposalCmd(m.app.ProposalStore, p.ID, "rejected in TUI")
+		return m, rejectProposalCmd(m.appCtx, m.app.ProposalStore, p.ID, "rejected in TUI")
 	case "w":
 		if m.app.ProposalStore == nil {
 			return m, nil
@@ -746,7 +746,7 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.view.inboxWorking = true
 		m.view.inboxNotice = "Withdrawing proposal..."
-		return m, withdrawProposalCmd(m.app.ProposalStore, p.ID)
+		return m, withdrawProposalCmd(m.appCtx, m.app.ProposalStore, p.ID)
 	case "d":
 		if m.app.ProposalStore == nil {
 			return m, nil
