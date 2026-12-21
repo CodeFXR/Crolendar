@@ -122,9 +122,10 @@ type snapshotCall struct {
 	snap loadedSnapshot
 }
 
-// Server wraps the official modelcontextprotocol/go-sdk read-only MCP server
-// over core.ProviderLoader with TR-4 last-known retention and singleflight
-// load coalescing across concurrent tool calls (M-4).
+// Server wraps the official modelcontextprotocol/go-sdk stdio MCP server
+// (read-only timeline tools plus pending-only proposal tools; zero approval,
+// export, or execution surface) over core.ProviderLoader with TR-4 last-known
+// retention and singleflight load coalescing across concurrent tool calls (M-4).
 type Server struct {
 	mcpServer        *mcp.Server
 	loader           *core.ProviderLoader
@@ -142,8 +143,9 @@ type Server struct {
 	inFlight *snapshotCall
 }
 
-// NewServer constructs a read-only Crolendar MCP server registering all four
-// read-only tools: list_sources, list_jobs, next_runs, and get_run_history.
+// NewServer constructs the Crolendar stdio MCP server registering the four
+// read-only timeline tools (list_sources, list_jobs, next_runs, get_run_history)
+// plus the three proposal tools (propose_job, list_proposals, get_proposal).
 func NewServer(opts Options) *Server {
 	ver := strings.TrimSpace(opts.Version)
 	if ver == "" {
@@ -225,14 +227,14 @@ func (s *Server) MCPServer() *mcp.Server {
 	return s.mcpServer
 }
 
-// RunStdio runs the read-only MCP server exclusively over stdin/stdout (M-8).
+// RunStdio runs the Crolendar MCP server exclusively over stdin/stdout (M-8).
 // Standard library logging is directed to stderr so stdout carries only MCP protocol frames.
 func (s *Server) RunStdio(ctx context.Context) error {
 	log.SetOutput(os.Stderr)
 	return s.mcpServer.Run(ctx, &mcp.StdioTransport{})
 }
 
-// RunIO runs the read-only MCP server over explicit reader/writer streams (used in tests).
+// RunIO runs the Crolendar MCP server over explicit reader/writer streams (used in tests).
 func (s *Server) RunIO(ctx context.Context, r io.ReadCloser, w io.WriteCloser) error {
 	return s.mcpServer.Run(ctx, &mcp.IOTransport{Reader: r, Writer: w})
 }

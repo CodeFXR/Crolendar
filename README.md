@@ -96,7 +96,7 @@ Full lifecycle (`k8s_yaml`, `reject`, `withdraw`, `remove-export`) and remote su
 <a id="mcp-server"></a>
 ## MCP Server
 
-`crolendar mcp` exposes 7 stdio-only tools (read-only inspection + pending-only `propose_job`, zero approval or execution surface):
+`crolendar mcp` exposes 7 stdio-only tools (read-only inspection + pending-only `propose_job`, zero approval or execution surface). By default, MCP exposes cron job titles in `program`-only mode (command basename + argument count); toggle `MCP cron titles` in TUI Settings (`9`) for `scrubbed` (best-effort) or `full` mode:
 
 ```json
 {
