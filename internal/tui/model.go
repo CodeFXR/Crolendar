@@ -186,6 +186,8 @@ type ViewState struct {
 	inboxDraftCmd        string
 	inboxDraftSched      string
 	inboxDriftAction     string
+	inboxDriftScroll     int
+	inboxDriftViewedAll  bool
 	inboxError           string
 	inboxNotice          string
 	inboxStoreErr        string
@@ -886,6 +888,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.WindowSizeMsg:
 		m.view.width, m.view.height = msg.Width, msg.Height
+		m.view.inboxDriftViewedAll = false
 		_, availWidth := m.layoutDimensions()
 		vpHeight := m.viewportHeight()
 
@@ -1913,9 +1916,17 @@ func (m Model) renderFooter() string {
 				{label: "back", key: "Esc"},
 			}
 		} else if m.view.inboxState == inboxModeConfirmDrift {
-			hints = []footerHint{
-				{label: "confirm", key: "y"},
-				{label: "cancel", key: "n/Esc"},
+			if m.inboxConfirmDriftCanConfirm() {
+				hints = []footerHint{
+					{label: "scroll", key: "j/k"},
+					{label: "confirm", key: "y"},
+					{label: "cancel", key: "n/Esc"},
+				}
+			} else {
+				hints = []footerHint{
+					{label: "scroll to unlock", key: "j/PgDn/End"},
+					{label: "cancel", key: "n/Esc"},
+				}
 			}
 		} else if m.view.inboxState != inboxModeList {
 			hints = []footerHint{

@@ -234,3 +234,122 @@ func TestAuditR2_L5_TUIExportFailedDriftedEntersConfirmDrift(t *testing.T) {
 		t.Fatalf("L5: expected ForceDrift removal to succeed, got error: %q", m.view.inboxError)
 	}
 }
+
+func TestRC1_T03_ConfirmDriftLongCommandScrollGateAtSmallTerminal(t *testing.T) {
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := core.NewProposalStore(filepath.Join(cfgDir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	k8sOut := filepath.Join(dir, "longcmd.yaml")
+
+	// Craft a ~4 KiB benign prefix + distinct tail marker (long-prefix-hides-suffix attack).
+	tailMarker := "TAIL_PAYLOAD_MARKER_999"
+	prefix := "/usr/bin/echo " + strings.Repeat("benign_arg ", 340)
+	longCmd := prefix + "&& " + tailMarker
+	if len(longCmd) > 4096 {
+		longCmd = longCmd[:4096-len(tailMarker)-4] + " && " + tailMarker
+	}
+
+	p, err := store.Propose(core.ProposeInput{
+		Title:         "Long prefix drift test",
+		Command:       longCmd,
+		ScheduleKind:  core.ScheduleCron,
+		ScheduleExpr:  "15 4 * * *",
+		Target:        core.ExportTargetK8sYAML,
+		K8sNamespace:  "ops-ns",
+		K8sImage:      "alpine:3.20",
+		K8sOutputPath: k8sOut,
+		Proposer:      "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approver, err := core.NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, core.ExportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Hand-edit on-disk YAML so drift is detected.
+	origYAML, err := os.ReadFile(k8sOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(k8sOut, append(origYAML, []byte("\n# drifted\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	app := core.NewAppState(nil, nil)
+	app.ProposalStore = store
+	m := NewModel(context.Background(), app)
+	// Minimum supported small terminal size (44x14).
+	m.view.width = 44
+	m.view.height = 14
+	m.view.ready = true
+	m.view.state = viewInbox
+	m.view.focusGrid = true
+
+	loadCmd := loadProposalsCmd(context.Background(), store, core.ExportOptions{})
+	m2, _ := m.Update(loadCmd())
+	m = m2.(Model)
+
+	m.openProposalReview(0)
+	m2, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = m2.(Model)
+	if cmd != nil || m.view.inboxState != inboxModeConfirmDrift {
+		t.Fatalf("expected inboxModeConfirmDrift, got state=%d cmd=%v", m.view.inboxState, cmd)
+	}
+
+	// Before scrolling to the bottom, [y] and Enter MUST be refused!
+	for _, key := range []tea.KeyMsg{
+		{Type: tea.KeyRunes, Runes: []rune{'y'}},
+		{Type: tea.KeyEnter},
+	} {
+		m2, cmd = m.Update(key)
+		m = m2.(Model)
+		if cmd != nil || m.view.inboxState != inboxModeConfirmDrift {
+			t.Fatalf("T-03: ConfirmDrift accepted %v while 4KiB command tail was off-screen!", key)
+		}
+		if !strings.Contains(strings.ToLower(m.view.inboxError), "scroll") {
+			t.Fatalf("T-03: expected scroll-to-bottom guidance on blocked confirm, got %q", m.view.inboxError)
+		}
+	}
+
+	// Initial clipped view must NOT hide the pinned scroll-to-unlock prompt (even at 44x14).
+	topView := m.View()
+	if !strings.Contains(topView, "Scroll to unlock [y]") && !strings.Contains(topView, "Scroll to end for [y]") {
+		t.Fatalf("T-03: expected pinned unlock prompt on clipped 44x14 ConfirmDrift view:\n%s", topView)
+	}
+
+	// Scroll to bottom via End -> tail marker, Force-drift, and [y] become visible and unlocked.
+	m2, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnd})
+	m = m2.(Model)
+	bottomView := m.View()
+	if !strings.Contains(bottomView, "Force-drift: YES") {
+		t.Fatalf("T-03: expected Force-drift: YES visible after scrolling to bottom:\n%s", bottomView)
+	}
+	if !m.inboxConfirmDriftCanConfirm() {
+		t.Fatal("T-03: expected ConfirmDrift to unlock after scrolling to bottom")
+	}
+
+	// Verify tailMarker is present in the wrapped confirm body lines (zero truncation).
+	bodyH, availW := m.layoutDimensions()
+	_, bodyLines, _, _, _ := inboxConfirmDriftLayout(m, availW, bodyH)
+	joinedBody := strings.Join(bodyLines, "")
+	if !strings.Contains(joinedBody, tailMarker) {
+		t.Fatalf("T-03: tail marker missing from wrapped ConfirmDrift body lines")
+	}
+
+	// Now [y] MUST succeed and dispatch the ForceDrift re-export command.
+	m2, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = m2.(Model)
+	if cmd == nil {
+		t.Fatal("T-03: expected [y] after viewing full ConfirmDrift summary to dispatch export cmd")
+	}
+}

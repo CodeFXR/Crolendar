@@ -548,15 +548,76 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Explicit drift confirmation modal (EB-9).
+	// Explicit drift confirmation modal (EB-9, T-03): scrollable, and [y]/Enter
+	// is blocked whenever wrapped summary lines overflow the viewport until the
+	// operator scrolls to the bottom to inspect the full command, schedule, and
+	// Force-drift warning.
 	if m.view.inboxState == inboxModeConfirmDrift {
+		bodyH, availW := m.layoutDimensions()
+		_, _, scroll, maxScroll, availRows := inboxConfirmDriftLayout(m, availW, bodyH)
+		pageStep := availRows - 1
+		if pageStep < 1 {
+			pageStep = 1
+		}
 		switch msg.String() {
 		case "esc", "n":
 			m.view.inboxState = inboxModeReview
 			m.view.inboxDriftAction = ""
+			m.view.inboxDriftScroll = 0
+			m.view.inboxDriftViewedAll = false
+			m.view.inboxError = ""
 			m.view.inboxNotice = "Cancelled drifted artifact operation"
 			return m, nil
+		case "up", "k":
+			if scroll > 0 {
+				m.view.inboxDriftScroll = scroll - 1
+			}
+			m.view.inboxError = ""
+			return m, nil
+		case "down", "j":
+			next := scroll + 1
+			if next > maxScroll {
+				next = maxScroll
+			}
+			m.view.inboxDriftScroll = next
+			if next >= maxScroll {
+				m.view.inboxDriftViewedAll = true
+			}
+			m.view.inboxError = ""
+			return m, nil
+		case "pgup":
+			next := scroll - pageStep
+			if next < 0 {
+				next = 0
+			}
+			m.view.inboxDriftScroll = next
+			m.view.inboxError = ""
+			return m, nil
+		case "pgdown":
+			next := scroll + pageStep
+			if next > maxScroll {
+				next = maxScroll
+			}
+			m.view.inboxDriftScroll = next
+			if next >= maxScroll {
+				m.view.inboxDriftViewedAll = true
+			}
+			m.view.inboxError = ""
+			return m, nil
+		case "home", "g":
+			m.view.inboxDriftScroll = 0
+			m.view.inboxError = ""
+			return m, nil
+		case "end", "G":
+			m.view.inboxDriftScroll = maxScroll
+			m.view.inboxDriftViewedAll = true
+			m.view.inboxError = ""
+			return m, nil
 		case "y", "enter":
+			if !m.inboxConfirmDriftCanConfirm() {
+				m.view.inboxError = "Scroll to the bottom (j/PgDn/End) to inspect the full command and drift summary before confirming"
+				return m, nil
+			}
 			if m.view.inboxPreview == nil || m.app.ProposalStore == nil {
 				m.view.inboxState = inboxModeList
 				return m, nil
@@ -569,6 +630,9 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			action := m.view.inboxDriftAction
 			m.view.inboxDriftAction = ""
+			m.view.inboxDriftScroll = 0
+			m.view.inboxDriftViewedAll = false
+			m.view.inboxError = ""
 			m.view.inboxState = inboxModeReview
 			m.view.inboxWorking = true
 			if action == "remove" {
@@ -632,6 +696,9 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if (p.State == core.ProposalExported || p.State == core.ProposalExportFailed) && drift == core.DriftDrifted {
 			m.view.inboxDriftAction = "export"
+			m.view.inboxDriftScroll = 0
+			m.view.inboxDriftViewedAll = false
+			m.view.inboxError = ""
 			m.view.inboxState = inboxModeConfirmDrift
 			return m, nil
 		}
@@ -690,6 +757,9 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if drift == core.DriftDrifted {
 			m.view.inboxDriftAction = "remove"
+			m.view.inboxDriftScroll = 0
+			m.view.inboxDriftViewedAll = false
+			m.view.inboxError = ""
 			m.view.inboxState = inboxModeConfirmDrift
 			return m, nil
 		}
@@ -720,17 +790,12 @@ func formatProposalAge(createdAt, now time.Time) string {
 	}
 }
 
-func renderInboxView(m Model, width, height int) string {
-	innerW := width - 2
-	if innerW < 20 {
-		innerW = 20
-	}
-	header := lipgloss.NewStyle().Bold(true).Foreground(purple).Render("APPROVAL INBOX (Export Bridge)")
-
+func inboxHeaderLines(m Model, innerW int) []string {
+	header := lipgloss.NewStyle().Bold(true).Foreground(purple).Render(truncateWidth("APPROVAL INBOX (Export Bridge)", innerW))
 	var lines []string
 	lines = append(lines, header)
 	if m.view.inboxWorking {
-		lines = append(lines, warnTextStyle.Render("working..."))
+		lines = append(lines, warnTextStyle.Render(truncateWidth("working...", innerW)))
 	} else if m.view.inboxError != "" {
 		lines = append(lines, errorTextStyle.Render(truncateWidth(m.view.inboxError, innerW)))
 	} else if m.view.inboxNotice != "" {
@@ -746,6 +811,86 @@ func renderInboxView(m Model, width, height int) string {
 		appendWrappedStyled(&lines, "Store warning (writes paused if quarantined): "+banner, warnTextStyle, innerW)
 	}
 	lines = append(lines, lipgloss.NewStyle().Foreground(borderGray).Render(strings.Repeat("─", innerW)))
+	return lines
+}
+
+// inboxConfirmDriftLayout builds the full wrapped drift-confirmation summary and
+// computes the bounded scroll viewport so a long benign command prefix can never
+// push the command tail, schedule, hash, Force-drift warning, or action prompt
+// off-screen while still accepting [y] (T-03).
+func inboxConfirmDriftLayout(m Model, width, height int) (headerLines []string, bodyLines []string, scroll, maxScroll, availRows int) {
+	innerW := width - 2
+	if innerW < 20 {
+		innerW = 20
+	}
+	headerLines = inboxHeaderLines(m, innerW)
+
+	detail := "artifact hash mismatch on disk"
+	if m.view.inboxPreview != nil && m.view.inboxPreview.DriftDetail != "" {
+		detail = core.SanitizeText(m.view.inboxPreview.DriftDetail)
+	}
+	opLabel := "overwrite"
+	if m.view.inboxDriftAction == "remove" {
+		opLabel = "remove"
+	}
+
+	appendWrappedStyled(&bodyLines, "DRIFT DETECTED — EXPLICIT CONFIRMATION REQUIRED (EB-9)", errorTextStyle, innerW)
+	if prev := m.view.inboxPreview; prev != nil {
+		p := prev.Proposal
+		appendWrappedPlain(&bodyLines, fmt.Sprintf("ID:          %s   Target: %s", core.SanitizeText(p.ID), core.SanitizeText(string(p.Target))), innerW)
+		appendWrappedPlain(&bodyLines, fmt.Sprintf("Destination: %s", core.SanitizeText(prev.ArtifactTitle)), innerW)
+		if p.Target == core.ExportTargetK8sYAML {
+			ns := strings.TrimSpace(p.K8sNamespace)
+			if ns == "" {
+				ns = "default"
+			}
+			img := strings.TrimSpace(p.K8sImage)
+			if img == "" {
+				img = "busybox:stable"
+			}
+			appendWrappedPlain(&bodyLines, fmt.Sprintf("K8s Target:  namespace=%s   image=%s", core.SanitizeText(ns), core.SanitizeText(img)), innerW)
+		}
+		appendWrappedPlain(&bodyLines, fmt.Sprintf("Command:     %s", core.SanitizeText(p.Command)), innerW)
+		appendWrappedPlain(&bodyLines, fmt.Sprintf("Schedule:    %s", core.SanitizeText(prev.HumanSchedule)), innerW)
+		appendWrappedPlain(&bodyLines, fmt.Sprintf("Hash:        %s", core.SanitizeText(p.ContentHash)), innerW)
+	}
+	appendWrappedPlain(&bodyLines, "Reason:      "+detail, innerW)
+	appendWrappedPlain(&bodyLines, fmt.Sprintf("You edited the exported artifact on disk. Proceed to %s anyway?", opLabel), innerW)
+	appendWrappedStyled(&bodyLines, fmt.Sprintf("Force-drift: YES (will %s drifted artifact)", opLabel), warnTextStyle, innerW)
+
+	// Reserve 2 rows below the scroll viewport for scroll indicator + pinned action bar.
+	headerHeight := lipgloss.Height(strings.Join(headerLines, "\n"))
+	reservedFooter := 2
+	availRows = height - headerHeight - reservedFooter
+	if availRows < 1 {
+		availRows = 1
+	}
+	maxScroll = len(bodyLines) - availRows
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	scroll = core.ClampInt(m.view.inboxDriftScroll, 0, maxScroll)
+	return headerLines, bodyLines, scroll, maxScroll, availRows
+}
+
+func (m Model) inboxConfirmDriftCanConfirm() bool {
+	if m.view.width <= 0 || m.view.height <= 0 {
+		return false
+	}
+	bodyH, availW := m.layoutDimensions()
+	_, _, _, maxScroll, _ := inboxConfirmDriftLayout(m, availW, bodyH)
+	if maxScroll == 0 {
+		return true
+	}
+	return m.view.inboxDriftViewedAll
+}
+
+func renderInboxView(m Model, width, height int) string {
+	innerW := width - 2
+	if innerW < 20 {
+		innerW = 20
+	}
+	lines := inboxHeaderLines(m, innerW)
 
 	switch m.view.inboxState {
 	case inboxModeNewTitle, inboxModeNewCommand, inboxModeNewSchedule, inboxModeNewTarget:
@@ -785,33 +930,34 @@ func renderInboxView(m Model, width, height int) string {
 		return strings.Join(lines, "\n")
 
 	case inboxModeConfirmDrift:
-		detail := "artifact hash mismatch on disk"
-		if m.view.inboxPreview != nil && m.view.inboxPreview.DriftDetail != "" {
-			detail = core.SanitizeText(m.view.inboxPreview.DriftDetail)
+		headerLines, bodyLines, scroll, maxScroll, availRows := inboxConfirmDriftLayout(m, width, height)
+		out := append([]string(nil), headerLines...)
+		end := scroll + availRows
+		if end > len(bodyLines) {
+			end = len(bodyLines)
 		}
-		opLabel := "overwrite"
-		if m.view.inboxDriftAction == "remove" {
-			opLabel = "remove"
+		out = append(out, bodyLines[scroll:end]...)
+		if maxScroll > 0 {
+			out = append(out, mutedTextStyle.Render(truncateWidth(
+				fmt.Sprintf("Lines %d-%d of %d (j/k/PgDn/End to inspect all lines)", scroll+1, end, len(bodyLines)), innerW,
+			)))
+		} else {
+			out = append(out, "")
 		}
-		lines = append(lines,
-			"",
-			errorTextStyle.Render("DRIFT DETECTED — EXPLICIT CONFIRMATION REQUIRED (EB-9)"),
-		)
-		if prev := m.view.inboxPreview; prev != nil {
-			p := prev.Proposal
-			appendWrappedPlain(&lines, fmt.Sprintf("ID:          %s   Target: %s", core.SanitizeText(p.ID), core.SanitizeText(string(p.Target))), innerW)
-			appendWrappedPlain(&lines, fmt.Sprintf("Destination: %s", core.SanitizeText(prev.ArtifactTitle)), innerW)
-			appendWrappedPlain(&lines, fmt.Sprintf("Command:     %s", core.SanitizeText(p.Command)), innerW)
-			appendWrappedPlain(&lines, fmt.Sprintf("Schedule:    %s", core.SanitizeText(prev.HumanSchedule)), innerW)
+		if maxScroll == 0 || m.view.inboxDriftViewedAll {
+			prompt := "[y] Proceed   [n/Esc] Cancel"
+			if innerW < 28 {
+				prompt = "[y] Confirm [n] Back"
+			}
+			out = append(out, warnTextStyle.Render(truncateWidth(prompt, innerW)))
+		} else {
+			prompt := "Scroll to end for [y]  [n/Esc] Cancel"
+			if innerW < 37 {
+				prompt = "Scroll to unlock [y]"
+			}
+			out = append(out, warnTextStyle.Render(truncateWidth(prompt, innerW)))
 		}
-		appendWrappedStyled(&lines, fmt.Sprintf("Force-drift: YES (will %s drifted artifact)", opLabel), warnTextStyle, innerW)
-		appendWrappedPlain(&lines, "Reason:      "+detail, innerW)
-		appendWrappedPlain(&lines, fmt.Sprintf("You edited the exported artifact on disk. Proceed to %s anyway?", opLabel), innerW)
-		lines = append(lines,
-			"",
-			warnTextStyle.Render("[y] Yes, proceed over drifted artifact    [n/Esc] Cancel"),
-		)
-		return strings.Join(lines, "\n")
+		return strings.Join(out, "\n")
 
 	case inboxModeRemoteDetail:
 		sel := m.view.inboxRemoteSelected

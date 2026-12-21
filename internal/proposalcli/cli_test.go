@@ -199,9 +199,93 @@ func TestPreV030_T03_CLIApproveAndRemovePromptsShowFullReviewSummary(t *testing.
 		t.Fatalf("expected remove-export abort exit 1, got %d", rc)
 	}
 	remPrompt := errBuf.String()
-	for _, want := range []string{propID, "k8s_yaml", k8sOut, "/usr/local/bin/pg-dump --clean", "Force-drift: YES"} {
+	for _, want := range []string{propID, "k8s_yaml", k8sOut, "/usr/local/bin/pg-dump --clean", "15 3 * * *", hash, "Drift state:", "K8s NS:", "K8s Image:", "Force-drift: YES"} {
 		if !strings.Contains(remPrompt, want) {
 			t.Fatalf("T-03: remove-export prompt missing %q:\n%s", want, remPrompt)
 		}
+	}
+}
+
+func TestRC1_T03_CLIPromptsIncludeK8sMetaSetK8sContextAndPreviewError(t *testing.T) {
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, "crolendar")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	propPath := filepath.Join(cfgDir, "proposals.json")
+	k8sOut1 := filepath.Join(dir, "first.yaml")
+	k8sOut2 := filepath.Join(dir, "second.yaml")
+
+	var out, errBuf bytes.Buffer
+	rc := RunSubcommandWithOptions(context.Background(), "crolendar", "propose", []string{
+		"--proposals", propPath,
+		"--title", "K8s Meta Prompt Test",
+		"--command", "/usr/local/bin/run-etl",
+		"--schedule", "30 2 * * *",
+		"--target", "k8s_yaml",
+		"--k8s-namespace", "analytics",
+		"--k8s-image", "python:3.12-slim",
+		"--k8s-output", k8sOut1,
+	}, IOOptions{Stdout: &out, Stderr: &errBuf})
+	if rc != 0 {
+		t.Fatalf("propose failed: rc=%d stderr=%q", rc, errBuf.String())
+	}
+	var propID, hash string
+	for _, f := range strings.Fields(out.String()) {
+		if strings.HasPrefix(f, "p-") && propID == "" {
+			propID = f
+		}
+	}
+	out.Reset()
+	errBuf.Reset()
+	_ = RunSubcommandWithOptions(context.Background(), "crolendar", "show-proposal", []string{"--proposals", propPath, propID}, IOOptions{Stdout: &out, Stderr: &errBuf})
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "Hash:") {
+			hash = strings.TrimSpace(strings.TrimPrefix(line, "Hash:"))
+		}
+	}
+
+	// 1. approve prompt MUST surface K8s NS and K8s Image.
+	out.Reset()
+	errBuf.Reset()
+	_ = RunSubcommandWithOptions(context.Background(), "crolendar", "approve", []string{"--proposals", propPath, "--hash", hash, propID}, IOOptions{
+		Stdin: strings.NewReader("no\n"), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return true },
+	})
+	for _, want := range []string{"K8s NS:", "analytics", "K8s Image:", "python:3.12-slim"} {
+		if !strings.Contains(errBuf.String(), want) {
+			t.Fatalf("RC1: approve prompt missing %q:\n%s", want, errBuf.String())
+		}
+	}
+
+	// 2. set-k8s-output prompt MUST display loaded proposal context (title, command, schedule, current/new output).
+	out.Reset()
+	errBuf.Reset()
+	_ = RunSubcommandWithOptions(context.Background(), "crolendar", "set-k8s-output", []string{"--proposals", propPath, propID, k8sOut2}, IOOptions{
+		Stdin: strings.NewReader("no\n"), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return true },
+	})
+	for _, want := range []string{propID, "K8s Meta Prompt Test", "analytics", "python:3.12-slim", "/usr/local/bin/run-etl", "30 2 * * *", k8sOut1, k8sOut2} {
+		if !strings.Contains(errBuf.String(), want) {
+			t.Fatalf("RC1: set-k8s-output prompt missing %q:\n%s", want, errBuf.String())
+		}
+	}
+
+	// 3. Preview render error MUST be surfaced visibly in the approve prompt, never silently swallowed.
+	raw, err := os.ReadFile(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace schedule with unscheduled "none" (passes store load validation, fails preview translation).
+	broken := strings.Replace(string(raw), `"kind": "cron"`, `"kind": "none"`, 1)
+	broken = strings.Replace(broken, `"cron_expr": "30 2 * * *"`, `"cron_expr": ""`, 1)
+	if err := os.WriteFile(propPath, []byte(broken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	_ = RunSubcommandWithOptions(context.Background(), "crolendar", "approve", []string{"--proposals", propPath, "--hash", hash, propID}, IOOptions{
+		Stdin: strings.NewReader("no\n"), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return true },
+	})
+	if !strings.Contains(errBuf.String(), "Preview:     unavailable") {
+		t.Fatalf("RC1: expected preview failure surfaced visibly in approve prompt:\n%s", errBuf.String())
 	}
 }

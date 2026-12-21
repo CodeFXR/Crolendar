@@ -84,7 +84,7 @@ func RunSubcommandWithOptions(ctx context.Context, prog, sub string, args []stri
 	case "show-proposal":
 		return runShowProposalCLI(prog, args, opts.Stdout, opts.Stderr)
 	case "set-k8s-output":
-		return runSetK8sOutputCLI(prog, args, opts)
+		return runSetK8sOutputCLI(ctx, prog, args, opts)
 	case "approve":
 		return runApproveCLI(ctx, prog, args, opts)
 	case "reject":
@@ -147,7 +147,7 @@ func proposalDestinationDisplay(prop core.Proposal, prev *core.ProposalPreview, 
 	}
 }
 
-func formatApproveConfirmPrompt(prop core.Proposal, prev *core.ProposalPreview, hashClean, k8sOutFlag string, forceDrift bool) string {
+func formatApproveConfirmPrompt(prop core.Proposal, prev *core.ProposalPreview, prevErr error, hashClean, k8sOutFlag string, forceDrift bool) string {
 	schedule := core.HumanScheduleSummary(prop.Job)
 	if prev != nil && strings.TrimSpace(prev.HumanSchedule) != "" {
 		schedule = prev.HumanSchedule
@@ -162,21 +162,42 @@ func formatApproveConfirmPrompt(prop core.Proposal, prev *core.ProposalPreview, 
 	fmt.Fprintf(&b, "  Title:       %s\n", core.SanitizeText(prop.Job.Title))
 	fmt.Fprintf(&b, "  Target:      %s\n", core.SanitizeText(string(prop.Target)))
 	fmt.Fprintf(&b, "  Destination: %s\n", proposalDestinationDisplay(prop, prev, k8sOutFlag))
+	if prop.Target == core.ExportTargetK8sYAML {
+		ns := strings.TrimSpace(prop.K8sNamespace)
+		if ns == "" {
+			ns = "default"
+		}
+		img := strings.TrimSpace(prop.K8sImage)
+		if img == "" {
+			img = "busybox:stable"
+		}
+		fmt.Fprintf(&b, "  K8s NS:      %s\n", core.SanitizeText(ns))
+		fmt.Fprintf(&b, "  K8s Image:   %s\n", core.SanitizeText(img))
+	}
 	fmt.Fprintf(&b, "  Command:     %s\n", core.SanitizeText(prop.Command))
 	fmt.Fprintf(&b, "  Schedule:    %s\n", core.SanitizeText(schedule))
 	fmt.Fprintf(&b, "  Hash:        %s\n", core.SanitizeText(hashClean))
 	fmt.Fprintf(&b, "  Force-drift: %s\n", forceDriftText)
-	if prev != nil && prev.Drift != core.DriftNone && prev.Drift != core.DriftClean {
+	if prevErr != nil {
+		fmt.Fprintf(&b, "  Preview:     unavailable (%s)\n", core.FormatSafeError(prevErr))
+	} else if prev != nil && prev.Drift != core.DriftNone && prev.Drift != core.DriftClean {
 		fmt.Fprintf(&b, "  Drift state: %s (%s)\n", core.SanitizeText(string(prev.Drift)), core.SanitizeText(prev.DriftDetail))
 	}
 	b.WriteString("Type 'yes' to approve and export: ")
 	return b.String()
 }
 
-func formatRemoveExportConfirmPrompt(prop core.Proposal, forceDrift bool) string {
+func formatRemoveExportConfirmPrompt(prop core.Proposal, drift core.DriftState, driftDetail string, forceDrift bool) string {
 	forceDriftText := "no (refuse if artifact drifted)"
 	if forceDrift {
 		forceDriftText = "YES (will remove drifted artifact)"
+	}
+	driftText := string(drift)
+	if driftText == "" {
+		driftText = "none"
+	}
+	if strings.TrimSpace(driftDetail) != "" {
+		driftText = fmt.Sprintf("%s (%s)", driftText, core.SanitizeText(driftDetail))
 	}
 	var b strings.Builder
 	b.WriteString("Review and confirm remove-export:\n")
@@ -184,9 +205,52 @@ func formatRemoveExportConfirmPrompt(prop core.Proposal, forceDrift bool) string
 	fmt.Fprintf(&b, "  Title:       %s\n", core.SanitizeText(prop.Job.Title))
 	fmt.Fprintf(&b, "  Target:      %s\n", core.SanitizeText(string(prop.Target)))
 	fmt.Fprintf(&b, "  Destination: %s\n", proposalDestinationDisplay(prop, nil, ""))
+	if prop.Target == core.ExportTargetK8sYAML {
+		ns := strings.TrimSpace(prop.K8sNamespace)
+		if ns == "" {
+			ns = "default"
+		}
+		img := strings.TrimSpace(prop.K8sImage)
+		if img == "" {
+			img = "busybox:stable"
+		}
+		fmt.Fprintf(&b, "  K8s NS:      %s\n", core.SanitizeText(ns))
+		fmt.Fprintf(&b, "  K8s Image:   %s\n", core.SanitizeText(img))
+	}
 	fmt.Fprintf(&b, "  Command:     %s\n", core.SanitizeText(prop.Command))
+	fmt.Fprintf(&b, "  Schedule:    %s\n", core.SanitizeText(core.HumanScheduleSummary(prop.Job)))
+	fmt.Fprintf(&b, "  Hash:        %s\n", core.SanitizeText(prop.ContentHash))
+	fmt.Fprintf(&b, "  Drift state: %s\n", core.SanitizeText(driftText))
 	fmt.Fprintf(&b, "  Force-drift: %s\n", forceDriftText)
 	b.WriteString("Type 'yes' to remove exported artifact(s): ")
+	return b.String()
+}
+
+func formatSetK8sOutputConfirmPrompt(prop core.Proposal, newOutPath string) string {
+	curOut := strings.TrimSpace(prop.K8sOutputPath)
+	if curOut == "" {
+		curOut = "<unset>"
+	}
+	ns := strings.TrimSpace(prop.K8sNamespace)
+	if ns == "" {
+		ns = "default"
+	}
+	img := strings.TrimSpace(prop.K8sImage)
+	if img == "" {
+		img = "busybox:stable"
+	}
+	var b strings.Builder
+	b.WriteString("Review and confirm set-k8s-output:\n")
+	fmt.Fprintf(&b, "  ID:          %s\n", core.SanitizeText(prop.ID))
+	fmt.Fprintf(&b, "  Title:       %s\n", core.SanitizeText(prop.Job.Title))
+	fmt.Fprintf(&b, "  Target:      %s\n", core.SanitizeText(string(prop.Target)))
+	fmt.Fprintf(&b, "  K8s NS:      %s\n", core.SanitizeText(ns))
+	fmt.Fprintf(&b, "  K8s Image:   %s\n", core.SanitizeText(img))
+	fmt.Fprintf(&b, "  Command:     %s\n", core.SanitizeText(prop.Command))
+	fmt.Fprintf(&b, "  Schedule:    %s\n", core.SanitizeText(core.HumanScheduleSummary(prop.Job)))
+	fmt.Fprintf(&b, "  Current Out: %s\n", core.SanitizeText(curOut))
+	fmt.Fprintf(&b, "  New Out:     %s\n", core.SanitizeText(newOutPath))
+	b.WriteString("Type 'yes' to bind k8s_output_path: ")
 	return b.String()
 }
 
@@ -387,7 +451,7 @@ func runShowProposalCLI(prog string, args []string, stdout, stderr io.Writer) in
 	return 0
 }
 
-func runSetK8sOutputCLI(prog string, args []string, opts IOOptions) int {
+func runSetK8sOutputCLI(ctx context.Context, prog string, args []string, opts IOOptions) int {
 	fs := flag.NewFlagSet("set-k8s-output", flag.ContinueOnError)
 	fs.SetOutput(opts.Stderr)
 	propPath := fs.String("proposals", "", "Path to proposals.json")
@@ -403,9 +467,8 @@ func runSetK8sOutputCLI(prog string, args []string, opts IOOptions) int {
 	}
 	propID := fs.Arg(0)
 	outPath := fs.Arg(1)
-	prompt := fmt.Sprintf("Confirm setting k8s_output_path for %s to %s? Type 'yes' to continue: ",
-		core.SanitizeText(propID), core.SanitizeText(outPath))
-	if !requireInteractiveConfirm(prog, "set-k8s-output", prompt, opts) {
+	if !opts.IsTTY() {
+		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog)
 		return 1
 	}
 	store, err := core.NewProposalStore(*propPath)
@@ -416,6 +479,15 @@ func runSetK8sOutputCLI(prog string, args []string, opts IOOptions) int {
 	approver, err := core.NewHumanApprover("cli")
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %s\n", prog, core.FormatSafeError(err))
+		return 1
+	}
+	propToUpdate, err := store.GetContext(ctx, propID)
+	if err != nil {
+		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %s\n", prog, core.FormatSafeError(err))
+		return 1
+	}
+	prompt := formatSetK8sOutputConfirmPrompt(propToUpdate, outPath)
+	if !requireInteractiveConfirm(prog, "set-k8s-output", prompt, opts) {
 		return 1
 	}
 	prop, err := store.SetK8sOutputPath(approver, propID, outPath)
@@ -479,10 +551,11 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 		return 1
 	}
 	var prevPtr *core.ProposalPreview
-	if prev, prevErr := core.RenderProposalPreviewContext(ctx, propToConfirm, exportOpts, time.Now()); prevErr == nil {
+	prev, prevErr := core.RenderProposalPreviewContext(ctx, propToConfirm, exportOpts, time.Now())
+	if prevErr == nil {
 		prevPtr = &prev
 	}
-	prompt := formatApproveConfirmPrompt(propToConfirm, prevPtr, hashClean, *k8sOut, *forceDrift)
+	prompt := formatApproveConfirmPrompt(propToConfirm, prevPtr, prevErr, hashClean, *k8sOut, *forceDrift)
 	if !requireInteractiveConfirm(prog, "approve", prompt, opts) {
 		return 1
 	}
@@ -608,7 +681,8 @@ func runRemoveExportCLI(ctx context.Context, prog string, args []string, opts IO
 		fmt.Fprintf(opts.Stderr, "%s remove-export error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
-	prompt := formatRemoveExportConfirmPrompt(propToRemove, *forceDrift)
+	driftState, driftDetail := core.CheckDrift(ctx, propToRemove, core.ExportOptions{})
+	prompt := formatRemoveExportConfirmPrompt(propToRemove, driftState, driftDetail, *forceDrift)
 	if !requireInteractiveConfirm(prog, "remove-export", prompt, opts) {
 		return 1
 	}
