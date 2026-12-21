@@ -4,8 +4,12 @@
 Single source of truth: defaultReleaseVersion in internal/sshinit/sshinit.go.
 Fails if:
   - site/download/index.html mixes /releases/latest/download/ with pinned packages
+  - Any GitHub release URL on site/download/index.html uses http:// instead of https://
   - Any package, checksums.txt, or Cosign bundle URL on site/download/index.html
-    drifts from defaultReleaseVersion
+    drifts from defaultReleaseVersion (matched case-insensitively)
+  - The 30 package assets on site/download/index.html do not match the exact
+    expected set ({crolendar,crolendar-core,crolendar-inbox} x {amd64,arm64} x
+    {tar.gz,deb,rpm,pkg.tar.zst,apk}) — catches duplicate-arch or format swaps
   - Any install command, badge, or VERSION= assignment in README.md,
     docs/REFERENCE.md, or site/docs/index.html drifts from defaultReleaseVersion
   - docs/SECURITY.md Supported Versions minor line drifts from vX.Y.x
@@ -23,9 +27,22 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
+EXPECTED_BINARIES = ("crolendar", "crolendar-core", "crolendar-inbox")
+EXPECTED_ARCHES = ("amd64", "arm64")
+EXPECTED_FORMATS = ("tar.gz", "deb", "rpm", "pkg.tar.zst", "apk")
 
-def read_default_release_version() -> str:
-    path = ROOT / "internal/sshinit/sshinit.go"
+
+def expected_package_assets(ver: str) -> set[str]:
+    return {
+        f"{binary}_{ver}_linux_{arch}.{ext}"
+        for binary in EXPECTED_BINARIES
+        for arch in EXPECTED_ARCHES
+        for ext in EXPECTED_FORMATS
+    }
+
+
+def read_default_release_version(root: pathlib.Path = ROOT) -> str:
+    path = root / "internal/sshinit/sshinit.go"
     text = path.read_text(encoding="utf-8")
     m = re.search(r'defaultReleaseVersion\s*=\s*"(\d+\.\d+\.\d+)"', text)
     if not m:
@@ -33,28 +50,33 @@ def read_default_release_version() -> str:
     return m.group(1)
 
 
-def check_download_page(ver: str, errors: list[str]) -> None:
-    path = ROOT / "site/download/index.html"
+def check_download_page(ver: str, errors: list[str], root: pathlib.Path = ROOT) -> None:
+    path = root / "site/download/index.html"
     text = path.read_text(encoding="utf-8")
 
-    if "/releases/latest/download/" in text:
+    if re.search(r"/releases/latest/download/", text, re.IGNORECASE):
         errors.append(
             "site/download/index.html: uses /releases/latest/download/ instead of "
             f"pinned /releases/download/v{ver}/ (causes sha256sum skew on release)"
         )
 
     url_re = re.compile(
-        r"https://github\.com/CodeFXR/Crolendar/releases/download/v(\d+\.\d+\.\d+)/([^\s\"'<>]+)"
+        r"(https?)://github\.com/codefxr/crolendar/releases/download/v(\d+\.\d+\.\d+)/([^\s\"'<>]+)",
+        re.IGNORECASE,
     )
     matches = url_re.findall(text)
     if not matches:
         errors.append("site/download/index.html: no GitHub release download URLs found")
         return
 
-    pkg_count = 0
+    found_pkgs: list[str] = []
     saw_checksums = False
     saw_sigstore = False
-    for tag_ver, asset in matches:
+    for scheme, tag_ver, asset in matches:
+        if scheme.lower() != "https":
+            errors.append(
+                f"site/download/index.html: insecure non-HTTPS download URL ({scheme}://.../{asset})"
+            )
         if tag_ver != ver:
             errors.append(
                 f"site/download/index.html: URL tag v{tag_ver}/{asset} != v{ver}"
@@ -64,7 +86,7 @@ def check_download_page(ver: str, errors: list[str]) -> None:
         elif asset == "checksums.txt.sigstore.json":
             saw_sigstore = True
         else:
-            pkg_count += 1
+            found_pkgs.append(asset)
             asset_m = re.search(r"_(\d+\.\d+\.\d+)_linux_", asset)
             if not asset_m:
                 errors.append(
@@ -75,9 +97,30 @@ def check_download_page(ver: str, errors: list[str]) -> None:
                     f"site/download/index.html: package filename {asset} != {ver}"
                 )
 
-    if pkg_count != 30:
+    expected_pkgs = expected_package_assets(ver)
+    seen_pkgs: set[str] = set()
+    dup_pkgs: list[str] = []
+    for asset in found_pkgs:
+        if asset in seen_pkgs:
+            dup_pkgs.append(asset)
+        seen_pkgs.add(asset)
+    if dup_pkgs:
         errors.append(
-            f"site/download/index.html: expected 30 package download URLs, found {pkg_count}"
+            f"site/download/index.html: duplicate package download URL(s): {', '.join(sorted(set(dup_pkgs)))}"
+        )
+    missing_pkgs = sorted(expected_pkgs - seen_pkgs)
+    extra_pkgs = sorted(seen_pkgs - expected_pkgs)
+    if missing_pkgs:
+        errors.append(
+            f"site/download/index.html: missing expected package asset(s): {', '.join(missing_pkgs)}"
+        )
+    if extra_pkgs:
+        errors.append(
+            f"site/download/index.html: unexpected extra package asset(s): {', '.join(extra_pkgs)}"
+        )
+    if len(found_pkgs) != len(expected_pkgs):
+        errors.append(
+            f"site/download/index.html: expected {len(expected_pkgs)} package download URLs, found {len(found_pkgs)}"
         )
     if not saw_checksums:
         errors.append(
@@ -89,13 +132,13 @@ def check_download_page(ver: str, errors: list[str]) -> None:
         )
 
 
-def check_install_surface(rel_path: str, ver: str, errors: list[str]) -> None:
-    path = ROOT / rel_path
+def check_install_surface(rel_path: str, ver: str, errors: list[str], root: pathlib.Path = ROOT) -> None:
+    path = root / rel_path
     text = path.read_text(encoding="utf-8")
 
     patterns = [
-        ("release download URL", re.compile(r"releases/download/v(\d+\.\d+\.\d+)/")),
-        ("package filename", re.compile(r"crolendar(?:-(?:core|inbox))?_(\d+\.\d+\.\d+)_linux_")),
+        ("release download URL", re.compile(r"releases/download/v(\d+\.\d+\.\d+)/", re.IGNORECASE)),
+        ("package filename", re.compile(r"crolendar(?:-(?:core|inbox))?_(\d+\.\d+\.\d+)_linux_", re.IGNORECASE)),
         ("VERSION assignment", re.compile(r"(?<![A-Z0-9_])VERSION=(\d+\.\d+\.\d+)\b")),
         ("go install pin", re.compile(r"cmd/crolendar@v(\d+\.\d+\.\d+)\b")),
         ("version badge", re.compile(r"Version-v(\d+\.\d+\.\d+)-")),
@@ -109,11 +152,11 @@ def check_install_surface(rel_path: str, ver: str, errors: list[str]) -> None:
                     )
 
 
-def check_security_md(ver: str, errors: list[str]) -> None:
+def check_security_md(ver: str, errors: list[str], root: pathlib.Path = ROOT) -> None:
     m = SEMVER_RE.match(ver)
     assert m is not None
     expected_line = f"`v{m.group(1)}.{m.group(2)}.x`"
-    path = ROOT / "docs/SECURITY.md"
+    path = root / "docs/SECURITY.md"
     text = path.read_text(encoding="utf-8")
     if expected_line not in text:
         errors.append(
@@ -121,8 +164,8 @@ def check_security_md(ver: str, errors: list[str]) -> None:
         )
 
 
-def check_sshinit_test(ver: str, errors: list[str]) -> None:
-    path = ROOT / "internal/sshinit/sshinit_test.go"
+def check_sshinit_test(ver: str, errors: list[str], root: pathlib.Path = ROOT) -> None:
+    path = root / "internal/sshinit/sshinit_test.go"
     text = path.read_text(encoding="utf-8")
     want = f"crolendar-core_{ver}_linux_arm64.tar.gz"
     if want not in text:
@@ -131,9 +174,10 @@ def check_sshinit_test(ver: str, errors: list[str]) -> None:
         )
 
 
-def check_git_tag(ver: str, errors: list[str]) -> None:
-    if os.environ.get("GITHUB_REF_TYPE") == "tag":
-        ref_name = os.environ.get("GITHUB_REF_NAME", "").strip()
+def check_git_tag(ver: str, errors: list[str], env: dict[str, str] | None = None) -> None:
+    environ = os.environ if env is None else env
+    if environ.get("GITHUB_REF_TYPE") == "tag":
+        ref_name = environ.get("GITHUB_REF_NAME", "").strip()
         if ref_name != f"v{ver}":
             errors.append(
                 f"Git tag {ref_name!r} does not match defaultReleaseVersion v{ver} "
@@ -141,20 +185,23 @@ def check_git_tag(ver: str, errors: list[str]) -> None:
             )
 
 
-def main() -> int:
-    ver = read_default_release_version()
+def run_checks(root: pathlib.Path = ROOT, env: dict[str, str] | None = None) -> tuple[str, list[str]]:
+    ver = read_default_release_version(root)
     if not SEMVER_RE.match(ver):
-        print(f"check_release_versions: invalid semver {ver!r}", file=sys.stderr)
-        return 1
+        return ver, [f"invalid semver {ver!r}"]
 
     errors: list[str] = []
-    check_download_page(ver, errors)
+    check_download_page(ver, errors, root)
     for doc_path in ("README.md", "docs/REFERENCE.md", "site/docs/index.html"):
-        check_install_surface(doc_path, ver, errors)
-    check_security_md(ver, errors)
-    check_sshinit_test(ver, errors)
-    check_git_tag(ver, errors)
+        check_install_surface(doc_path, ver, errors, root)
+    check_security_md(ver, errors, root)
+    check_sshinit_test(ver, errors, root)
+    check_git_tag(ver, errors, env)
+    return ver, errors
 
+
+def main() -> int:
+    ver, errors = run_checks()
     if errors:
         print(f"Release version skew detected (expected v{ver}):", file=sys.stderr)
         for err in errors:
@@ -163,7 +210,7 @@ def main() -> int:
 
     print(
         f"OK: release version v{ver} is consistent across sshinit.go, "
-        "site/download/index.html (30 packages + checksums + Cosign), "
+        "site/download/index.html (30 unique packages + checksums + Cosign), "
         "README.md, docs/REFERENCE.md, site/docs/index.html, and docs/SECURITY.md."
     )
     return 0

@@ -94,7 +94,9 @@ jobs:
           '
 
       - name: Check release version, tag, and download-page consistency
-        run: python3 scripts/check_release_versions.py
+        run: |
+          python3 scripts/test_check_release_versions.py
+          python3 scripts/check_release_versions.py
 
       - name: Verify static site build
         run: |
@@ -148,8 +150,32 @@ jobs:
           version: v2.20.3
           args: check
 
+  fuzz:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+
+      - name: Fuzz hand-written parsers
+        run: |
+          go test -fuzz=^FuzzParseCronExpression$ -fuzztime=20s ./internal/core
+          go test -fuzz=^FuzzParseCrontab$ -fuzztime=20s ./internal/core
+          go test -fuzz=^FuzzParseSystemdOnCalendar$ -fuzztime=20s ./internal/core
+          go test -fuzz=^FuzzDecodeDumpEnvelope$ -fuzztime=20s ./internal/core
+
   release:
-    needs: verify
+    needs: [verify, fuzz]
     runs-on: ubuntu-latest
     permissions:
       contents: write

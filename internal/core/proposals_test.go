@@ -2826,3 +2826,114 @@ func TestPreV030_FailureErrorRedactionAndPanicAndErrorSanitization(t *testing.T)
 		t.Fatalf("expected sanitized enrichJobsSafe panic warning, got %+v", hist.Warnings)
 	}
 }
+
+func TestRC5_LowTail_OwnJobsK8sDeleteCustomJobsRedactionCaseLocalAndCronTZRestore(t *testing.T) {
+	tmp := t.TempDir()
+	xdg := filepath.Join(tmp, "xdg")
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	store, err := NewProposalStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	approver, err := NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k8sOut := filepath.Join(tmp, "k8s-out", "nightly.yaml")
+	if err := os.MkdirAll(filepath.Dir(k8sOut), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p, err := store.Propose(ProposeInput{
+		Title:        "K8s Nightly",
+		Command:      "/usr/local/bin/nightly.sh",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 3 * * *",
+		Target:       ExportTargetK8sYAML,
+		Proposer:     "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err = store.SetK8sOutputPath(approver, p.ID, k8sOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, ExportOptions{K8sOutputPath: k8sOut}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Custom --jobs path with default XDG proposals.json must STILL surface exported k8s_yaml.
+	customJobs := filepath.Join(tmp, "custom_jobs.json")
+	ownWithCustomJobs := NewOwnJobsProviderWithProposals(customJobs, "")
+	resBefore, err := ownWithCustomJobs.ListJobs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resBefore.Jobs) != 1 || resBefore.Jobs[0].ID != p.ID {
+		t.Fatalf("Low-tail own-jobs: expected k8s_yaml export projected even with custom --jobs path, got %+v", resBefore.Jobs)
+	}
+
+	// 2. Deleting exported k8s_yaml file externally must drop the phantom job from own-jobs view.
+	if err := os.Remove(k8sOut); err != nil {
+		t.Fatal(err)
+	}
+	resAfter, err := ownWithCustomJobs.ListJobs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resAfter.Jobs) != 0 {
+		t.Fatalf("Low-tail own-jobs: externally deleted k8s_yaml must not appear as phantom job, got %+v", resAfter.Jobs)
+	}
+
+	// 3. Empty-stderr sanitizeExportErr must NOT echo raw err.Error() secrets.
+	if got := sanitizeExportErr("", errors.New("exec failed: API_TOKEN=RAW_SECRET_999")); strings.Contains(got, "RAW_SECRET_999") {
+		t.Fatalf("Low-tail sanitization: empty-stderr echo leaked secret: %q", got)
+	}
+
+	// 4. redactProposalFailureError must catch crontab-escaped, whitespace-normalized, and secret fragments.
+	cmd := `API_TOKEN=secret_val_4242   curl -H "Authorization: Bearer ghp_1234567890abcdef" https://example.com/%date`
+	rawErr := `crontab failed near API_TOKEN=secret_val_4242 curl -H "Authorization: Bearer ghp_1234567890abcdef" https://example.com/\%date`
+	redacted := redactProposalFailureError(rawErr, cmd)
+	for _, leak := range []string{"secret_val_4242", "ghp_1234567890abcdef"} {
+		if strings.Contains(redacted, leak) {
+			t.Fatalf("Low-tail redaction: FailureError leaked %q in %q", leak, redacted)
+		}
+	}
+
+	// 5. Case-variant calendar "local"/"LOCAL": recognized consistently across parse, validation, and systemd export.
+	for _, variant := range []string{"Mon *-*-* 09:00:00 local", "Mon *-*-* 09:00:00 LOCAL"} {
+		rule, warn, err := parseSystemdCalendarRule(variant)
+		if err != nil || warn != "" || !rule.hasExplicitLocal {
+			t.Fatalf("Low-tail case-variant calendar %q: expected hasExplicitLocal=true with no warn/err, got rule=%+v warn=%q err=%v", variant, rule, warn, err)
+		}
+		exprs, err := TranslateScheduleToSystemd(JobSpec{
+			ID:       "p-case-tz",
+			TimeZone: "America/New_York",
+			Schedule: Schedule{Kind: ScheduleCalendar, Calendars: []string{variant}, TimeZone: "America/New_York"},
+		}, time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC))
+		if err != nil || len(exprs) != 1 || exprs[0] != "Mon *-*-* 09:00:00 America/New_York" {
+			t.Fatalf("Low-tail case-variant calendar %q with explicitTZ failed: exprs=%v err=%v", variant, exprs, err)
+		}
+	}
+
+	// 6. CRON_TZ=Local restore line must never emit CRON_TZ=Local; must emit CRON_TZ= instead.
+	block, _, err := RenderCrontabBlock(Proposal{
+		ID:      "p-0123456789ab",
+		Command: "/usr/bin/echo hi",
+		Target:  ExportTargetCrontab,
+		Job: JobSpec{
+			ID:       "p-0123456789ab",
+			TimeZone: "UTC",
+			Schedule: Schedule{Kind: ScheduleCron, CronExpr: "0 2 * * *", TimeZone: "UTC"},
+		},
+	}, "Local", time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(block, "CRON_TZ=Local") || strings.Contains(block, "CRON_TZ=local") {
+		t.Fatalf("Low-tail CRON_TZ restore: emitted invalid CRON_TZ=Local:\n%s", block)
+	}
+	if !strings.Contains(block, "CRON_TZ=UTC\n0 2 * * * /usr/bin/echo hi\nCRON_TZ=\n") {
+		t.Fatalf("Low-tail CRON_TZ restore: expected clean CRON_TZ= reset, got:\n%s", block)
+	}
+}

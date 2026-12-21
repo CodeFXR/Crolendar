@@ -168,19 +168,25 @@ func RenderCrontabBlock(p Proposal, priorCRONTZ string, now time.Time) (block st
 	var b strings.Builder
 	b.WriteString(startMarker + "\n")
 	b.WriteString(fmt.Sprintf("# Managed by Crolendar (proposal:%s)\n", p.ID))
+	restoreTZ := priorCRONTZ
+	if strings.EqualFold(strings.TrimSpace(restoreTZ), "local") {
+		// Never emit non-portable CRON_TZ=Local as a restore line; empty CRON_TZ=
+		// resets cron to machine local time cleanly.
+		restoreTZ = ""
+	}
 	needTZReset := false
 	if explicitTZ != "" {
 		b.WriteString("CRON_TZ=" + explicitTZ + "\n")
 		needTZReset = true
 	} else if priorCRONTZ != "" {
 		// Existing crontab had an active CRON_TZ above this block; reset to machine
-		// local time for this block and restore priorCRONTZ before closing.
+		// local time for this block and restore restoreTZ before closing.
 		b.WriteString("CRON_TZ=\n")
 		needTZReset = true
 	}
 	b.WriteString(cronExpr + " " + escapeCrontabCommand(p.Command) + "\n")
 	if needTZReset {
-		b.WriteString("CRON_TZ=" + priorCRONTZ + "\n")
+		b.WriteString("CRON_TZ=" + restoreTZ + "\n")
 	}
 	b.WriteString(endMarker + "\n")
 

@@ -153,10 +153,10 @@ func TranslateScheduleToSystemd(job JobSpec, now time.Time) ([]string, error) {
 			}
 			if rule.tzName == "" && explicitTZ != "" {
 				if rule.hasExplicitLocal {
-					// Strip trailing literal "Local" token before appending explicitTZ
+					// Strip trailing literal "Local" token (any case) before appending explicitTZ
 					// so systemd never receives a malformed "... Local <TZ>" expression (M1).
 					fields := strings.Fields(clean)
-					if len(fields) > 1 && fields[len(fields)-1] == "Local" {
+					if len(fields) > 1 && strings.EqualFold(fields[len(fields)-1], "local") {
 						clean = strings.Join(fields[:len(fields)-1], " ")
 					}
 				}

@@ -426,10 +426,15 @@ func validateStoredProposal(p Proposal) error {
 		if err := rejectCommandControlOrSpoof("proposal calendar expression", cal); err != nil {
 			return fmt.Errorf("proposal %s: %w", p.ID, err)
 		}
-		if effectiveJobTimeZone(p.Job) == "" {
-			if rule, _, err := parseSystemdCalendarRule(strings.TrimSpace(cal)); err == nil && rule.hasExplicitLocal && rule.tzName == "" {
-				return fmt.Errorf("proposal %s calendar expression uses literal \"Local\" timezone without a concrete IANA zone", p.ID)
-			}
+		rule, warn, err := parseSystemdCalendarRule(strings.TrimSpace(cal))
+		if err != nil {
+			return fmt.Errorf("proposal %s has invalid calendar expression %q: %w", p.ID, SanitizeText(cal), err)
+		}
+		if warn != "" {
+			return fmt.Errorf("proposal %s calendar expression %q: %s", p.ID, SanitizeText(cal), SanitizeText(warn))
+		}
+		if effectiveJobTimeZone(p.Job) == "" && rule.hasExplicitLocal && rule.tzName == "" {
+			return fmt.Errorf("proposal %s calendar expression uses literal \"Local\" timezone without a concrete IANA zone", p.ID)
 		}
 	}
 	if len(p.Job.Schedule.Instants) > 64 {
@@ -1644,11 +1649,9 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 
 	if exportErr != nil {
 		// EB-7 / EB-17: Partial export is a first-class state with failing step & written artifacts preserved.
-		// Never echo the proposal command or raw subprocess stderr lines into FailureError.
-		safeErrMsg := SanitizeText(exportErr.Error())
-		if cmdClean := SanitizeText(p.Command); cmdClean != "" && len(cmdClean) >= 4 {
-			safeErrMsg = strings.ReplaceAll(safeErrMsg, cmdClean, "[command redacted]")
-		}
+		// Never echo the proposal command (raw, escaped, normalized, or truncated) or raw subprocess stderr
+		// lines into FailureError.
+		safeErrMsg := redactProposalFailureError(exportErr.Error(), p.Command)
 		safeErrMsg = TruncateUTF8Bytes(safeErrMsg, 256)
 		// If export refused before writing (e.g. drift_detected or foreign_collision), preserve any
 		// existing ExportRecord metadata so drift detection and remove-export never lose track of
@@ -2069,21 +2072,76 @@ func LoadExportedProposalJobsContext(ctx context.Context, proposalsPath string) 
 		}
 		// Live OS scheduler targets (systemd, crontab) are already loaded from
 		// their authoritative OS sources by SystemdProvider and CronProvider.
-		// Project only file-only k8s_yaml exports, explicitly marked projected.
+		// Project only file-only k8s_yaml exports whose regular YAML file still
+		// exists on disk (if deleted externally, do not project a phantom job;
+		// Inbox still reports drift=missing).
 		if p.Target != ExportTargetK8sYAML {
+			continue
+		}
+		expectedPath, pathErr := expectedK8sExportPath(p)
+		if pathErr != nil {
+			continue
+		}
+		info, statErr := os.Lstat(expectedPath)
+		if statErr != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		j := p.Job
 		j.Source = OwnJobsSource
 		j.Owner = OwnJobsSource
-		targetRef := "projected:k8s_yaml"
-		if outPath := strings.TrimSpace(p.K8sOutputPath); outPath != "" {
-			targetRef = "projected:k8s_yaml:" + outPath
-		} else if len(p.Export.WrittenPaths) > 0 {
-			targetRef = "projected:k8s_yaml:" + p.Export.WrittenPaths[0]
-		}
+		targetRef := "projected:k8s_yaml:" + expectedPath
 		j.RawSourceRef = truncateUTF8Bytes(SanitizeText(targetRef), maxJobSpecRawSourceRefBytes)
 		out = append(out, j)
 	}
 	return out, warns
+}
+
+// redactProposalFailureError strips the proposal command (exact, whitespace-normalized,
+// crontab/systemd-escaped, truncated prefixes, and inline secret fragments) from an
+// export error before persisting into ExportRecord.FailureError.
+func redactProposalFailureError(rawErr, rawCommand string) string {
+	msg := SanitizeText(rawErr)
+	cmdClean := strings.TrimSpace(SanitizeText(rawCommand))
+	if cmdClean == "" {
+		return scrubCronCommandForMCP(msg)
+	}
+	candidates := []string{
+		cmdClean,
+		strings.Join(strings.Fields(cmdClean), " "),
+		escapeCrontabCommand(cmdClean),
+		escapeSystemdExecArg(cmdClean),
+		escapeSystemdUnitValue(cmdClean),
+	}
+	// Catch truncated command echoes (e.g. first 24+ chars of a long command).
+	if len(cmdClean) >= 24 {
+		candidates = append(candidates, cmdClean[:24])
+	}
+	for _, cand := range candidates {
+		if len(cand) >= 4 {
+			msg = strings.ReplaceAll(msg, cand, "[command redacted]")
+		}
+	}
+	// Redact individual sensitive tokens/values from the command (secrets/tokens/URLs).
+	for _, tok := range splitShellTokens(cmdClean) {
+		unq := stripOuterQuotes(tok)
+		if len(unq) < 4 {
+			continue
+		}
+		if scrubbed := scrubCronCommandForMCP(tok); scrubbed != tok {
+			msg = strings.ReplaceAll(msg, tok, "[command redacted]")
+			msg = strings.ReplaceAll(msg, unq, "[command redacted]")
+			if eq := strings.IndexByte(unq, '='); eq > 0 && eq+1 < len(unq) {
+				if val := unq[eq+1:]; len(val) >= 4 {
+					msg = strings.ReplaceAll(msg, val, "[REDACTED]")
+				}
+			}
+			if colon := strings.IndexByte(unq, ':'); colon > 0 && colon+1 < len(unq) {
+				if val := strings.TrimSpace(unq[colon+1:]); len(val) >= 4 {
+					msg = strings.ReplaceAll(msg, val, "[REDACTED]")
+				}
+			}
+		}
+	}
+	// Scrub any remaining bearer/URL/token fragments in the error text itself.
+	return scrubCronCommandForMCP(msg)
 }

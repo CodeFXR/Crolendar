@@ -482,8 +482,16 @@ func sanitizeExportErr(stderr string, err error) string {
 	if low != "" {
 		return "command failed (stderr redacted)"
 	}
+	if errors.Is(err, os.ErrPermission) {
+		return "permission denied"
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return "file or command not found"
+	}
 	if err != nil {
-		return TruncateUTF8Bytes(SanitizeText(err.Error()), 200)
+		// Never fall through to raw err.Error() on empty stderr; subprocess/exec
+		// error wrappers can echo sensitive arguments or command text.
+		return "command failed (error redacted)"
 	}
 	return "unknown error"
 }

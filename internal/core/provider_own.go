@@ -52,27 +52,34 @@ func ResolveJobsPath(override string) (string, error) {
 // unknown fields from newer schema versions (M-9), validates per entry (HM-2),
 // and degrades to an empty source with warnings on corruption without clobbering (M-6).
 type OwnJobsProvider struct {
-	path          string
-	proposalsPath string
-	nowFn         func() time.Time
+	path             string
+	proposalsPath    string
+	includeProposals bool
+	nowFn            func() time.Time
 }
 
 // NewOwnJobsProvider constructs a read-only provider for Crolendar's own jobs file.
-// If path is empty, ResolveJobsPath("") is used at load time.
+// If path is empty, ResolveJobsPath("") is used at load time and default proposals are
+// included; when an explicit jobs path is passed without proposals, only that jobs file
+// is read (for isolated fixtures).
 func NewOwnJobsProvider(path string) *OwnJobsProvider {
+	cleanPath := strings.TrimSpace(path)
 	return &OwnJobsProvider{
-		path:  strings.TrimSpace(path),
-		nowFn: time.Now,
+		path:             cleanPath,
+		includeProposals: cleanPath == "",
+		nowFn:            time.Now,
 	}
 }
 
 // NewOwnJobsProviderWithProposals constructs an OwnJobsProvider that also surfaces
-// exported proposals from proposalsPath read-only (leaving jobs.json untouched).
+// exported k8s_yaml proposals from proposalsPath (or default XDG proposals.json when
+// proposalsPath is empty) read-only, leaving jobs.json untouched.
 func NewOwnJobsProviderWithProposals(jobsPath, proposalsPath string) *OwnJobsProvider {
 	return &OwnJobsProvider{
-		path:          strings.TrimSpace(jobsPath),
-		proposalsPath: strings.TrimSpace(proposalsPath),
-		nowFn:         time.Now,
+		path:             strings.TrimSpace(jobsPath),
+		proposalsPath:    strings.TrimSpace(proposalsPath),
+		includeProposals: true,
+		nowFn:            time.Now,
 	}
 }
 
@@ -109,8 +116,9 @@ func (p *OwnJobsProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 	}
 	jobs, skipped, warns := LoadOwnJobs(resolved, now)
 	// Surface projected k8s_yaml exported proposals in the "crolendar" own-jobs view
-	// when using default XDG paths or an explicit proposalsPath, without touching jobs.json.
-	if p.path == "" || p.proposalsPath != "" {
+	// whenever constructed via NewOwnJobsProviderWithProposals (even with a custom --jobs
+	// path) or when using default XDG paths, without touching jobs.json.
+	if p.includeProposals || p.path == "" || p.proposalsPath != "" {
 		expJobs, expWarns := LoadExportedProposalJobsContext(ctx, p.proposalsPath)
 		if len(expWarns) > 0 {
 			warns = append(warns, expWarns...)
