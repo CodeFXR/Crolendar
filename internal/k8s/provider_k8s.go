@@ -24,13 +24,14 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
 	k8sjson "k8s.io/apimachinery/pkg/runtime/serializer/json"
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/flowcontrol"
 )
 
 const (
@@ -98,15 +99,32 @@ func maxK8sPageItems(pageSize int) int {
 }
 
 var (
+	// Minimal local scheme registering only meta/v1 (for metav1.Status API errors),
+	// core/v1, and batch/v1 instead of the full kubernetes/scheme clientset registry.
+	k8sScheme = newMinimalK8sScheme()
+	k8sCodecs = serializer.NewCodecFactory(k8sScheme)
+
 	k8sStrictCodec = k8sjson.NewSerializerWithOptions(
 		k8sjson.DefaultMetaFactory,
-		scheme.Scheme,
-		scheme.Scheme,
+		k8sScheme,
+		k8sScheme,
 		k8sjson.SerializerOptions{Strict: true},
 	)
 	k8sCronJobGVK = schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "CronJob"}
 	k8sJobGVK     = schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
 )
+
+func newMinimalK8sScheme() *runtime.Scheme {
+	s := runtime.NewScheme()
+	metav1.AddToGroupVersion(s, schema.GroupVersion{Version: "v1"})
+	if err := corev1.AddToScheme(s); err != nil {
+		panic(fmt.Sprintf("register core/v1 scheme: %v", err))
+	}
+	if err := batchv1.AddToScheme(s); err != nil {
+		panic(fmt.Sprintf("register batch/v1 scheme: %v", err))
+	}
+	return s
+}
 
 // ValidateKubeContext delegates to core.ValidateKubeContext.
 func ValidateKubeContext(name string) error {
@@ -413,6 +431,48 @@ func (p *K8sProvider) Name() string {
 	return core.K8sSourcePrefix + p.contextName
 }
 
+func buildK8sRESTClients(baseCfg *rest.Config) (coreClient, batchClient rest.Interface, err error) {
+	if baseCfg == nil {
+		return nil, nil, errors.New("kubernetes rest config must not be nil")
+	}
+	sharedCfg := rest.CopyConfig(baseCfg)
+	if sharedCfg.UserAgent == "" {
+		sharedCfg.UserAgent = rest.DefaultKubernetesUserAgent()
+	}
+	if sharedCfg.RateLimiter == nil && sharedCfg.QPS > 0 {
+		if sharedCfg.Burst <= 0 {
+			return nil, nil, errors.New("burst is required to be greater than 0 when RateLimiter is not set and QPS is set to greater than 0")
+		}
+		sharedCfg.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(sharedCfg.QPS, sharedCfg.Burst)
+	}
+	httpClient, err := rest.HTTPClientFor(sharedCfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	negotiated := k8sCodecs.WithoutConversion()
+
+	coreCfg := *sharedCfg
+	coreGV := corev1.SchemeGroupVersion
+	coreCfg.GroupVersion = &coreGV
+	coreCfg.APIPath = "/api"
+	coreCfg.NegotiatedSerializer = negotiated
+	coreClient, err = rest.RESTClientForConfigAndClient(&coreCfg, httpClient)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	batchCfg := *sharedCfg
+	batchGV := batchv1.SchemeGroupVersion
+	batchCfg.GroupVersion = &batchGV
+	batchCfg.APIPath = "/apis"
+	batchCfg.NegotiatedSerializer = negotiated
+	batchClient, err = rest.RESTClientForConfigAndClient(&batchCfg, httpClient)
+	if err != nil {
+		return nil, nil, err
+	}
+	return coreClient, batchClient, nil
+}
+
 func (p *K8sProvider) ensureClients() (coreClient, batchClient rest.Interface, err error) {
 	if p.initErr != nil {
 		return nil, nil, p.initErr
@@ -424,13 +484,13 @@ func (p *K8sProvider) ensureClients() (coreClient, batchClient rest.Interface, e
 			}
 			p.restCfg.WarningHandler = p.warningHandler
 		}
-		cs, cErr := kubernetes.NewForConfig(p.restCfg)
+		cc, bc, cErr := buildK8sRESTClients(p.restCfg)
 		if cErr != nil {
 			p.clientErr = fmt.Errorf("create kubernetes client: %w", cErr)
 			return
 		}
-		p.coreClient = cs.CoreV1().RESTClient()
-		p.batchClient = cs.BatchV1().RESTClient()
+		p.coreClient = cc
+		p.batchClient = bc
 	})
 	return p.coreClient, p.batchClient, p.clientErr
 }

@@ -18,6 +18,7 @@ import (
 
 	"github.com/CodeFXR/Crolendar/internal/core"
 	batchv1 "k8s.io/api/batch/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
 )
@@ -1685,4 +1686,82 @@ func TestPreV030_K1_ExactBudgetProbeFailureAndVersionMismatchNotFalseClean(t *te
 			}
 		})
 	}
+}
+
+func TestTrimReaper_MinimalSchemeStatusErrorAndStrictDecode(t *testing.T) {
+	// 1. Verify metav1.Status decoding over HTTP produces typed apierrors for
+	// both coreClient (/api/v1) and batchClient (/apis/batch/v1).
+	for _, tc := range []struct {
+		name     string
+		code     int
+		reason   string
+		checkErr func(error) bool
+	}{
+		{name: "401_unauthorized", code: http.StatusUnauthorized, reason: "Unauthorized", checkErr: apierrors.IsUnauthorized},
+		{name: "403_forbidden", code: http.StatusForbidden, reason: "Forbidden", checkErr: apierrors.IsForbidden},
+		{name: "404_not_found", code: http.StatusNotFound, reason: "NotFound", checkErr: apierrors.IsNotFound},
+		{name: "500_internal", code: http.StatusInternalServerError, reason: "InternalError", checkErr: apierrors.IsInternalError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statusBody := fmt.Sprintf(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"denied","reason":%q,"code":%d}`, tc.reason, tc.code)
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, tc.code, statusBody)
+			})
+			mux.HandleFunc("/apis/batch/v1/namespaces/prod/cronjobs", func(w http.ResponseWriter, r *http.Request) {
+				writeK8sJSON(w, tc.code, statusBody)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			p, err := NewK8sProviderFromRESTConfig("trim-status", "prod", &rest.Config{Host: srv.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			coreClient, batchClient, err := p.ensureClients()
+			if err != nil {
+				t.Fatalf("ensureClients: %v", err)
+			}
+
+			_, coreErr := streamK8sListPage(context.Background(), coreClient, "", "namespaces", 10, "", "v1", "NamespaceList", 100)
+			if coreErr == nil || !tc.checkErr(coreErr) {
+				t.Fatalf("coreClient expected %s apierror, got: %v", tc.reason, coreErr)
+			}
+			_, batchErr := streamK8sListPage(context.Background(), batchClient, "prod", "cronjobs", 10, "", "batch/v1", "CronJobList", 100)
+			if batchErr == nil || !tc.checkErr(batchErr) {
+				t.Fatalf("batchClient expected %s apierror, got: %v", tc.reason, batchErr)
+			}
+		})
+	}
+
+	// 2. Verify k8sStrictCodec still accepts valid batch/v1 CronJob and Job objects
+	// and rejects unknown/typo fields in strict mode.
+	t.Run("strict_decode", func(t *testing.T) {
+		validCJ := []byte(`{"apiVersion":"batch/v1","kind":"CronJob","metadata":{"name":"nightly","namespace":"prod","uid":"u1"},"spec":{"schedule":"0 2 * * *"}}`)
+		cj, warn, ok := decodeStrictCronJob(validCJ, "prod")
+		if !ok || warn != "" || cj.Name != "nightly" || cj.Schedule != "0 2 * * *" {
+			t.Fatalf("expected valid CronJob decode, got cj=%+v warn=%q ok=%v", cj, warn, ok)
+		}
+
+		typoCJ := []byte(`{"apiVersion":"batch/v1","kind":"CronJob","metadata":{"name":"typo","namespace":"prod","uid":"u2"},"spec":{"schedul":"0 2 * * *"}}`)
+		if _, _, ok := decodeStrictCronJob(typoCJ, "prod"); ok {
+			t.Fatal("expected strict decode to reject unknown field spec.schedul")
+		}
+
+		validJob := []byte(`{"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"nightly-1","namespace":"prod","uid":"j1"},"status":{"succeeded":1}}`)
+		j, jWarn, jOk := decodeStrictJob(validJob, "prod")
+		if !jOk || jWarn != "" || j.Name != "nightly-1" {
+			t.Fatalf("expected valid Job decode, got job=%+v warn=%q ok=%v", j, jWarn, jOk)
+		}
+	})
+
+	// 3. Verify nil config and invalid burst fail cleanly.
+	t.Run("config_validation", func(t *testing.T) {
+		if _, _, err := buildK8sRESTClients(nil); err == nil {
+			t.Fatal("expected error for nil rest.Config")
+		}
+		if _, _, err := buildK8sRESTClients(&rest.Config{Host: "http://127.0.0.1:1", QPS: 10, Burst: 0}); err == nil {
+			t.Fatal("expected error when QPS > 0 with Burst <= 0")
+		}
+	})
 }
