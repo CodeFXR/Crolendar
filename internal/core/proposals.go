@@ -2072,9 +2072,10 @@ func LoadExportedProposalJobsContext(ctx context.Context, proposalsPath string) 
 		}
 		// Live OS scheduler targets (systemd, crontab) are already loaded from
 		// their authoritative OS sources by SystemdProvider and CronProvider.
-		// Project only file-only k8s_yaml exports whose regular YAML file still
-		// exists on disk (if deleted externally, do not project a phantom job;
-		// Inbox still reports drift=missing).
+		// Project only file-only k8s_yaml exports whose regular managed YAML file
+		// still exists on disk and carries this proposal's Crolendar header marker
+		// (if deleted or replaced with foreign content externally, do not project a
+		// phantom job; Inbox still reports drift=missing/drifted).
 		if p.Target != ExportTargetK8sYAML {
 			continue
 		}
@@ -2082,8 +2083,7 @@ func LoadExportedProposalJobsContext(ctx context.Context, proposalsPath string) 
 		if pathErr != nil {
 			continue
 		}
-		info, statErr := os.Lstat(expectedPath)
-		if statErr != nil || !info.Mode().IsRegular() {
+		if !k8sExportFileHasManagedMarker(expectedPath, p.ID) {
 			continue
 		}
 		j := p.Job
@@ -2094,6 +2094,24 @@ func LoadExportedProposalJobsContext(ctx context.Context, proposalsPath string) 
 		out = append(out, j)
 	}
 	return out, warns
+}
+
+func k8sExportFileHasManagedMarker(path, proposalID string) bool {
+	f, err := openRegularFileReadOnly(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 256)
+	n, _ := io.ReadFull(f, buf)
+	if n == 0 {
+		return false
+	}
+	head := string(buf[:n])
+	if nl := strings.IndexByte(head, '\n'); nl >= 0 {
+		head = head[:nl]
+	}
+	return strings.TrimRight(head, "\r") == k8sYAMLMarker(proposalID)
 }
 
 // redactProposalFailureError strips the proposal command (exact, whitespace-normalized,

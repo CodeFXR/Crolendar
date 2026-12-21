@@ -41,6 +41,7 @@ type Options struct {
 	ConfigHosts      []core.HostConfig
 	ConfigWarnings   []string
 	ConfigErr        string
+	ConfigPath       string
 	MCPCronTitleMode string
 	CallTimeout      time.Duration
 	NowFn            func() time.Time
@@ -113,6 +114,7 @@ func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath str
 		ConfigHosts:      cfgData.Hosts,
 		ConfigWarnings:   cfgWarnings,
 		ConfigErr:        cfgErr,
+		ConfigPath:       resolvedCfg,
 		MCPCronTitleMode: cfgData.MCPCronTitleMode,
 	}, nil
 }
@@ -134,6 +136,7 @@ type Server struct {
 	configHosts      []core.HostConfig
 	configWarnings   []string
 	configErr        string
+	configPath       string
 	mcpCronTitleMode string
 	callTimeout      time.Duration
 	nowFn            func() time.Time
@@ -168,6 +171,7 @@ func NewServer(opts Options) *Server {
 		configHosts:      opts.ConfigHosts,
 		configWarnings:   opts.ConfigWarnings,
 		configErr:        opts.ConfigErr,
+		configPath:       strings.TrimSpace(opts.ConfigPath),
 		mcpCronTitleMode: titleMode,
 		callTimeout:      timeout,
 		nowFn:            nowFn,
@@ -289,17 +293,36 @@ func (s *Server) loadSnapshot(ctx context.Context) loadedSnapshot {
 	}
 }
 
+func (s *Server) resolveMCPCronTitleMode() (string, string) {
+	if s.configPath == "" {
+		return s.mcpCronTitleMode, ""
+	}
+	data, _, err := core.LoadConfigFull(s.configPath)
+	if err != nil {
+		return core.MCPCronTitleProgram, fmt.Sprintf("config: failed to reload mcp_cron_title_mode (%s); failing closed to program-only", core.FormatSafeError(err))
+	}
+	if data.MCPCronTitleModeCorrupt {
+		return core.MCPCronTitleProgram, "config: mcp_cron_title_mode is malformed; failing closed to program-only"
+	}
+	norm, _ := core.NormalizeMCPCronTitleMode(data.MCPCronTitleMode)
+	return norm, ""
+}
+
 func (s *Server) cachedFallbackSnapshot(ctxErr error) loadedSnapshot {
 	s.mu.Lock()
 	cached := make([]core.JobSpec, len(s.prevJobs))
 	copy(cached, s.prevJobs)
 	s.mu.Unlock()
 
+	titleMode, modeWarn := s.resolveMCPCronTitleMode()
 	effective := make([]core.JobSpec, 0, len(cached))
 	seenKeys := make(map[core.JobKey]struct{}, len(cached))
 	warns := []string{fmt.Sprintf("mcp load cancelled/timed out: %s", core.SanitizeText(ctxErr.Error()))}
+	if modeWarn != "" {
+		warns = append(warns, modeWarn)
+	}
 	for _, j := range cached {
-		clean, ok := s.prepareJobForMCP(j)
+		clean, ok := s.prepareJobForMCP(j, titleMode)
 		if !ok {
 			warns = append(warns, "skipped job with empty sanitized source or id")
 			continue
@@ -330,14 +353,22 @@ func (s *Server) executeLoad(loadCtx context.Context) loadedSnapshot {
 	s.prevJobs = merged
 	s.mu.Unlock()
 
+	titleMode, modeWarn := s.resolveMCPCronTitleMode()
 	var warnings []string
 	partial := false
 	if s.configErr != "" {
 		partial = true
 		warnings = append(warnings, "config: "+core.SanitizeText(s.configErr))
 	}
+	if modeWarn != "" {
+		partial = true
+		warnings = append(warnings, modeWarn)
+	}
 	for _, w := range s.configWarnings {
-		warnings = append(warnings, core.SanitizeText(w))
+		if clean := core.SanitizeText(w); clean != "" {
+			partial = true
+			warnings = append(warnings, clean)
+		}
 	}
 	for _, st := range res.Statuses {
 		srcName := core.SanitizeText(st.Name)
@@ -360,18 +391,24 @@ func (s *Server) executeLoad(loadCtx context.Context) loadedSnapshot {
 			partial = true
 		}
 		for _, w := range st.Warnings {
-			warnings = append(warnings, core.SanitizeText(w))
+			if clean := core.SanitizeText(w); clean != "" {
+				partial = true
+				warnings = append(warnings, clean)
+			}
 		}
 	}
 	for _, w := range res.History.Warnings {
-		warnings = append(warnings, core.SanitizeText(w))
+		if clean := core.SanitizeText(w); clean != "" {
+			partial = true
+			warnings = append(warnings, clean)
+		}
 	}
 
 	// Apply configured display overrides (read-only) and sanitize every JobSpec for M-2.
 	effective := make([]core.JobSpec, 0, len(merged))
 	seenKeys := make(map[core.JobKey]struct{}, len(merged))
 	for _, j := range merged {
-		clean, ok := s.prepareJobForMCP(j)
+		clean, ok := s.prepareJobForMCP(j, titleMode)
 		if !ok {
 			partial = true
 			warnings = append(warnings, "skipped job with empty sanitized source or id")
@@ -396,7 +433,7 @@ func (s *Server) executeLoad(loadCtx context.Context) loadedSnapshot {
 	}
 }
 
-func (s *Server) prepareJobForMCP(j core.JobSpec) (core.JobSpec, bool) {
+func (s *Server) prepareJobForMCP(j core.JobSpec, titleMode string) (core.JobSpec, bool) {
 	if j.HasStableKey() {
 		if ov, ok := s.overrides[j.Key()]; ok {
 			if ov.HasAlias {
@@ -407,7 +444,7 @@ func (s *Server) prepareJobForMCP(j core.JobSpec) (core.JobSpec, bool) {
 			}
 		}
 	}
-	return sanitizeJobSpecForMCP(j, s.mcpCronTitleMode)
+	return sanitizeJobSpecForMCP(j, titleMode)
 }
 
 func (s *Server) hostLabelForTarget(target string) string {
@@ -462,7 +499,7 @@ func (s *Server) handleListSources(ctx context.Context, _ *mcp.CallToolRequest, 
 			errStr = truncateBytes(core.SanitizeText(st.Err.Error()), 512)
 		} else if st.Unavailable {
 			status = "unavailable"
-		} else if len(st.UnavailableSources) > 0 {
+		} else if len(st.UnavailableSources) > 0 || st.SkippedCount > 0 {
 			status = "partial"
 		} else if len(st.Warnings) > 0 {
 			status = "warning"

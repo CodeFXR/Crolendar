@@ -2873,7 +2873,19 @@ func TestRC5_LowTail_OwnJobsK8sDeleteCustomJobsRedactionCaseLocalAndCronTZRestor
 		t.Fatalf("Low-tail own-jobs: expected k8s_yaml export projected even with custom --jobs path, got %+v", resBefore.Jobs)
 	}
 
-	// 2. Deleting exported k8s_yaml file externally must drop the phantom job from own-jobs view.
+	// 2a. Replacing exported k8s_yaml file with foreign content externally must drop phantom job.
+	if err := os.WriteFile(k8sOut, []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: foreign\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resReplaced, err := ownWithCustomJobs.ListJobs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resReplaced.Jobs) != 0 {
+		t.Fatalf("Low-tail own-jobs: foreign-replaced k8s_yaml must not appear as phantom job, got %+v", resReplaced.Jobs)
+	}
+
+	// 2b. Deleting exported k8s_yaml file externally must also drop the phantom job.
 	if err := os.Remove(k8sOut); err != nil {
 		t.Fatal(err)
 	}

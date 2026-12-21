@@ -1181,3 +1181,88 @@ func TestRC4_THR02_MCPCronTitleModesAndNoTextFilterSecretOracle(t *testing.T) {
 		t.Fatalf("expected NewFromConfigWithProposals to load scrubbed mode, got %q", opts.MCPCronTitleMode)
 	}
 }
+
+func TestRCFix2_LiveReloadMCPCronTitleModeAndWarningSkippedPartial(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleFull}); err != nil {
+		t.Fatal(err)
+	}
+	cronSched, err := core.NewCronSchedule("0 4 * * *", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretCmd := "PGPASSWORD=liveSecret99 /usr/bin/pg_dump -h db.prod app"
+	srv := NewServer(Options{
+		Version:    "0.2.0-test",
+		ConfigPath: cfgPath,
+		Loader: core.NewProviderLoader([]core.JobProvider{
+			preV030MockProvider{
+				name: "cron",
+				res: core.ProviderResult{
+					Jobs: []core.JobSpec{{ID: "cron-live", Source: "cron", Title: secretCmd, Schedule: cronSched}},
+				},
+			},
+			preV030MockProvider{
+				name: "ssh:warn-only",
+				res:  core.ProviderResult{Warnings: []string{"warn-only: remote dump reported zero provider statuses"}},
+			},
+			preV030MockProvider{
+				name: "ssh:skipped-only",
+				res:  core.ProviderResult{SkippedCount: 2},
+			},
+		}),
+		MCPCronTitleMode: core.MCPCronTitleFull,
+		NowFn:            func() time.Time { return time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC) },
+	})
+	session, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	// 1. Initial call under full mode shows full command, and warning/skipped sources set partial=true & non-ok status.
+	out1 := callToolJSON[ListJobsOutput](t, session, "list_jobs", map[string]any{})
+	if len(out1.Jobs) != 1 || out1.Jobs[0].Title != secretCmd {
+		t.Fatalf("RC Fix 2: expected initial full mode title, got %+v", out1.Jobs)
+	}
+	if !out1.Partial {
+		t.Fatalf("RC Ride-along: warning-only/skipped-only sources must set partial=true, got %+v", out1)
+	}
+	srcs := callToolJSON[ListSourcesOutput](t, session, "list_sources", map[string]any{})
+	byName := map[string]SourceStatusItem{}
+	for _, s := range srcs.Sources {
+		byName[s.Name] = s
+	}
+	if byName["ssh:skipped-only"].Status != "partial" {
+		t.Fatalf("RC Ride-along: skipped-only source must report status=partial (never ok), got %+v", byName["ssh:skipped-only"])
+	}
+
+	// 2. Tighten config.json to "program" WITHOUT restarting MCP -> takes effect immediately on next call!
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleProgram}); err != nil {
+		t.Fatal(err)
+	}
+	out2 := callToolJSON[ListJobsOutput](t, session, "list_jobs", map[string]any{})
+	if len(out2.Jobs) != 1 || out2.Jobs[0].Title != "pg_dump (+3 args)" {
+		t.Fatalf("RC Fix 2: live tighten to program did not take effect without restart: %+v", out2.Jobs)
+	}
+	oracle := callToolJSON[ListJobsOutput](t, session, "list_jobs", map[string]any{"text": "liveSecret99"})
+	if oracle.TotalMatched != 0 {
+		t.Fatalf("RC Fix 2: text filter leaked secret after live tighten to program: %+v", oracle)
+	}
+
+	// 3. Switch to "scrubbed" WITHOUT restarting -> masks secret immediately.
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleScrubbed}); err != nil {
+		t.Fatal(err)
+	}
+	out3 := callToolJSON[ListJobsOutput](t, session, "list_jobs", map[string]any{})
+	if len(out3.Jobs) != 1 || !strings.Contains(out3.Jobs[0].Title, "PGPASSWORD=[REDACTED]") || strings.Contains(out3.Jobs[0].Title, "liveSecret99") {
+		t.Fatalf("RC Fix 2: live switch to scrubbed failed: %+v", out3.Jobs)
+	}
+
+	// 4. Corrupt mcp_cron_title_mode on disk -> fails closed to program-only with warning.
+	if err := os.WriteFile(cfgPath, []byte(`{"version":2,"overrides":[],"mcp_cron_title_mode":"bogus"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out4 := callToolJSON[ListJobsOutput](t, session, "list_jobs", map[string]any{})
+	if len(out4.Jobs) != 1 || out4.Jobs[0].Title != "pg_dump (+3 args)" || !out4.Partial {
+		t.Fatalf("RC Fix 2: corrupt mode must fail closed to program-only with partial=true, got %+v", out4)
+	}
+}

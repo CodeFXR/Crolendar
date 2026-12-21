@@ -131,12 +131,22 @@ func buildHostsTopBlocks(m Model, availWidth, bodyHeight int) ([]string, bool, i
 
 	if !compact || m.view.hostsState == 0 {
 		// Local sources summary bar — explicitly distinguish unavailable local
-		// schedulers (e.g. cron absent on systemd-only Linux) from empty (0).
+		// schedulers (even when warnings are also present) from empty (0).
+		unavailLocal := make(map[string]bool)
+		for _, st := range m.app.ProviderStatuses {
+			if core.ClassifySourceKind(st.Name) == core.SourceKindLocal && st.Unavailable {
+				unavailLocal[st.Name] = true
+			}
+		}
 		localParts := []string{}
 		seenLocal := make(map[string]struct{})
 		for _, e := range m.sourceEntries() {
 			if !e.IsRemote {
-				localParts = append(localParts, fmt.Sprintf("%s (%d)", e.Display, e.Count))
+				if unavailLocal[e.Name] && e.Count == 0 {
+					localParts = append(localParts, fmt.Sprintf("%s (unavailable)", e.Display))
+				} else {
+					localParts = append(localParts, fmt.Sprintf("%s (%d)", e.Display, e.Count))
+				}
 				seenLocal[e.Name] = struct{}{}
 			}
 		}

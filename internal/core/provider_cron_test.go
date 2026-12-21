@@ -853,8 +853,14 @@ func TestRC2_Item3_HostileEmptyRemoteWarningAndTestSSHHostUnavailable(t *testing
 	if err != nil {
 		t.Fatalf("unexpected error on empty statuses dump: %v", err)
 	}
-	if len(res.Warnings) == 0 || !strings.Contains(strings.ToLower(strings.Join(res.Warnings, " ")), "zero provider statuses") {
-		t.Fatalf("RC Item 3: expected warning on hostile empty statuses:[]+jobs:[], got %+v", res)
+	if !res.Unavailable || len(res.Warnings) == 0 || !strings.Contains(strings.ToLower(strings.Join(res.Warnings, " ")), "zero provider statuses") {
+		t.Fatalf("RC Item 3 / Probe ride-along: expected Unavailable=true + warning on hostile empty statuses:[]+jobs:[], got %+v", res)
+	}
+	hostileProbe := testSSHHostWithRunner(context.Background(), "hostile-1", func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+		return emptyWire, false, "", 0, nil
+	})
+	if hostileProbe.Kind != SSHTestUnavailable || strings.HasPrefix(hostileProbe.Summary, "ok") {
+		t.Fatalf("RC Probe ride-along: hostile empty remote must classify SSHTestUnavailable (never SSHTestOK), got %+v", hostileProbe)
 	}
 
 	// TestSSHHost must classify unavailable / partial remote hosts as non-ok.

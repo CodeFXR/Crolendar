@@ -1696,11 +1696,15 @@ func TestRC2_Item3_TUIUnavailableHostRowAlertsAndLocalDistinction(t *testing.T) 
 		t.Fatalf("RC Item 3: missing remote unavailable/partial alerts in %+v", alerts)
 	}
 
-	// 4. Hosts view local summary bar must distinguish local cron (unavailable) from cron (0).
+	// 4. Hosts view local summary bar must distinguish local cron (unavailable) from cron (0),
+	//    even when the unavailable local scheduler also carries warnings.
+	m.app.ProviderStatuses[0].Warnings = []string{"crontab binary absent"}
+	m.view.dataGen++
 	hostsView := m.View()
-	if !strings.Contains(hostsView, "cron (unavailable)") {
-		t.Fatalf("RC Item 3: expected Hosts view Local summary to show 'cron (unavailable)':\n%s", hostsView)
+	if !strings.Contains(hostsView, "cron (unavailable)") || strings.Contains(hostsView, "cron (0)") {
+		t.Fatalf("RC Item 3: expected Hosts view Local summary to show 'cron (unavailable)' even with warnings:\n%s", hostsView)
 	}
+	m.app.ProviderStatuses[0].Warnings = nil
 
 	// Flip local cron to available-but-empty (0 jobs) -> Hosts view shows "cron (0)".
 	m.app.ProviderStatuses[0].Unavailable = false

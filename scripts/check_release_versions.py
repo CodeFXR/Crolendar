@@ -61,7 +61,7 @@ def check_download_page(ver: str, errors: list[str], root: pathlib.Path = ROOT) 
         )
 
     url_re = re.compile(
-        r"(https?)://github\.com/codefxr/crolendar/releases/download/v(\d+\.\d+\.\d+)/([^\s\"'<>]+)",
+        r"(?:([a-zA-Z][a-zA-Z0-9+.-]*):)?//github\.com/codefxr/crolendar/releases/download/v(\d+\.\d+\.\d+)/([^\s\"'<>]+)",
         re.IGNORECASE,
     )
     matches = url_re.findall(text)
@@ -70,21 +70,22 @@ def check_download_page(ver: str, errors: list[str], root: pathlib.Path = ROOT) 
         return
 
     found_pkgs: list[str] = []
-    saw_checksums = False
-    saw_sigstore = False
+    checksums_count = 0
+    sigstore_count = 0
     for scheme, tag_ver, asset in matches:
         if scheme.lower() != "https":
+            shown_scheme = f"{scheme}://" if scheme else "//"
             errors.append(
-                f"site/download/index.html: insecure non-HTTPS download URL ({scheme}://.../{asset})"
+                f"site/download/index.html: insecure non-HTTPS download URL ({shown_scheme}.../{asset})"
             )
         if tag_ver != ver:
             errors.append(
                 f"site/download/index.html: URL tag v{tag_ver}/{asset} != v{ver}"
             )
         if asset == "checksums.txt":
-            saw_checksums = True
+            checksums_count += 1
         elif asset == "checksums.txt.sigstore.json":
-            saw_sigstore = True
+            sigstore_count += 1
         else:
             found_pkgs.append(asset)
             asset_m = re.search(r"_(\d+\.\d+\.\d+)_linux_", asset)
@@ -122,13 +123,21 @@ def check_download_page(ver: str, errors: list[str], root: pathlib.Path = ROOT) 
         errors.append(
             f"site/download/index.html: expected {len(expected_pkgs)} package download URLs, found {len(found_pkgs)}"
         )
-    if not saw_checksums:
+    if checksums_count == 0:
         errors.append(
             f"site/download/index.html: missing pinned v{ver}/checksums.txt link"
         )
-    if not saw_sigstore:
+    elif checksums_count > 1:
+        errors.append(
+            f"site/download/index.html: duplicate checksums.txt download URLs ({checksums_count})"
+        )
+    if sigstore_count == 0:
         errors.append(
             f"site/download/index.html: missing pinned v{ver}/checksums.txt.sigstore.json link"
+        )
+    elif sigstore_count > 1:
+        errors.append(
+            f"site/download/index.html: duplicate checksums.txt.sigstore.json download URLs ({sigstore_count})"
         )
 
 
@@ -143,6 +152,17 @@ def check_install_surface(rel_path: str, ver: str, errors: list[str], root: path
         ("go install pin", re.compile(r"cmd/crolendar@v(\d+\.\d+\.\d+)\b")),
         ("version badge", re.compile(r"Version-v(\d+\.\d+\.\d+)-")),
     ]
+    non_https_re = re.compile(
+        r"(?:([a-zA-Z][a-zA-Z0-9+.-]*):)?//github\.com/codefxr/crolendar/releases/download/",
+        re.IGNORECASE,
+    )
+    for line_no, line in enumerate(text.splitlines(), 1):
+        for scheme in non_https_re.findall(line):
+            if scheme.lower() != "https":
+                shown = f"{scheme}://" if scheme else "//"
+                errors.append(
+                    f"{rel_path}:{line_no}: insecure non-HTTPS release download URL ({shown})"
+                )
     for label, pat in patterns:
         for line_no, line in enumerate(text.splitlines(), 1):
             for found in pat.findall(line):

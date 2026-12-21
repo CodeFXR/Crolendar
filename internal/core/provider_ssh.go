@@ -249,6 +249,7 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 
 	allRemoteFailed := len(env.Statuses) > 0 && anyRemoteErr && !anyRemoteOK
 	allRemoteUnavailable := len(env.Statuses) > 0 && anyRemoteUnavail && !anyRemoteOK && !anyRemoteErr
+	hostileEmptyStatuses := len(env.Statuses) == 0 && len(env.Jobs) == 0
 	if len(env.Jobs) == 0 && allRemoteFailed {
 		detail := "all remote providers failed"
 		if len(warnings) > 0 {
@@ -291,7 +292,7 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		Jobs:               jobs,
 		Warnings:           warnings,
 		SkippedCount:       skippedTotal,
-		Unavailable:        allRemoteUnavailable && len(jobs) == 0,
+		Unavailable:        (allRemoteUnavailable || hostileEmptyStatuses) && len(jobs) == 0,
 		UnavailableSources: unavailableSources,
 		History:            env.History,
 		Proposals:          proposalsSummary,

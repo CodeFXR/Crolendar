@@ -112,6 +112,29 @@ class TestCheckReleaseVersions(unittest.TestCase):
             _, errors = crv.run_checks(root, env={})
             self.assertTrue(any("/releases/latest/download/" in e for e in errors), errors)
 
+    def test_ftp_protocol_relative_and_duplicate_checksums_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_valid_fixture(root, "0.2.0")
+            dl = root / "site/download/index.html"
+            text = dl.read_text(encoding="utf-8")
+            bad = text.replace(
+                "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar_0.2.0_linux_amd64.apk",
+                "ftp://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar_0.2.0_linux_amd64.apk",
+                1,
+            ).replace(
+                "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar_0.2.0_linux_arm64.apk",
+                "//github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar_0.2.0_linux_arm64.apk",
+                1,
+            )
+            bad += '<a href="https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/checksums.txt">dup</a>\n'
+            dl.write_text(bad, encoding="utf-8")
+            _, errors = crv.run_checks(root, env={})
+            joined = "\n".join(errors)
+            self.assertIn("ftp://", joined)
+            self.assertIn("//...", joined)
+            self.assertIn("duplicate checksums.txt", joined)
+
     def test_git_tag_mismatch_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
