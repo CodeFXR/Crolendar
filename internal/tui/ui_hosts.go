@@ -69,23 +69,42 @@ func (m Model) hostRows() []hostRow {
 
 func formatHostStatusSummary(r hostRow) (string, lipgloss.Style, string) {
 	if r.LastTest != nil {
-		if r.LastTest.Kind == core.SSHTestOK {
+		switch r.LastTest.Kind {
+		case core.SSHTestOK:
 			return "●", okTextStyle, r.LastTest.Summary
+		case core.SSHTestPartial, core.SSHTestUnavailable:
+			return "!", warnTextStyle, r.LastTest.Summary
+		default:
+			return "×", errorTextStyle, r.LastTest.Summary
 		}
-		return "×", errorTextStyle, r.LastTest.Summary
 	}
 	if r.HasStatus {
 		if r.Status.Err != nil {
 			kind := core.ClassifySSHErrorKind(r.Status.Err)
 			return "×", errorTextStyle, fmt.Sprintf("%s: %s", kind, core.SanitizeText(r.Status.Err.Error()))
 		}
-		if len(r.Status.Warnings) > 0 {
-			return "!", warnTextStyle, fmt.Sprintf("ok (%d jobs, %d warning(s))", r.JobCount, len(r.Status.Warnings))
-		}
+		jobLabel := fmt.Sprintf("%d jobs", r.JobCount)
 		if r.JobCount == 1 {
-			return "●", okTextStyle, "ok (1 job)"
+			jobLabel = "1 job"
 		}
-		return "●", okTextStyle, fmt.Sprintf("ok (%d jobs)", r.JobCount)
+		if r.Status.Unavailable {
+			summary := "unavailable (no active schedulers)"
+			if len(r.Status.Warnings) > 0 {
+				summary = fmt.Sprintf("%s, %d warning(s)", summary, len(r.Status.Warnings))
+			}
+			return "!", warnTextStyle, summary
+		}
+		if len(r.Status.UnavailableSources) > 0 {
+			summary := fmt.Sprintf("partial (%s; unavailable: %s)", jobLabel, strings.Join(r.Status.UnavailableSources, ", "))
+			if len(r.Status.Warnings) > 0 {
+				summary = fmt.Sprintf("%s, %d warning(s)", summary, len(r.Status.Warnings))
+			}
+			return "!", warnTextStyle, summary
+		}
+		if len(r.Status.Warnings) > 0 {
+			return "!", warnTextStyle, fmt.Sprintf("ok (%s, %d warning(s))", jobLabel, len(r.Status.Warnings))
+		}
+		return "●", okTextStyle, fmt.Sprintf("ok (%s)", jobLabel)
 	}
 	return "○", mutedTextStyle, "pending load"
 }
@@ -111,11 +130,26 @@ func buildHostsTopBlocks(m Model, availWidth, bodyHeight int) ([]string, bool, i
 	topBlocks = append(topBlocks, header)
 
 	if !compact || m.view.hostsState == 0 {
-		// Local sources summary bar
+		// Local sources summary bar — explicitly distinguish unavailable local
+		// schedulers (e.g. cron absent on systemd-only Linux) from empty (0).
 		localParts := []string{}
+		seenLocal := make(map[string]struct{})
 		for _, e := range m.sourceEntries() {
 			if !e.IsRemote {
 				localParts = append(localParts, fmt.Sprintf("%s (%d)", e.Display, e.Count))
+				seenLocal[e.Name] = struct{}{}
+			}
+		}
+		for _, st := range m.app.ProviderStatuses {
+			if core.ClassifySourceKind(st.Name) != core.SourceKindLocal {
+				continue
+			}
+			if _, ok := seenLocal[st.Name]; ok {
+				continue
+			}
+			if st.Unavailable {
+				localParts = append(localParts, fmt.Sprintf("%s (unavailable)", m.formatSourceDisplay(st.Name)))
+				seenLocal[st.Name] = struct{}{}
 			}
 		}
 		localSummary := "Local: none"
@@ -306,8 +340,11 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 			} else if m.view.hostsTestResult != nil {
 				res := m.view.hostsTestResult
 				stStyle := errorTextStyle
-				if res.Kind == core.SSHTestOK {
+				switch res.Kind {
+				case core.SSHTestOK:
 					stStyle = okTextStyle
+				case core.SSHTestPartial, core.SSHTestUnavailable:
+					stStyle = warnTextStyle
 				}
 				formLines = append(formLines, stStyle.Render(truncateWidth("Status: "+res.Summary, innerW)))
 
@@ -318,6 +355,10 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 					case core.SSHTestOK:
 						if !compact {
 							formLines = append(formLines, okTextStyle.Render(truncateWidth("Host ready. Press Enter to save.", innerW)))
+						}
+					case core.SSHTestPartial, core.SSHTestUnavailable:
+						if !compact {
+							formLines = append(formLines, warnTextStyle.Render(truncateWidth("Host reachable with partial/unavailable scheduler coverage. Press Enter to save.", innerW)))
 						}
 					case core.SSHTestHostKey:
 						if insp := m.view.hostsKeyInsp; insp != nil {

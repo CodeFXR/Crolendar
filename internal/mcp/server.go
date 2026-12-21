@@ -331,9 +331,21 @@ func (s *Server) executeLoad(loadCtx context.Context) loadedSnapshot {
 		warnings = append(warnings, core.SanitizeText(w))
 	}
 	for _, st := range res.Statuses {
+		srcName := core.SanitizeText(st.Name)
 		if st.Err != nil {
 			partial = true
-			warnings = append(warnings, fmt.Sprintf("%s: %s", core.SanitizeText(st.Name), core.SanitizeText(st.Err.Error())))
+			warnings = append(warnings, fmt.Sprintf("%s: %s", srcName, core.SanitizeText(st.Err.Error())))
+		}
+		if st.Unavailable {
+			partial = true
+			if len(st.UnavailableSources) > 0 {
+				warnings = append(warnings, fmt.Sprintf("%s: unavailable (no active schedulers: %s)", srcName, core.SanitizeText(strings.Join(st.UnavailableSources, ", "))))
+			} else {
+				warnings = append(warnings, fmt.Sprintf("%s: source unavailable (scheduler absent or inactive)", srcName))
+			}
+		} else if len(st.UnavailableSources) > 0 {
+			partial = true
+			warnings = append(warnings, fmt.Sprintf("%s: unavailable scheduler(s): %s", srcName, core.SanitizeText(strings.Join(st.UnavailableSources, ", "))))
 		}
 		if st.SkippedCount > 0 {
 			partial = true
@@ -441,6 +453,8 @@ func (s *Server) handleListSources(ctx context.Context, _ *mcp.CallToolRequest, 
 			errStr = truncateBytes(core.SanitizeText(st.Err.Error()), 512)
 		} else if st.Unavailable {
 			status = "unavailable"
+		} else if len(st.UnavailableSources) > 0 {
+			status = "partial"
 		} else if len(st.Warnings) > 0 {
 			status = "warning"
 		}

@@ -84,6 +84,32 @@ func (p *SystemdProvider) Name() string {
 	return "systemd"
 }
 
+// CarryOverStateFrom preserves session-scoped availability tracking (everSucceeded
+// and lastScopeJobs) across AppState.RebuildProviders when scope/explicit match.
+func (p *SystemdProvider) CarryOverStateFrom(prev *SystemdProvider) {
+	if p == nil || prev == nil || p.Scope != prev.Scope || p.Explicit != prev.Explicit {
+		return
+	}
+	prev.mu.Lock()
+	prevOK := prev.everSucceeded
+	var snap map[string][]JobSpec
+	if len(prev.lastScopeJobs) > 0 {
+		snap = make(map[string][]JobSpec, len(prev.lastScopeJobs))
+		for k, v := range prev.lastScopeJobs {
+			snap[k] = append([]JobSpec(nil), v...)
+		}
+	}
+	prev.mu.Unlock()
+	p.mu.Lock()
+	if prevOK {
+		p.everSucceeded = true
+	}
+	if len(snap) > 0 && len(p.lastScopeJobs) == 0 {
+		p.lastScopeJobs = snap
+	}
+	p.mu.Unlock()
+}
+
 func (p *SystemdProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	if ctx == nil {
 		ctx = context.Background()

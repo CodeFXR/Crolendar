@@ -133,6 +133,14 @@ func (m Model) collectRawAlerts() []alertItem {
 		add(alertWarn, "inbox", "proposals store warning", w)
 	}
 	for _, st := range m.app.ProviderStatuses {
+		kind := core.ClassifySourceKind(st.Name)
+		if st.Err == nil && (kind == core.SourceKindHost || kind == core.SourceKindCluster) {
+			if st.Unavailable {
+				add(alertWarn, st.Name, fmt.Sprintf("%s unavailable", m.formatSourceDisplay(st.Name)), "no active schedulers available on host")
+			} else if len(st.UnavailableSources) > 0 {
+				add(alertWarn, st.Name, fmt.Sprintf("%s partial coverage", m.formatSourceDisplay(st.Name)), fmt.Sprintf("unavailable scheduler(s): %s", strings.Join(st.UnavailableSources, ", ")))
+			}
+		}
 		for _, w := range st.Warnings {
 			add(alertWarn, st.Name, fmt.Sprintf("%s warning", m.formatSourceDisplay(st.Name)), w)
 		}

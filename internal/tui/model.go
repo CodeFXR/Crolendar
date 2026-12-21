@@ -765,7 +765,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, detectRemoteArchCmd(m.appCtx, m.remoteArchDetector, m.view.hostTestGen, msg.target, m.app.Version)
 			}
 		} else if m.view.state == viewHosts {
-			if resCopy.Kind == core.SSHTestOK {
+			if resCopy.Kind == core.SSHTestOK || resCopy.Kind == core.SSHTestPartial || resCopy.Kind == core.SSHTestUnavailable {
 				m.view.hostsNotice = fmt.Sprintf("%s: %s", msg.target, resCopy.Summary)
 				m.view.hostsError = ""
 			} else {

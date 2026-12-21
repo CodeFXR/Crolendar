@@ -1018,8 +1018,32 @@ func TestPreV030_MCPListSourcesUnavailableAndRemoteHistoryCoverage(t *testing.T)
 	if byName["cron"].Status != "unavailable" {
 		t.Fatalf("expected local unavailable cron status=%q, got %+v", "unavailable", byName["cron"])
 	}
-	if byName["ssh:prod"].Status != "ok" || len(byName["ssh:prod"].UnavailableSources) != 1 || byName["ssh:prod"].UnavailableSources[0] != "cron" {
-		t.Fatalf("expected ssh:prod unavailable_sources=[cron], got %+v", byName["ssh:prod"])
+	if byName["ssh:prod"].Status != "partial" || len(byName["ssh:prod"].UnavailableSources) != 1 || byName["ssh:prod"].UnavailableSources[0] != "cron" {
+		t.Fatalf("expected ssh:prod status=%q unavailable_sources=[cron], got %+v", "partial", byName["ssh:prod"])
+	}
+	if !res.Partial {
+		t.Fatalf("RC Item 2: expected list_sources partial=true when unavailable sources exist, got %+v", res)
+	}
+	joinedWarns := strings.Join(res.Warnings, " | ")
+	if !strings.Contains(joinedWarns, "cron") || !strings.Contains(joinedWarns, "ssh:prod") {
+		t.Fatalf("RC Item 2: expected list_sources warnings to name unavailable sources, got %v", res.Warnings)
+	}
+
+	// RC Item 2: list_jobs and next_runs must NOT report false completeness (partial=false, 0 warnings)
+	// when a local or remote scheduler is unavailable.
+	jobsOut := callToolJSON[ListJobsOutput](t, session, "list_jobs", map[string]any{})
+	if !jobsOut.Partial {
+		t.Fatalf("RC Item 2: expected list_jobs partial=true when cron/ssh:prod unavailable, got %+v", jobsOut)
+	}
+	if w := strings.Join(jobsOut.Warnings, " | "); !strings.Contains(w, "cron") || !strings.Contains(w, "ssh:prod") {
+		t.Fatalf("RC Item 2: expected list_jobs warnings naming unavailable sources, got %v", jobsOut.Warnings)
+	}
+	runsOut := callToolJSON[NextRunsOutput](t, session, "next_runs", map[string]any{})
+	if !runsOut.Partial {
+		t.Fatalf("RC Item 2: expected next_runs partial=true when cron/ssh:prod unavailable, got %+v", runsOut)
+	}
+	if w := strings.Join(runsOut.Warnings, " | "); !strings.Contains(w, "cron") || !strings.Contains(w, "ssh:prod") {
+		t.Fatalf("RC Item 2: expected next_runs warnings naming unavailable sources, got %v", runsOut.Warnings)
 	}
 
 	// Remote SSH cron job must be classified via core.JobSchedulerKind as uncovered when

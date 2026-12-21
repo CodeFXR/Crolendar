@@ -55,6 +55,23 @@ func (p *CronProvider) Name() string {
 	return cronProviderSource
 }
 
+// CarryOverStateFrom preserves session-scoped availability tracking (everSucceeded)
+// across AppState.RebuildProviders when the crontab source configuration matches.
+func (p *CronProvider) CarryOverStateFrom(prev *CronProvider) {
+	if p == nil || prev == nil || p.FilePath != prev.FilePath {
+		return
+	}
+	prev.mu.Lock()
+	prevOK := prev.everSucceeded
+	prev.mu.Unlock()
+	if !prevOK {
+		return
+	}
+	p.mu.Lock()
+	p.everSucceeded = true
+	p.mu.Unlock()
+}
+
 func (p *CronProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	if ctx == nil {
 		ctx = context.Background()

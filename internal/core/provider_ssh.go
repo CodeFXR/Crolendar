@@ -242,6 +242,9 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 			warnings = append(warnings, fmt.Sprintf("%s: %s", p.host, clean))
 		}
 	}
+	if len(env.Statuses) == 0 {
+		warnings = append(warnings, fmt.Sprintf("%s: remote dump reported zero provider statuses", p.host))
+	}
 	warnings = sanitizeAndCapWarnings(warnings)
 
 	allRemoteFailed := len(env.Statuses) > 0 && anyRemoteErr && !anyRemoteOK
@@ -342,6 +345,8 @@ type SSHTestKind string
 
 const (
 	SSHTestOK          SSHTestKind = "ok"
+	SSHTestPartial     SSHTestKind = "partial"
+	SSHTestUnavailable SSHTestKind = "unavailable"
 	SSHTestHostKey     SSHTestKind = "host-key"
 	SSHTestAuthFailed  SSHTestKind = "auth-failed"
 	SSHTestNoCrolendar SSHTestKind = "no-crolendar"
@@ -420,16 +425,25 @@ func testSSHHostWithRunner(ctx context.Context, target string, runner sshRunnerF
 			Err:     err,
 		}
 	}
-	summary := fmt.Sprintf("ok (%d jobs)", len(res.Jobs))
+	jobLabel := fmt.Sprintf("%d jobs", len(res.Jobs))
 	if len(res.Jobs) == 1 {
-		summary = "ok (1 job)"
+		jobLabel = "1 job"
+	}
+	kind := SSHTestOK
+	summary := fmt.Sprintf("ok (%s)", jobLabel)
+	if res.Unavailable {
+		kind = SSHTestUnavailable
+		summary = "unavailable (no active schedulers)"
+	} else if len(res.UnavailableSources) > 0 {
+		kind = SSHTestPartial
+		summary = fmt.Sprintf("partial (%s; unavailable: %s)", jobLabel, strings.Join(res.UnavailableSources, ", "))
 	}
 	if len(res.Warnings) > 0 {
 		summary = fmt.Sprintf("%s, %d warning(s)", summary, len(res.Warnings))
 	}
 	return SSHTestResult{
 		Target:   p.host,
-		Kind:     SSHTestOK,
+		Kind:     kind,
 		JobCount: len(res.Jobs),
 		Summary:  summary,
 	}

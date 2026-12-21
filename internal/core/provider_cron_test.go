@@ -830,3 +830,117 @@ func TestPreV030_CronAutoSkipEverSucceededGuardAndDumpPropagation(t *testing.T) 
 		}
 	}
 }
+
+func TestRC2_Item3_HostileEmptyRemoteWarningAndTestSSHHostUnavailable(t *testing.T) {
+	// Hostile remote sending statuses:[] and jobs:[] must emit a warning, never clean zero.
+	emptyWire, err := EncodeDumpEnvelope(DumpEnvelope{
+		SchemaVersion: CurrentDumpSchemaVersion,
+		HostTimeZone:  "UTC",
+		Jobs:          []JobSpec{},
+		Statuses:      []DumpProviderStatus{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewSSHProvider("hostile-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+		return emptyWire, false, "", 0, nil
+	}
+	res, err := p.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error on empty statuses dump: %v", err)
+	}
+	if len(res.Warnings) == 0 || !strings.Contains(strings.ToLower(strings.Join(res.Warnings, " ")), "zero provider statuses") {
+		t.Fatalf("RC Item 3: expected warning on hostile empty statuses:[]+jobs:[], got %+v", res)
+	}
+
+	// TestSSHHost must classify unavailable / partial remote hosts as non-ok.
+	allUnavailWire, err := EncodeDumpEnvelope(DumpEnvelope{
+		SchemaVersion: CurrentDumpSchemaVersion,
+		HostTimeZone:  "UTC",
+		Jobs:          []JobSpec{},
+		Statuses: []DumpProviderStatus{
+			{Name: "cron", Kind: SourceKindLocal, Unavailable: true},
+			{Name: "systemd", Kind: SourceKindLocal, Unavailable: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := testSSHHostWithRunner(context.Background(), "unavail-1", func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+		return allUnavailWire, false, "", 0, nil
+	})
+	if probe.Kind != SSHTestUnavailable || strings.HasPrefix(probe.Summary, "ok") {
+		t.Fatalf("RC Item 3: expected SSHTestUnavailable, got %+v", probe)
+	}
+
+	partialWire, err := EncodeDumpEnvelope(DumpEnvelope{
+		SchemaVersion: CurrentDumpSchemaVersion,
+		HostTimeZone:  "UTC",
+		Jobs:          []JobSpec{},
+		Statuses: []DumpProviderStatus{
+			{Name: "cron", Kind: SourceKindLocal, Unavailable: true},
+			{Name: "systemd", Kind: SourceKindLocal, Count: 0},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialProbe := testSSHHostWithRunner(context.Background(), "partial-1", func(ctx context.Context, args ...string) ([]byte, bool, string, int, error) {
+		return partialWire, false, "", 0, nil
+	})
+	if partialProbe.Kind != SSHTestPartial || !strings.Contains(partialProbe.Summary, "partial") || !strings.Contains(partialProbe.Summary, "cron") {
+		t.Fatalf("RC Item 3: expected SSHTestPartial naming cron, got %+v", partialProbe)
+	}
+}
+
+func TestRC2_Item4_RebuildProvidersPreservesEverSucceeded(t *testing.T) {
+	app := NewAppState(nil, nil)
+	app.LocalSystemdScope = string(SystemdScopeOff)
+	if err := app.RebuildProviders(); err != nil {
+		t.Fatalf("initial RebuildProviders failed: %v", err)
+	}
+	var firstCron *CronProvider
+	for _, p := range app.Providers {
+		if cp, ok := p.(*CronProvider); ok {
+			firstCron = cp
+			break
+		}
+	}
+	if firstCron == nil {
+		t.Fatal("expected CronProvider in initial AppState.Providers")
+	}
+	firstCron.runCmd = func(ctx context.Context) (string, bool, error) {
+		return "0 2 * * * /usr/bin/backup\n", false, nil
+	}
+	if res, err := firstCron.ListJobs(context.Background()); err != nil || len(res.Jobs) != 1 {
+		t.Fatalf("expected initial cron load to succeed with 1 job, res=%+v err=%v", res, err)
+	}
+
+	// Simulate editing a host label / adding a host -> calls RebuildProviders().
+	app.ConfigHosts = []HostConfig{{Target: "prod-1", Label: "Production"}}
+	if err := app.RebuildProviders(); err != nil {
+		t.Fatalf("post-edit RebuildProviders failed: %v", err)
+	}
+	var rebuiltCron *CronProvider
+	for _, p := range app.Providers {
+		if cp, ok := p.(*CronProvider); ok {
+			rebuiltCron = cp
+			break
+		}
+	}
+	if rebuiltCron == nil || rebuiltCron == firstCron {
+		t.Fatal("expected fresh CronProvider instance after RebuildProviders")
+	}
+
+	// Now simulate crontab disappearing after RebuildProviders: guard MUST still fail loudly.
+	rebuiltCron.runCmd = func(ctx context.Context) (string, bool, error) {
+		return "", true, nil
+	}
+	if res, err := rebuiltCron.ListJobs(context.Background()); err == nil {
+		t.Fatalf("RC Item 4: everSucceeded reset across RebuildProviders; disappearance went silent (res=%+v)", res)
+	}
+}

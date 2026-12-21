@@ -1634,3 +1634,79 @@ func TestSidebarHidesUnavailableCronUnlessRemoteCronJobsExist(t *testing.T) {
 		t.Fatalf("expected cron to appear in sidebar SOURCES when remote SSH host has cron jobs, got %+v", entriesWithRemote)
 	}
 }
+
+func TestRC2_Item3_TUIUnavailableHostRowAlertsAndLocalDistinction(t *testing.T) {
+	app := core.NewAppState(nil, nil)
+	app.ConfigHosts = []core.HostConfig{
+		{Target: "box-unavail", Label: "Box Unavail"},
+		{Target: "box-partial", Label: "Box Partial"},
+	}
+	app.ProviderStatuses = []core.ProviderStatus{
+		{Name: "cron", Kind: core.SourceKindLocal, Count: 0, Unavailable: true},
+		{Name: "systemd", Kind: core.SourceKindLocal, Count: 1},
+		{Name: "ssh:box-unavail", Kind: core.SourceKindHost, Count: 0, Unavailable: true, UnavailableSources: []string{"cron", "systemd"}},
+		{Name: "ssh:box-partial", Kind: core.SourceKindHost, Count: 1, UnavailableSources: []string{"cron"}},
+	}
+	app.Jobs = []core.JobSpec{
+		{ID: "user:backup.timer", Source: "systemd", Title: "backup.timer"},
+		{ID: "systemd:web.timer", Source: "ssh:box-partial", Title: "web.timer"},
+	}
+	m := NewModel(context.Background(), app)
+	m.view.loading = false
+	m2, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	m = m2.(Model)
+	m.view.state = viewHosts
+
+	// 1. Remote host rows must NEVER say "● ok" when Unavailable or UnavailableSources is non-empty.
+	rows := m.hostRows()
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 host rows, got %d", len(rows))
+	}
+	icon0, _, sum0 := formatHostStatusSummary(rows[0])
+	if icon0 != "!" || !strings.Contains(sum0, "unavailable") || strings.HasPrefix(sum0, "ok") {
+		t.Fatalf("RC Item 3: expected unavailable host row to render ! unavailable, got icon=%q summary=%q", icon0, sum0)
+	}
+	icon1, _, sum1 := formatHostStatusSummary(rows[1])
+	if icon1 != "!" || !strings.Contains(sum1, "partial") || !strings.Contains(sum1, "cron") || strings.HasPrefix(sum1, "ok") {
+		t.Fatalf("RC Item 3: expected partial host row to render ! partial naming cron, got icon=%q summary=%q", icon1, sum1)
+	}
+
+	// 2. Sidebar hostEntries must flag both hosts with HasWarn=true.
+	for _, he := range m.hostEntries() {
+		if !he.HasWarn {
+			t.Fatalf("RC Item 3: expected sidebar host entry %q to set HasWarn=true, got %+v", he.Name, he)
+		}
+	}
+
+	// 3. Alerts view must surface warnings for both unavailable and partial remote hosts.
+	alerts := m.activeAlerts()
+	if len(alerts) < 2 {
+		t.Fatalf("RC Item 3: expected alerts for unavailable and partial remote hosts, got %+v", alerts)
+	}
+	var sawUnavailAlert, sawPartialAlert bool
+	for _, a := range alerts {
+		if a.Source == "ssh:box-unavail" && strings.Contains(a.Title, "unavailable") {
+			sawUnavailAlert = true
+		}
+		if a.Source == "ssh:box-partial" && strings.Contains(a.Message, "cron") {
+			sawPartialAlert = true
+		}
+	}
+	if !sawUnavailAlert || !sawPartialAlert {
+		t.Fatalf("RC Item 3: missing remote unavailable/partial alerts in %+v", alerts)
+	}
+
+	// 4. Hosts view local summary bar must distinguish local cron (unavailable) from cron (0).
+	hostsView := m.View()
+	if !strings.Contains(hostsView, "cron (unavailable)") {
+		t.Fatalf("RC Item 3: expected Hosts view Local summary to show 'cron (unavailable)':\n%s", hostsView)
+	}
+
+	// Flip local cron to available-but-empty (0 jobs) -> Hosts view shows "cron (0)".
+	m.app.ProviderStatuses[0].Unavailable = false
+	m.view.dataGen++
+	hostsViewEmpty := m.View()
+	if !strings.Contains(hostsViewEmpty, "cron (0)") || strings.Contains(hostsViewEmpty, "cron (unavailable)") {
+		t.Fatalf("RC Item 3: expected Hosts view Local summary to show 'cron (0)' when cron is installed and empty:\n%s", hostsViewEmpty)
+	}
+}

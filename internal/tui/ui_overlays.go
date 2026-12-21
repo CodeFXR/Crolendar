@@ -99,9 +99,12 @@ func (m Model) sourceEntries() []sourceEntry {
 	}
 
 	for _, st := range m.app.ProviderStatuses {
+		kind := core.ClassifySourceKind(st.Name)
 		// Hide empty own-jobs or unavailable local schedulers (e.g. cron on a
 		// systemd-only host) from sidebar until jobs, warnings, or errors exist.
-		if (st.Name == core.OwnJobsSource || st.Unavailable) && st.Count == 0 && st.Err == nil && len(st.Warnings) == 0 {
+		// Remote hosts/clusters are always kept visible so unavailable remote
+		// coverage is never hidden.
+		if kind == core.SourceKindLocal && (st.Name == core.OwnJobsSource || st.Unavailable) && st.Count == 0 && st.Err == nil && len(st.Warnings) == 0 {
 			continue
 		}
 		e := addOrGet(st.Name)
@@ -111,7 +114,7 @@ func (m Model) sourceEntries() []sourceEntry {
 		if st.Err != nil {
 			e.HasErr = true
 		}
-		if len(st.Warnings) > 0 {
+		if len(st.Warnings) > 0 || st.Unavailable || len(st.UnavailableSources) > 0 {
 			e.HasWarn = true
 		}
 	}
@@ -264,7 +267,7 @@ func (m Model) hostEntries() []sourceEntry {
 		if st.Err != nil {
 			e.HasErr = true
 		}
-		if len(st.Warnings) > 0 {
+		if len(st.Warnings) > 0 || st.Unavailable || len(st.UnavailableSources) > 0 {
 			e.HasWarn = true
 		}
 	}

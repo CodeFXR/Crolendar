@@ -220,6 +220,7 @@ func (s AppState) HostLabel(source string) string {
 // LocalCrontabPath, LocalSystemdScope, MergedSSHHosts(), and EffectiveKubeContext(),
 // attaching the local journald history enricher (which quietly reports unavailable when absent: J-1).
 func (s *AppState) RebuildProviders() error {
+	prevProviders := s.Providers
 	providers, err := BuildProvidersWithOptions(ProviderBuildOptions{
 		CrontabPath:    s.LocalCrontabPath,
 		SystemdScope:   s.LocalSystemdScope,
@@ -232,6 +233,24 @@ func (s *AppState) RebuildProviders() error {
 	})
 	if err != nil {
 		return err
+	}
+	var prevCron *CronProvider
+	var prevSystemd *SystemdProvider
+	for _, pp := range prevProviders {
+		switch p := pp.(type) {
+		case *CronProvider:
+			prevCron = p
+		case *SystemdProvider:
+			prevSystemd = p
+		}
+	}
+	for _, np := range providers {
+		switch p := np.(type) {
+		case *CronProvider:
+			p.CarryOverStateFrom(prevCron)
+		case *SystemdProvider:
+			p.CarryOverStateFrom(prevSystemd)
+		}
 	}
 	if s.historyEnricher == nil {
 		s.historyEnricher = NewJournalHistoryProvider()
