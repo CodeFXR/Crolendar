@@ -170,6 +170,7 @@ type ViewState struct {
 	hostFilter           string // "" means All hosts (local + remotes/clusters); otherwise "ssh:<host>" or "k8s:<ctx>"
 	namespaceFilter      string // "" means All namespaces; filters inside cluster jobs (U-2)
 	hideSystemDefaults   bool   // toggles visibility of OS-shipped system default timers
+	mcpCronTitleMode     string // controls MCP cron title exposure: program (default), scrubbed, full (THR-02)
 	showHelp             bool
 	showInspector        bool
 	inspectorIdx         int
@@ -231,6 +232,8 @@ func NewModel(ctx context.Context, app core.AppState) Model {
 		app.ProviderLoader = core.NewProviderLoader(app.Providers)
 	}
 
+	titleMode, _ := core.NormalizeMCPCronTitleMode(app.MCPCronTitleMode)
+	app.MCPCronTitleMode = titleMode
 	m := Model{
 		app:       app,
 		appCtx:    appCtx,
@@ -240,6 +243,7 @@ func NewModel(ctx context.Context, app core.AppState) Model {
 			cursor:             time.Now(),
 			input:              ti,
 			hideSystemDefaults: app.HideSystemDefaults,
+			mcpCronTitleMode:   titleMode,
 			cache:              &tuiRenderCache{},
 			alertsCache:        &alertsCollectionCache{},
 		},

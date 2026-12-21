@@ -28,6 +28,7 @@ type AppState struct {
 	ConfigKubeContext    string
 	EphemeralKubeContext string
 	HideSystemDefaults   bool
+	MCPCronTitleMode     string
 	KubeConfigPath       string
 	K8sFactory           KubeProviderFactory
 	LocalCrontabPath     string
@@ -42,11 +43,12 @@ type AppState struct {
 // NewAppState initializes a client-agnostic AppState for the given initial jobs and providers.
 func NewAppState(jobs []JobSpec, providers []JobProvider) AppState {
 	return AppState{
-		Jobs:           jobs,
-		Providers:      providers,
-		ProviderLoader: NewProviderLoader(providers),
-		Overrides:      make(map[JobKey]JobOverride),
-		GroupOverrides: make(map[string]string),
+		Jobs:             jobs,
+		Providers:        providers,
+		ProviderLoader:   NewProviderLoader(providers),
+		Overrides:        make(map[JobKey]JobOverride),
+		GroupOverrides:   make(map[string]string),
+		MCPCronTitleMode: MCPCronTitleProgram,
 	}
 }
 
@@ -93,6 +95,8 @@ func (s *AppState) AttachConfigStore(store *ConfigStore) {
 	s.ConfigHosts = cloneHosts(data.Hosts)
 	s.ConfigKubeContext = data.KubeContext
 	s.HideSystemDefaults = data.HideSystemDefaults
+	normTitleMode, _ := NormalizeMCPCronTitleMode(data.MCPCronTitleMode)
+	s.MCPCronTitleMode = normTitleMode
 	if data.HostsRejected {
 		// Keep valid hosts & overrides loaded in memory, but pause disk writes
 		// so rejected entries in the user's config file are never silently clobbered.
@@ -113,6 +117,11 @@ func (s *AppState) AttachConfigStore(store *ConfigStore) {
 	if data.HideSystemDefaultsCorrupt {
 		s.ConfigLoadFailed = true
 		s.ConfigErr = "config hide_system_defaults field is malformed; fix config file before saving"
+		return
+	}
+	if data.MCPCronTitleModeCorrupt {
+		s.ConfigLoadFailed = true
+		s.ConfigErr = "config mcp_cron_title_mode field is malformed; fix config file before saving"
 		return
 	}
 	if data.GroupOverridesCorrupt {
@@ -140,6 +149,7 @@ func (s AppState) ConfigSnapshot() ConfigData {
 		Hosts:              cloneHosts(s.ConfigHosts),
 		KubeContext:        s.ConfigKubeContext,
 		HideSystemDefaults: s.HideSystemDefaults,
+		MCPCronTitleMode:   s.MCPCronTitleMode,
 	}
 }
 

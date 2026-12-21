@@ -34,15 +34,16 @@ const (
 // Options configures the Crolendar MCP server (read-only timeline tools plus
 // pending-only job proposals; zero approval/export/system-write paths exist; EB-1).
 type Options struct {
-	Version        string
-	Loader         *core.ProviderLoader
-	ProposalStore  *core.ProposalStore
-	Overrides      map[core.JobKey]core.JobOverride
-	ConfigHosts    []core.HostConfig
-	ConfigWarnings []string
-	ConfigErr      string
-	CallTimeout    time.Duration
-	NowFn          func() time.Time
+	Version          string
+	Loader           *core.ProviderLoader
+	ProposalStore    *core.ProposalStore
+	Overrides        map[core.JobKey]core.JobOverride
+	ConfigHosts      []core.HostConfig
+	ConfigWarnings   []string
+	ConfigErr        string
+	MCPCronTitleMode string
+	CallTimeout      time.Duration
+	NowFn            func() time.Time
 }
 
 // NewFromConfig builds MCP Options using the exact same config, own-jobs, and
@@ -78,6 +79,8 @@ func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath str
 				cfgErr = "config hosts field is malformed; configured hosts ignored"
 			} else if data.KubeContextCorrupt {
 				cfgErr = "config kube_context field is malformed; cluster ignored"
+			} else if data.MCPCronTitleModeCorrupt {
+				cfgErr = "config mcp_cron_title_mode field is malformed; defaulting to program-only cron titles"
 			}
 		}
 	}
@@ -103,13 +106,14 @@ func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath str
 	}
 
 	return Options{
-		Version:        version,
-		Loader:         core.NewProviderLoaderWithHistory(providers, core.NewJournalHistoryProvider()),
-		ProposalStore:  propStore,
-		Overrides:      cfgData.Overrides,
-		ConfigHosts:    cfgData.Hosts,
-		ConfigWarnings: cfgWarnings,
-		ConfigErr:      cfgErr,
+		Version:          version,
+		Loader:           core.NewProviderLoaderWithHistory(providers, core.NewJournalHistoryProvider()),
+		ProposalStore:    propStore,
+		Overrides:        cfgData.Overrides,
+		ConfigHosts:      cfgData.Hosts,
+		ConfigWarnings:   cfgWarnings,
+		ConfigErr:        cfgErr,
+		MCPCronTitleMode: cfgData.MCPCronTitleMode,
 	}, nil
 }
 
@@ -122,15 +126,16 @@ type snapshotCall struct {
 // over core.ProviderLoader with TR-4 last-known retention and singleflight
 // load coalescing across concurrent tool calls (M-4).
 type Server struct {
-	mcpServer      *mcp.Server
-	loader         *core.ProviderLoader
-	proposalStore  *core.ProposalStore
-	overrides      map[core.JobKey]core.JobOverride
-	configHosts    []core.HostConfig
-	configWarnings []string
-	configErr      string
-	callTimeout    time.Duration
-	nowFn          func() time.Time
+	mcpServer        *mcp.Server
+	loader           *core.ProviderLoader
+	proposalStore    *core.ProposalStore
+	overrides        map[core.JobKey]core.JobOverride
+	configHosts      []core.HostConfig
+	configWarnings   []string
+	configErr        string
+	mcpCronTitleMode string
+	callTimeout      time.Duration
+	nowFn            func() time.Time
 
 	mu       sync.Mutex
 	prevJobs []core.JobSpec
@@ -153,15 +158,17 @@ func NewServer(opts Options) *Server {
 		nowFn = time.Now
 	}
 
+	titleMode, _ := core.NormalizeMCPCronTitleMode(opts.MCPCronTitleMode)
 	s := &Server{
-		loader:         opts.Loader,
-		proposalStore:  opts.ProposalStore,
-		overrides:      opts.Overrides,
-		configHosts:    opts.ConfigHosts,
-		configWarnings: opts.ConfigWarnings,
-		configErr:      opts.ConfigErr,
-		callTimeout:    timeout,
-		nowFn:          nowFn,
+		loader:           opts.Loader,
+		proposalStore:    opts.ProposalStore,
+		overrides:        opts.Overrides,
+		configHosts:      opts.ConfigHosts,
+		configWarnings:   opts.ConfigWarnings,
+		configErr:        opts.ConfigErr,
+		mcpCronTitleMode: titleMode,
+		callTimeout:      timeout,
+		nowFn:            nowFn,
 	}
 
 	srv := mcp.NewServer(&mcp.Implementation{
@@ -398,7 +405,7 @@ func (s *Server) prepareJobForMCP(j core.JobSpec) (core.JobSpec, bool) {
 			}
 		}
 	}
-	return sanitizeJobSpecForMCP(j)
+	return sanitizeJobSpecForMCP(j, s.mcpCronTitleMode)
 }
 
 func (s *Server) hostLabelForTarget(target string) string {
@@ -935,7 +942,7 @@ func mcpSourceCovered(j core.JobSpec, h core.HistorySummary) bool {
 // Defense-in-Depth Sanitization & Bounds (M-2)
 // -----------------------------------------------------------------------------
 
-func sanitizeJobSpecForMCP(j core.JobSpec) (core.JobSpec, bool) {
+func sanitizeJobSpecForMCP(j core.JobSpec, cronTitleMode string) (core.JobSpec, bool) {
 	if j.SchemaVersion == 0 {
 		j.SchemaVersion = core.CurrentJobSpecSchemaVersion
 	}
@@ -944,10 +951,15 @@ func sanitizeJobSpecForMCP(j core.JobSpec) (core.JobSpec, bool) {
 	if j.ID == "" || j.Source == "" {
 		return core.JobSpec{}, false
 	}
-	// Accepted NT-1 / THR-02 local-trust tradeoff: crontab entries lack a separate
-	// label field, so Title carries the sanitized command line (<=1024B). Documented
-	// in docs/SECURITY.md and docs/REFERENCE.md (advise against inline argv secrets).
-	j.Title = truncateBytes(core.SanitizeText(j.Title), 1024)
+	// THR-02: crontab entries store the command line in Title. Apply configured
+	// mcp_cron_title_mode (default "program", optional "scrubbed" best-effort or
+	// "full") BEFORE MCP filtering/output so redacted arguments cannot be probed
+	// via list_jobs text search.
+	if core.JobSchedulerKind(j) == "cron" {
+		j.Title = core.FormatCronTitleForMCP(j.Title, cronTitleMode)
+	} else {
+		j.Title = truncateBytes(core.SanitizeText(j.Title), 1024)
+	}
 	if j.Title == "" {
 		// M-2: an all-control-character hostile title must never break JobSpec.MarshalJSON.
 		j.Title = "(sanitized)"

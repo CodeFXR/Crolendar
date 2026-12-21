@@ -242,15 +242,15 @@ func TestUXRound2_SettingsCollapsibleTreeGroupColorAndCompactNames(t *testing.T)
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 	m = next.(Model)
 
-	// 1. Open Settings (key '9'): starts collapsed (Row 0 toggle + 2 Host rows = 3 rows total).
+	// 1. Open Settings (key '9'): starts collapsed (2 Tool Control toggles + 2 Host rows = 4 rows total).
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'9'}})
 	m = next.(Model)
 	if m.view.state != viewSettings {
 		t.Fatalf("expected viewSettings on key 9, got %v", m.view.state)
 	}
 	rows := m.settingsTreeRows()
-	if len(rows) != 3 {
-		t.Fatalf("expected collapsed Settings tree (1 toggle + 2 hosts = 3 rows), got %d: %+v", len(rows), rows)
+	if len(rows) != 4 {
+		t.Fatalf("expected collapsed Settings tree (2 toggles + 2 hosts = 4 rows), got %d: %+v", len(rows), rows)
 	}
 
 	// 2. Toggle Hide system defaults right on Row 0 -> persists to config.json.
@@ -262,17 +262,17 @@ func TestUXRound2_SettingsCollapsibleTreeGroupColorAndCompactNames(t *testing.T)
 	next, _ = m.Update(saveCmd())
 	m = next.(Model)
 
-	// 3. Navigate to rocky-lab (row 2), expand -> shows cron (1) and systemd (2).
-	m.view.settingsCursor = 2
+	// 3. Navigate to rocky-lab (row 3), expand -> shows cron (1) and systemd (2).
+	m.view.settingsCursor = 3
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 	rows = m.settingsTreeRows()
-	if len(rows) != 5 {
-		t.Fatalf("expected 5 rows after expanding rocky-lab (toggle + Local + rocky-lab + cron + systemd), got %d", len(rows))
+	if len(rows) != 6 {
+		t.Fatalf("expected 6 rows after expanding rocky-lab (2 toggles + Local + rocky-lab + cron + systemd), got %d", len(rows))
 	}
 
-	// 4. Select rocky-lab -> systemd (row 4), press 'c', set #22C55E -> all rocky-lab systemd jobs turn green!
-	m.view.settingsCursor = 4
+	// 4. Select rocky-lab -> systemd (row 5), press 'c', set #22C55E -> all rocky-lab systemd jobs turn green!
+	m.view.settingsCursor = 5
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	m = next.(Model)
 	if m.view.settingsState != settingsModeEditGroupColor {
@@ -353,6 +353,74 @@ func TestUXRound2_SettingsCollapsibleTreeGroupColorAndCompactNames(t *testing.T)
 	m = next.(Model)
 	if got := m.app.EffectiveJob(m.app.Jobs[1]).DisplayColor(); got != core.DefaultJobColor {
 		t.Fatalf("expected clearing group color to fall back to default %q, got %q", core.DefaultJobColor, got)
+	}
+}
+
+func TestRC4_THR02_SettingsMCPCronTitleModeCycleAndPersistence(t *testing.T) {
+	dir := privateTempDir(t)
+	cfgPath := filepath.Join(dir, "config.json")
+	store, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := core.NewAppState(nil, nil)
+	app.AttachConfigStore(store)
+	m := NewModel(context.Background(), app)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	m = next.(Model)
+
+	// Open Settings (9), navigate to Row 1 (MCP cron titles).
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'9'}})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	m = next.(Model)
+
+	view0 := ansi.Strip(m.View())
+	if !strings.Contains(view0, "MCP cron titles: program-only (default)") {
+		t.Fatalf("THR-02: expected default MCP cron titles row in Settings:\n%s", view0)
+	}
+
+	// Cycle program -> scrubbed via Space, persist to config.json.
+	next, saveCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
+	m = next.(Model)
+	if m.app.MCPCronTitleMode != core.MCPCronTitleScrubbed || saveCmd == nil {
+		t.Fatalf("THR-02: expected scrubbed mode + save cmd, got mode=%q cmd=%v", m.app.MCPCronTitleMode, saveCmd != nil)
+	}
+	next, _ = m.Update(saveCmd())
+	m = next.(Model)
+	view1 := ansi.Strip(m.View())
+	if !strings.Contains(view1, "MCP cron titles: scrubbed (best-effort)") {
+		t.Fatalf("THR-02: expected scrubbed mode rendered in Settings:\n%s", view1)
+	}
+
+	// Relaunch from disk -> scrubbed persisted!
+	store2, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app2 := core.NewAppState(nil, nil)
+	app2.AttachConfigStore(store2)
+	if app2.MCPCronTitleMode != core.MCPCronTitleScrubbed {
+		t.Fatalf("THR-02: expected scrubbed mode persisted across restart, got %q", app2.MCPCronTitleMode)
+	}
+
+	// Cycle scrubbed -> full -> program via Enter.
+	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if m.app.MCPCronTitleMode != core.MCPCronTitleFull {
+		t.Fatalf("THR-02: expected full mode, got %q", m.app.MCPCronTitleMode)
+	}
+	if saveCmd != nil {
+		next, _ = m.Update(saveCmd())
+		m = next.(Model)
+	}
+	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if m.app.MCPCronTitleMode != core.MCPCronTitleProgram {
+		t.Fatalf("THR-02: expected wrap back to program mode, got %q", m.app.MCPCronTitleMode)
+	}
+	if saveCmd != nil {
+		_, _ = m.Update(saveCmd())
 	}
 }
 

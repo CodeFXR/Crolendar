@@ -49,11 +49,13 @@ type ConfigData struct {
 	Hosts                     []HostConfig
 	KubeContext               string
 	HideSystemDefaults        bool
+	MCPCronTitleMode          string
 	HostsCorrupt              bool // true when a malformed hosts field was encountered (empty hosts + pause disk writes: HM-2)
 	HostsRejected             bool // true when any host entry failed ValidateSSHHost (rejected safely + pause disk writes so file is never clobbered)
 	KubeContextCorrupt        bool // true when a malformed/duplicate kube_context field was encountered
 	KubeContextRejected       bool // true when kube_context failed ValidateKubeContext
 	HideSystemDefaultsCorrupt bool // true when a malformed/duplicate hide_system_defaults field was encountered
+	MCPCronTitleModeCorrupt   bool // true when a malformed/duplicate/unknown mcp_cron_title_mode field was encountered
 	GroupOverridesCorrupt     bool // true when a malformed/duplicate group_overrides field was encountered
 	DismissedAlertsCorrupt    bool // true when a malformed/duplicate dismissed_alerts field was encountered
 }
@@ -66,6 +68,7 @@ type configFileData struct {
 	Hosts              []HostConfig          `json:"hosts,omitempty"`
 	KubeContext        string                `json:"kube_context,omitempty"`
 	HideSystemDefaults bool                  `json:"hide_system_defaults,omitempty"`
+	MCPCronTitleMode   string                `json:"mcp_cron_title_mode,omitempty"`
 }
 
 type configOverrideEntry struct {
@@ -170,6 +173,7 @@ func (s *ConfigStore) EnqueueFull(gen uint64, data ConfigData) {
 		Hosts:              cloneHosts(data.Hosts),
 		KubeContext:        strings.TrimSpace(data.KubeContext),
 		HideSystemDefaults: data.HideSystemDefaults,
+		MCPCronTitleMode:   data.MCPCronTitleMode,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -458,6 +462,9 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	hideSystemDefaults := false
 	hasHideSystemDefaults := false
 	hideSystemDefaultsCorrupt := false
+	mcpCronTitleMode := MCPCronTitleProgram
+	hasMCPCronTitleMode := false
+	mcpCronTitleModeCorrupt := false
 	groupOverrides := make(map[string]string)
 	hasGroupOverrides := false
 	groupOverridesCorrupt := false
@@ -702,6 +709,41 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 			}
 			hideSystemDefaults = hideVal
 
+		case "mcp_cron_title_mode":
+			if hasMCPCronTitleMode {
+				mcpCronTitleModeCorrupt = true
+				mcpCronTitleMode = MCPCronTitleProgram
+				addWarn("config contains duplicate mcp_cron_title_mode field; defaulting to program and pausing disk writes until fixed")
+				if err := skipJSONValue(dec); err != nil {
+					return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
+				}
+				continue
+			}
+			hasMCPCronTitleMode = true
+			var rawMode json.RawMessage
+			if err := dec.Decode(&rawMode); err != nil {
+				return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
+			}
+			trimmedMode := bytes.TrimSpace(rawMode)
+			if bytes.Equal(trimmedMode, []byte("null")) {
+				continue
+			}
+			var modeStr string
+			if err := json.Unmarshal(trimmedMode, &modeStr); err != nil {
+				mcpCronTitleModeCorrupt = true
+				mcpCronTitleMode = MCPCronTitleProgram
+				addWarn("config mcp_cron_title_mode field is malformed (expected string); defaulting to program and pausing disk writes until fixed")
+				continue
+			}
+			normMode, ok := NormalizeMCPCronTitleMode(modeStr)
+			if !ok {
+				mcpCronTitleModeCorrupt = true
+				mcpCronTitleMode = MCPCronTitleProgram
+				addWarn(fmt.Sprintf("config mcp_cron_title_mode %q is invalid (expected program, scrubbed, or full); defaulting to program and pausing disk writes until fixed", sanitizeText(modeStr)))
+				continue
+			}
+			mcpCronTitleMode = normMode
+
 		case "group_overrides":
 			if hasGroupOverrides {
 				groupOverridesCorrupt = true
@@ -815,6 +857,9 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 		dismissedAlerts = nil
 	}
 
+	if mcpCronTitleModeCorrupt {
+		mcpCronTitleMode = MCPCronTitleProgram
+	}
 	if suppressed > 0 {
 		warnings = append(warnings, formatSuppressedWarnings(suppressed))
 	}
@@ -825,11 +870,13 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 		Hosts:                     hosts,
 		KubeContext:               kubeContext,
 		HideSystemDefaults:        hideSystemDefaults,
+		MCPCronTitleMode:          mcpCronTitleMode,
 		HostsCorrupt:              hostsCorrupt,
 		HostsRejected:             hostsRejected,
 		KubeContextCorrupt:        kubeContextCorrupt,
 		KubeContextRejected:       kubeContextRejected,
 		HideSystemDefaultsCorrupt: hideSystemDefaultsCorrupt,
+		MCPCronTitleModeCorrupt:   mcpCronTitleModeCorrupt,
 		GroupOverridesCorrupt:     groupOverridesCorrupt,
 		DismissedAlertsCorrupt:    dismissedAlertsCorrupt,
 	}, warnings, nil
@@ -985,6 +1032,10 @@ func SaveConfigFull(path string, data ConfigData) error {
 		sort.Strings(cleanDismissed)
 	}
 
+	cleanTitleMode, _ := NormalizeMCPCronTitleMode(data.MCPCronTitleMode)
+	if cleanTitleMode == MCPCronTitleProgram {
+		cleanTitleMode = ""
+	}
 	payload := configFileData{
 		Version:            currentConfigVersion,
 		Overrides:          entries,
@@ -993,6 +1044,7 @@ func SaveConfigFull(path string, data ConfigData) error {
 		Hosts:              cleanHosts,
 		KubeContext:        cleanKubeCtx,
 		HideSystemDefaults: data.HideSystemDefaults,
+		MCPCronTitleMode:   cleanTitleMode,
 	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {

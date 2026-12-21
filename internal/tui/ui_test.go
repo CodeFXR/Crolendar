@@ -262,8 +262,8 @@ func TestSettingsAtomicCancelAndKeyedOverrides(t *testing.T) {
 	mEmpty.view.focusGrid = true
 	next, _ = mEmpty.Update(tea.KeyMsg{Type: tea.KeyUp})
 	mEmpty = next.(Model)
-	if mEmpty.view.settingsCursor != 0 {
-		t.Fatalf("expected settingsCursor 0 on empty jobs, got %d", mEmpty.view.settingsCursor)
+	if mEmpty.view.settingsCursor != len(mEmpty.settingsTreeRows())-1 {
+		t.Fatalf("expected settingsCursor to wrap to last toggle row (%d) on empty jobs, got %d", len(mEmpty.settingsTreeRows())-1, mEmpty.view.settingsCursor)
 	}
 
 	m := newModel(DemoJobs())

@@ -99,6 +99,11 @@ func (m Model) settingsTreeRows() []settingsRow {
 			key:   "toggle:hide_system_defaults",
 			label: "Hide system defaults",
 		},
+		{
+			kind:  settingsRowToggle,
+			key:   "toggle:mcp_cron_title_mode",
+			label: "MCP cron titles",
+		},
 	}
 	if len(m.app.Jobs) == 0 {
 		return rows
@@ -291,6 +296,9 @@ func (m Model) handleSettingsTreeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case " ":
 		switch row.kind {
 		case settingsRowToggle:
+			if row.key == "toggle:mcp_cron_title_mode" {
+				return m.cycleMCPCronTitleModeSetting()
+			}
 			return m.toggleSystemDefaultsSetting()
 		case settingsRowHost, settingsRowGroup:
 			m.ensureSettingsExpandedMap()
@@ -306,6 +314,9 @@ func (m Model) handleSettingsTreeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		switch row.kind {
 		case settingsRowToggle:
+			if row.key == "toggle:mcp_cron_title_mode" {
+				return m.cycleMCPCronTitleModeSetting()
+			}
 			return m.toggleSystemDefaultsSetting()
 		case settingsRowHost, settingsRowGroup:
 			m.ensureSettingsExpandedMap()
@@ -419,6 +430,30 @@ func (m Model) toggleSystemDefaultsSetting() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) cycleMCPCronTitleModeSetting() (tea.Model, tea.Cmd) {
+	nextMode := core.NextMCPCronTitleMode(m.view.mcpCronTitleMode)
+	m.view.mcpCronTitleMode = nextMode
+	m.app.MCPCronTitleMode = nextMode
+	m.view.settingsError = ""
+	if cmd := m.persistConfigIfAllowed(); cmd != nil {
+		m.view.settingsNotice = "Saving MCP cron title mode..."
+		return m, cmd
+	}
+	if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
+		m.view.settingsNotice = "Updated in-memory only (fix config error first)"
+		return m, nil
+	}
+	switch nextMode {
+	case core.MCPCronTitleScrubbed:
+		m.view.settingsNotice = "MCP cron titles: scrubbed (best-effort; not 100% bulletproof)"
+	case core.MCPCronTitleFull:
+		m.view.settingsNotice = "MCP cron titles: full command (avoid inline secrets)"
+	default:
+		m.view.settingsNotice = "MCP cron titles: program-only (default)"
+	}
+	return m, nil
+}
+
 func (m Model) beginEditSettingsJob(idx int, colorOnly bool) (tea.Model, tea.Cmd) {
 	if idx < 0 || idx >= len(m.app.Jobs) {
 		return m, nil
@@ -489,20 +524,43 @@ func renderSettingsView(m Model, availWidth, bodyHeight int) string {
 
 		switch r.kind {
 		case settingsRowToggle:
-			check := "[ ]"
-			stateLabel := "shown"
-			if m.view.hideSystemDefaults {
-				check = "[x]"
-				stateLabel = "hidden"
-			}
 			style := lipgloss.NewStyle().PaddingLeft(2).Foreground(softWhite)
 			if isSelected {
 				style = style.Bold(true).Foreground(purple)
 			}
-			line := truncateWidth(fmt.Sprintf("%s%s Hide system defaults (%s)", prefix, check, stateLabel), maxLineWidth)
-			out := []string{
-				mutedTextStyle.PaddingLeft(2).Bold(true).Render("Tool Controls"),
-				style.Render(line),
+			var out []string
+			if r.key == "toggle:hide_system_defaults" {
+				check := "[ ]"
+				stateLabel := "shown"
+				if m.view.hideSystemDefaults {
+					check = "[x]"
+					stateLabel = "hidden"
+				}
+				line := truncateWidth(fmt.Sprintf("%s%s Hide system defaults (%s)", prefix, check, stateLabel), maxLineWidth)
+				out = append(out,
+					mutedTextStyle.PaddingLeft(2).Bold(true).Render("Tool Controls"),
+					style.Render(line),
+				)
+			} else if r.key == "toggle:mcp_cron_title_mode" {
+				mode, _ := core.NormalizeMCPCronTitleMode(m.view.mcpCronTitleMode)
+				badge := "[P]"
+				desc := "program-only (default)"
+				hint := "MCP hides cron args & env values; TUI still shows full commands."
+				switch mode {
+				case core.MCPCronTitleScrubbed:
+					badge = "[S]"
+					desc = "scrubbed (best-effort)"
+					hint = "MCP masks common secrets to [REDACTED] (best-effort, not 100% bulletproof)."
+				case core.MCPCronTitleFull:
+					badge = "[F]"
+					desc = "full command"
+					hint = "MCP exposes full sanitized cron commands (never store secrets inline)."
+				}
+				line := truncateWidth(fmt.Sprintf("%s%s MCP cron titles: %s", prefix, badge, desc), maxLineWidth)
+				out = append(out, style.Render(line))
+				if isSelected {
+					out = append(out, mutedTextStyle.PaddingLeft(6).Render(truncateWidth(hint, maxLineWidth-6)))
+				}
 			}
 			if isSelected {
 				if m.view.settingsError != "" {
@@ -511,7 +569,9 @@ func renderSettingsView(m Model, availWidth, bodyHeight int) string {
 					out = append(out, okTextStyle.PaddingLeft(6).Render(truncateWidth(m.view.settingsNotice, maxLineWidth-6)))
 				}
 			}
-			out = append(out, "", mutedTextStyle.PaddingLeft(2).Bold(true).Render("Appearance & Job Overrides"))
+			if r.key == "toggle:mcp_cron_title_mode" {
+				out = append(out, "", mutedTextStyle.PaddingLeft(2).Bold(true).Render("Appearance & Job Overrides"))
+			}
 			return out
 
 		case settingsRowHost:

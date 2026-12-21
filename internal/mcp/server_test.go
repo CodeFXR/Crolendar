@@ -1069,3 +1069,115 @@ func TestPreV030_MCPListSourcesUnavailableAndRemoteHistoryCoverage(t *testing.T)
 		t.Fatalf("expected remote systemd job under systemd-covered history to be no_runs, got %q", got)
 	}
 }
+
+func TestRC4_THR02_MCPCronTitleModesAndNoTextFilterSecretOracle(t *testing.T) {
+	cronSched, err := core.NewCronSchedule("0 2 * * *", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretTitle := `PGPASSWORD=supersecret99 /usr/bin/pg_dump -h db.prod.internal -U admin billing`
+	jobs := []core.JobSpec{
+		{
+			ID:       "cron-1",
+			Source:   "cron",
+			Title:    secretTitle,
+			Schedule: cronSched,
+		},
+		{
+			ID:       "cron:remote-cron-1",
+			Source:   "ssh:prod-1",
+			Owner:    "cron/ops",
+			Title:    `curl -H "Authorization: Bearer ghp_abcdef1234567890" https://api.example.com/hook`,
+			Schedule: cronSched,
+		},
+		{
+			ID:       "user:backup.timer",
+			Source:   "systemd",
+			Title:    "backup.timer",
+			Schedule: cronSched,
+		},
+	}
+
+	runWithMode := func(mode string) (ListJobsOutput, ListJobsOutput, NextRunsOutput, GetRunHistoryOutput) {
+		srv := NewServer(Options{
+			Version:          "0.2.0-test",
+			Loader:           core.NewProviderLoader([]core.JobProvider{preV030MockProvider{name: "cron", res: core.ProviderResult{Jobs: jobs}}}),
+			MCPCronTitleMode: mode,
+			NowFn:            func() time.Time { return time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC) },
+		})
+		session, cleanup := connectInMemory(t, srv)
+		defer cleanup()
+		all := callToolJSON[ListJobsOutput](t, session, "list_jobs", map[string]any{})
+		oracle := callToolJSON[ListJobsOutput](t, session, "list_jobs", map[string]any{"text": "supersecret99"})
+		runs := callToolJSON[NextRunsOutput](t, session, "next_runs", map[string]any{"count": 6})
+		hist := callToolJSON[GetRunHistoryOutput](t, session, "get_run_history", map[string]any{})
+		return all, oracle, runs, hist
+	}
+
+	// 1. Default ("") -> program-only: hides env values & args across all tools, zero text-filter secret oracle.
+	allDef, oracleDef, runsDef, histDef := runWithMode("")
+	if oracleDef.TotalMatched != 0 {
+		t.Fatalf("THR-02: list_jobs text filter acted as secret oracle in default program mode: %+v", oracleDef)
+	}
+	byID := map[string]core.JobSpec{}
+	for _, j := range allDef.Jobs {
+		byID[j.ID] = j
+	}
+	if byID["cron-1"].Title != "pg_dump (+5 args)" {
+		t.Fatalf("THR-02: expected local cron program-only title, got %q", byID["cron-1"].Title)
+	}
+	if byID["cron:remote-cron-1"].Title != "curl (+3 args)" {
+		t.Fatalf("THR-02: expected remote SSH cron program-only title, got %q", byID["cron:remote-cron-1"].Title)
+	}
+	if byID["user:backup.timer"].Title != "backup.timer" {
+		t.Fatalf("THR-02: systemd title should be unchanged, got %q", byID["user:backup.timer"].Title)
+	}
+	for _, r := range runsDef.Runs {
+		if strings.Contains(r.Title, "supersecret99") || strings.Contains(r.Title, "ghp_abcdef") {
+			t.Fatalf("THR-02: next_runs leaked secret in program mode: %+v", r)
+		}
+	}
+	for _, e := range histDef.Entries {
+		if strings.Contains(e.Title, "supersecret99") || strings.Contains(e.Title, "ghp_abcdef") {
+			t.Fatalf("THR-02: get_run_history leaked secret in program mode: %+v", e)
+		}
+	}
+
+	// 2. Scrubbed mode: masks secrets to [REDACTED] while preserving command/host structure, zero secret oracle.
+	allScrub, oracleScrub, _, _ := runWithMode(core.MCPCronTitleScrubbed)
+	if oracleScrub.TotalMatched != 0 {
+		t.Fatalf("THR-02: list_jobs text filter leaked scrubbed secret: %+v", oracleScrub)
+	}
+	byIDScrub := map[string]core.JobSpec{}
+	for _, j := range allScrub.Jobs {
+		byIDScrub[j.ID] = j
+	}
+	if !strings.Contains(byIDScrub["cron-1"].Title, "PGPASSWORD=[REDACTED]") || !strings.Contains(byIDScrub["cron-1"].Title, "db.prod.internal") || strings.Contains(byIDScrub["cron-1"].Title, "supersecret99") {
+		t.Fatalf("THR-02: unexpected scrubbed local cron title: %q", byIDScrub["cron-1"].Title)
+	}
+	if !strings.Contains(byIDScrub["cron:remote-cron-1"].Title, "Bearer [REDACTED]") || strings.Contains(byIDScrub["cron:remote-cron-1"].Title, "ghp_abcdef") {
+		t.Fatalf("THR-02: unexpected scrubbed remote cron title: %q", byIDScrub["cron:remote-cron-1"].Title)
+	}
+
+	// 3. Full mode: exposes full sanitized command line.
+	allFull, _, _, _ := runWithMode(core.MCPCronTitleFull)
+	for _, j := range allFull.Jobs {
+		if j.ID == "cron-1" && j.Title != secretTitle {
+			t.Fatalf("THR-02: expected full mode to expose full title, got %q", j.Title)
+		}
+	}
+
+	// 4. NewFromConfigWithProposals propagates mcp_cron_title_mode and fails closed on corrupt value.
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleScrubbed}); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := NewFromConfigWithProposals("0.2.0-test", cfgPath, "", filepath.Join(cfgDir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.MCPCronTitleMode != core.MCPCronTitleScrubbed {
+		t.Fatalf("expected NewFromConfigWithProposals to load scrubbed mode, got %q", opts.MCPCronTitleMode)
+	}
+}
