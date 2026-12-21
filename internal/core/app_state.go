@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -60,6 +61,16 @@ func (s *AppState) AttachConfigStore(store *ConfigStore) {
 		return
 	}
 	s.ConfigStore = store
+	defer func() {
+		if s.ConfigLoadFailed && store.Path() != "" {
+			_ = NewSecurityAuditLogger(filepath.Join(filepath.Dir(store.Path()), securityAuditFilename)).Emit(SecurityAuditInput{
+				Event:      AuditEventConfigWritePaused,
+				Outcome:    AuditOutcomeDenied,
+				Channel:    AuditChannelTUI,
+				ReasonCode: "config_malformed",
+			})
+		}
+	}()
 	data, warnings, err := store.LoadFull()
 	if err != nil {
 		s.ConfigLoadFailed = true
@@ -231,6 +242,10 @@ func (s AppState) HostLabel(source string) string {
 // attaching the local journald history enricher (which quietly reports unavailable when absent: J-1).
 func (s *AppState) RebuildProviders() error {
 	prevProviders := s.Providers
+	var auditLogger *SecurityAuditLogger
+	if s.ProposalStore != nil {
+		auditLogger = s.ProposalStore.AuditLogger()
+	}
 	providers, err := BuildProvidersWithOptions(ProviderBuildOptions{
 		CrontabPath:    s.LocalCrontabPath,
 		SystemdScope:   s.LocalSystemdScope,
@@ -240,6 +255,7 @@ func (s *AppState) RebuildProviders() error {
 		K8sFactory:     s.K8sFactory,
 		JobsPath:       s.LocalJobsPath,
 		ProposalsPath:  s.ProposalsPath,
+		AuditLogger:    auditLogger,
 	})
 	if err != nil {
 		return err
@@ -482,6 +498,7 @@ type ProviderBuildOptions struct {
 	JobsPath       string
 	ProposalsPath  string
 	DisableOwnJobs bool
+	AuditLogger    *SecurityAuditLogger
 }
 
 // BuildProviders constructs the configured read-only local job providers from
@@ -559,6 +576,9 @@ func BuildProvidersWithOptions(opts ProviderBuildOptions) ([]JobProvider, error)
 		sp, err := NewSSHProvider(host)
 		if err != nil {
 			return nil, err
+		}
+		if opts.AuditLogger != nil {
+			sp.SetAuditLogger(opts.AuditLogger)
 		}
 		providers = append(providers, sp)
 	}

@@ -33,6 +33,7 @@ func runMCP(args []string) int {
 	cfgPath := fs.String("config", "", "Path to config JSON file (default: $XDG_CONFIG_HOME/crolendar/config.json)")
 	jobsPath := fs.String("jobs", "", "Path to own-jobs JSON file (default: $XDG_CONFIG_HOME/crolendar/jobs.json)")
 	proposalsPath := fs.String("proposals", "", "Path to proposals JSON file (default: $XDG_CONFIG_HOME/crolendar/proposals.json)")
+	auditReads := fs.Bool("audit-reads", false, "Opt-in: record MCP read-tool invocations (tool name only, never queries or payloads) in security_audit.jsonl")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -49,6 +50,7 @@ func runMCP(args []string) int {
 		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
+	opts.AuditReads = *auditReads
 
 	ctx, stop := core.NotifyShutdownContext(context.Background())
 	defer stop()
@@ -70,7 +72,7 @@ func run() (exitCode int) {
 			return runHostSubcommand(os.Args[2:])
 		case "skill":
 			return runSkillSubcommand(os.Args[2:])
-		case "proposals", "propose", "show-proposal", "set-k8s-output", "approve", "reject", "withdraw", "remove-export":
+		case "proposals", "propose", "show-proposal", "set-k8s-output", "approve", "reject", "withdraw", "remove-export", "audit":
 			return runProposalSubcommand(os.Args[1], os.Args[2:])
 		}
 	}

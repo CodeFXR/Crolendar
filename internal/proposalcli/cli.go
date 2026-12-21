@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -93,14 +94,83 @@ func RunSubcommandWithOptions(ctx context.Context, prog, sub string, args []stri
 		return runWithdrawCLI(ctx, prog, args, opts.Stdout, opts.Stderr)
 	case "remove-export":
 		return runRemoveExportCLI(ctx, prog, args, opts)
+	case "audit":
+		return runAuditCLI(prog, args, opts.Stdout, opts.Stderr)
 	default:
 		fmt.Fprintf(opts.Stderr, "%s error: unknown subcommand %q\n", prog, core.SanitizeText(sub))
 		return 2
 	}
 }
 
-func requireInteractiveConfirm(prog, action, prompt string, opts IOOptions) bool {
+func auditChannelForProg(prog string) string {
+	if prog == "crolendar-inbox" {
+		return core.AuditChannelInbox
+	}
+	return core.AuditChannelCLI
+}
+
+func emitCLITTYDenied(prog, propPath, propID, reasonCode string) {
+	auditPath := ""
+	if strings.TrimSpace(propPath) != "" {
+		auditPath = filepath.Join(filepath.Dir(filepath.Clean(propPath)), "security_audit.jsonl")
+	}
+	l := core.NewSecurityAuditLogger(auditPath)
+	targetRef := ""
+	if strings.TrimSpace(propID) != "" {
+		targetRef = "proposal:" + core.SanitizeText(strings.TrimSpace(propID))
+	}
+	_ = l.Emit(core.SecurityAuditInput{
+		Event:      core.AuditEventCLITTYDenied,
+		Outcome:    core.AuditOutcomeDenied,
+		Channel:    auditChannelForProg(prog),
+		TargetRef:  targetRef,
+		ReasonCode: reasonCode,
+	})
+}
+
+func runAuditCLI(prog string, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Fprintf(stdout, "Usage:\n  %s audit verify [--audit-log <path>]\n", prog)
+		return 0
+	}
+	if args[0] != "verify" {
+		fmt.Fprintf(stderr, "%s audit error: unknown subcommand %q (expected: verify)\n", prog, core.SanitizeText(args[0]))
+		return 2
+	}
+	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	auditPath := fs.String("audit-log", "", "Path to security_audit.jsonl (default: $XDG_CONFIG_HOME/crolendar/security_audit.jsonl)")
+	if err := fs.Parse(args[1:]); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "%s audit verify error: unexpected positional arguments\n", prog)
+		return 2
+	}
+	res, err := core.VerifySecurityAuditLog(*auditPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s audit verify FAILED: %s\n", prog, core.FormatSafeError(err))
+		return 1
+	}
+	if res.FilesChecked == 0 || res.EventsVerified == 0 {
+		fmt.Fprintf(stdout, "OK: no security audit records present yet.\n")
+		return 0
+	}
+	scopeNote := "unbroken SHA-256 chain from genesis"
+	if res.TruncatedHistory {
+		scopeNote = fmt.Sprintf("unbroken SHA-256 chain from rotation tombstone seq %d (older archive already rotated out)", res.FirstSeq)
+	}
+	fmt.Fprintf(stdout, "OK: verified %d event(s) across %d file(s) (seq %d..%d, %s; local tamper-evidence only, same-user full rewrite not prevented).\n",
+		res.EventsVerified, res.FilesChecked, res.FirstSeq, res.LastSeq, scopeNote)
+	return 0
+}
+
+func requireInteractiveConfirm(prog, action, propPath, propID, prompt string, opts IOOptions) bool {
 	if !opts.IsTTY() {
+		emitCLITTYDenied(prog, propPath, propID, "non_tty")
 		fmt.Fprintf(opts.Stderr, "%s %s error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog, action)
 		return false
 	}
@@ -108,10 +178,12 @@ func requireInteractiveConfirm(prog, action, prompt string, opts IOOptions) bool
 	r := bufio.NewReader(io.LimitReader(opts.Stdin, 4096))
 	line, err := r.ReadString('\n')
 	if err != nil && strings.TrimSpace(line) == "" {
+		emitCLITTYDenied(prog, propPath, propID, "operator_declined")
 		fmt.Fprintf(opts.Stderr, "%s %s aborted: confirmation not given\n", prog, action)
 		return false
 	}
 	if strings.ToLower(strings.TrimSpace(line)) != "yes" {
+		emitCLITTYDenied(prog, propPath, propID, "operator_declined")
 		fmt.Fprintf(opts.Stderr, "%s %s aborted: type 'yes' to confirm\n", prog, action)
 		return false
 	}
@@ -468,6 +540,7 @@ func runSetK8sOutputCLI(ctx context.Context, prog string, args []string, opts IO
 	propID := fs.Arg(0)
 	outPath := fs.Arg(1)
 	if !opts.IsTTY() {
+		emitCLITTYDenied(prog, *propPath, propID, "non_tty")
 		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog)
 		return 1
 	}
@@ -487,7 +560,7 @@ func runSetK8sOutputCLI(ctx context.Context, prog string, args []string, opts IO
 		return 1
 	}
 	prompt := formatSetK8sOutputConfirmPrompt(propToUpdate, outPath)
-	if !requireInteractiveConfirm(prog, "set-k8s-output", prompt, opts) {
+	if !requireInteractiveConfirm(prog, "set-k8s-output", *propPath, propID, prompt, opts) {
 		return 1
 	}
 	prop, err := store.SetK8sOutputPathContext(ctx, approver, propID, outPath)
@@ -525,6 +598,7 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 	}
 	propID := fs.Arg(0)
 	if !opts.IsTTY() {
+		emitCLITTYDenied(prog, *propPath, propID, "non_tty")
 		fmt.Fprintf(opts.Stderr, "%s approve error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog)
 		return 1
 	}
@@ -556,7 +630,7 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 		return 1
 	}
 	prompt := formatApproveConfirmPrompt(propToConfirm, &prev, nil, hashClean, *k8sOut, *forceDrift)
-	if !requireInteractiveConfirm(prog, "approve", prompt, opts) {
+	if !requireInteractiveConfirm(prog, "approve", *propPath, propID, prompt, opts) {
 		return 1
 	}
 	prop, err := store.ApproveAndExport(ctx, approver, propID, hashClean, exportOpts)
@@ -663,6 +737,7 @@ func runRemoveExportCLI(ctx context.Context, prog string, args []string, opts IO
 	}
 	propID := fs.Arg(0)
 	if !opts.IsTTY() {
+		emitCLITTYDenied(prog, *propPath, propID, "non_tty")
 		fmt.Fprintf(opts.Stderr, "%s remove-export error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog)
 		return 1
 	}
@@ -683,7 +758,7 @@ func runRemoveExportCLI(ctx context.Context, prog string, args []string, opts IO
 	}
 	driftState, driftDetail := core.CheckDrift(ctx, propToRemove, core.ExportOptions{})
 	prompt := formatRemoveExportConfirmPrompt(propToRemove, driftState, driftDetail, *forceDrift)
-	if !requireInteractiveConfirm(prog, "remove-export", prompt, opts) {
+	if !requireInteractiveConfirm(prog, "remove-export", *propPath, propID, prompt, opts) {
 		return 1
 	}
 	_, summary, err := store.RemoveExport(ctx, approver, propID, core.ExportOptions{ForceDrift: *forceDrift})

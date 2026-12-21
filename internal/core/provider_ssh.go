@@ -139,8 +139,18 @@ func buildSSHArgsForCommand(host, remoteCmd string) ([]string, error) {
 // One SSHProvider instance is registered per host so ProviderLoader executes all hosts
 // concurrently with independent timeouts and per-host failure retention (TR-4, TR-9).
 type SSHProvider struct {
-	host   string
-	runner sshRunnerFunc
+	host        string
+	runner      sshRunnerFunc
+	auditLogger *SecurityAuditLogger
+}
+
+// SetAuditLogger attaches an optional Wave 0 security audit logger for recording
+// host-key and authentication failures without leaking raw SSH stderr.
+func (p *SSHProvider) SetAuditLogger(l *SecurityAuditLogger) {
+	if p == nil {
+		return
+	}
+	p.auditLogger = l
 }
 
 // NewSSHProvider creates a read-only SSH transport provider for a single validated host.
@@ -195,7 +205,19 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		return ProviderResult{}, fmt.Errorf("remote host %s: dump output exceeds %d-byte limit", p.host, maxDumpJSONBytes)
 	}
 	if runErr != nil {
-		return ProviderResult{}, classifySSHError(p.host, stderr, exitCode, runErr, ctx.Err(), triedFallback)
+		classified := classifySSHError(p.host, stderr, exitCode, runErr, ctx.Err(), triedFallback)
+		if p.auditLogger != nil && classified != nil {
+			if reason := sshPollFailureReasonCode(classified); reason != "" {
+				_ = p.auditLogger.Emit(SecurityAuditInput{
+					Event:      AuditEventSSHPollFailed,
+					Outcome:    AuditOutcomeFailure,
+					Channel:    AuditChannelSystem,
+					TargetRef:  "host:" + p.host,
+					ReasonCode: reason,
+				})
+			}
+		}
+		return ProviderResult{}, classified
 	}
 
 	env, err := DecodeDumpEnvelope(stdout)
@@ -513,5 +535,20 @@ func classifySSHError(host, stderr string, exitCode int, runErr, ctxErr error, t
 		return fmt.Errorf("remote host %s: ssh failed: %s", host, cleanStderr)
 	default:
 		return fmt.Errorf("remote host %s: ssh failed: %s", host, SanitizeText(runErr.Error()))
+	}
+}
+
+func sshPollFailureReasonCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "host key verification failed"):
+		return "host_key_failed"
+	case strings.Contains(msg, "authentication failed"):
+		return "auth_failed"
+	default:
+		return ""
 	}
 }

@@ -701,10 +701,26 @@ func ComputeProposalContentHash(p Proposal) (string, error) {
 // security rules (held-dirFD O_NOFOLLOW, 0600 atomic write, corruption/quarantine
 // pauses writes, and context-cancelable in-process + advisory file locking; EB-15, EB-18).
 type ProposalStore struct {
-	path   string
-	nowFn  func() time.Time
-	muOnce sync.Once
-	muCh   chan struct{}
+	path        string
+	auditLogger *SecurityAuditLogger
+	nowFn       func() time.Time
+	muOnce      sync.Once
+	muCh        chan struct{}
+}
+
+func (s *ProposalStore) emitAudit(in SecurityAuditInput) {
+	if s == nil || s.auditLogger == nil {
+		return
+	}
+	_ = s.auditLogger.Emit(in)
+}
+
+// AuditLogger returns the sibling Wave 0 security audit logger bound to this store's directory.
+func (s *ProposalStore) AuditLogger() *SecurityAuditLogger {
+	if s == nil {
+		return nil
+	}
+	return s.auditLogger
 }
 
 func (s *ProposalStore) initMu() {
@@ -741,8 +757,9 @@ func NewProposalStore(path string) (*ProposalStore, error) {
 		return nil, err
 	}
 	s := &ProposalStore{
-		path:  resolved,
-		nowFn: time.Now,
+		path:        resolved,
+		auditLogger: NewSecurityAuditLogger(filepath.Join(filepath.Dir(resolved), securityAuditFilename)),
+		nowFn:       time.Now,
 	}
 	s.initMu()
 	return s, nil
@@ -813,7 +830,16 @@ func (s *ProposalStore) loadLockedContext(ctx context.Context, allowQuarantine b
 			return nil, dirWarns, nil, err
 		}
 	}
-	return decodeProposalsStoreBytes(ctx, data, dirWarns, allowQuarantine)
+	ps, warns, quarantined, decErr := decodeProposalsStoreBytes(ctx, data, dirWarns, allowQuarantine)
+	if decErr != nil && !allowQuarantine && strings.Contains(decErr.Error(), "quarantined") {
+		s.emitAudit(SecurityAuditInput{
+			Event:      AuditEventProposalIntegrityDenied,
+			Outcome:    AuditOutcomeDenied,
+			Channel:    AuditChannelSystem,
+			ReasonCode: "quarantine_active",
+		})
+	}
+	return ps, warns, quarantined, decErr
 }
 
 // rejectOuterEnvelopeDuplicateJSONKeys enforces case-insensitive key uniqueness
@@ -1343,6 +1369,17 @@ func (s *ProposalStore) ProposeContext(ctx context.Context, in ProposeInput) (Pr
 		ps = append(ps, prop)
 		return s.saveLocked(ps)
 	})
+	if err == nil {
+		ch, clientLbl := AuditChannelFromActor(proposer)
+		s.emitAudit(SecurityAuditInput{
+			Event:             AuditEventProposalCreated,
+			Outcome:           AuditOutcomeSuccess,
+			Channel:           ch,
+			ClientLabel:       clientLbl,
+			TargetRef:         "proposal:" + prop.ID,
+			ContentHashPrefix: prop.ContentHash,
+		})
+	}
 	if err != nil {
 		return Proposal{}, err
 	}
@@ -1535,6 +1572,14 @@ func (s *ProposalStore) SetK8sOutputPathContext(ctx context.Context, approver Hu
 			return err
 		}
 		updated = *p
+		ch, _ := AuditChannelFromActor(approver.Actor())
+		s.emitAudit(SecurityAuditInput{
+			Event:             AuditEventProposalK8sOutputSet,
+			Outcome:           AuditOutcomeSuccess,
+			Channel:           ch,
+			TargetRef:         "proposal:" + p.ID,
+			ContentHashPrefix: hash,
+		})
 		return nil
 	})
 	return updated, err
@@ -1569,6 +1614,15 @@ func (s *ProposalStore) approveLocked(ps []Proposal, idx int, approver HumanAppr
 			return fmt.Errorf("proposal %s content changed before approval (expected %s, actual %s); approval refused (additionally failed to persist approval_voided: %v; EB-2)",
 				p.ID, expectedHash[:min(12, len(expectedHash))], computed[:min(12, len(computed))], saveErr)
 		}
+		ch, _ := AuditChannelFromActor(approver.Actor())
+		s.emitAudit(SecurityAuditInput{
+			Event:             AuditEventProposalIntegrityDenied,
+			Outcome:           AuditOutcomeDenied,
+			Channel:           ch,
+			TargetRef:         "proposal:" + p.ID,
+			ReasonCode:        "hash_mismatch",
+			ContentHashPrefix: computed,
+		})
 		return fmt.Errorf("proposal %s content changed before approval (expected %s, actual %s); approval refused (EB-2)", p.ID, expectedHash[:min(12, len(expectedHash))], computed[:min(12, len(computed))])
 	}
 
@@ -1585,7 +1639,18 @@ func (s *ProposalStore) approveLocked(ps []Proposal, idx int, approver HumanAppr
 		ContentHash: computed,
 		Detail:      fmt.Sprintf("target=%s", p.Target),
 	})
-	return s.saveLocked(ps)
+	if err := s.saveLocked(ps); err != nil {
+		return err
+	}
+	ch, _ := AuditChannelFromActor(approver.Actor())
+	s.emitAudit(SecurityAuditInput{
+		Event:             AuditEventProposalApproved,
+		Outcome:           AuditOutcomeSuccess,
+		Channel:           ch,
+		TargetRef:         "proposal:" + p.ID,
+		ContentHashPrefix: computed,
+	})
+	return nil
 }
 
 func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int, approver HumanApprover, opts ExportOptions) (Proposal, error) {
@@ -1632,6 +1697,15 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 		if saveErr := s.saveLocked(ps); saveErr != nil {
 			return Proposal{}, saveErr
 		}
+		ch, _ := AuditChannelFromActor(approver.Actor())
+		s.emitAudit(SecurityAuditInput{
+			Event:             AuditEventProposalIntegrityDenied,
+			Outcome:           AuditOutcomeDenied,
+			Channel:           ch,
+			TargetRef:         "proposal:" + p.ID,
+			ReasonCode:        "hash_mismatch",
+			ContentHashPrefix: computed,
+		})
 		return *p, fmt.Errorf("proposal %s content mutated after approval; approval voided and export refused (EB-2)", p.ID)
 	}
 
@@ -1685,6 +1759,16 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 		if saveErr := s.saveLocked(ps); saveErr != nil {
 			return Proposal{}, saveErr
 		}
+		ch, _ := AuditChannelFromActor(approver.Actor())
+		s.emitAudit(SecurityAuditInput{
+			Event:             AuditEventProposalExportFailed,
+			Outcome:           AuditOutcomeFailure,
+			Channel:           ch,
+			TargetRef:         "proposal:" + p.ID,
+			ReasonCode:        failedStep,
+			ForceDrift:        opts.ForceDrift,
+			ContentHashPrefix: computed,
+		})
 		return *p, exportErr
 	}
 
@@ -1701,6 +1785,20 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 	if err := s.saveLocked(ps); err != nil {
 		return Proposal{}, err
 	}
+	ch, _ := AuditChannelFromActor(approver.Actor())
+	reason := ""
+	if opts.ForceDrift {
+		reason = "force_drift"
+	}
+	s.emitAudit(SecurityAuditInput{
+		Event:             AuditEventProposalExported,
+		Outcome:           AuditOutcomeSuccess,
+		Channel:           ch,
+		TargetRef:         "proposal:" + p.ID,
+		ReasonCode:        reason,
+		ForceDrift:        opts.ForceDrift,
+		ContentHashPrefix: computed,
+	})
 	return *p, nil
 }
 
@@ -1935,6 +2033,14 @@ func (s *ProposalStore) RejectContext(ctx context.Context, approver HumanApprove
 			return err
 		}
 		updated = *p
+		ch, _ := AuditChannelFromActor(approver.Actor())
+		s.emitAudit(SecurityAuditInput{
+			Event:             AuditEventProposalRejected,
+			Outcome:           AuditOutcomeSuccess,
+			Channel:           ch,
+			TargetRef:         "proposal:" + p.ID,
+			ContentHashPrefix: p.ContentHash,
+		})
 		return nil
 	})
 	return updated, err
@@ -1991,6 +2097,14 @@ func (s *ProposalStore) WithdrawContext(ctx context.Context, approver HumanAppro
 			return err
 		}
 		updated = *p
+		ch, _ := AuditChannelFromActor(approver.Actor())
+		s.emitAudit(SecurityAuditInput{
+			Event:             AuditEventProposalWithdrawn,
+			Outcome:           AuditOutcomeSuccess,
+			Channel:           ch,
+			TargetRef:         "proposal:" + p.ID,
+			ContentHashPrefix: p.ContentHash,
+		})
 		return nil
 	})
 	return updated, err
@@ -2030,6 +2144,15 @@ func (s *ProposalStore) RemoveExport(ctx context.Context, approver HumanApprover
 		// touching any on-disk artifact so hand-mutating K8sOutputPath+WrittenPaths or
 		// renaming ID+Job.ID in proposals.json can never redirect remove-export.
 		if err := verifyProposalApprovedIntegrity(*p); err != nil {
+			ch, _ := AuditChannelFromActor(approver.Actor())
+			s.emitAudit(SecurityAuditInput{
+				Event:             AuditEventProposalIntegrityDenied,
+				Outcome:           AuditOutcomeDenied,
+				Channel:           ch,
+				TargetRef:         "proposal:" + p.ID,
+				ReasonCode:        "integrity_mismatch",
+				ContentHashPrefix: p.ContentHash,
+			})
 			return fmt.Errorf("refusing to remove export: %w", err)
 		}
 
@@ -2065,6 +2188,20 @@ func (s *ProposalStore) RemoveExport(ctx context.Context, approver HumanApprover
 			return err
 		}
 		updated = *p
+		ch, _ := AuditChannelFromActor(approver.Actor())
+		reason := ""
+		if opts.ForceDrift {
+			reason = "force_drift"
+		}
+		s.emitAudit(SecurityAuditInput{
+			Event:             AuditEventProposalExportRemoved,
+			Outcome:           AuditOutcomeSuccess,
+			Channel:           ch,
+			TargetRef:         "proposal:" + p.ID,
+			ReasonCode:        reason,
+			ForceDrift:        opts.ForceDrift,
+			ContentHashPrefix: p.ContentHash,
+		})
 		return nil
 	})
 	return updated, summary, err

@@ -292,3 +292,87 @@ func TestRC1_T03_CLIPromptsIncludeK8sMetaSetK8sContextAndPreviewError(t *testing
 		t.Fatalf("RC Fix 1: expected preview refusal without prompting for yes, got:\n%s", errBuf.String())
 	}
 }
+
+func TestDreadLedgerWave0_AuditVerifyCLIAndTTYDenialLogging(t *testing.T) {
+	dir := t.TempDir()
+	propPath := filepath.Join(dir, "proposals.json")
+	auditPath := filepath.Join(dir, "security_audit.jsonl")
+
+	// 1. Propose a job via CLI -> writes proposal.created to sibling security_audit.jsonl.
+	var out, errBuf bytes.Buffer
+	rc := RunSubcommandWithOptions(context.Background(), "crolendar", "propose", []string{
+		"--proposals", propPath,
+		"--title", "Wave0 Audit Test",
+		"--command", "/usr/bin/true",
+		"--schedule", "0 4 * * *",
+		"--target", "k8s_yaml",
+		"--k8s-output", filepath.Join(dir, "job.yaml"),
+	}, IOOptions{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }})
+	if rc != 0 {
+		t.Fatalf("propose failed: rc=%d stderr=%s", rc, errBuf.String())
+	}
+	var propID, hash string
+	for _, f := range strings.Fields(out.String()) {
+		if strings.HasPrefix(f, "p-") && propID == "" {
+			propID = f
+		}
+	}
+	out.Reset()
+	errBuf.Reset()
+	if rcShow := RunSubcommandWithOptions(context.Background(), "crolendar", "show-proposal", []string{"--proposals", propPath, propID}, IOOptions{Stdout: &out, Stderr: &errBuf}); rcShow != 0 {
+		t.Fatalf("show-proposal failed: rc=%d stderr=%s", rcShow, errBuf.String())
+	}
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "Hash:") {
+			hash = strings.TrimSpace(strings.TrimPrefix(line, "Hash:"))
+		}
+	}
+	if propID == "" || hash == "" {
+		t.Fatalf("failed to parse propID=%q hash=%q", propID, hash)
+	}
+
+	// 2. Non-TTY approve MUST fail and emit cli.tty_denied (reason_code=non_tty).
+	out.Reset()
+	errBuf.Reset()
+	rcDeny := RunSubcommandWithOptions(context.Background(), "crolendar-inbox", "approve", []string{
+		"--proposals", propPath, "--hash", hash, propID,
+	}, IOOptions{Stdin: strings.NewReader("yes\n"), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }})
+	if rcDeny == 0 {
+		t.Fatal("expected non-TTY approve to fail")
+	}
+
+	// 3. `audit verify` MUST succeed on unbroken chain across proposal.created + cli.tty_denied.
+	out.Reset()
+	errBuf.Reset()
+	rcVerify := RunSubcommandWithOptions(context.Background(), "crolendar", "audit", []string{
+		"verify", "--audit-log", auditPath,
+	}, IOOptions{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rcVerify != 0 {
+		t.Fatalf("expected audit verify to pass, got rc=%d stdout=%s stderr=%s", rcVerify, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "verified 2 event(s)") || !strings.Contains(out.String(), "local tamper-evidence only") {
+		t.Fatalf("unexpected audit verify output: %s", out.String())
+	}
+
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"event":"proposal.created"`) || !strings.Contains(string(raw), `"event":"cli.tty_denied"`) || !strings.Contains(string(raw), `"channel":"inbox"`) {
+		t.Fatalf("expected proposal.created and inbox cli.tty_denied in audit log:\n%s", string(raw))
+	}
+
+	// 4. Tamper with log -> `audit verify` MUST exit 1.
+	tampered := strings.Replace(string(raw), `"non_tty"`, `"yes_tty"`, 1)
+	if err := os.WriteFile(auditPath, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	rcTamper := RunSubcommandWithOptions(context.Background(), "crolendar-inbox", "audit", []string{
+		"verify", "--audit-log", auditPath,
+	}, IOOptions{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf})
+	if rcTamper == 0 || !strings.Contains(errBuf.String(), "entry_hash mismatch") {
+		t.Fatalf("expected audit verify to fail on tampered log, got rc=%d stderr=%s", rcTamper, errBuf.String())
+	}
+}

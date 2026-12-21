@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -43,6 +44,8 @@ type Options struct {
 	ConfigErr        string
 	ConfigPath       string
 	MCPCronTitleMode string
+	AuditReads       bool
+	AuditLogPath     string
 	CallTimeout      time.Duration
 	NowFn            func() time.Time
 }
@@ -90,12 +93,17 @@ func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath str
 	for _, h := range cfgData.Hosts {
 		sshHosts = append(sshHosts, h.Target)
 	}
+	var sshAuditLogger *core.SecurityAuditLogger
+	if resolvedCfg != "" {
+		sshAuditLogger = core.NewSecurityAuditLogger(filepath.Join(filepath.Dir(resolvedCfg), "security_audit.jsonl"))
+	}
 	providers, err := core.BuildProvidersWithOptions(core.ProviderBuildOptions{
 		SSHHosts:      sshHosts,
 		KubeContext:   cfgData.KubeContext,
 		K8sFactory:    k8sprovider.NewProvider,
 		JobsPath:      strings.TrimSpace(jobsPath),
 		ProposalsPath: strings.TrimSpace(proposalsPath),
+		AuditLogger:   sshAuditLogger,
 	})
 	if err != nil {
 		return Options{}, err
@@ -104,6 +112,21 @@ func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath str
 	propStore, propErr := core.NewProposalStore(strings.TrimSpace(proposalsPath))
 	if propErr != nil && strings.TrimSpace(proposalsPath) != "" {
 		return Options{}, fmt.Errorf("proposals store error: %w", propErr)
+	}
+
+	var auditLogPath string
+	if resolvedCfg != "" {
+		auditLogPath = filepath.Join(filepath.Dir(resolvedCfg), "security_audit.jsonl")
+	} else if propStore != nil && propStore.Path() != "" {
+		auditLogPath = filepath.Join(filepath.Dir(propStore.Path()), "security_audit.jsonl")
+	}
+	if cfgErr != "" && auditLogPath != "" {
+		_ = core.NewSecurityAuditLogger(auditLogPath).Emit(core.SecurityAuditInput{
+			Event:      core.AuditEventConfigWritePaused,
+			Outcome:    core.AuditOutcomeDenied,
+			Channel:    core.AuditChannelMCP,
+			ReasonCode: "config_malformed",
+		})
 	}
 
 	return Options{
@@ -116,6 +139,7 @@ func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath str
 		ConfigErr:        cfgErr,
 		ConfigPath:       resolvedCfg,
 		MCPCronTitleMode: cfgData.MCPCronTitleMode,
+		AuditLogPath:     auditLogPath,
 	}, nil
 }
 
@@ -138,6 +162,8 @@ type Server struct {
 	configErr        string
 	configPath       string
 	mcpCronTitleMode string
+	auditReads       bool
+	auditLogger      *core.SecurityAuditLogger
 	callTimeout      time.Duration
 	nowFn            func() time.Time
 
@@ -164,6 +190,16 @@ func NewServer(opts Options) *Server {
 	}
 
 	titleMode, _ := core.NormalizeMCPCronTitleMode(opts.MCPCronTitleMode)
+	var auditLogger *core.SecurityAuditLogger
+	if opts.AuditReads {
+		auditPath := strings.TrimSpace(opts.AuditLogPath)
+		if auditPath == "" && strings.TrimSpace(opts.ConfigPath) != "" {
+			auditPath = filepath.Join(filepath.Dir(strings.TrimSpace(opts.ConfigPath)), "security_audit.jsonl")
+		} else if auditPath == "" && opts.ProposalStore != nil && opts.ProposalStore.Path() != "" {
+			auditPath = filepath.Join(filepath.Dir(opts.ProposalStore.Path()), "security_audit.jsonl")
+		}
+		auditLogger = core.NewSecurityAuditLogger(auditPath)
+	}
 	s := &Server{
 		loader:           opts.Loader,
 		proposalStore:    opts.ProposalStore,
@@ -173,6 +209,8 @@ func NewServer(opts Options) *Server {
 		configErr:        opts.ConfigErr,
 		configPath:       strings.TrimSpace(opts.ConfigPath),
 		mcpCronTitleMode: titleMode,
+		auditReads:       opts.AuditReads,
+		auditLogger:      auditLogger,
 		callTimeout:      timeout,
 		nowFn:            nowFn,
 	}
@@ -483,7 +521,22 @@ type ListSourcesOutput struct {
 	Warnings      []string            `json:"warnings,omitempty"`
 }
 
-func (s *Server) handleListSources(ctx context.Context, _ *mcp.CallToolRequest, _ ListSourcesInput) (*mcp.CallToolResult, ListSourcesOutput, error) {
+func (s *Server) emitReadAudit(req *mcp.CallToolRequest, toolName string) {
+	if s == nil || !s.auditReads || s.auditLogger == nil {
+		return
+	}
+	_, clientLabel := core.AuditChannelFromActor(proposerIdentityFromRequest(req))
+	_ = s.auditLogger.Emit(core.SecurityAuditInput{
+		Event:       core.AuditEventMCPToolCalled,
+		Outcome:     core.AuditOutcomeSuccess,
+		Channel:     core.AuditChannelMCP,
+		ClientLabel: clientLabel,
+		TargetRef:   "tool:" + toolName,
+	})
+}
+
+func (s *Server) handleListSources(ctx context.Context, req *mcp.CallToolRequest, _ ListSourcesInput) (*mcp.CallToolResult, ListSourcesOutput, error) {
+	s.emitReadAudit(req, "list_sources")
 	snap := s.loadSnapshot(ctx)
 
 	items := make([]SourceStatusItem, 0, len(snap.statuses))
@@ -570,7 +623,8 @@ type ListJobsOutput struct {
 	Warnings      []string       `json:"warnings,omitempty"`
 }
 
-func (s *Server) handleListJobs(ctx context.Context, _ *mcp.CallToolRequest, in ListJobsInput) (*mcp.CallToolResult, ListJobsOutput, error) {
+func (s *Server) handleListJobs(ctx context.Context, req *mcp.CallToolRequest, in ListJobsInput) (*mcp.CallToolResult, ListJobsOutput, error) {
+	s.emitReadAudit(req, "list_jobs")
 	snap := s.loadSnapshot(ctx)
 
 	limit := in.Limit
@@ -689,7 +743,8 @@ type NextRunsOutput struct {
 	Warnings      []string      `json:"warnings,omitempty"`
 }
 
-func (s *Server) handleNextRuns(ctx context.Context, _ *mcp.CallToolRequest, in NextRunsInput) (*mcp.CallToolResult, NextRunsOutput, error) {
+func (s *Server) handleNextRuns(ctx context.Context, req *mcp.CallToolRequest, in NextRunsInput) (*mcp.CallToolResult, NextRunsOutput, error) {
+	s.emitReadAudit(req, "next_runs")
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -840,7 +895,8 @@ type GetRunHistoryOutput struct {
 	Warnings         []string          `json:"warnings,omitempty"`
 }
 
-func (s *Server) handleGetRunHistory(ctx context.Context, _ *mcp.CallToolRequest, in GetRunHistoryInput) (*mcp.CallToolResult, GetRunHistoryOutput, error) {
+func (s *Server) handleGetRunHistory(ctx context.Context, req *mcp.CallToolRequest, in GetRunHistoryInput) (*mcp.CallToolResult, GetRunHistoryOutput, error) {
+	s.emitReadAudit(req, "get_run_history")
 	snap := s.loadSnapshot(ctx)
 
 	limit := in.Limit

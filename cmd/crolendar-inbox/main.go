@@ -26,6 +26,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  crolendar-inbox reject [--reason <text>] <proposal-id>")
 	fmt.Fprintln(w, "  crolendar-inbox withdraw <proposal-id>")
 	fmt.Fprintln(w, "  crolendar-inbox remove-export [--force-drift] <proposal-id>")
+	fmt.Fprintln(w, "  crolendar-inbox audit verify [--audit-log <path>]")
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -52,7 +53,7 @@ func runWithOptions(args []string, opts proposalcli.IOOptions) int {
 		}
 		fmt.Fprintf(opts.Stdout, "crolendar-inbox %s\n", core.ResolveVersion(version))
 		return 0
-	case "proposals", "propose", "show-proposal", "set-k8s-output", "approve", "reject", "withdraw", "remove-export":
+	case "proposals", "propose", "show-proposal", "set-k8s-output", "approve", "reject", "withdraw", "remove-export", "audit":
 		ctx, stop := core.NotifyShutdownContext(context.Background())
 		defer stop()
 		return proposalcli.RunSubcommandWithOptions(ctx, "crolendar-inbox", args[0], args[1:], opts)

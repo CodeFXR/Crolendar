@@ -273,6 +273,7 @@ func sanitizeAuditHistory(hist []core.ProposalAuditEvent) []core.ProposalAuditEv
 }
 
 func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolRequest, in ListProposalsInput) (*mcp.CallToolResult, ListProposalsOutput, error) {
+	s.emitReadAudit(req, "list_proposals")
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -331,6 +332,7 @@ func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolReque
 }
 
 func (s *Server) handleGetProposal(ctx context.Context, req *mcp.CallToolRequest, in GetProposalInput) (*mcp.CallToolResult, GetProposalOutput, error) {
+	s.emitReadAudit(req, "get_proposal")
 	if ctx == nil {
 		ctx = context.Background()
 	}

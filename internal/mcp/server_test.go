@@ -1271,3 +1271,60 @@ func TestRCFix2_LiveReloadMCPCronTitleModeAndWarningSkippedPartial(t *testing.T)
 		t.Fatalf("RC Fix 2: corrupt mode must fail closed to program-only with partial=true, got %+v", out4)
 	}
 }
+
+func TestDreadLedgerWave0_MCPReadAuditOptInAndUnverifiedClientLabel(t *testing.T) {
+	dir := t.TempDir()
+	auditOffPath := filepath.Join(dir, "audit_off.jsonl")
+	auditOnPath := filepath.Join(dir, "audit_on.jsonl")
+	propPath := filepath.Join(dir, "proposals.json")
+	store, err := core.NewProposalStore(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default (AuditReads=false): read tools MUST NOT write mcp.tool_called entries.
+	srvOff := NewServer(Options{
+		Version:      "0.3.0-test",
+		Loader:       core.NewProviderLoader(nil),
+		AuditReads:   false,
+		AuditLogPath: auditOffPath,
+	})
+	sessOff, cleanupOff := connectInMemory(t, srvOff)
+	defer cleanupOff()
+	_ = callToolJSON[ListSourcesOutput](t, sessOff, "list_sources", map[string]any{})
+	if _, err := os.Stat(auditOffPath); !os.IsNotExist(err) {
+		t.Fatalf("Wave 0: expected no read-audit file when AuditReads=false, stat err=%v", err)
+	}
+
+	// 2. Opt-in (AuditReads=true): read tools write mcp.tool_called (tool name only, never query text)
+	// with verified channel="mcp" and self-asserted client_label_unverified=true.
+	srvOn := NewServer(Options{
+		Version:       "0.3.0-test",
+		Loader:        core.NewProviderLoader(nil),
+		ProposalStore: store,
+		AuditReads:    true,
+		AuditLogPath:  auditOnPath,
+	})
+	sessOn, cleanupOn := connectInMemory(t, srvOn)
+	defer cleanupOn()
+	_ = callToolJSON[ListJobsOutput](t, sessOn, "list_jobs", map[string]any{"text": "secret-query-canary-999"})
+	_ = callToolJSON[ListProposalsOutput](t, sessOn, "list_proposals", map[string]any{})
+
+	raw, err := os.ReadFile(auditOnPath)
+	if err != nil {
+		t.Fatalf("expected opt-in read audit log: %v", err)
+	}
+	s := string(raw)
+	if strings.Contains(s, "secret-query-canary-999") {
+		t.Fatalf("Wave 0: read audit MUST NEVER log query text:\n%s", s)
+	}
+	if !strings.Contains(s, `"event":"mcp.tool_called"`) || !strings.Contains(s, `"target_ref":"tool:list_jobs"`) || !strings.Contains(s, `"target_ref":"tool:list_proposals"`) {
+		t.Fatalf("Wave 0: expected tool-only mcp.tool_called entries:\n%s", s)
+	}
+	if !strings.Contains(s, `"channel":"mcp"`) || !strings.Contains(s, `"client_label_unverified":true`) {
+		t.Fatalf("Wave 0: expected verified channel=mcp and unverified client_label flag:\n%s", s)
+	}
+	if _, err := core.VerifySecurityAuditLog(auditOnPath); err != nil {
+		t.Fatalf("Wave 0: opt-in MCP audit log chain verification failed: %v", err)
+	}
+}
