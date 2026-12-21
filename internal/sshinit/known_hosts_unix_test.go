@@ -150,9 +150,19 @@ func TestPreV030_Dread1_TrustHostKeysWritesDurableAuditRecordAndRefusesSymlinkAu
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rec HostTrustAuditEntry
-	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &rec); err != nil {
-		t.Fatalf("Dread #1: invalid JSONL audit entry: %v (raw=%q)", err, string(raw))
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("Dread #1 / RC Item 5: expected 2 audit records (intent + trusted), got %d:\n%s", len(lines), string(raw))
+	}
+	var intentRec, rec HostTrustAuditEntry
+	if err := json.Unmarshal([]byte(lines[0]), &intentRec); err != nil {
+		t.Fatalf("Dread #1: invalid JSONL intent entry: %v (raw=%q)", err, lines[0])
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &rec); err != nil {
+		t.Fatalf("Dread #1: invalid JSONL audit entry: %v (raw=%q)", err, lines[1])
+	}
+	if intentRec.Action != "known_hosts_trust_intent" || intentRec.Actor != "user:cli" || intentRec.Target != "ops@10.0.0.42" {
+		t.Fatalf("RC Item 5: unexpected intent audit record: %+v", intentRec)
 	}
 	if rec.Action != "known_hosts_trusted" || rec.Actor != "user:cli" || rec.Target != "ops@10.0.0.42" ||
 		rec.HostPattern != "10.0.0.42" || rec.KeyCount != 1 || len(rec.Keys) != 1 ||
@@ -187,5 +197,135 @@ func TestPreV030_Dread1_TrustHostKeysWritesDurableAuditRecordAndRefusesSymlinkAu
 	victimAfter, _ := os.ReadFile(victim)
 	if string(victimAfter) != "untouched\n" {
 		t.Fatalf("Dread #1: symlink victim modified: %q", string(victimAfter))
+	}
+}
+
+func TestRC3_Item5_AuditFirstOrderStrictModeBackupSymlinkRotationTombstone(t *testing.T) {
+	tmp := t.TempDir()
+	cfgBase := filepath.Join(tmp, "config")
+	sshDir := filepath.Join(tmp, "ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", cfgBase)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
+
+	validB64 := base64.StdEncoding.EncodeToString([]byte("fedcba9876543210fedcba9876543210"))
+	makeInsp := func(kh string) HostKeyInspection {
+		return HostKeyInspection{
+			Target: "ops@10.0.0.77",
+			Resolved: ResolvedSSHConfig{
+				Target:   "ops@10.0.0.77",
+				HostName: "10.0.0.77",
+				Port:     22,
+			},
+			State:          HostKeyUnknown,
+			KnownHostsPath: kh,
+			Keys: []ScannedKey{
+				{
+					KeyType:     "ssh-ed25519",
+					Fingerprint: "SHA256:RC3AuditOrderFingerprintXYZ",
+					Line:        "10.0.0.77 ssh-ed25519 " + validB64,
+				},
+			},
+		}
+	}
+
+	auditPath, err := ResolveHostTrustAuditPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(auditPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Planted .1 backup symlink MUST fail closed BEFORE touching known_hosts.
+	victim := filepath.Join(tmp, "backup_victim.txt")
+	if err := os.WriteFile(victim, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, auditPath+".1"); err != nil {
+		t.Fatal(err)
+	}
+	kh1 := filepath.Join(sshDir, "kh_symlink_backup")
+	if err := TrustHostKeysWithActor(makeInsp(kh1), "user:cli"); err == nil {
+		t.Fatal("RC Item 5: expected planted .1 symlink to fail closed")
+	}
+	if _, err := os.Stat(kh1); !os.IsNotExist(err) {
+		t.Fatal("RC Item 5: known_hosts must NOT be written when .1 backup is a symlink")
+	}
+	_ = os.Remove(auditPath + ".1")
+
+	// 2. Pre-existing 0644 audit file MUST be refused BEFORE touching known_hosts.
+	if err := os.WriteFile(auditPath, []byte{}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(auditPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	kh2 := filepath.Join(sshDir, "kh_perm_0644")
+	if err := TrustHostKeysWithActor(makeInsp(kh2), "user:cli"); err == nil {
+		t.Fatal("RC Item 5: expected pre-existing 0644 audit file to be refused")
+	}
+	if _, err := os.Stat(kh2); !os.IsNotExist(err) {
+		t.Fatal("RC Item 5: known_hosts must NOT be written when audit file mode is 0644")
+	}
+	_ = os.Remove(auditPath)
+
+	// 3. Rotation over 1 MiB MUST preserve .1 AND emit an audit_log_rotated tombstone first.
+	big := make([]byte, maxHostTrustAuditBytes)
+	for i := range big {
+		big[i] = ' '
+	}
+	big[len(big)-1] = '\n'
+	if err := os.WriteFile(auditPath, big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kh3 := filepath.Join(sshDir, "kh_rotated")
+	if err := TrustHostKeysWithActor(makeInsp(kh3), "user:tui"); err != nil {
+		t.Fatalf("RC Item 5: expected rotation trust to succeed: %v", err)
+	}
+	if _, err := os.Stat(auditPath + ".1"); err != nil {
+		t.Fatalf("RC Item 5: expected rotated .1 archive to exist: %v", err)
+	}
+	afterRaw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterLines := strings.Split(strings.TrimSpace(string(afterRaw)), "\n")
+	if len(afterLines) != 3 {
+		t.Fatalf("RC Item 5: expected 3 lines after rotation (tombstone + intent + trusted), got %d:\n%s", len(afterLines), string(afterRaw))
+	}
+	var tomb HostTrustAuditEntry
+	if err := json.Unmarshal([]byte(afterLines[0]), &tomb); err != nil {
+		t.Fatal(err)
+	}
+	if tomb.Action != "audit_log_rotated" || tomb.RotatedTo != hostTrustAuditFilename+".1" || tomb.PreviousBytes != maxHostTrustAuditBytes {
+		t.Fatalf("RC Item 5: unexpected rotation tombstone: %+v", tomb)
+	}
+
+	// 4. Failed known_hosts write records known_hosts_trust_intent followed by known_hosts_trust_failed.
+	_ = os.Remove(auditPath)
+	_ = os.Remove(auditPath + ".1")
+	khSym := filepath.Join(sshDir, "kh_symlink")
+	if err := os.Symlink(victim, khSym); err != nil {
+		t.Fatal(err)
+	}
+	if err := TrustHostKeysWithActor(makeInsp(khSym), "user:cli"); err == nil {
+		t.Fatal("expected symlinked known_hosts to fail")
+	}
+	failRaw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failLines := strings.Split(strings.TrimSpace(string(failRaw)), "\n")
+	if len(failLines) != 2 {
+		t.Fatalf("RC Item 5: expected intent + failed records when known_hosts fails, got %d:\n%s", len(failLines), string(failRaw))
+	}
+	var r0, r1 HostTrustAuditEntry
+	_ = json.Unmarshal([]byte(failLines[0]), &r0)
+	_ = json.Unmarshal([]byte(failLines[1]), &r1)
+	if r0.Action != "known_hosts_trust_intent" || r1.Action != "known_hosts_trust_failed" {
+		t.Fatalf("RC Item 5: expected intent then failed actions, got %q then %q", r0.Action, r1.Action)
 	}
 }

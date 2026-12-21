@@ -1378,6 +1378,10 @@ func (m Model) handleHostsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "o":
 			if m.view.hostsKeyInsp != nil && m.view.hostsKeyInsp.State == sshinit.HostKeyViaProxy && !m.view.hostsInitBusy {
+				if err := sshinit.RecordProxyHostKeyHandoff(m.view.hostsDraftTarget, m.view.hostsKeyInsp.KnownHostsPath, "user:tui"); err != nil {
+					m.view.hostsInitErr = "Audit log error: " + core.FormatSafeError(err)
+					return m, nil
+				}
 				cmd, err := sshinit.BuildInteractiveHostKeyCmd(m.view.hostsDraftTarget)
 				if err != nil {
 					m.view.hostsInitErr = core.SanitizeText(err.Error())

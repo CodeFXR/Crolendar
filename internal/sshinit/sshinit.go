@@ -659,15 +659,28 @@ func TrustHostKeysWithActor(inspection HostKeyInspection, actor string) error {
 	if err := verifyHostTrustAuditTarget(auditPath); err != nil {
 		return err
 	}
-	auditLine, err := buildHostTrustAuditLine(inspection, actor, expectedPattern, time.Now())
+	intentLine, err := buildHostTrustAuditLine("known_hosts_trust_intent", inspection, actor, expectedPattern, "", time.Now())
 	if err != nil {
 		return err
 	}
+	// Audit-first (RC Item 5): durably fsync trust intent BEFORE mutating known_hosts
+	// so a planted .1 symlink, held flock, permissive mode, or disk-full failure stops
+	// closed with zero known_hosts mutation.
+	if err := appendHostTrustAuditLine(auditPath, intentLine); err != nil {
+		return fmt.Errorf("failed to record host trust audit intent before updating known_hosts: %w", err)
+	}
 	if err := appendKnownHostsAtomic(inspection.KnownHostsPath, expectedPattern, lines); err != nil {
+		if failLine, bErr := buildHostTrustAuditLine("known_hosts_trust_failed", inspection, actor, expectedPattern, core.FormatSafeError(err), time.Now()); bErr == nil {
+			_ = appendHostTrustAuditLine(auditPath, failLine)
+		}
 		return err
 	}
-	if err := appendHostTrustAuditLine(auditPath, auditLine); err != nil {
-		return fmt.Errorf("known_hosts updated, but failed to record host trust audit entry: %w", err)
+	doneLine, err := buildHostTrustAuditLine("known_hosts_trusted", inspection, actor, expectedPattern, "", time.Now())
+	if err != nil {
+		return err
+	}
+	if err := appendHostTrustAuditLine(auditPath, doneLine); err != nil {
+		return fmt.Errorf("known_hosts updated (intent recorded), but failed to record completion audit entry: %w", err)
 	}
 	return nil
 }

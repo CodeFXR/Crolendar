@@ -30,11 +30,8 @@ func checkHostTrustAuditFileOwnershipAndMode(mode, uid, euid uint32, label strin
 	if uid != euid {
 		return fmt.Errorf("refusing %s not owned by current user", label)
 	}
-	if mode&0o002 != 0 {
-		return fmt.Errorf("refusing world-writable %s", label)
-	}
-	if mode&0o020 != 0 {
-		return fmt.Errorf("refusing group-writable %s", label)
+	if mode&0o077 != 0 {
+		return fmt.Errorf("refusing group- or world-accessible %s (expected 0600, got %04o)", label, mode&0o777)
 	}
 	return nil
 }
@@ -106,7 +103,7 @@ func acquireHostTrustAuditLock(auditPath string, euid uint32) (func(), error) {
 }
 
 // verifyHostTrustAuditTarget validates the audit directory and any existing
-// audit file (O_NOFOLLOW, user-owned, non-group/world-writable) before
+// audit file + .1 backup (O_NOFOLLOW, user-owned, strict 0600) before
 // known_hosts is mutated so a symlinked or tampered audit target fails closed.
 func verifyHostTrustAuditTarget(path string) error {
 	dir := filepath.Dir(path)
@@ -118,19 +115,28 @@ func verifyHostTrustAuditTarget(path string) error {
 	defer unix.Close(dirFD)
 
 	euid := uint32(os.Geteuid())
-	var st unix.Stat_t
-	if err := unix.Fstatat(dirFD, base, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
-		if err := checkHostTrustAuditFileOwnershipAndMode(uint32(st.Mode), st.Uid, euid, "host trust audit file"); err != nil {
-			return err
+	for _, item := range []struct {
+		name  string
+		label string
+	}{
+		{name: base, label: "host trust audit file"},
+		{name: base + ".1", label: "host trust audit backup"},
+	} {
+		var st unix.Stat_t
+		if err := unix.Fstatat(dirFD, item.name, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+			if err := checkHostTrustAuditFileOwnershipAndMode(uint32(st.Mode), st.Uid, euid, item.label); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("cannot inspect %s: %w", item.label, err)
 		}
-	} else if !errors.Is(err, unix.ENOENT) {
-		return fmt.Errorf("cannot inspect host trust audit file: %w", err)
 	}
 	return nil
 }
 
 // appendHostTrustAuditLine appends one JSONL trust record atomically under
-// O_NOFOLLOW, 0600 permissions, ownership/mode checks, and a 1 MiB rotation cap.
+// O_NOFOLLOW, strict 0600 permissions, ownership/mode checks, and a 1 MiB
+// rotation cap with an explicit rotation tombstone record.
 func appendHostTrustAuditLine(path string, line []byte) error {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
@@ -147,21 +153,30 @@ func appendHostTrustAuditLine(path string, line []byte) error {
 	}
 	defer unlock()
 
-	// Rotate to .1 when appending would exceed maxHostTrustAuditBytes (1 MiB).
+	// Always verify .1 backup (if present) before mutating anything so a planted
+	// symlink or permissive .1 file fails closed immediately.
+	backupName := base + ".1"
+	var backupSt unix.Stat_t
+	if bErr := unix.Fstatat(dirFD, backupName, &backupSt, unix.AT_SYMLINK_NOFOLLOW); bErr == nil {
+		if err := checkHostTrustAuditFileOwnershipAndMode(uint32(backupSt.Mode), backupSt.Uid, euid, "host trust audit backup"); err != nil {
+			return err
+		}
+	} else if !errors.Is(bErr, unix.ENOENT) {
+		return fmt.Errorf("cannot inspect host trust audit backup: %w", bErr)
+	}
+
+	// Rotate to .1 when appending would exceed maxHostTrustAuditBytes (1 MiB) and
+	// prepend an explicit audit_log_rotated tombstone to the new file.
+	var tombstoneLine []byte
 	var existingSt unix.Stat_t
 	if err := unix.Fstatat(dirFD, base, &existingSt, unix.AT_SYMLINK_NOFOLLOW); err == nil {
 		if err := checkHostTrustAuditFileOwnershipAndMode(uint32(existingSt.Mode), existingSt.Uid, euid, "host trust audit file"); err != nil {
 			return err
 		}
 		if existingSt.Size+int64(len(line)) > maxHostTrustAuditBytes {
-			backupName := base + ".1"
-			var backupSt unix.Stat_t
-			if bErr := unix.Fstatat(dirFD, backupName, &backupSt, unix.AT_SYMLINK_NOFOLLOW); bErr == nil {
-				if err := checkHostTrustAuditFileOwnershipAndMode(uint32(backupSt.Mode), backupSt.Uid, euid, "host trust audit backup"); err != nil {
-					return err
-				}
-			} else if !errors.Is(bErr, unix.ENOENT) {
-				return fmt.Errorf("cannot inspect host trust audit backup: %w", bErr)
+			tombstoneLine, err = buildHostTrustRotationTombstone(backupName, existingSt.Size, time.Now())
+			if err != nil {
+				return err
 			}
 			if err := unix.Renameat(dirFD, base, dirFD, backupName); err != nil {
 				return fmt.Errorf("cannot rotate host trust audit file: %w", err)
@@ -192,6 +207,11 @@ func appendHostTrustAuditLine(path string, line []byte) error {
 	}
 	if err := checkHostTrustAuditFileOwnershipAndMode(uint32(st.Mode), st.Uid, euid, "host trust audit file"); err != nil {
 		return err
+	}
+	if len(tombstoneLine) > 0 {
+		if _, err := f.Write(tombstoneLine); err != nil {
+			return fmt.Errorf("cannot write host trust rotation tombstone: %w", err)
+		}
 	}
 	if _, err := f.Write(line); err != nil {
 		return fmt.Errorf("cannot write host trust audit entry: %w", err)

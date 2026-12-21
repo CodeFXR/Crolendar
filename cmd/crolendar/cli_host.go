@@ -142,7 +142,19 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 			fmt.Fprintln(deps.stdout, "Host key saved. Re-probing...")
 			res = deps.hostTester(ctx, target)
 		case sshinit.HostKeyViaProxy:
-			fmt.Fprintf(deps.stdout, "%s uses ProxyJump/ProxyCommand. Handing off to OpenSSH to verify host key...\n", target)
+			if !isTTY() {
+				fmt.Fprintln(deps.stderr, "crolendar host init error: interactive terminal (TTY) required to hand off ProxyJump/ProxyCommand host-key verification to OpenSSH (non-interactive stdin refused)")
+				return 1
+			}
+			fmt.Fprintf(deps.stdout, "%s uses ProxyJump/ProxyCommand. OpenSSH will prompt and write known_hosts directly (Crolendar cannot observe the accepted fingerprint).\n", target)
+			if !promptYesNo(reader, deps.stdout, fmt.Sprintf("Hand off to OpenSSH to verify host key for %s? [y/N]: ", target)) {
+				fmt.Fprintln(deps.stderr, "Aborted: proxy host-key verification cancelled.")
+				return 1
+			}
+			if err := sshinit.RecordProxyHostKeyHandoff(target, insp.KnownHostsPath, "user:cli"); err != nil {
+				fmt.Fprintf(deps.stderr, "crolendar host init error: failed to record proxy handoff audit entry: %s\n", core.FormatSafeError(err))
+				return 1
+			}
 			cmd, err := sshinit.BuildInteractiveHostKeyCmd(target)
 			if err != nil {
 				fmt.Fprintf(deps.stderr, "crolendar host init error: %s\n", core.FormatSafeError(err))
