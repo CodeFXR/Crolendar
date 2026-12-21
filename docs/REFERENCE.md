@@ -22,7 +22,7 @@ Kubernetes clusters need nothing installed on cluster nodes.
 ### Workstation (`crolendar`) — tarball, packages, Go install, and verification
 
 ```bash
-VERSION=0.2.0
+VERSION=0.3.0
 ARCH=amd64    # amd64 or arm64
 
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar_${VERSION}_linux_${ARCH}.tar.gz"
@@ -46,7 +46,7 @@ crolendar --version
 Linux packages are also published for `crolendar` (`.deb`, `.rpm`, `.apk`, and Arch `.pkg.tar.zst` via `sudo pacman -U "crolendar_${VERSION}_linux_${ARCH}.pkg.tar.zst"`), or build from source with Go 1.26+:
 
 ```bash
-go install github.com/CodeFXR/Crolendar/cmd/crolendar@v0.2.0
+go install github.com/CodeFXR/Crolendar/cmd/crolendar@v0.3.0
 ```
 
 ### Remote SSH host (`crolendar-core` and optional `crolendar-inbox`) — headless one-liners, tarballs, and packages
@@ -54,19 +54,19 @@ go install github.com/CodeFXR/Crolendar/cmd/crolendar@v0.2.0
 Quick SHA-256 verified one-liner for monitor-only headless Linux servers (auto-detects `amd64` / `arm64`, installs to `/usr/local/bin/crolendar-core`):
 
 ```bash
-(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-core_0.2.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/checksums.txt" && grep -F "crolendar-core_0.2.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-core_0.2.0_linux_${ARCH}.tar.gz" crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)
+(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.3.0/crolendar-core_0.3.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.3.0/checksums.txt" && grep -F "crolendar-core_0.3.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-core_0.3.0_linux_${ARCH}.tar.gz" crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)
 ```
 
 Optional SHA-256 verified one-liner for subject servers that also propose and approve jobs locally (`/usr/local/bin/crolendar-inbox`):
 
 ```bash
-(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/crolendar-inbox_0.2.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.2.0/checksums.txt" && grep -F "crolendar-inbox_0.2.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-inbox_0.2.0_linux_${ARCH}.tar.gz" crolendar-inbox && sudo install -m 0755 crolendar-inbox /usr/local/bin/crolendar-inbox)
+(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.3.0/crolendar-inbox_0.3.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.3.0/checksums.txt" && grep -F "crolendar-inbox_0.3.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-inbox_0.3.0_linux_${ARCH}.tar.gz" crolendar-inbox && sudo install -m 0755 crolendar-inbox /usr/local/bin/crolendar-inbox)
 ```
 
 Or install step-by-step with Cosign verification:
 
 ```bash
-VERSION=0.2.0
+VERSION=0.3.0
 ARCH=amd64    # amd64 or arm64
 
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar-core_${VERSION}_linux_${ARCH}.tar.gz"
