@@ -269,7 +269,7 @@ func TestRC1_T03_CLIPromptsIncludeK8sMetaSetK8sContextAndPreviewError(t *testing
 		}
 	}
 
-	// 3. Preview render error MUST be surfaced visibly in the approve prompt, never silently swallowed.
+	// 3. Preview render error MUST refuse approval instead of proceeding blindly even if stdin says "yes".
 	raw, err := os.ReadFile(propPath)
 	if err != nil {
 		t.Fatal(err)
@@ -282,10 +282,13 @@ func TestRC1_T03_CLIPromptsIncludeK8sMetaSetK8sContextAndPreviewError(t *testing
 	}
 	out.Reset()
 	errBuf.Reset()
-	_ = RunSubcommandWithOptions(context.Background(), "crolendar", "approve", []string{"--proposals", propPath, "--hash", hash, propID}, IOOptions{
-		Stdin: strings.NewReader("no\n"), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return true },
+	rcBad := RunSubcommandWithOptions(context.Background(), "crolendar", "approve", []string{"--proposals", propPath, "--hash", hash, propID}, IOOptions{
+		Stdin: strings.NewReader("yes\n"), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return true },
 	})
-	if !strings.Contains(errBuf.String(), "Preview:     unavailable") {
-		t.Fatalf("RC1: expected preview failure surfaced visibly in approve prompt:\n%s", errBuf.String())
+	if rcBad == 0 {
+		t.Fatalf("RC Fix 1: expected approve to refuse when preview rendering fails, got exit 0")
+	}
+	if !strings.Contains(errBuf.String(), "cannot render proposal preview") || strings.Contains(errBuf.String(), "Type 'yes' to confirm") {
+		t.Fatalf("RC Fix 1: expected preview refusal without prompting for yes, got:\n%s", errBuf.String())
 	}
 }

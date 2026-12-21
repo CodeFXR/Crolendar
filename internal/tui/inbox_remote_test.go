@@ -321,35 +321,63 @@ func TestRC1_T03_ConfirmDriftLongCommandScrollGateAtSmallTerminal(t *testing.T) 
 		}
 	}
 
-	// Initial clipped view must NOT hide the pinned scroll-to-unlock prompt (even at 44x14).
+	// Initial clipped view must show the pinned unseen-lines gate (even at 44x14 with warnings).
+	m.view.inboxWarnings = []string{"proposals store: quarantined #2 (invalid hash)"}
 	topView := m.View()
-	if !strings.Contains(topView, "Scroll to unlock [y]") && !strings.Contains(topView, "Scroll to end for [y]") {
-		t.Fatalf("T-03: expected pinned unlock prompt on clipped 44x14 ConfirmDrift view:\n%s", topView)
+	if !strings.Contains(topView, "unseen") {
+		t.Fatalf("T-03: expected pinned unseen-lines prompt on clipped 44x14 ConfirmDrift view:\n%s", topView)
 	}
 
-	// Scroll to bottom via End -> tail marker, Force-drift, and [y] become visible and unlocked.
+	// RC Fix 1: Jumping straight to End renders Force-drift: YES at bottom,
+	// yet MUST NOT unlock [y]/Enter because middle lines were never viewed!
 	m2, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnd})
 	m = m2.(Model)
-	bottomView := m.View()
-	if !strings.Contains(bottomView, "Force-drift: YES") {
-		t.Fatalf("T-03: expected Force-drift: YES visible after scrolling to bottom:\n%s", bottomView)
+	endView := m.View()
+	if !strings.Contains(endView, "Force-drift: YES") {
+		t.Fatalf("T-03: expected Force-drift: YES visible at bottom:\n%s", endView)
 	}
-	if !m.inboxConfirmDriftCanConfirm() {
-		t.Fatal("T-03: expected ConfirmDrift to unlock after scrolling to bottom")
+	if m.inboxConfirmDriftCanConfirm() || m.inboxConfirmDriftUnseenCount() == 0 {
+		t.Fatalf("RC Fix 1: pressing End alone bypassed viewed-all tracking (unseen=%d)", m.inboxConfirmDriftUnseenCount())
+	}
+	for _, key := range []tea.KeyMsg{
+		{Type: tea.KeyRunes, Runes: []rune{'y'}},
+		{Type: tea.KeyEnter},
+	} {
+		m2, cmd = m.Update(key)
+		m = m2.(Model)
+		if cmd != nil || m.view.inboxState != inboxModeConfirmDrift {
+			t.Fatalf("RC Fix 1: ConfirmDrift accepted %v after End-only jump with middle lines unseen!", key)
+		}
+		if !strings.Contains(strings.ToLower(m.view.inboxError), "not yet viewed") {
+			t.Fatalf("RC Fix 1: expected unseen-lines error after End-only jump, got %q", m.view.inboxError)
+		}
 	}
 
-	// Verify tailMarker is present in the wrapped confirm body lines (zero truncation).
+	// Verify Title, Proposer, and tailMarker are present in the wrapped confirm body lines (zero truncation).
 	bodyH, availW := m.layoutDimensions()
 	_, bodyLines, _, _, _ := inboxConfirmDriftLayout(m, availW, bodyH)
-	joinedBody := strings.Join(bodyLines, "")
-	if !strings.Contains(joinedBody, tailMarker) {
-		t.Fatalf("T-03: tail marker missing from wrapped ConfirmDrift body lines")
+	joinedNoSpaces := strings.Join(bodyLines, "")
+	for _, want := range []string{"Title:", "Long prefix drift test", "Proposer:", "user", tailMarker} {
+		if !strings.Contains(joinedNoSpaces, want) {
+			t.Fatalf("T-03: expected %q in wrapped ConfirmDrift body lines", want)
+		}
+	}
+
+	// Scroll back to Home and page through EVERY wrapped line -> unseen hits 0 and unlocks [y].
+	m2, _ = m.Update(tea.KeyMsg{Type: tea.KeyHome})
+	m = m2.(Model)
+	for step := 0; step < len(bodyLines)+5 && !m.inboxConfirmDriftCanConfirm(); step++ {
+		m2, _ = m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+		m = m2.(Model)
+	}
+	if !m.inboxConfirmDriftCanConfirm() {
+		t.Fatalf("RC Fix 1: expected ConfirmDrift to unlock after paging through all lines (unseen=%d)", m.inboxConfirmDriftUnseenCount())
 	}
 
 	// Now [y] MUST succeed and dispatch the ForceDrift re-export command.
 	m2, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	m = m2.(Model)
 	if cmd == nil {
-		t.Fatal("T-03: expected [y] after viewing full ConfirmDrift summary to dispatch export cmd")
+		t.Fatal("T-03: expected [y] after viewing every ConfirmDrift line to dispatch export cmd")
 	}
 }

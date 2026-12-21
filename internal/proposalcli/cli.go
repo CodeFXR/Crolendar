@@ -550,12 +550,12 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 		fmt.Fprintf(opts.Stderr, "%s approve error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
-	var prevPtr *core.ProposalPreview
 	prev, prevErr := core.RenderProposalPreviewContext(ctx, propToConfirm, exportOpts, time.Now())
-	if prevErr == nil {
-		prevPtr = &prev
+	if prevErr != nil {
+		fmt.Fprintf(opts.Stderr, "%s approve error: cannot render proposal preview (%s); refusing to proceed without a complete preview\n", prog, core.FormatSafeError(prevErr))
+		return 1
 	}
-	prompt := formatApproveConfirmPrompt(propToConfirm, prevPtr, prevErr, hashClean, *k8sOut, *forceDrift)
+	prompt := formatApproveConfirmPrompt(propToConfirm, &prev, nil, hashClean, *k8sOut, *forceDrift)
 	if !requireInteractiveConfirm(prog, "approve", prompt, opts) {
 		return 1
 	}

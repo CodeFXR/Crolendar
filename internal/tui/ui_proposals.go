@@ -548,10 +548,10 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Explicit drift confirmation modal (EB-9, T-03): scrollable, and [y]/Enter
-	// is blocked whenever wrapped summary lines overflow the viewport until the
-	// operator scrolls to the bottom to inspect the full command, schedule, and
-	// Force-drift warning.
+	// Explicit drift confirmation modal (EB-9, T-03): scrollable, tracking every
+	// actually-rendered wrapped line range in inboxDriftSeen. [y]/Enter stays
+	// blocked until every wrapped line has been rendered in the viewport at least
+	// once (jumping straight to End skips middle lines and does NOT unlock [y]).
 	if m.view.inboxState == inboxModeConfirmDrift {
 		bodyH, availW := m.layoutDimensions()
 		_, _, scroll, maxScroll, availRows := inboxConfirmDriftLayout(m, availW, bodyH)
@@ -564,7 +564,7 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.view.inboxState = inboxModeReview
 			m.view.inboxDriftAction = ""
 			m.view.inboxDriftScroll = 0
-			m.view.inboxDriftViewedAll = false
+			m.view.inboxDriftSeen = nil
 			m.view.inboxError = ""
 			m.view.inboxNotice = "Cancelled drifted artifact operation"
 			return m, nil
@@ -573,6 +573,7 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.view.inboxDriftScroll = scroll - 1
 			}
 			m.view.inboxError = ""
+			m.markInboxDriftVisibleSeen()
 			return m, nil
 		case "down", "j":
 			next := scroll + 1
@@ -580,10 +581,8 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				next = maxScroll
 			}
 			m.view.inboxDriftScroll = next
-			if next >= maxScroll {
-				m.view.inboxDriftViewedAll = true
-			}
 			m.view.inboxError = ""
+			m.markInboxDriftVisibleSeen()
 			return m, nil
 		case "pgup":
 			next := scroll - pageStep
@@ -592,6 +591,7 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.view.inboxDriftScroll = next
 			m.view.inboxError = ""
+			m.markInboxDriftVisibleSeen()
 			return m, nil
 		case "pgdown":
 			next := scroll + pageStep
@@ -599,23 +599,22 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				next = maxScroll
 			}
 			m.view.inboxDriftScroll = next
-			if next >= maxScroll {
-				m.view.inboxDriftViewedAll = true
-			}
 			m.view.inboxError = ""
+			m.markInboxDriftVisibleSeen()
 			return m, nil
 		case "home", "g":
 			m.view.inboxDriftScroll = 0
 			m.view.inboxError = ""
+			m.markInboxDriftVisibleSeen()
 			return m, nil
 		case "end", "G":
 			m.view.inboxDriftScroll = maxScroll
-			m.view.inboxDriftViewedAll = true
 			m.view.inboxError = ""
+			m.markInboxDriftVisibleSeen()
 			return m, nil
 		case "y", "enter":
-			if !m.inboxConfirmDriftCanConfirm() {
-				m.view.inboxError = "Scroll to the bottom (j/PgDn/End) to inspect the full command and drift summary before confirming"
+			if unseen := m.inboxConfirmDriftUnseenCount(); unseen > 0 {
+				m.view.inboxError = fmt.Sprintf("Scroll through all lines (j/k/PgUp/PgDn): %d line(s) not yet viewed", unseen)
 				return m, nil
 			}
 			if m.view.inboxPreview == nil || m.app.ProposalStore == nil {
@@ -631,7 +630,7 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			action := m.view.inboxDriftAction
 			m.view.inboxDriftAction = ""
 			m.view.inboxDriftScroll = 0
-			m.view.inboxDriftViewedAll = false
+			m.view.inboxDriftSeen = nil
 			m.view.inboxError = ""
 			m.view.inboxState = inboxModeReview
 			m.view.inboxWorking = true
@@ -697,9 +696,10 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if (p.State == core.ProposalExported || p.State == core.ProposalExportFailed) && drift == core.DriftDrifted {
 			m.view.inboxDriftAction = "export"
 			m.view.inboxDriftScroll = 0
-			m.view.inboxDriftViewedAll = false
+			m.view.inboxDriftSeen = nil
 			m.view.inboxError = ""
 			m.view.inboxState = inboxModeConfirmDrift
+			m.markInboxDriftVisibleSeen()
 			return m, nil
 		}
 		if p.State == core.ProposalExported && drift == core.DriftMissing {
@@ -758,9 +758,10 @@ func (m Model) handleInboxInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if drift == core.DriftDrifted {
 			m.view.inboxDriftAction = "remove"
 			m.view.inboxDriftScroll = 0
-			m.view.inboxDriftViewedAll = false
+			m.view.inboxDriftSeen = nil
 			m.view.inboxError = ""
 			m.view.inboxState = inboxModeConfirmDrift
+			m.markInboxDriftVisibleSeen()
 			return m, nil
 		}
 		m.view.inboxWorking = true
@@ -808,7 +809,11 @@ func inboxHeaderLines(m Model, innerW int) []string {
 		if len(m.view.inboxWarnings) > 1 {
 			banner = fmt.Sprintf("%s (+%d more — see [8] Alerts)", banner, len(m.view.inboxWarnings)-1)
 		}
-		appendWrappedStyled(&lines, "Store warning (writes paused if quarantined): "+banner, warnTextStyle, innerW)
+		if innerW < 40 || m.view.inboxState == inboxModeConfirmDrift {
+			lines = append(lines, warnTextStyle.Render(truncateWidth("Store warning: "+banner, innerW)))
+		} else {
+			appendWrappedStyled(&lines, "Store warning (writes paused if quarantined): "+banner, warnTextStyle, innerW)
+		}
 	}
 	lines = append(lines, lipgloss.NewStyle().Foreground(borderGray).Render(strings.Repeat("─", innerW)))
 	return lines
@@ -824,6 +829,11 @@ func inboxConfirmDriftLayout(m Model, width, height int) (headerLines []string, 
 		innerW = 20
 	}
 	headerLines = inboxHeaderLines(m, innerW)
+	// Prevent multi-line banners from crowding out body/footer rows on minimum-size terminals.
+	const reservedFooter = 2
+	for len(headerLines) > 2 && lipgloss.Height(strings.Join(headerLines, "\n"))+1+reservedFooter > height {
+		headerLines = append(headerLines[:1], headerLines[2:]...)
+	}
 
 	detail := "artifact hash mismatch on disk"
 	if m.view.inboxPreview != nil && m.view.inboxPreview.DriftDetail != "" {
@@ -838,6 +848,8 @@ func inboxConfirmDriftLayout(m Model, width, height int) (headerLines []string, 
 	if prev := m.view.inboxPreview; prev != nil {
 		p := prev.Proposal
 		appendWrappedPlain(&bodyLines, fmt.Sprintf("ID:          %s   Target: %s", core.SanitizeText(p.ID), core.SanitizeText(string(p.Target))), innerW)
+		appendWrappedPlain(&bodyLines, fmt.Sprintf("Title:       %s", core.SanitizeText(p.Job.Title)), innerW)
+		appendWrappedPlain(&bodyLines, fmt.Sprintf("Proposer:    %s", core.SanitizeText(p.Proposer)), innerW)
 		appendWrappedPlain(&bodyLines, fmt.Sprintf("Destination: %s", core.SanitizeText(prev.ArtifactTitle)), innerW)
 		if p.Target == core.ExportTargetK8sYAML {
 			ns := strings.TrimSpace(p.K8sNamespace)
@@ -860,7 +872,6 @@ func inboxConfirmDriftLayout(m Model, width, height int) (headerLines []string, 
 
 	// Reserve 2 rows below the scroll viewport for scroll indicator + pinned action bar.
 	headerHeight := lipgloss.Height(strings.Join(headerLines, "\n"))
-	reservedFooter := 2
 	availRows = height - headerHeight - reservedFooter
 	if availRows < 1 {
 		availRows = 1
@@ -873,16 +884,59 @@ func inboxConfirmDriftLayout(m Model, width, height int) (headerLines []string, 
 	return headerLines, bodyLines, scroll, maxScroll, availRows
 }
 
-func (m Model) inboxConfirmDriftCanConfirm() bool {
-	if m.view.width <= 0 || m.view.height <= 0 {
-		return false
+// markInboxDriftVisibleSeen marks every wrapped line currently inside the
+// ConfirmDrift viewport as actually rendered so [y]/Enter only unlocks once
+// every wrapped line (not just top + bottom after pressing End) has been viewed.
+func (m *Model) markInboxDriftVisibleSeen() {
+	if m.view.inboxState != inboxModeConfirmDrift || m.view.width <= 0 || m.view.height <= 0 || m.view.inboxPreview == nil {
+		return
 	}
 	bodyH, availW := m.layoutDimensions()
-	_, _, _, maxScroll, _ := inboxConfirmDriftLayout(m, availW, bodyH)
-	if maxScroll == 0 {
-		return true
+	_, bodyLines, scroll, _, availRows := inboxConfirmDriftLayout(*m, availW, bodyH)
+	if len(bodyLines) == 0 {
+		return
 	}
-	return m.view.inboxDriftViewedAll
+	if len(m.view.inboxDriftSeen) != len(bodyLines) {
+		m.view.inboxDriftSeen = make([]bool, len(bodyLines))
+	}
+	m.view.inboxDriftScroll = scroll
+	end := scroll + availRows
+	if end > len(bodyLines) {
+		end = len(bodyLines)
+	}
+	for i := scroll; i < end; i++ {
+		m.view.inboxDriftSeen[i] = true
+	}
+}
+
+func (m Model) inboxConfirmDriftUnseenCount() int {
+	if m.view.width <= 0 || m.view.height <= 0 || m.view.inboxPreview == nil {
+		return 1
+	}
+	bodyH, availW := m.layoutDimensions()
+	_, bodyLines, scroll, maxScroll, availRows := inboxConfirmDriftLayout(m, availW, bodyH)
+	if len(bodyLines) == 0 || maxScroll == 0 {
+		return 0
+	}
+	end := scroll + availRows
+	if end > len(bodyLines) {
+		end = len(bodyLines)
+	}
+	unseen := 0
+	for i := 0; i < len(bodyLines); i++ {
+		if i >= scroll && i < end {
+			continue
+		}
+		if i < len(m.view.inboxDriftSeen) && m.view.inboxDriftSeen[i] {
+			continue
+		}
+		unseen++
+	}
+	return unseen
+}
+
+func (m Model) inboxConfirmDriftCanConfirm() bool {
+	return m.inboxConfirmDriftUnseenCount() == 0
 }
 
 func renderInboxView(m Model, width, height int) string {
@@ -939,21 +993,22 @@ func renderInboxView(m Model, width, height int) string {
 		out = append(out, bodyLines[scroll:end]...)
 		if maxScroll > 0 {
 			out = append(out, mutedTextStyle.Render(truncateWidth(
-				fmt.Sprintf("Lines %d-%d of %d (j/k/PgDn/End to inspect all lines)", scroll+1, end, len(bodyLines)), innerW,
+				fmt.Sprintf("Lines %d-%d of %d (scroll through all lines with j/k/PgDn)", scroll+1, end, len(bodyLines)), innerW,
 			)))
 		} else {
 			out = append(out, "")
 		}
-		if maxScroll == 0 || m.view.inboxDriftViewedAll {
+		unseen := m.inboxConfirmDriftUnseenCount()
+		if unseen == 0 {
 			prompt := "[y] Proceed   [n/Esc] Cancel"
 			if innerW < 28 {
 				prompt = "[y] Confirm [n] Back"
 			}
 			out = append(out, warnTextStyle.Render(truncateWidth(prompt, innerW)))
 		} else {
-			prompt := "Scroll to end for [y]  [n/Esc] Cancel"
-			if innerW < 37 {
-				prompt = "Scroll to unlock [y]"
+			prompt := fmt.Sprintf("Inspect all lines (%d unseen) for [y]  [n/Esc]", unseen)
+			if innerW < 46 {
+				prompt = fmt.Sprintf("Read %d unseen [y]", unseen)
 			}
 			out = append(out, warnTextStyle.Render(truncateWidth(prompt, innerW)))
 		}

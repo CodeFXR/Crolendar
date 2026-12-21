@@ -188,7 +188,7 @@ type ViewState struct {
 	inboxDraftSched      string
 	inboxDriftAction     string
 	inboxDriftScroll     int
-	inboxDriftViewedAll  bool
+	inboxDriftSeen       []bool
 	inboxError           string
 	inboxNotice          string
 	inboxStoreErr        string
@@ -892,7 +892,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.WindowSizeMsg:
 		m.view.width, m.view.height = msg.Width, msg.Height
-		m.view.inboxDriftViewedAll = false
+		m.view.inboxDriftSeen = nil
+		if m.view.state == viewInbox && m.view.inboxState == inboxModeConfirmDrift {
+			m.markInboxDriftVisibleSeen()
+		}
 		_, availWidth := m.layoutDimensions()
 		vpHeight := m.viewportHeight()
 
@@ -1932,7 +1935,7 @@ func (m Model) renderFooter() string {
 				}
 			} else {
 				hints = []footerHint{
-					{label: "scroll to unlock", key: "j/PgDn/End"},
+					{label: "inspect all lines", key: "j/k/PgDn"},
 					{label: "cancel", key: "n/Esc"},
 				}
 			}
