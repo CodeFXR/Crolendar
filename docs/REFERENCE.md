@@ -258,6 +258,11 @@ crolendar approve --hash <content-hash> <proposal-id>
 crolendar reject --reason "not needed" <proposal-id>
 crolendar withdraw <proposal-id>
 crolendar remove-export <proposal-id>
+# Verify local hash-chained security audit log (local tamper-evidence only)
+crolendar audit verify
+
+# Query bounded pull-based event stream (observed runs, proposal lifecycle, source health)
+crolendar events --since 24h --json
 ```
 
 ---
@@ -265,14 +270,16 @@ crolendar remove-export <proposal-id>
 <a id="mcp-server-reference"></a>
 ## MCP Server Reference
 
-`crolendar mcp` runs a **stdio-only** Model Context Protocol server scoped strictly to your local user and configured sources (no network listener). Through `crolendar mcp`, an MCP-only agent can inspect schedules and submit **pending** job proposals, but cannot approve, reject, withdraw, export, or execute anything.
+`crolendar mcp` runs a **stdio-only** Model Context Protocol server scoped strictly to your local user and configured sources (no network listener). Pass `--audit-reads` to opt in to recording read-tool invocations (tool name only, never query text or payloads) in `${XDG_CONFIG_HOME:-~/.config}/crolendar/security_audit.jsonl`. Through `crolendar mcp`, an MCP-only agent can inspect schedules and submit **pending** job proposals, but cannot approve, reject, withdraw, export, or execute anything.
 
-### Tools exposed
+### Tools exposed (exact 9 tools)
 
 - `list_sources` — active sources, health (`ok`, `warning`, `partial`, `unavailable`, `error`), `unavailable_sources` on SSH hosts, warnings, and history coverage (`readOnlyHint: true`)
 - `list_jobs` — bounded job list with `source`, `host`, `cluster`, `namespace`, and `text` filters (`readOnlyHint: true`; cron titles honor `mcp_cron_title_mode` before filtering and output)
 - `next_runs` — upcoming chronological occurrences from the core engine (`readOnlyHint: true`)
 - `get_run_history` — recent run outcomes and durations where supported (`readOnlyHint: true`)
+- `explain_job` — deterministic explanation of one job's schedule semantics (Vixie DOM+DOW OR rules, timezone/DST rules, suspended/K8s policy), up to 5 upcoming runs, and observed run-history health (`readOnlyHint: true`; honors `mcp_cron_title_mode`)
+- `list_events` — bounded, cursor-addressed (`since` / `next_since`) chronological stream of observed job runs, proposal lifecycle events (metadata/hash prefix only, never raw command text), and source health anomalies (`readOnlyHint: true`; honors `mcp_cron_title_mode`)
 - `propose_job` — create a `pending` proposal in `proposals.json` (no scheduler artifact written; approval requires hash-bound interactive terminal confirmation in TUI Inbox `7` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
 - `list_proposals` / `get_proposal` — read back proposal status (`waiting on you`, `done`, `rejected`, `failed`, `withdrawn`, `drifted`, `missing`, `unknown`) and append-only audit history (`readOnlyHint: true`)
 
