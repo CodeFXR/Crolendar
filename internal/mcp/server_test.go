@@ -282,17 +282,18 @@ func TestMCPToolsReadOnlyAnnotationsM2InjectionM3BoundsM4PartialM5EquivalenceAnd
 	session, cleanup := connectInMemory(t, srv)
 	defer cleanup()
 
-	// 1. Verify exact 7 tools exist (4 read-only timeline tools + propose_job + list_proposals + get_proposal)
+	// 1. Verify exact 9 tools exist (6 read-only timeline/diagnostic/event tools + propose_job + list_proposals + get_proposal)
 	// and provably ZERO approve/reject/export/withdraw/remove tools (M-1, EB-1).
 	toolsRes, err := session.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("ListTools failed: %v", err)
 	}
-	if len(toolsRes.Tools) != 7 {
-		t.Fatalf("expected exactly 7 MCP tools (4 read-only + 3 proposal tools), got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) != 9 {
+		t.Fatalf("expected exactly 9 MCP tools (6 read-only + 3 proposal tools), got %d", len(toolsRes.Tools))
 	}
 	readOnlyTimeline := map[string]bool{
 		"list_sources": true, "list_jobs": true, "next_runs": true, "get_run_history": true,
+		"explain_job": true, "list_events": true,
 	}
 	readOnlyProposals := map[string]bool{
 		"list_proposals": true, "get_proposal": true,
@@ -327,7 +328,7 @@ func TestMCPToolsReadOnlyAnnotationsM2InjectionM3BoundsM4PartialM5EquivalenceAnd
 			t.Fatalf("unexpected MCP tool %q", tool.Name)
 		}
 	}
-	for _, want := range []string{"list_sources", "list_jobs", "next_runs", "get_run_history", "propose_job", "list_proposals", "get_proposal"} {
+	for _, want := range []string{"list_sources", "list_jobs", "next_runs", "get_run_history", "explain_job", "list_events", "propose_job", "list_proposals", "get_proposal"} {
 		if !seenTools[want] {
 			t.Fatalf("missing expected MCP tool %q", want)
 		}
@@ -1326,5 +1327,108 @@ func TestDreadLedgerWave0_MCPReadAuditOptInAndUnverifiedClientLabel(t *testing.T
 	}
 	if _, err := core.VerifySecurityAuditLog(auditOnPath); err != nil {
 		t.Fatalf("Wave 0: opt-in MCP audit log chain verification failed: %v", err)
+	}
+}
+
+func TestPhase5_MCPExplainJobAndListEventsRespectTitleModeAndReadAudit(t *testing.T) {
+	dir := t.TempDir()
+	auditPath := filepath.Join(dir, "security_audit.jsonl")
+	propPath := filepath.Join(dir, "proposals.json")
+	store, err := core.NewProposalStore(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	_, err = store.Propose(core.ProposeInput{
+		Title:        "Secret Proposal Check",
+		Command:      "TOKEN=proposal_secret_777 /usr/bin/true",
+		ScheduleKind: core.ScheduleCron,
+		ScheduleExpr: "0 3 * * *",
+		Target:       core.ExportTargetSystemd,
+		Proposer:     "mcp:test-agent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sched, err := core.NewCronSchedule("0 9 15 * 1", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runEnd := now.Add(-15 * time.Minute)
+	secretCronCmd := "PGPASSWORD=cron_secret_888 pg_dump --host db prod"
+	loader := core.NewProviderLoader([]core.JobProvider{
+		preV030MockProvider{
+			name: "cron",
+			res: core.ProviderResult{
+				Jobs: []core.JobSpec{{
+					SchemaVersion: core.CurrentJobSpecSchemaVersion,
+					Source:        "cron",
+					ID:            "cron:1",
+					Title:         secretCronCmd,
+					RawSchedule:   "0 9 15 * 1",
+					TimeZone:      "UTC",
+					Schedule:      sched,
+					RecentRuns: []core.RunRecord{{
+						Start:       runEnd.Add(-12 * time.Second),
+						End:         &runEnd,
+						Duration:    12 * time.Second,
+						HasDuration: true,
+						Outcome:     core.RunOutcomeFailure,
+					}},
+				}},
+			},
+		},
+	})
+
+	srv := NewServer(Options{
+		Version:          "0.3.0-test",
+		Loader:           loader,
+		ProposalStore:    store,
+		MCPCronTitleMode: core.MCPCronTitleProgram,
+		AuditReads:       true,
+		AuditLogPath:     auditPath,
+		NowFn:            func() time.Time { return now },
+	})
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	// 1. explain_job MUST honor mcp_cron_title_mode=program (zero secret leak) and include Vixie OR semantics + next runs.
+	expl := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{
+		"source": "cron",
+		"id":     "cron:1",
+	})
+	if expl.Title != "pg_dump (+3 args)" || strings.Contains(expl.Title, "cron_secret_888") {
+		t.Fatalf("P-6/THR-02: explain_job did not honor program title mode: %+v", expl)
+	}
+	if len(expl.NextRuns) == 0 || !strings.Contains(strings.Join(expl.Schedule.SemanticsNotes, "\n"), "OR when both day-of-month and day-of-week") {
+		t.Fatalf("P-6: explain_job missing expected next_runs or Vixie OR note: %+v", expl)
+	}
+
+	// 2. list_events MUST merge run.failed + proposal.proposed and NEVER leak cron or proposal secrets.
+	evOut := callToolJSON[ListEventsOutput](t, sess, "list_events", map[string]any{
+		"since": now.Add(-24 * time.Hour).Format(time.RFC3339),
+	})
+	if len(evOut.Events) < 2 {
+		t.Fatalf("P-4: expected at least run.failed + proposal.proposed events, got %+v", evOut)
+	}
+	for _, ev := range evOut.Events {
+		if strings.Contains(ev.Title, "cron_secret_888") || strings.Contains(ev.Summary, "cron_secret_888") ||
+			strings.Contains(ev.Title, "proposal_secret_777") || strings.Contains(ev.Summary, "proposal_secret_777") {
+			t.Fatalf("P-4/THR-02: secret leaked in list_events item: %+v", ev)
+		}
+	}
+
+	// 3. Opt-in read audit log MUST record both tool:explain_job and tool:list_events cleanly.
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"target_ref":"tool:explain_job"`) || !strings.Contains(string(raw), `"target_ref":"tool:list_events"`) {
+		t.Fatalf("Wave 0: expected explain_job and list_events read audit records:\n%s", string(raw))
+	}
+	if _, err := core.VerifySecurityAuditLog(auditPath); err != nil {
+		t.Fatalf("Wave 0: audit chain verification failed: %v", err)
 	}
 }

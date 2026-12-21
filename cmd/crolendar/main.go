@@ -72,6 +72,8 @@ func run() (exitCode int) {
 			return runHostSubcommand(os.Args[2:])
 		case "skill":
 			return runSkillSubcommand(os.Args[2:])
+		case "events":
+			return runEventsSubcommand(os.Args[2:])
 		case "proposals", "propose", "show-proposal", "set-k8s-output", "approve", "reject", "withdraw", "remove-export", "audit":
 			return runProposalSubcommand(os.Args[1], os.Args[2:])
 		}

@@ -258,6 +258,7 @@ func NewServer(opts Options) *Server {
 		Annotations: readOnlyAnn,
 	}, s.handleGetRunHistory)
 
+	s.registerAINativeTools(srv, readOnlyAnn)
 	s.registerProposalTools(srv)
 
 	s.mcpServer = srv
