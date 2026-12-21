@@ -419,3 +419,86 @@ func TestR2_CompletionAuditFailureSoftWarnsAndRetryIsIdempotent(t *testing.T) {
 		t.Fatal("R2/TR-1: expected conflicting key for existing host in known_hosts to fail closed")
 	}
 }
+
+func TestR2_RevokedAndCertAuthorityMarkerLinesRefuseIdempotentTrust(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
+	sshDir := filepath.Join(tmp, "ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	validB64 := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	makeInsp := func(kh string) HostKeyInspection {
+		return HostKeyInspection{
+			Target: "ops@10.0.0.99",
+			Resolved: ResolvedSSHConfig{
+				Target:   "ops@10.0.0.99",
+				HostName: "10.0.0.99",
+				Port:     22,
+			},
+			State:          HostKeyUnknown,
+			KnownHostsPath: kh,
+			Keys: []ScannedKey{{
+				KeyType:     "ssh-ed25519",
+				Fingerprint: "SHA256:R2MarkerRefusalTestFP456",
+				Line:        "10.0.0.99 ssh-ed25519 " + validB64,
+			}},
+		}
+	}
+
+	for _, marker := range []string{"@revoked", "@cert-authority"} {
+		t.Run("plain_"+strings.TrimPrefix(marker, "@"), func(t *testing.T) {
+			kh := filepath.Join(sshDir, "known_hosts_"+strings.TrimPrefix(marker, "@"))
+			origContent := marker + " 10.0.0.99 ssh-ed25519 " + validB64 + "\n"
+			if err := os.WriteFile(kh, []byte(origContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			auditPath, err := ResolveHostTrustAuditPath()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Remove(auditPath)
+
+			_, err = TrustHostKeysWithActorResult(makeInsp(kh), "user:cli")
+			if err == nil {
+				t.Fatalf("R2: identical %s line must refuse trust (not no-op succeed)", marker)
+			}
+			if !strings.Contains(err.Error(), marker) {
+				t.Fatalf("R2: expected error mentioning %s, got: %v", marker, err)
+			}
+			gotKH, readErr := os.ReadFile(kh)
+			if readErr != nil || string(gotKH) != origContent {
+				t.Fatalf("R2: known_hosts must remain unchanged after %s refusal", marker)
+			}
+			auditRaw, readErr := os.ReadFile(auditPath)
+			if readErr != nil {
+				t.Fatalf("expected audit log to exist: %v", readErr)
+			}
+			if strings.Contains(string(auditRaw), `"known_hosts_trusted"`) {
+				t.Fatalf("R2: must never write known_hosts_trusted for %s entry:\n%s", marker, string(auditRaw))
+			}
+			if !strings.Contains(string(auditRaw), `"known_hosts_trust_failed"`) {
+				t.Fatalf("R2: expected known_hosts_trust_failed for %s entry:\n%s", marker, string(auditRaw))
+			}
+		})
+	}
+
+	t.Run("hashed_revoked", func(t *testing.T) {
+		kh := filepath.Join(sshDir, "known_hosts_hashed_revoked")
+		origContent := "@revoked |1|salt=|hash= ssh-ed25519 " + validB64 + "\n"
+		if err := os.WriteFile(kh, []byte(origContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origRunner := knownHostsHashCheckRunner
+		t.Cleanup(func() { knownHostsHashCheckRunner = origRunner })
+		knownHostsHashCheckRunner = func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, []byte, int, error) {
+			return []byte("# Host 10.0.0.99 found: line 1\n" + origContent), nil, 0, nil
+		}
+		_, err := TrustHostKeysWithActorResult(makeInsp(kh), "user:cli")
+		if err == nil || !strings.Contains(err.Error(), "@revoked") {
+			t.Fatalf("R2: hashed @revoked line must fail closed, got: %v", err)
+		}
+	})
+}

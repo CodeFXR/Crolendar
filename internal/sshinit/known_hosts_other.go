@@ -59,13 +59,28 @@ func appendKnownHostsAtomic(path string, expectedPattern string, lines []string)
 					continue
 				}
 				fields := strings.Fields(line)
-				if len(fields) >= 3 {
-					for _, tok := range strings.Split(fields[0], ",") {
-						if tok == expectedPattern {
-							matched = true
-							existingKeys[fields[1]+" "+fields[2]] = struct{}{}
-							break
+				if len(fields) < 3 {
+					continue
+				}
+				hostField := fields[0]
+				keyIdx := 1
+				marker := ""
+				if strings.HasPrefix(hostField, "@") {
+					if len(fields) < 4 {
+						continue
+					}
+					marker = hostField
+					hostField = fields[1]
+					keyIdx = 2
+				}
+				for _, tok := range strings.Split(hostField, ",") {
+					if tok == expectedPattern {
+						if marker != "" {
+							return fmt.Errorf("existing %s host key entry for %s appeared in %s before trust (refusing to treat marker as trusted; TR-1)", marker, expectedPattern, path)
 						}
+						matched = true
+						existingKeys[fields[keyIdx]+" "+fields[keyIdx+1]] = struct{}{}
+						break
 					}
 				}
 			}

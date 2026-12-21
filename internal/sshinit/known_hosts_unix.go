@@ -214,14 +214,10 @@ func knownHostsKeyPairFromLine(line string) (string, bool) {
 	if len(fields) < 3 {
 		return "", false
 	}
-	idx := 0
 	if strings.HasPrefix(fields[0], "@") {
-		if len(fields) < 4 {
-			return "", false
-		}
-		idx = 1
+		return "", false
 	}
-	return fields[idx+1] + " " + fields[idx+2], true
+	return fields[1] + " " + fields[2], true
 }
 
 func knownHostsSetsEqual(existingKeys, desiredKeys map[string]struct{}) bool {
@@ -264,10 +260,12 @@ func knownHostsHasExistingPattern(existing []byte, knownHostsPath, expectedPatte
 		}
 		hostField := fields[0]
 		keyIdx := 1
+		marker := ""
 		if strings.HasPrefix(hostField, "@") {
 			if len(fields) < 4 {
 				continue
 			}
+			marker = hostField
 			hostField = fields[1]
 			keyIdx = 2
 		}
@@ -277,6 +275,9 @@ func knownHostsHasExistingPattern(existing []byte, knownHostsPath, expectedPatte
 		}
 		for _, tok := range strings.Split(hostField, ",") {
 			if tok == expectedPattern {
+				if marker != "" {
+					return false, fmt.Errorf("existing %s host key entry for %s appeared in %s before trust (refusing to treat marker as trusted; TR-1)", marker, expectedPattern, knownHostsPath)
+				}
 				matchedPlain = true
 				existingKeys[fields[keyIdx]+" "+fields[keyIdx+1]] = struct{}{}
 				break
@@ -294,6 +295,10 @@ func knownHostsHasExistingPattern(existing []byte, knownHostsPath, expectedPatte
 				trimmed := strings.TrimSpace(outLine)
 				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 					continue
+				}
+				outFields := strings.Fields(trimmed)
+				if len(outFields) >= 4 && strings.HasPrefix(outFields[0], "@") {
+					return false, fmt.Errorf("existing hashed %s host key entry for %s appeared in %s before trust (refusing to treat marker as trusted; TR-1)", outFields[0], expectedPattern, knownHostsPath)
 				}
 				if kp, ok := knownHostsKeyPairFromLine(trimmed); ok {
 					existingKeys[kp] = struct{}{}
