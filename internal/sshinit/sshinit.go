@@ -623,66 +623,85 @@ func prioritizeScannedKeys(keys []ScannedKey) []ScannedKey {
 	return ordered
 }
 
+var appendHostTrustAuditLineFn = appendHostTrustAuditLine
+
 // TrustHostKeys appends the scanned, strictly validated host-key lines from an Unknown
 // inspection into the user's known_hosts file with symlink refusal and atomic replacement,
 // and appends a durable audit entry to host_trust_audit.jsonl (Dread #1).
 // Refuses to run unless inspection.State == HostKeyUnknown (never overrides Changed keys).
 func TrustHostKeys(inspection HostKeyInspection) error {
-	return TrustHostKeysWithActor(inspection, "user")
+	_, err := TrustHostKeysWithActorResult(inspection, "user")
+	return err
 }
 
 // TrustHostKeysWithActor behaves like TrustHostKeys and records actor (e.g.
 // "user:cli" or "user:tui") in the local host trust audit log (Dread #1).
 func TrustHostKeysWithActor(inspection HostKeyInspection, actor string) error {
+	_, err := TrustHostKeysWithActorResult(inspection, actor)
+	return err
+}
+
+// TrustHostKeysWithActorResult performs two-phase audit-first host-key trust:
+//  1. Pre-mutation: verifies audit target and durably fsyncs known_hosts_trust_intent
+//     before touching known_hosts (fails closed on any audit error).
+//  2. Mutation: appends validated host keys atomically (idempotent no-op success if
+//     the exact same key set is already present with no conflicting keys; refuses on
+//     any differing existing key per TR-1).
+//  3. Post-mutation: records known_hosts_trusted; if this completion audit write
+//     fails after known_hosts was already updated, returns a visible non-fatal
+//     warning with nil error (R2) because trust intent is already durable on disk.
+func TrustHostKeysWithActorResult(inspection HostKeyInspection, actor string) (string, error) {
 	if inspection.State != HostKeyUnknown {
-		return fmt.Errorf("refusing to trust host key in state %q", inspection.State)
+		return "", fmt.Errorf("refusing to trust host key in state %q", inspection.State)
 	}
 	if inspection.KnownHostsPath == "" {
-		return errors.New("known_hosts path is empty")
+		return "", errors.New("known_hosts path is empty")
 	}
 	if len(inspection.Keys) == 0 {
-		return errors.New("no validated host keys to write")
+		return "", errors.New("no validated host keys to write")
 	}
 	expectedPattern := inspection.Resolved.KnownHostsPattern()
 	lines := make([]string, 0, len(inspection.Keys))
 	for _, k := range inspection.Keys {
 		rechecked := parseAndValidateKeyscanLines(k.Line, expectedPattern, inspection.Resolved.HashKnownHosts)
 		if len(rechecked) != 1 {
-			return errors.New("refusing malformed host key line")
+			return "", errors.New("refusing malformed host key line")
 		}
 		lines = append(lines, rechecked[0].line)
 	}
 	auditPath, err := ResolveHostTrustAuditPath()
 	if err != nil {
-		return fmt.Errorf("cannot resolve host trust audit log path: %w", err)
+		return "", fmt.Errorf("cannot resolve host trust audit log path: %w", err)
 	}
 	if err := verifyHostTrustAuditTarget(auditPath); err != nil {
-		return err
+		return "", err
 	}
 	intentLine, err := buildHostTrustAuditLine("known_hosts_trust_intent", inspection, actor, expectedPattern, "", time.Now())
 	if err != nil {
-		return err
+		return "", err
 	}
 	// Audit-first (RC Item 5): durably fsync trust intent BEFORE mutating known_hosts
 	// so a planted .1 symlink, held flock, permissive mode, or disk-full failure stops
 	// closed with zero known_hosts mutation.
-	if err := appendHostTrustAuditLine(auditPath, intentLine); err != nil {
-		return fmt.Errorf("failed to record host trust audit intent before updating known_hosts: %w", err)
+	if err := appendHostTrustAuditLineFn(auditPath, intentLine); err != nil {
+		return "", fmt.Errorf("failed to record host trust audit intent before updating known_hosts: %w", err)
 	}
 	if err := appendKnownHostsAtomic(inspection.KnownHostsPath, expectedPattern, lines); err != nil {
 		if failLine, bErr := buildHostTrustAuditLine("known_hosts_trust_failed", inspection, actor, expectedPattern, core.FormatSafeError(err), time.Now()); bErr == nil {
-			_ = appendHostTrustAuditLine(auditPath, failLine)
+			_ = appendHostTrustAuditLineFn(auditPath, failLine)
 		}
-		return err
+		return "", err
 	}
 	doneLine, err := buildHostTrustAuditLine("known_hosts_trusted", inspection, actor, expectedPattern, "", time.Now())
 	if err != nil {
-		return err
+		return fmt.Sprintf("host key saved to known_hosts (trust intent recorded), but completion audit encoding failed: %s", core.FormatSafeError(err)), nil
 	}
-	if err := appendHostTrustAuditLine(auditPath, doneLine); err != nil {
-		return fmt.Errorf("known_hosts updated (intent recorded), but failed to record completion audit entry: %w", err)
+	if err := appendHostTrustAuditLineFn(auditPath, doneLine); err != nil {
+		// R2: known_hosts is already updated and known_hosts_trust_intent is already
+		// durably fsynced; return soft-warn success so onboarding is not stranded.
+		return fmt.Sprintf("host key saved to known_hosts (trust intent recorded), but completion audit entry failed: %s", core.FormatSafeError(err)), nil
 	}
-	return nil
+	return "", nil
 }
 
 // LocalKeyInfo reports whether the user has at least one SSH public key ready for ssh-copy-id.

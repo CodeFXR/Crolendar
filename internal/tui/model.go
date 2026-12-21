@@ -90,9 +90,10 @@ type hostKeyInspMsg struct {
 }
 
 type hostKeyTrustMsg struct {
-	gen    uint64
-	target string
-	err    error
+	gen     uint64
+	target  string
+	warning string
+	err     error
 }
 
 type hostLocalKeysMsg struct {
@@ -371,16 +372,22 @@ func inspectHostKeyCmd(ctx context.Context, fn func(context.Context, string) ssh
 }
 
 func trustHostKeysCmd(fn func(sshinit.HostKeyInspection) error, gen uint64, target string, insp sshinit.HostKeyInspection) tea.Cmd {
-	if fn == nil {
-		fn = func(i sshinit.HostKeyInspection) error {
-			return sshinit.TrustHostKeysWithActor(i, "user:tui")
+	if fn != nil {
+		return func() tea.Msg {
+			return hostKeyTrustMsg{
+				gen:    gen,
+				target: target,
+				err:    fn(insp),
+			}
 		}
 	}
 	return func() tea.Msg {
+		warn, err := sshinit.TrustHostKeysWithActorResult(insp, "user:tui")
 		return hostKeyTrustMsg{
-			gen:    gen,
-			target: target,
-			err:    fn(insp),
+			gen:     gen,
+			target:  target,
+			warning: warn,
+			err:     err,
 		}
 	}
 }
@@ -798,7 +805,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.resetHostsInitState()
-		m.view.hostsInitNotice = "Host key saved to known_hosts; re-testing SSH..."
+		if msg.warning != "" {
+			m.view.hostsInitNotice = core.SanitizeText(msg.warning) + " Re-testing SSH..."
+		} else {
+			m.view.hostsInitNotice = "Host key saved to known_hosts; re-testing SSH..."
+		}
 		m.view.hostsTesting = true
 		m.view.hostsTestResult = nil
 		m.view.hostTestGen++

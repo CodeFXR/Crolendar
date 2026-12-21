@@ -282,14 +282,15 @@ func TestAuditF3F5_FailClosedKeygenAndUnmodeledSSHConfig(t *testing.T) {
 		})
 	}
 
-	// F3: TrustHostKeys refuses when pattern already appeared in known_hosts (race/TOCTOU protection).
+	// F3: TrustHostKeys refuses when a DIFFERENT key for the same pattern already appeared in known_hosts (race/TOCTOU protection).
 	sshDir := filepath.Join(tmpDir, ".ssh")
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	khRace := filepath.Join(sshDir, "known_hosts")
 	validB64 := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
-	if err := os.WriteFile(khRace, []byte("192.168.1.50 ssh-ed25519 "+validB64+"\n"), 0o600); err != nil {
+	otherB64 := base64.StdEncoding.EncodeToString([]byte("fedcba9876543210fedcba9876543210"))
+	if err := os.WriteFile(khRace, []byte("192.168.1.50 ssh-ed25519 "+otherB64+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	raceInsp := HostKeyInspection{

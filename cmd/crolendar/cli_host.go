@@ -23,6 +23,7 @@ type hostInitDeps struct {
 	hostTester         func(ctx context.Context, target string) core.SSHTestResult
 	hostKeyInspector   func(ctx context.Context, target string) sshinit.HostKeyInspection
 	hostKeyTruster     func(insp sshinit.HostKeyInspection) error
+	hostKeyTrusterWarn func(insp sshinit.HostKeyInspection) (string, error)
 	localKeyInspector  func(ctx context.Context, target string) sshinit.LocalKeyInfo
 	remoteArchDetector func(ctx context.Context, target, version string) sshinit.RemoteArchInfo
 	runInteractive     func(cmd *exec.Cmd) error
@@ -39,8 +40,8 @@ func defaultHostInitDeps() hostInitDeps {
 		version:          core.ResolveVersion(version),
 		hostTester:       core.TestSSHHost,
 		hostKeyInspector: sshinit.InspectHostKey,
-		hostKeyTruster: func(insp sshinit.HostKeyInspection) error {
-			return sshinit.TrustHostKeysWithActor(insp, "user:cli")
+		hostKeyTrusterWarn: func(insp sshinit.HostKeyInspection) (string, error) {
+			return sshinit.TrustHostKeysWithActorResult(insp, "user:cli")
 		},
 		localKeyInspector:  sshinit.InspectLocalKeys,
 		remoteArchDetector: sshinit.DetectRemoteArch,
@@ -135,9 +136,21 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 				fmt.Fprintln(deps.stderr, "Aborted: host key not trusted.")
 				return 1
 			}
-			if err := deps.hostKeyTruster(insp); err != nil {
-				fmt.Fprintf(deps.stderr, "crolendar host init error: %s\n", core.FormatSafeError(err))
+			var trustWarn string
+			var trustErr error
+			if deps.hostKeyTruster != nil {
+				trustErr = deps.hostKeyTruster(insp)
+			} else if deps.hostKeyTrusterWarn != nil {
+				trustWarn, trustErr = deps.hostKeyTrusterWarn(insp)
+			} else {
+				trustWarn, trustErr = sshinit.TrustHostKeysWithActorResult(insp, "user:cli")
+			}
+			if trustErr != nil {
+				fmt.Fprintf(deps.stderr, "crolendar host init error: %s\n", core.FormatSafeError(trustErr))
 				return 1
+			}
+			if trustWarn != "" {
+				fmt.Fprintf(deps.stderr, "warning: %s\n", core.SanitizeText(trustWarn))
 			}
 			fmt.Fprintln(deps.stdout, "Host key saved. Re-probing...")
 			res = deps.hostTester(ctx, target)

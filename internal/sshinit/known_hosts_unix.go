@@ -209,10 +209,49 @@ func acquireKnownHostsLock(knownHostsPath string, euid uint32) (func(), error) {
 	}, nil
 }
 
-func knownHostsHasExistingPattern(existing []byte, knownHostsPath, expectedPattern string) error {
-	if expectedPattern == "" || len(existing) == 0 {
-		return nil
+func knownHostsKeyPairFromLine(line string) (string, bool) {
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) < 3 {
+		return "", false
 	}
+	idx := 0
+	if strings.HasPrefix(fields[0], "@") {
+		if len(fields) < 4 {
+			return "", false
+		}
+		idx = 1
+	}
+	return fields[idx+1] + " " + fields[idx+2], true
+}
+
+func knownHostsSetsEqual(existingKeys, desiredKeys map[string]struct{}) bool {
+	if len(existingKeys) == 0 || len(existingKeys) != len(desiredKeys) {
+		return false
+	}
+	for k := range desiredKeys {
+		if _, ok := existingKeys[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// knownHostsHasExistingPattern checks whether expectedPattern already appears in
+// known_hosts. Returns (alreadyPresent=true, nil) only when the existing key set
+// for expectedPattern matches desiredLines identically (R2 idempotent retry);
+// any differing or conflicting key fails closed (TR-1).
+func knownHostsHasExistingPattern(existing []byte, knownHostsPath, expectedPattern string, desiredLines []string) (bool, error) {
+	if expectedPattern == "" || len(existing) == 0 {
+		return false, nil
+	}
+	desiredKeys := make(map[string]struct{}, len(desiredLines))
+	for _, dl := range desiredLines {
+		if kp, ok := knownHostsKeyPairFromLine(dl); ok {
+			desiredKeys[kp] = struct{}{}
+		}
+	}
+	existingKeys := make(map[string]struct{})
+	matchedPlain := false
 	hasHashed := false
 	for _, rawLine := range strings.Split(string(existing), "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -224,11 +263,13 @@ func knownHostsHasExistingPattern(existing []byte, knownHostsPath, expectedPatte
 			continue
 		}
 		hostField := fields[0]
+		keyIdx := 1
 		if strings.HasPrefix(hostField, "@") {
 			if len(fields) < 4 {
 				continue
 			}
 			hostField = fields[1]
+			keyIdx = 2
 		}
 		if strings.HasPrefix(hostField, "|1|") {
 			hasHashed = true
@@ -236,25 +277,45 @@ func knownHostsHasExistingPattern(existing []byte, knownHostsPath, expectedPatte
 		}
 		for _, tok := range strings.Split(hostField, ",") {
 			if tok == expectedPattern {
-				return fmt.Errorf("existing host key for %s appeared in %s before trust (refusing to overwrite; TR-1)", expectedPattern, knownHostsPath)
+				matchedPlain = true
+				existingKeys[fields[keyIdx]+" "+fields[keyIdx+1]] = struct{}{}
+				break
 			}
 		}
 	}
+	matchedHashed := false
 	if hasHashed {
 		cctx, cancel := context.WithTimeout(context.Background(), defaultCommandTimeout)
 		defer cancel()
 		stdout, stderr, exitCode, runErr := knownHostsHashCheckRunner(cctx, nil, "ssh-keygen", "-F", expectedPattern, "-f", knownHostsPath)
 		if exitCode == 0 && strings.TrimSpace(string(stdout)) != "" {
-			return fmt.Errorf("existing hashed host key for %s appeared in %s before trust (refusing to overwrite; TR-1)", expectedPattern, knownHostsPath)
-		}
-		// F3 fail-closed: only ssh-keygen -F exit code 1 with empty stderr proves
-		// the hashed entry is absent. Missing ssh-keygen (exec.ErrNotFound), non-1
-		// exits, or stderr output MUST refuse appending.
-		if errors.Is(runErr, exec.ErrNotFound) || exitCode != 1 || strings.TrimSpace(string(stderr)) != "" {
-			return fmt.Errorf("failed to re-verify hashed known_hosts %s before trust (ssh-keygen -F required)", knownHostsPath)
+			matchedHashed = true
+			for _, outLine := range strings.Split(string(stdout), "\n") {
+				trimmed := strings.TrimSpace(outLine)
+				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+					continue
+				}
+				if kp, ok := knownHostsKeyPairFromLine(trimmed); ok {
+					existingKeys[kp] = struct{}{}
+				}
+			}
+		} else if errors.Is(runErr, exec.ErrNotFound) || exitCode != 1 || strings.TrimSpace(string(stderr)) != "" {
+			// F3 fail-closed: only ssh-keygen -F exit code 1 with empty stderr proves
+			// the hashed entry is absent. Missing ssh-keygen (exec.ErrNotFound), non-1
+			// exits, or stderr output MUST refuse appending.
+			return false, fmt.Errorf("failed to re-verify hashed known_hosts %s before trust (ssh-keygen -F required)", knownHostsPath)
 		}
 	}
-	return nil
+	if !matchedPlain && !matchedHashed {
+		return false, nil
+	}
+	if knownHostsSetsEqual(existingKeys, desiredKeys) {
+		return true, nil
+	}
+	if matchedHashed && !matchedPlain {
+		return false, fmt.Errorf("existing hashed host key for %s appeared in %s before trust (refusing to overwrite; TR-1)", expectedPattern, knownHostsPath)
+	}
+	return false, fmt.Errorf("existing host key for %s appeared in %s before trust (refusing to overwrite; TR-1)", expectedPattern, knownHostsPath)
 }
 
 // appendKnownHostsAtomic appends validated host-key lines to path with symlink refusal
@@ -328,8 +389,12 @@ func appendKnownHostsAtomic(path string, expectedPattern string, lines []string)
 			return fmt.Errorf("known_hosts exceeds %d byte limit", maxKnownHostsBytes)
 		}
 		existing = data
-		if existErr := knownHostsHasExistingPattern(existing, path, expectedPattern); existErr != nil {
+		alreadyPresent, existErr := knownHostsHasExistingPattern(existing, path, expectedPattern, lines)
+		if existErr != nil {
 			return existErr
+		}
+		if alreadyPresent {
+			return nil
 		}
 	} else if !errors.Is(err, unix.ENOENT) {
 		if errors.Is(err, unix.ELOOP) {

@@ -329,3 +329,93 @@ func TestRC3_Item5_AuditFirstOrderStrictModeBackupSymlinkRotationTombstone(t *te
 		t.Fatalf("RC Item 5: expected intent then failed actions, got %q then %q", r0.Action, r1.Action)
 	}
 }
+
+func TestR2_CompletionAuditFailureSoftWarnsAndRetryIsIdempotent(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
+	sshDir := filepath.Join(tmp, "ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	validB64 := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	otherB64 := base64.StdEncoding.EncodeToString([]byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+	kh := filepath.Join(sshDir, "known_hosts")
+	insp := HostKeyInspection{
+		Target: "ops@10.0.0.88",
+		Resolved: ResolvedSSHConfig{
+			Target:   "ops@10.0.0.88",
+			HostName: "10.0.0.88",
+			Port:     22,
+		},
+		State:          HostKeyUnknown,
+		KnownHostsPath: kh,
+		Keys: []ScannedKey{{
+			KeyType:     "ssh-ed25519",
+			Fingerprint: "SHA256:R2CompletionAuditTestFP123",
+			Line:        "10.0.0.88 ssh-ed25519 " + validB64,
+		}},
+	}
+
+	// Simulate post-mutation completion-audit failure: intent write (#1) succeeds,
+	// completion write (#2) fails with disk-full error.
+	origFn := appendHostTrustAuditLineFn
+	t.Cleanup(func() { appendHostTrustAuditLineFn = origFn })
+	callCount := 0
+	appendHostTrustAuditLineFn = func(path string, line []byte) error {
+		callCount++
+		if callCount == 2 {
+			return os.ErrPermission
+		}
+		return origFn(path, line)
+	}
+
+	warn, err := TrustHostKeysWithActorResult(insp, "user:cli")
+	if err != nil {
+		t.Fatalf("R2: post-mutation completion audit failure must soft-warn success, got err: %v", err)
+	}
+	if warn == "" || !strings.Contains(warn, "completion audit") {
+		t.Fatalf("R2: expected visible completion-audit warning, got %q", warn)
+	}
+	khBytes1, err := os.ReadFile(kh)
+	if err != nil || !strings.Contains(string(khBytes1), validB64) {
+		t.Fatalf("R2: expected known_hosts updated with trusted key: err=%v content=%q", err, string(khBytes1))
+	}
+
+	// Retry once audit writer recovers: MUST succeed idempotently without duplicating known_hosts lines!
+	appendHostTrustAuditLineFn = origFn
+	warn2, err := TrustHostKeysWithActorResult(insp, "user:cli")
+	if err != nil || warn2 != "" {
+		t.Fatalf("R2: idempotent retry failed: warn=%q err=%v", warn2, err)
+	}
+	khBytes2, err := os.ReadFile(kh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(khBytes2) != string(khBytes1) {
+		t.Fatalf("R2: idempotent retry modified/duplicated known_hosts:\nbefore:\n%s\nafter:\n%s", string(khBytes1), string(khBytes2))
+	}
+	auditPath, err := ResolveHostTrustAuditPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditRaw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(auditRaw), `"known_hosts_trust_intent"`) || !strings.Contains(string(auditRaw), `"known_hosts_trusted"`) {
+		t.Fatalf("R2: expected durable intent + trusted entries after retry:\n%s", string(auditRaw))
+	}
+
+	// Conflicting key for the same host MUST still refuse (TR-1 — never overwrite).
+	conflictInsp := insp
+	conflictInsp.Keys = []ScannedKey{{
+		KeyType:     "ssh-ed25519",
+		Fingerprint: "SHA256:R2ConflictKeyFP999",
+		Line:        "10.0.0.88 ssh-ed25519 " + otherB64,
+	}}
+	if _, err := TrustHostKeysWithActorResult(conflictInsp, "user:cli"); err == nil {
+		t.Fatal("R2/TR-1: expected conflicting key for existing host in known_hosts to fail closed")
+	}
+}

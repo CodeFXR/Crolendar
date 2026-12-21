@@ -44,6 +44,15 @@ func appendKnownHostsAtomic(path string, expectedPattern string, lines []string)
 		}
 		existing = data
 		if expectedPattern != "" {
+			desiredKeys := make(map[string]struct{}, len(lines))
+			for _, dl := range lines {
+				df := strings.Fields(strings.TrimSpace(dl))
+				if len(df) >= 3 {
+					desiredKeys[df[1]+" "+df[2]] = struct{}{}
+				}
+			}
+			existingKeys := make(map[string]struct{})
+			matched := false
 			for _, rawLine := range strings.Split(string(existing), "\n") {
 				line := strings.TrimSpace(rawLine)
 				if line == "" || strings.HasPrefix(line, "#") {
@@ -53,10 +62,27 @@ func appendKnownHostsAtomic(path string, expectedPattern string, lines []string)
 				if len(fields) >= 3 {
 					for _, tok := range strings.Split(fields[0], ",") {
 						if tok == expectedPattern {
-							return fmt.Errorf("existing host key for %s appeared in %s before trust", expectedPattern, path)
+							matched = true
+							existingKeys[fields[1]+" "+fields[2]] = struct{}{}
+							break
 						}
 					}
 				}
+			}
+			if matched {
+				if len(existingKeys) == len(desiredKeys) && len(existingKeys) > 0 {
+					allMatch := true
+					for k := range desiredKeys {
+						if _, ok := existingKeys[k]; !ok {
+							allMatch = false
+							break
+						}
+					}
+					if allMatch {
+						return nil
+					}
+				}
+				return fmt.Errorf("existing host key for %s appeared in %s before trust", expectedPattern, path)
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
