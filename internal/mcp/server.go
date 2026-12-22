@@ -163,9 +163,10 @@ type Server struct {
 	inFlight *snapshotCall
 }
 
-// NewServer constructs the Crolendar stdio MCP server registering the four
-// read-only timeline tools (list_sources, list_jobs, next_runs, get_run_history)
-// plus the three proposal tools (propose_job, list_proposals, get_proposal).
+// NewServer constructs the Crolendar stdio MCP server registering the six
+// read-only timeline/diagnostic/event tools (list_sources, list_jobs,
+// next_runs, get_run_history, explain_job, list_events) plus the three
+// proposal tools (propose_job, list_proposals, get_proposal).
 func NewServer(opts Options) *Server {
 	ver := strings.TrimSpace(opts.Version)
 	if ver == "" {
