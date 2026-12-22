@@ -381,3 +381,62 @@ func TestRC1_T03_ConfirmDriftLongCommandScrollGateAtSmallTerminal(t *testing.T) 
 		t.Fatal("T-03: expected [y] after viewing every ConfirmDrift line to dispatch export cmd")
 	}
 }
+
+func TestAuditFix_R2_TUIErrorPathSurfacesAuditCompletionWarning(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	prevLogger := core.SetDefaultSecurityAuditLogger(core.NewSecurityAuditLogger(""))
+	defer core.SetDefaultSecurityAuditLogger(prevLogger)
+	workDir := t.TempDir()
+	store, err := core.NewProposalStore(filepath.Join(workDir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := store.Propose(core.ProposeInput{
+		Title:        "TUI Error Path Audit Warn",
+		Command:      "/usr/bin/true",
+		ScheduleKind: core.ScheduleCron,
+		ScheduleExpr: "0 4 * * *",
+		Target:       core.ExportTargetSystemd,
+		Proposer:     "user",
+		Channel:      core.AuditChannelTUI,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditPath, err := core.ResolveSecurityAuditPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make systemd export fail AFTER intent write, and chmod security_audit.jsonl
+	// to 0644 inside the failing systemd runner so the post-failure completion
+	// emit (proposal.export_failed) also fails!
+	opts := core.ExportOptions{
+		SystemdUnitDir: filepath.Join(workDir, "systemd-user"),
+		SystemdRunner: func(ctx context.Context, args ...string) (string, error) {
+			_ = os.Chmod(auditPath, 0o644)
+			return "daemon-reload failed", context.DeadlineExceeded
+		},
+	}
+
+	cmd := approveExportProposalCmd(context.Background(), store, p.ID, p.ContentHash, opts)
+	msg := cmd()
+	actionMsg, ok := msg.(proposalActionMsg)
+	if !ok {
+		t.Fatalf("expected proposalActionMsg, got %T", msg)
+	}
+	if actionMsg.err == nil {
+		t.Fatal("expected systemd export error")
+	}
+	if len(actionMsg.auditWarnings) == 0 {
+		t.Fatalf("R-2: expected completion-audit warning attached on error path, got %+v", actionMsg)
+	}
+
+	m := newModel(nil)
+	m.app.ProposalStore = store
+	updated, _ := m.Update(actionMsg)
+	m = updated.(Model)
+	if !strings.Contains(m.view.inboxError, "WARNING:") || !strings.Contains(m.view.inboxError, "completion write failed") {
+		t.Fatalf("R-2: TUI error banner must surface completion audit warning on error path, got inboxError=%q", m.view.inboxError)
+	}
+}

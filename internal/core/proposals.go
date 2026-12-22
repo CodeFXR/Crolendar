@@ -719,13 +719,16 @@ type ProposalStore struct {
 	muOnce      sync.Once
 	muCh        chan struct{}
 
-	auditWarnMu   sync.Mutex
-	lastAuditWarn string
+	auditWarnMu       sync.Mutex
+	auditWarns        []string
+	auditWarnsDropped int
 
 	// Test-only hooks for deterministic M-2 Branch A verification.
 	afterIntentHook func(action string, p *Proposal) error
 	afterSaveHook   func(action string) error
 }
+
+const maxProposalAuditWarnings = 16
 
 func (s *ProposalStore) recordAuditWarning(msg string) {
 	if s == nil || strings.TrimSpace(msg) == "" {
@@ -733,22 +736,38 @@ func (s *ProposalStore) recordAuditWarning(msg string) {
 	}
 	clean := TruncateUTF8Bytes(SanitizeText(msg), 512)
 	s.auditWarnMu.Lock()
-	s.lastAuditWarn = clean
+	if len(s.auditWarns) < maxProposalAuditWarnings {
+		s.auditWarns = append(s.auditWarns, clean)
+	} else {
+		s.auditWarnsDropped++
+	}
 	s.auditWarnMu.Unlock()
 }
 
-// ConsumeAuditWarning returns and clears the most recent non-fatal security
-// audit sink warning recorded on this store (e.g. post-mutation completion
-// write failure under M-2 Branch A) so CLI/TUI callers can surface it loudly.
-func (s *ProposalStore) ConsumeAuditWarning() string {
+// ConsumeAuditWarnings returns and clears all accumulated non-fatal security
+// audit sink warnings recorded on this store (e.g. post-mutation completion
+// write failures under M-2 Branch A or non-required emit failures under R-2)
+// so CLI/TUI/MCP callers surface every failure without silent overwrite.
+func (s *ProposalStore) ConsumeAuditWarnings() []string {
 	if s == nil {
-		return ""
+		return nil
 	}
 	s.auditWarnMu.Lock()
-	msg := s.lastAuditWarn
-	s.lastAuditWarn = ""
+	warns := s.auditWarns
+	dropped := s.auditWarnsDropped
+	s.auditWarns = nil
+	s.auditWarnsDropped = 0
 	s.auditWarnMu.Unlock()
-	return msg
+	if dropped > 0 {
+		warns = append(warns, fmt.Sprintf("... (+%d additional security audit warning(s) omitted)", dropped))
+	}
+	return warns
+}
+
+// ConsumeAuditWarning returns and clears all accumulated security audit
+// warnings joined into a single bounded summary string.
+func (s *ProposalStore) ConsumeAuditWarning() string {
+	return strings.Join(s.ConsumeAuditWarnings(), "; ")
 }
 
 func (s *ProposalStore) emitAuditNonRequired(in SecurityAuditInput) error {
@@ -765,6 +784,16 @@ func (s *ProposalStore) emitAuditNonRequired(in SecurityAuditInput) error {
 		s.recordAuditWarning(fmt.Sprintf("security audit write failed for %s (%s): %v", in.Event, sinkPath, err))
 	}
 	return err
+}
+
+// emitAuditBestEffort records a non-required audit event and preserves any
+// persistence failure in the store's accumulated warning queue (R-2).
+func (s *ProposalStore) emitAuditBestEffort(in SecurityAuditInput) {
+	if err := s.emitAuditNonRequired(in); err != nil {
+		// Failure is already recorded in s.auditWarns by emitAuditNonRequired
+		// and counted in s.AuditLogger().Health().
+		return
+	}
 }
 
 func (s *ProposalStore) emitRequiredActionIntent(approver HumanApprover, action, propID, boundHash string, forceDrift bool) (SecurityAuditRecord, error) {
@@ -961,12 +990,15 @@ func (s *ProposalStore) loadLockedContext(ctx context.Context, allowQuarantine b
 	}
 	ps, warns, quarantined, decErr := decodeProposalsStoreBytes(ctx, data, dirWarns, allowQuarantine)
 	if decErr != nil && !allowQuarantine && strings.Contains(decErr.Error(), "quarantined") {
-		_ = s.emitAuditNonRequired(SecurityAuditInput{
+		if auditErr := s.emitAuditNonRequired(SecurityAuditInput{
 			Event:      AuditEventProposalIntegrityDenied,
 			Outcome:    AuditOutcomeDenied,
 			Channel:    AuditChannelSystem,
 			ReasonCode: "quarantine_active",
-		})
+		}); auditErr != nil {
+			warns = append(warns, fmt.Sprintf("security audit warning (proposal.integrity_denied): %s", FormatSafeError(auditErr)))
+			decErr = fmt.Errorf("%w (security audit warning: %s)", decErr, FormatSafeError(auditErr))
+		}
 	}
 	return ps, warns, quarantined, decErr
 }
@@ -1279,13 +1311,15 @@ func (s *ProposalStore) GetContext(ctx context.Context, id string) (Proposal, er
 		}
 	}
 	if reason, bad := quarantined[id]; bad {
-		_ = s.emitAuditNonRequired(SecurityAuditInput{
+		if auditErr := s.emitAuditNonRequired(SecurityAuditInput{
 			Event:      AuditEventProposalQuarantined,
 			Outcome:    AuditOutcomeDenied,
 			Channel:    AuditChannelSystem,
 			TargetRef:  "proposal:" + id,
 			ReasonCode: "entry_quarantined",
-		})
+		}); auditErr != nil {
+			return Proposal{}, fmt.Errorf("proposal %q is quarantined due to invalid store record: %s (security audit warning: %s)", id, reason, FormatSafeError(auditErr))
+		}
 		return Proposal{}, fmt.Errorf("proposal %q is quarantined due to invalid store record: %s", id, reason)
 	}
 	return Proposal{}, fmt.Errorf("proposal %q not found", id)
@@ -1523,7 +1557,7 @@ func (s *ProposalStore) ProposeContext(ctx context.Context, in ProposeInput) (Pr
 	})
 	if err == nil {
 		ch, clientLbl := resolveProposeAuditChannel(in.Channel, proposer)
-		_ = s.emitAuditNonRequired(SecurityAuditInput{
+		s.emitAuditBestEffort(SecurityAuditInput{
 			Event:             AuditEventProposalCreated,
 			Outcome:           AuditOutcomeSuccess,
 			Channel:           ch,
@@ -1784,7 +1818,8 @@ func (s *ProposalStore) approveLocked(ps []Proposal, idx int, approver HumanAppr
 			return fmt.Errorf("proposal %s content changed before approval (expected %s, actual %s); approval refused (additionally failed to persist approval_voided: %v; EB-2)",
 				p.ID, expectedHash[:min(12, len(expectedHash))], computed[:min(12, len(computed))], saveErr)
 		}
-		_ = s.emitAuditNonRequired(SecurityAuditInput{
+		auditSuffix := ""
+		if auditErr := s.emitAuditNonRequired(SecurityAuditInput{
 			Event:             AuditEventProposalIntegrityDenied,
 			Outcome:           AuditOutcomeDenied,
 			Channel:           approver.Channel(),
@@ -1792,8 +1827,10 @@ func (s *ProposalStore) approveLocked(ps []Proposal, idx int, approver HumanAppr
 			ReasonCode:        "hash_mismatch",
 			ContentHashPrefix: computed,
 			ProposalHash:      computed,
-		})
-		return fmt.Errorf("proposal %s content changed before approval (expected %s, actual %s); approval refused (EB-2)", p.ID, expectedHash[:min(12, len(expectedHash))], computed[:min(12, len(computed))])
+		}); auditErr != nil {
+			auditSuffix = fmt.Sprintf("; security audit warning: %s", FormatSafeError(auditErr))
+		}
+		return fmt.Errorf("proposal %s content changed before approval (expected %s, actual %s); approval refused%s (EB-2)", p.ID, expectedHash[:min(12, len(expectedHash))], computed[:min(12, len(computed))], auditSuffix)
 	}
 
 	intent, err := s.emitRequiredActionIntent(approver, "approve", p.ID, computed, false)
@@ -1881,7 +1918,8 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 		if saveErr := s.saveLocked(ps); saveErr != nil {
 			return Proposal{}, saveErr
 		}
-		_ = s.emitAuditNonRequired(SecurityAuditInput{
+		auditSuffix := ""
+		if auditErr := s.emitAuditNonRequired(SecurityAuditInput{
 			Event:             AuditEventProposalIntegrityDenied,
 			Outcome:           AuditOutcomeDenied,
 			Channel:           approver.Channel(),
@@ -1889,8 +1927,10 @@ func (s *ProposalStore) exportLocked(ctx context.Context, ps []Proposal, idx int
 			ReasonCode:        "hash_mismatch",
 			ContentHashPrefix: computed,
 			ProposalHash:      computed,
-		})
-		return *p, fmt.Errorf("proposal %s content mutated after approval; approval voided and export refused (EB-2)", p.ID)
+		}); auditErr != nil {
+			auditSuffix = fmt.Sprintf("; security audit warning: %s", FormatSafeError(auditErr))
+		}
+		return *p, fmt.Errorf("proposal %s content mutated after approval; approval voided and export refused%s (EB-2)", p.ID, auditSuffix)
 	}
 
 	intent, err := s.emitRequiredActionIntent(approver, "export", p.ID, computed, opts.ForceDrift)
@@ -2368,15 +2408,18 @@ func (s *ProposalStore) RemoveExport(ctx context.Context, approver HumanApprover
 		// touching any on-disk artifact so hand-mutating K8sOutputPath+WrittenPaths or
 		// renaming ID+Job.ID in proposals.json can never redirect remove-export.
 		if err := verifyProposalApprovedIntegrity(*p); err != nil {
-			_ = s.emitAuditNonRequired(SecurityAuditInput{
+			auditSuffix := ""
+			if auditErr := s.emitAuditNonRequired(SecurityAuditInput{
 				Event:             AuditEventProposalIntegrityDenied,
 				Outcome:           AuditOutcomeDenied,
 				Channel:           approver.Channel(),
 				TargetRef:         "proposal:" + p.ID,
 				ReasonCode:        "integrity_mismatch",
 				ContentHashPrefix: p.ContentHash,
-			})
-			return fmt.Errorf("refusing to remove export: %w", err)
+			}); auditErr != nil {
+				auditSuffix = fmt.Sprintf(" (security audit warning: %s)", FormatSafeError(auditErr))
+			}
+			return fmt.Errorf("refusing to remove export: %w%s", err, auditSuffix)
 		}
 		boundHash := p.ApprovedHash
 		intent, err := s.emitRequiredActionIntent(approver, "remove_export", p.ID, boundHash, opts.ForceDrift)

@@ -202,7 +202,7 @@ func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest,
 		Channel:       core.AuditChannelMCP,
 		Reason:        in.Reason,
 	})
-	if w := store.ConsumeAuditWarning(); w != "" {
+	for _, w := range store.ConsumeAuditWarnings() {
 		fmt.Fprintf(os.Stderr, "crolendar mcp security audit warning: %s\n", core.SanitizeText(w))
 	}
 	if err != nil {
@@ -299,6 +299,7 @@ func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolReque
 	stateFilter := strings.ToLower(strings.TrimSpace(in.State))
 
 	all, warns, err := store.ListContext(ctx)
+	warns = append(warns, store.ConsumeAuditWarnings()...)
 	if err != nil {
 		return nil, ListProposalsOutput{}, err
 	}
@@ -349,6 +350,9 @@ func (s *Server) handleGetProposal(ctx context.Context, req *mcp.CallToolRequest
 		return nil, GetProposalOutput{}, fmt.Errorf("proposals store unavailable: %w", err)
 	}
 	prop, err := store.GetContext(ctx, strings.TrimSpace(in.ProposalID))
+	for _, w := range store.ConsumeAuditWarnings() {
+		fmt.Fprintf(os.Stderr, "crolendar mcp security audit warning: %s\n", core.SanitizeText(w))
+	}
 	if err != nil {
 		return nil, GetProposalOutput{}, err
 	}

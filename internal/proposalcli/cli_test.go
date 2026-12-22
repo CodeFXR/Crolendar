@@ -3,6 +3,7 @@ package proposalcli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -425,6 +426,7 @@ func TestAuditFix_M1_CLIAndInboxRecordExactChannelsAndAuditStatus(t *testing.T) 
 		return ""
 	}
 
+	idByProg := make(map[string]string)
 	for _, prog := range []string{"crolendar", "crolendar-inbox"} {
 		var out, errBuf bytes.Buffer
 		k8sOut := filepath.Join(workDir, prog+".yaml")
@@ -438,6 +440,7 @@ func TestAuditFix_M1_CLIAndInboxRecordExactChannelsAndAuditStatus(t *testing.T) 
 			t.Fatalf("%s propose failed: %s", prog, errBuf.String())
 		}
 		id := extractID(out.String())
+		idByProg[prog] = id
 		out.Reset()
 		errBuf.Reset()
 		if rc := RunSubcommandWithOptions(context.Background(), prog, "set-k8s-output", []string{
@@ -462,35 +465,90 @@ func TestAuditFix_M1_CLIAndInboxRecordExactChannelsAndAuditStatus(t *testing.T) 
 		}
 	}
 
+	// Exact per-record JSON verification (a cli<->inbox swap MUST fail).
 	raw, err := os.ReadFile(auditPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(raw)
-	if strings.Contains(text, `"channel":"system"`) {
-		t.Fatalf("M-1: CLI/inbox actions must never fall through to channel=system:\n%s", text)
+	wantChByTarget := map[string]string{
+		"proposal:" + idByProg["crolendar"]:       core.AuditChannelCLI,
+		"proposal:" + idByProg["crolendar-inbox"]: core.AuditChannelInbox,
 	}
-	for _, want := range []string{
-		`"event":"proposal.created"`,
-		`"event":"proposal.action_intent"`,
-		`"event":"proposal.k8s_output_set"`,
-		`"event":"proposal.approved"`,
-		`"event":"proposal.exported"`,
-		`"event":"proposal.export_removed"`,
-		`"channel":"cli"`,
-		`"channel":"inbox"`,
-	} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("M-1: expected %s in audit log:\n%s", want, text)
+	seenEventsByChannel := make(map[string]map[string]bool)
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec core.SecurityAuditRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode audit line %q: %v", line, err)
+		}
+		wantCh, ok := wantChByTarget[rec.TargetRef]
+		if !ok {
+			t.Fatalf("M-1: unexpected target_ref %q in record %+v", rec.TargetRef, rec)
+		}
+		if rec.Channel != wantCh {
+			t.Fatalf("M-1: record %s for %s had channel %q, want %q", rec.Event, rec.TargetRef, rec.Channel, wantCh)
+		}
+		if seenEventsByChannel[rec.Channel] == nil {
+			seenEventsByChannel[rec.Channel] = make(map[string]bool)
+		}
+		seenEventsByChannel[rec.Channel][rec.Event] = true
+	}
+	for _, ch := range []string{core.AuditChannelCLI, core.AuditChannelInbox} {
+		for _, ev := range []string{
+			core.AuditEventProposalCreated,
+			core.AuditEventProposalActionIntent,
+			core.AuditEventProposalK8sOutputSet,
+			core.AuditEventProposalApproved,
+			core.AuditEventProposalExported,
+			core.AuditEventProposalExportRemoved,
+		} {
+			if !seenEventsByChannel[ch][ev] {
+				t.Fatalf("M-1: missing %s:%s in parsed audit records: %+v", ch, ev, seenEventsByChannel)
+			}
 		}
 	}
 
-	// Verify `audit status` reports clean chain and sink path.
+	// Verify `audit status` reports file-derived status (no fake fresh-process zeros).
 	var statusOut, statusErr bytes.Buffer
 	if rc := RunSubcommandWithOptions(context.Background(), "crolendar", "audit", []string{"status"}, IOOptions{Stdout: &statusOut, Stderr: &statusErr}); rc != 0 {
 		t.Fatalf("audit status failed: rc=%d stderr=%s", rc, statusErr.String())
 	}
-	if !strings.Contains(statusOut.String(), "Chain status:  OK") || !strings.Contains(statusOut.String(), "orphan_intents=0") {
-		t.Fatalf("unexpected audit status output:\n%s", statusOut.String())
+	if !strings.Contains(statusOut.String(), "Active log:    present") ||
+		!strings.Contains(statusOut.String(), "Chain status:  OK") ||
+		!strings.Contains(statusOut.String(), "orphan_intents=0") ||
+		strings.Contains(statusOut.String(), "Process stats:") {
+		t.Fatalf("R-2: unexpected audit status output:\n%s", statusOut.String())
+	}
+}
+
+func TestAuditFix_R2_AuditStatusReflectsCustomSinkAndNoFakeZeroCounters(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	customDir := t.TempDir()
+	customPath := filepath.Join(customDir, "custom_audit.jsonl")
+
+	l := core.NewSecurityAuditLogger(customPath)
+	for i := 0; i < 2; i++ {
+		if err := l.Emit(core.SecurityAuditInput{
+			Event:     core.AuditEventProposalCreated,
+			Outcome:   core.AuditOutcomeSuccess,
+			Channel:   core.AuditChannelCLI,
+			TargetRef: "proposal:p-custom",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Default XDG sink is empty, while customPath has 2 verified records.
+	var out, errBuf bytes.Buffer
+	rc := RunSubcommandWithOptions(context.Background(), "crolendar", "audit", []string{"status", "--audit-log", customPath}, IOOptions{Stdout: &out, Stderr: &errBuf})
+	if rc != 0 {
+		t.Fatalf("R-2: audit status --audit-log failed rc=%d stderr=%s", rc, errBuf.String())
+	}
+	got := out.String()
+	if !strings.Contains(got, customPath) || !strings.Contains(got, "Active log:    present") || !strings.Contains(got, "2 event(s)") || strings.Contains(got, "Process stats:") {
+		t.Fatalf("R-2: audit status --audit-log must reflect custom sink without fake process counters:\n%s", got)
 	}
 }

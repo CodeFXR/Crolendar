@@ -126,6 +126,7 @@ func (s *Server) handleListEvents(ctx context.Context, req *mcp.CallToolRequest,
 		pCtx, cancel := context.WithTimeout(ctx, mcpProposalToolTimeout)
 		defer cancel()
 		ps, pWarns, pErr := store.ListContext(pCtx)
+		warns = append(warns, store.ConsumeAuditWarnings()...)
 		if pErr != nil {
 			partial = true
 			warns = append(warns, fmt.Sprintf("proposals store: %s", core.FormatSafeError(pErr)))

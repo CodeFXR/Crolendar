@@ -62,16 +62,40 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 
 	resolvedCfg, cfgErr := core.ResolveConfigPath(*cfgPath)
 	var cfgData core.ConfigData
-	if cfgErr == nil && resolvedCfg != "" {
-		if loaded, _, lErr := core.LoadConfigFull(resolvedCfg); lErr == nil {
-			cfgData = loaded
-		} else if strings.TrimSpace(*cfgPath) != "" {
-			fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(lErr))
+	var extraWarnings []string
+	if cfgErr != nil {
+		if strings.TrimSpace(*cfgPath) != "" {
+			fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(cfgErr))
 			return 1
 		}
-	} else if strings.TrimSpace(*cfgPath) != "" && cfgErr != nil {
-		fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(cfgErr))
-		return 1
+	} else if resolvedCfg != "" {
+		loaded, cfgWarns, lErr := core.LoadConfigFull(resolvedCfg)
+		if lErr != nil {
+			if auditErr := core.DefaultSecurityAuditLogger().Emit(core.SecurityAuditInput{
+				Event:      core.AuditEventConfigWritePaused,
+				Outcome:    core.AuditOutcomeDenied,
+				Channel:    core.AuditChannelCLI,
+				ReasonCode: "config_malformed",
+			}); auditErr != nil {
+				fmt.Fprintf(stderr, "WARNING: security audit write failed (config.write_paused): %s\n", core.FormatSafeError(auditErr))
+			}
+			fmt.Fprintf(stderr, "crolendar events error: malformed config %s: %s\n", core.SanitizeText(resolvedCfg), core.FormatSafeError(lErr))
+			return 1
+		}
+		if loaded.HostsCorrupt || loaded.KubeContextCorrupt || loaded.MCPCronTitleModeCorrupt {
+			if auditErr := core.DefaultSecurityAuditLogger().Emit(core.SecurityAuditInput{
+				Event:      core.AuditEventConfigWritePaused,
+				Outcome:    core.AuditOutcomeDenied,
+				Channel:    core.AuditChannelCLI,
+				ReasonCode: "config_malformed",
+			}); auditErr != nil {
+				fmt.Fprintf(stderr, "WARNING: security audit write failed (config.write_paused): %s\n", core.FormatSafeError(auditErr))
+			}
+			fmt.Fprintf(stderr, "crolendar events error: malformed config field in %s; fix config file before querying events\n", core.SanitizeText(resolvedCfg))
+			return 1
+		}
+		cfgData = loaded
+		extraWarnings = append(extraWarnings, cfgWarns...)
 	}
 
 	sshHosts := make([]string, 0, len(cfgData.Hosts))
@@ -84,6 +108,7 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 		K8sFactory:    k8sprovider.NewProvider,
 		JobsPath:      strings.TrimSpace(*jobsPath),
 		ProposalsPath: strings.TrimSpace(*proposalsPath),
+		AuditLogger:   core.DefaultSecurityAuditLogger(),
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(err))
@@ -99,8 +124,15 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 	res := loader.Load(callCtx)
 
 	var proposals []core.Proposal
-	if store, sErr := core.NewProposalStore(strings.TrimSpace(*proposalsPath)); sErr == nil {
-		if ps, _, lErr := store.ListContext(callCtx); lErr == nil {
+	if store, sErr := core.NewProposalStore(strings.TrimSpace(*proposalsPath)); sErr != nil {
+		extraWarnings = append(extraWarnings, fmt.Sprintf("proposals store: %s", core.FormatSafeError(sErr)))
+	} else {
+		ps, pWarns, lErr := store.ListContext(callCtx)
+		extraWarnings = append(extraWarnings, pWarns...)
+		extraWarnings = append(extraWarnings, store.ConsumeAuditWarnings()...)
+		if lErr != nil {
+			extraWarnings = append(extraWarnings, fmt.Sprintf("proposals store: %s", core.FormatSafeError(lErr)))
+		} else {
 			proposals = ps
 		}
 	}
@@ -137,6 +169,13 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 		Limit:               *limit,
 		ScrubProposalTitles: titleMode != core.MCPCronTitleFull,
 	})
+	if len(extraWarnings) > 0 {
+		for _, w := range extraWarnings {
+			if clean := core.SanitizeText(w); clean != "" {
+				stream.Warnings = append(stream.Warnings, clean)
+			}
+		}
+	}
 
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
@@ -150,6 +189,9 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 
 	if len(stream.Events) == 0 && len(stream.SourceHealth) == 0 {
 		fmt.Fprintf(stdout, "No events since %s.\n", stream.Since)
+		for _, w := range stream.Warnings {
+			fmt.Fprintf(stderr, "warning: %s\n", core.SanitizeText(w))
+		}
 		return 0
 	}
 	for _, ev := range stream.Events {

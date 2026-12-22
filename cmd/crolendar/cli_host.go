@@ -279,6 +279,9 @@ func saveInitializedHost(configPath, target, label string) error {
 	app := core.NewAppState(nil, nil)
 	app.AttachConfigStoreWithChannel(store, core.AuditChannelCLI)
 	if app.ConfigLoadFailed {
+		if len(app.ConfigWarnings) > 0 {
+			return fmt.Errorf("refusing to modify malformed config file (%s; warnings: %s)", app.ConfigErr, strings.Join(app.ConfigWarnings, "; "))
+		}
 		return fmt.Errorf("refusing to modify malformed config file (%s)", app.ConfigErr)
 	}
 	if _, err := app.UpsertConfigHost(target, label); err != nil {

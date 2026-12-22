@@ -970,3 +970,57 @@ func TestAuditFix_L4_QuarantinedProposalEmitsAuditEvent(t *testing.T) {
 		t.Fatalf("L-4: verifier failed: %v", err)
 	}
 }
+
+func TestAuditFix_R2_ConsecutiveAuditWarningsAccumulateWithoutOverwrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("0644 mode check is unix-specific")
+	}
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	workDir := t.TempDir()
+	propPath := filepath.Join(workDir, "proposals.json")
+	store, err := NewProposalStore(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create one proposal so security_audit.jsonl exists, then sabotage it with 0644.
+	p1, err := store.Propose(ProposeInput{
+		Title: "Seed", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 4 * * *", Target: ExportTargetSystemd, Proposer: "user", Channel: AuditChannelCLI,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditPath, err := ResolveSecurityAuditPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(auditPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger TWO consecutive non-required audit emit failures without draining between them:
+	// 1. Propose (proposal.created fails on 0644)
+	// 2. Approve with wrong hash (proposal.integrity_denied fails on 0644)
+	if _, err := store.Propose(ProposeInput{
+		Title: "Second", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 5 * * *", Target: ExportTargetSystemd, Proposer: "user", Channel: AuditChannelCLI,
+	}); err != nil {
+		t.Fatalf("Propose should succeed with non-required audit warning, got: %v", err)
+	}
+	approver, _ := NewHumanApprover("cli")
+	_, mismatchErr := store.Approve(approver, p1.ID, strings.Repeat("0", 64))
+	if mismatchErr == nil || !strings.Contains(mismatchErr.Error(), "security audit warning") {
+		t.Fatalf("R-2: expected hash mismatch error to surface audit warning inline, got: %v", mismatchErr)
+	}
+
+	warns := store.ConsumeAuditWarnings()
+	if len(warns) != 2 {
+		t.Fatalf("R-2: expected 2 accumulated audit warnings (no single-slot overwrite), got %d: %v", len(warns), warns)
+	}
+	if !strings.Contains(warns[0], AuditEventProposalCreated) || !strings.Contains(warns[1], AuditEventProposalIntegrityDenied) {
+		t.Fatalf("R-2: expected [proposal.created, proposal.integrity_denied] warnings, got: %v", warns)
+	}
+	if rem := store.ConsumeAuditWarnings(); len(rem) != 0 {
+		t.Fatalf("R-2: expected ConsumeAuditWarnings to clear queue, got %v", rem)
+	}
+}

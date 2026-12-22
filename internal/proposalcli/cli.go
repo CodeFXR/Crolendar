@@ -119,7 +119,7 @@ func surfaceStoreAuditWarning(store *core.ProposalStore, stderr io.Writer) {
 	if store == nil || stderr == nil {
 		return
 	}
-	if w := store.ConsumeAuditWarning(); w != "" {
+	for _, w := range store.ConsumeAuditWarnings() {
 		fmt.Fprintf(stderr, "WARNING: %s\n", core.SanitizeText(w))
 	}
 }
@@ -171,16 +171,32 @@ func runAuditCLI(prog string, args []string, stdout, stderr io.Writer) int {
 	}
 	res, err := core.VerifySecurityAuditLog(*auditPath)
 	if sub == "status" {
-		h := core.DefaultSecurityAuditLogger().Health()
-		fmt.Fprintf(stdout, "Audit sink:    %s\n", core.SanitizeText(resolved))
-		fmt.Fprintf(stdout, "Process stats: written=%d write_errors=%d dropped=%d schema_errors=%d", h.Written, h.WriteErrors, h.Dropped, h.SchemaErrors)
-		if h.LastErrorCode != "" {
-			fmt.Fprintf(stdout, " last_error=%s", core.SanitizeText(h.LastErrorCode))
+		describeAuditFile := func(p string) string {
+			info, lErr := os.Lstat(p)
+			if lErr != nil {
+				if os.IsNotExist(lErr) {
+					return "absent"
+				}
+				return fmt.Sprintf("unreadable (%s)", core.FormatSafeError(lErr))
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "REFUSED (symlink)"
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Sprintf("REFUSED (non-regular %s)", info.Mode().Type().String())
+			}
+			return fmt.Sprintf("present (%d bytes, mode %04o)", info.Size(), info.Mode().Perm())
 		}
-		fmt.Fprintln(stdout)
+		fmt.Fprintf(stdout, "Audit sink:    %s\n", core.SanitizeText(resolved))
+		fmt.Fprintf(stdout, "Active log:    %s\n", describeAuditFile(resolved))
+		fmt.Fprintf(stdout, "Backup (.1):   %s\n", describeAuditFile(resolved+".1"))
 		if err != nil {
 			fmt.Fprintf(stderr, "Chain status:  FAILED (%s)\n", core.FormatSafeError(err))
 			return 1
+		}
+		if res.FilesChecked == 0 || res.EventsVerified == 0 {
+			fmt.Fprintf(stdout, "Chain status:  OK (no records yet)\n")
+			return 0
 		}
 		fmt.Fprintf(stdout, "Chain status:  OK (%d event(s) across %d file(s), seq %d..%d, orphan_intents=%d)\n",
 			res.EventsVerified, res.FilesChecked, res.FirstSeq, res.LastSeq, res.OrphanIntents)
@@ -404,6 +420,7 @@ func runProposalsList(ctx context.Context, prog string, args []string, stdout, s
 		return 1
 	}
 	ps, warns, err := store.ListContext(ctx)
+	surfaceStoreAuditWarning(store, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s proposals error: %s\n", prog, core.FormatSafeError(err))
 		return 1
@@ -516,6 +533,7 @@ func runShowProposalCLI(ctx context.Context, prog string, args []string, stdout,
 		return 1
 	}
 	prop, err := store.GetContext(ctx, fs.Arg(0))
+	surfaceStoreAuditWarning(store, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s show-proposal error: %s\n", prog, core.FormatSafeError(err))
 		return 1

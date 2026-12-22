@@ -879,12 +879,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case proposalActionMsg:
 		m.view.inboxWorking = false
+		warnSuffix := ""
+		if len(msg.auditWarnings) > 0 {
+			warnSuffix = " | WARNING: " + core.SanitizeText(strings.Join(msg.auditWarnings, "; "))
+		}
 		if msg.err != nil {
-			m.view.inboxError = core.SanitizeText(msg.err.Error())
+			m.view.inboxError = core.SanitizeText(msg.err.Error()) + warnSuffix
 			m.view.inboxNotice = ""
 		} else {
 			m.view.inboxError = ""
-			m.view.inboxNotice = core.SanitizeText(msg.summary)
+			m.view.inboxNotice = core.SanitizeText(msg.summary) + warnSuffix
 		}
 		var cmds []tea.Cmd
 		if m.app.ProposalStore != nil {

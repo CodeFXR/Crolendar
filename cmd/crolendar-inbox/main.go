@@ -26,7 +26,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  crolendar-inbox reject [--reason <text>] <proposal-id>")
 	fmt.Fprintln(w, "  crolendar-inbox withdraw <proposal-id>")
 	fmt.Fprintln(w, "  crolendar-inbox remove-export [--force-drift] <proposal-id>")
-	fmt.Fprintln(w, "  crolendar-inbox audit verify [--audit-log <path>]")
+	fmt.Fprintln(w, "  crolendar-inbox audit verify|status [--audit-log <path>]")
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
