@@ -5,6 +5,9 @@ import (
 	"context"
 	"debug/buildinfo"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -509,5 +512,85 @@ func TestPreV030_DumpCustomProposalsPathNoSplitBrain(t *testing.T) {
 	}
 	if !foundOwn {
 		t.Fatalf("expected custom --proposals exported k8s_yaml job to appear in OwnJobsProvider dump jobs (no split-brain), got %+v", env.Jobs)
+	}
+}
+
+func TestAuditFix_CoreZeroWriteReachability(t *testing.T) {
+	// 1. Static AST guard: cmd/crolendar-core non-test sources must never
+	// reference security audit emitters, ProposalStore, or HumanApprover.
+	fset := token.NewFileSet()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbidden := map[string]bool{
+		"SecurityAuditLogger":        true,
+		"NewSecurityAuditLogger":     true,
+		"DefaultSecurityAuditLogger": true,
+		"EmitSecurityAudit":          true,
+		"NewProposalStore":           true,
+		"HumanApprover":              true,
+		"NewHumanApprover":           true,
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				if forbidden[sel.Sel.Name] {
+					t.Errorf("crolendar-core zero-write guard: %s references forbidden symbol %s", name, sel.Sel.Name)
+				}
+			}
+			return true
+		})
+	}
+
+	// 2. Runtime zero-write guard: running --dump against a proposals.json
+	// containing a quarantined entry must create ZERO files anywhere in XDG or
+	// the proposals directory (no security_audit.jsonl, no .lock files).
+	tmp := t.TempDir()
+	xdgDir := filepath.Join(tmp, "xdg")
+	if err := os.MkdirAll(xdgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	propDir := filepath.Join(tmp, "props")
+	if err := os.MkdirAll(propDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	propPath := filepath.Join(propDir, "proposals.json")
+	if err := os.WriteFile(propPath, []byte(`{"schema_version":1,"proposals":[{"id":"p-bad0001","state":"invalid_state"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyCron := filepath.Join(tmp, "empty.crontab")
+	if err := os.WriteFile(emptyCron, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	rc := run([]string{"--dump", "--crontab", emptyCron, "--systemd", "off", "--proposals", propPath}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("crolendar-core --dump failed rc=%d stderr=%q", rc, stderr.String())
+	}
+
+	xdgEntries, err := os.ReadDir(xdgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(xdgEntries) != 0 {
+		t.Fatalf("crolendar-core zero-write violation: created entries in XDG_CONFIG_HOME: %v", xdgEntries)
+	}
+	propEntries, err := os.ReadDir(propDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(propEntries) != 1 || propEntries[0].Name() != "proposals.json" {
+		t.Fatalf("crolendar-core zero-write violation: unexpected files in proposals dir: %v", propEntries)
 	}
 }

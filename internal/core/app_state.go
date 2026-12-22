@@ -52,12 +52,22 @@ func NewAppState(jobs []JobSpec, providers []JobProvider) AppState {
 	}
 }
 
-// AttachConfigStore loads persisted overrides and SSH hosts from store into AppState.
-// Corrupt or unreadable config files (or malformed hosts entries per HM-2) mark
-// ConfigLoadFailed so subsequent edits never clobber the user's file on disk.
+// AttachConfigStore loads persisted overrides and SSH hosts from store into AppState
+// under the TUI channel. Corrupt or unreadable config files (or malformed hosts
+// entries per HM-2) mark ConfigLoadFailed so subsequent edits never clobber the
+// user's file on disk.
 func (s *AppState) AttachConfigStore(store *ConfigStore) {
+	s.AttachConfigStoreWithChannel(store, AuditChannelTUI)
+}
+
+// AttachConfigStoreWithChannel loads persisted overrides and SSH hosts from store
+// into AppState, tagging any config.write_paused audit record with channel (M-1).
+func (s *AppState) AttachConfigStoreWithChannel(store *ConfigStore, channel string) {
 	if store == nil {
 		return
+	}
+	if normalizeAuditChannel(channel) == "" {
+		channel = AuditChannelSystem
 	}
 	s.ConfigStore = store
 	defer func() {
@@ -66,12 +76,14 @@ func (s *AppState) AttachConfigStore(store *ConfigStore) {
 			if s.ProposalStore != nil && s.ProposalStore.AuditLogger() != nil {
 				auditLogger = s.ProposalStore.AuditLogger()
 			}
-			_ = auditLogger.Emit(SecurityAuditInput{
+			if auditErr := auditLogger.Emit(SecurityAuditInput{
 				Event:      AuditEventConfigWritePaused,
 				Outcome:    AuditOutcomeDenied,
-				Channel:    AuditChannelTUI,
+				Channel:    channel,
 				ReasonCode: "config_malformed",
-			})
+			}); auditErr != nil {
+				s.ConfigWarnings = append(s.ConfigWarnings, fmt.Sprintf("security audit warning (config.write_paused): %s", FormatSafeError(auditErr)))
+			}
 		}
 	}()
 	data, warnings, err := store.LoadFull()

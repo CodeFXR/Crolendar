@@ -1497,3 +1497,49 @@ func TestAuditFix_M5_MCPAndProposalsSplitDirsConvergeToSingleSink(t *testing.T) 
 		}
 	}
 }
+
+func TestAuditFix_L3_MCPReadAuditRecordsActualOutcome(t *testing.T) {
+	dir := t.TempDir()
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	srv := NewServer(Options{
+		Version:      "0.3.0-test",
+		Loader:       core.NewProviderLoader(nil),
+		AuditReads:   true,
+		AuditLogPath: auditPath,
+	})
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	// 1. Failing call: explain_job on nonexistent job -> must record outcome=failure.
+	res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "explain_job",
+		Arguments: map[string]any{"source": "cron", "id": "does-not-exist"},
+	})
+	if err == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected explain_job error for nonexistent job")
+	}
+
+	// 2. Succeeding call: list_sources -> must record outcome=success.
+	_ = callToolJSON[ListSourcesOutput](t, sess, "list_sources", map[string]any{})
+
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	var sawExplainFail, sawSourcesOK bool
+	for _, line := range lines {
+		if strings.Contains(line, `"target_ref":"tool:explain_job"`) && strings.Contains(line, `"outcome":"failure"`) {
+			sawExplainFail = true
+		}
+		if strings.Contains(line, `"target_ref":"tool:list_sources"`) && strings.Contains(line, `"outcome":"success"`) {
+			sawSourcesOK = true
+		}
+	}
+	if !sawExplainFail || !sawSourcesOK {
+		t.Fatalf("L-3: expected tool:explain_job outcome=failure and tool:list_sources outcome=success:\n%s", string(raw))
+	}
+	if _, err := core.VerifySecurityAuditLog(auditPath); err != nil {
+		t.Fatalf("L-3: audit chain verify failed: %v", err)
+	}
+}

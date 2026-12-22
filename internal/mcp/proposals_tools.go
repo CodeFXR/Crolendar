@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -198,8 +199,12 @@ func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest,
 		K8sImage:      in.K8sImage,
 		K8sOutputPath: in.K8sOutputPath,
 		Proposer:      proposer,
+		Channel:       core.AuditChannelMCP,
 		Reason:        in.Reason,
 	})
+	if w := store.ConsumeAuditWarning(); w != "" {
+		fmt.Fprintf(os.Stderr, "crolendar mcp security audit warning: %s\n", core.SanitizeText(w))
+	}
 	if err != nil {
 		return nil, ProposeJobOutput{}, err
 	}
@@ -272,8 +277,8 @@ func sanitizeAuditHistory(hist []core.ProposalAuditEvent) []core.ProposalAuditEv
 	return out
 }
 
-func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolRequest, in ListProposalsInput) (*mcp.CallToolResult, ListProposalsOutput, error) {
-	s.emitReadAudit(req, "list_proposals")
+func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolRequest, in ListProposalsInput) (res *mcp.CallToolResult, out ListProposalsOutput, err error) {
+	defer func() { s.emitReadAudit(req, "list_proposals", err) }()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -321,7 +326,7 @@ func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolReque
 		}
 		matched = append(matched, summarizeProposalWithChecker(ctx, p, checker))
 	}
-	out := ListProposalsOutput{
+	out = ListProposalsOutput{
 		SchemaVersion: core.CurrentJobSpecSchemaVersion,
 		Proposals:     matched,
 		TotalMatched:  total,
@@ -331,8 +336,8 @@ func (s *Server) handleListProposals(ctx context.Context, req *mcp.CallToolReque
 	return nil, out, nil
 }
 
-func (s *Server) handleGetProposal(ctx context.Context, req *mcp.CallToolRequest, in GetProposalInput) (*mcp.CallToolResult, GetProposalOutput, error) {
-	s.emitReadAudit(req, "get_proposal")
+func (s *Server) handleGetProposal(ctx context.Context, req *mcp.CallToolRequest, in GetProposalInput) (res *mcp.CallToolResult, out GetProposalOutput, err error) {
+	defer func() { s.emitReadAudit(req, "get_proposal", err) }()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -353,7 +358,7 @@ func (s *Server) handleGetProposal(ctx context.Context, req *mcp.CallToolRequest
 	for _, r := range runs {
 		runStrs = append(runStrs, r.UTC().Format(time.RFC3339))
 	}
-	out := GetProposalOutput{
+	out = GetProposalOutput{
 		SchemaVersion: core.CurrentJobSpecSchemaVersion,
 		Proposal:      summarizeProposalWithChecker(ctx, prop, core.NewDriftChecker(core.ExportOptions{})),
 		HumanSchedule: core.HumanScheduleSummary(prop.Job),

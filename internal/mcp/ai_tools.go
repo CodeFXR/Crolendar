@@ -56,8 +56,8 @@ func (s *Server) registerAINativeTools(srv *mcp.Server, readOnlyAnn *mcp.ToolAnn
 	}, s.handleListEvents)
 }
 
-func (s *Server) handleExplainJob(ctx context.Context, req *mcp.CallToolRequest, in ExplainJobInput) (*mcp.CallToolResult, ExplainJobOutput, error) {
-	s.emitReadAudit(req, "explain_job")
+func (s *Server) handleExplainJob(ctx context.Context, req *mcp.CallToolRequest, in ExplainJobInput) (res *mcp.CallToolResult, out ExplainJobOutput, err error) {
+	defer func() { s.emitReadAudit(req, "explain_job", err) }()
 	src := clampFilter(in.Source)
 	id := clampFilter(in.ID)
 	if src == "" || id == "" {
@@ -88,7 +88,7 @@ func (s *Server) handleExplainJob(ctx context.Context, req *mcp.CallToolRequest,
 	expl := core.ExplainJob(*found, hist, s.nowFn(), in.HorizonDays)
 	warns := append([]string(nil), snap.warnings...)
 	warns = append(warns, expl.Warnings...)
-	out := ExplainJobOutput{
+	out = ExplainJobOutput{
 		JobExplanation: expl,
 		Partial:        snap.partial,
 		Warnings:       capWarnings(warns),
@@ -96,8 +96,8 @@ func (s *Server) handleExplainJob(ctx context.Context, req *mcp.CallToolRequest,
 	return nil, out, nil
 }
 
-func (s *Server) handleListEvents(ctx context.Context, req *mcp.CallToolRequest, in ListEventsInput) (*mcp.CallToolResult, ListEventsOutput, error) {
-	s.emitReadAudit(req, "list_events")
+func (s *Server) handleListEvents(ctx context.Context, req *mcp.CallToolRequest, in ListEventsInput) (res *mcp.CallToolResult, out ListEventsOutput, err error) {
+	defer func() { s.emitReadAudit(req, "list_events", err) }()
 	now := s.nowFn().UTC()
 
 	var since time.Time
@@ -138,7 +138,7 @@ func (s *Server) handleListEvents(ctx context.Context, req *mcp.CallToolRequest,
 		Limit:        in.Limit,
 	})
 
-	out := ListEventsOutput{
+	out = ListEventsOutput{
 		EventStreamResult: stream,
 		Partial:           partial,
 		Warnings:          capWarnings(warns),

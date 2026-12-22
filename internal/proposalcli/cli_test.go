@@ -384,3 +384,113 @@ func TestDreadLedgerWave0_AuditVerifyCLIAndTTYDenialLogging(t *testing.T) {
 		t.Fatalf("expected audit verify to fail on tampered log, got rc=%d stderr=%s", rcTamper, errBuf.String())
 	}
 }
+
+func TestAuditFix_M1_CLIAndInboxRecordExactChannelsAndAuditStatus(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	workDir := t.TempDir()
+	propPath := filepath.Join(workDir, "proposals.json")
+	auditPath, err := core.ResolveSecurityAuditPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ttyOpts := func(input string, out, errBuf *bytes.Buffer) IOOptions {
+		return IOOptions{
+			Stdin:  strings.NewReader(input),
+			Stdout: out,
+			Stderr: errBuf,
+			IsTTY:  func() bool { return true },
+		}
+	}
+
+	extractID := func(s string) string {
+		for _, f := range strings.Fields(s) {
+			if strings.HasPrefix(f, "p-") {
+				return f
+			}
+		}
+		return ""
+	}
+	extractHash := func(id string) string {
+		var out, errBuf bytes.Buffer
+		if rc := RunSubcommandWithOptions(context.Background(), "crolendar", "show-proposal", []string{"--proposals", propPath, id}, IOOptions{Stdout: &out, Stderr: &errBuf}); rc != 0 {
+			t.Fatalf("show-proposal %s failed: %s", id, errBuf.String())
+		}
+		for _, line := range strings.Split(out.String(), "\n") {
+			if strings.HasPrefix(line, "Hash:") {
+				return strings.TrimSpace(strings.TrimPrefix(line, "Hash:"))
+			}
+		}
+		return ""
+	}
+
+	for _, prog := range []string{"crolendar", "crolendar-inbox"} {
+		var out, errBuf bytes.Buffer
+		k8sOut := filepath.Join(workDir, prog+".yaml")
+		if rc := RunSubcommandWithOptions(context.Background(), prog, "propose", []string{
+			"--proposals", propPath,
+			"--title", "Channel Test " + prog,
+			"--command", "/usr/bin/true",
+			"--schedule", "0 4 * * *",
+			"--target", "k8s_yaml",
+		}, ttyOpts("", &out, &errBuf)); rc != 0 {
+			t.Fatalf("%s propose failed: %s", prog, errBuf.String())
+		}
+		id := extractID(out.String())
+		out.Reset()
+		errBuf.Reset()
+		if rc := RunSubcommandWithOptions(context.Background(), prog, "set-k8s-output", []string{
+			"--proposals", propPath, id, k8sOut,
+		}, ttyOpts("yes\n", &out, &errBuf)); rc != 0 {
+			t.Fatalf("%s set-k8s-output failed: %s", prog, errBuf.String())
+		}
+		hash := extractHash(id)
+		out.Reset()
+		errBuf.Reset()
+		if rc := RunSubcommandWithOptions(context.Background(), prog, "approve", []string{
+			"--proposals", propPath, "--hash", hash, id,
+		}, ttyOpts("yes\n", &out, &errBuf)); rc != 0 {
+			t.Fatalf("%s approve failed: %s", prog, errBuf.String())
+		}
+		out.Reset()
+		errBuf.Reset()
+		if rc := RunSubcommandWithOptions(context.Background(), prog, "remove-export", []string{
+			"--proposals", propPath, id,
+		}, ttyOpts("yes\n", &out, &errBuf)); rc != 0 {
+			t.Fatalf("%s remove-export failed: %s", prog, errBuf.String())
+		}
+	}
+
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if strings.Contains(text, `"channel":"system"`) {
+		t.Fatalf("M-1: CLI/inbox actions must never fall through to channel=system:\n%s", text)
+	}
+	for _, want := range []string{
+		`"event":"proposal.created"`,
+		`"event":"proposal.action_intent"`,
+		`"event":"proposal.k8s_output_set"`,
+		`"event":"proposal.approved"`,
+		`"event":"proposal.exported"`,
+		`"event":"proposal.export_removed"`,
+		`"channel":"cli"`,
+		`"channel":"inbox"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("M-1: expected %s in audit log:\n%s", want, text)
+		}
+	}
+
+	// Verify `audit status` reports clean chain and sink path.
+	var statusOut, statusErr bytes.Buffer
+	if rc := RunSubcommandWithOptions(context.Background(), "crolendar", "audit", []string{"status"}, IOOptions{Stdout: &statusOut, Stderr: &statusErr}); rc != 0 {
+		t.Fatalf("audit status failed: rc=%d stderr=%s", rc, statusErr.String())
+	}
+	if !strings.Contains(statusOut.String(), "Chain status:  OK") || !strings.Contains(statusOut.String(), "orphan_intents=0") {
+		t.Fatalf("unexpected audit status output:\n%s", statusOut.String())
+	}
+}

@@ -83,6 +83,19 @@ func loadProposalsCmd(ctx context.Context, store *core.ProposalStore, opts core.
 	}
 }
 
+func appendAuditWarn(summary string, store *core.ProposalStore) string {
+	if store == nil {
+		return summary
+	}
+	if w := store.ConsumeAuditWarning(); w != "" {
+		if summary == "" {
+			return "WARNING: " + w
+		}
+		return summary + " | WARNING: " + w
+	}
+	return summary
+}
+
 func approveExportProposalCmd(ctx context.Context, store *core.ProposalStore, id, expectedHash string, opts core.ExportOptions) tea.Cmd {
 	return func() tea.Msg {
 		approver, err := core.NewHumanApprover("tui")
@@ -96,7 +109,7 @@ func approveExportProposalCmd(ctx context.Context, store *core.ProposalStore, id
 		return proposalActionMsg{
 			action:  "approve",
 			prop:    p,
-			summary: fmt.Sprintf("Exported %s (%s)", p.ID, p.Target),
+			summary: appendAuditWarn(fmt.Sprintf("Exported %s (%s)", p.ID, p.Target), store),
 		}
 	}
 }
@@ -115,7 +128,7 @@ func retryExportProposalCmd(ctx context.Context, store *core.ProposalStore, id, 
 		return proposalActionMsg{
 			action:  "retry",
 			prop:    p,
-			summary: fmt.Sprintf("Exported %s (%s)", p.ID, p.Target),
+			summary: appendAuditWarn(fmt.Sprintf("Exported %s (%s)", p.ID, p.Target), store),
 		}
 	}
 }
@@ -127,7 +140,7 @@ func rejectProposalCmd(ctx context.Context, store *core.ProposalStore, id, reaso
 			return proposalActionMsg{action: "reject", err: err}
 		}
 		p, err := store.RejectContext(ctx, approver, id, reason)
-		return proposalActionMsg{action: "reject", prop: p, summary: fmt.Sprintf("Rejected %s", id), err: err}
+		return proposalActionMsg{action: "reject", prop: p, summary: appendAuditWarn(fmt.Sprintf("Rejected %s", id), store), err: err}
 	}
 }
 
@@ -138,7 +151,7 @@ func withdrawProposalCmd(ctx context.Context, store *core.ProposalStore, id stri
 			return proposalActionMsg{action: "withdraw", err: err}
 		}
 		p, err := store.WithdrawContext(ctx, approver, id)
-		return proposalActionMsg{action: "withdraw", prop: p, summary: fmt.Sprintf("Withdrew %s", id), err: err}
+		return proposalActionMsg{action: "withdraw", prop: p, summary: appendAuditWarn(fmt.Sprintf("Withdrew %s", id), store), err: err}
 	}
 }
 
@@ -149,7 +162,7 @@ func removeExportProposalCmd(ctx context.Context, store *core.ProposalStore, id 
 			return proposalActionMsg{action: "remove", err: err}
 		}
 		p, summary, err := store.RemoveExport(ctx, approver, id, opts)
-		return proposalActionMsg{action: "remove", prop: p, summary: summary, err: err}
+		return proposalActionMsg{action: "remove", prop: p, summary: appendAuditWarn(summary, store), err: err}
 	}
 }
 
@@ -162,11 +175,12 @@ func createUserProposalCmd(ctx context.Context, store *core.ProposalStore, title
 			ScheduleExpr: schedule,
 			Target:       target,
 			Proposer:     "user",
+			Channel:      core.AuditChannelTUI,
 		})
 		return proposalActionMsg{
 			action:  "propose",
 			prop:    p,
-			summary: fmt.Sprintf("Created pending proposal %s — review and press [a] to approve", p.ID),
+			summary: appendAuditWarn(fmt.Sprintf("Created pending proposal %s — review and press [a] to approve", p.ID), store),
 			err:     err,
 		}
 	}
@@ -182,7 +196,7 @@ func setK8sOutputPathCmd(ctx context.Context, store *core.ProposalStore, id, out
 		return proposalActionMsg{
 			action:  "k8s_path",
 			prop:    p,
-			summary: fmt.Sprintf("Confirmed output path for %s (content hash updated)", id),
+			summary: appendAuditWarn(fmt.Sprintf("Confirmed output path for %s (content hash updated)", id), store),
 			err:     err,
 		}
 	}

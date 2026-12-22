@@ -108,31 +108,50 @@ func auditChannelForProg(prog string) string {
 	return core.AuditChannelCLI
 }
 
-func emitCLITTYDenied(prog, propID, reasonCode string) {
+func approverClientKindForProg(prog string) string {
+	if prog == "crolendar-inbox" {
+		return "inbox"
+	}
+	return "cli"
+}
+
+func surfaceStoreAuditWarning(store *core.ProposalStore, stderr io.Writer) {
+	if store == nil || stderr == nil {
+		return
+	}
+	if w := store.ConsumeAuditWarning(); w != "" {
+		fmt.Fprintf(stderr, "WARNING: %s\n", core.SanitizeText(w))
+	}
+}
+
+func emitCLITTYDenied(prog, propID, reasonCode string, stderr io.Writer) {
 	l := core.DefaultSecurityAuditLogger()
 	targetRef := ""
 	if strings.TrimSpace(propID) != "" {
 		targetRef = "proposal:" + core.SanitizeText(strings.TrimSpace(propID))
 	}
-	_ = l.Emit(core.SecurityAuditInput{
+	if err := l.Emit(core.SecurityAuditInput{
 		Event:      core.AuditEventCLITTYDenied,
 		Outcome:    core.AuditOutcomeDenied,
 		Channel:    auditChannelForProg(prog),
 		TargetRef:  targetRef,
 		ReasonCode: reasonCode,
-	})
+	}); err != nil && stderr != nil {
+		fmt.Fprintf(stderr, "WARNING: security audit write failed (cli.tty_denied): %s\n", core.FormatSafeError(err))
+	}
 }
 
 func runAuditCLI(prog string, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprintf(stdout, "Usage:\n  %s audit verify [--audit-log <path>]\n", prog)
+		fmt.Fprintf(stdout, "Usage:\n  %s audit verify [--audit-log <path>]\n  %s audit status [--audit-log <path>]\n", prog, prog)
 		return 0
 	}
-	if args[0] != "verify" {
-		fmt.Fprintf(stderr, "%s audit error: unknown subcommand %q (expected: verify)\n", prog, core.SanitizeText(args[0]))
+	if args[0] != "verify" && args[0] != "status" {
+		fmt.Fprintf(stderr, "%s audit error: unknown subcommand %q (expected: verify or status)\n", prog, core.SanitizeText(args[0]))
 		return 2
 	}
-	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
+	sub := args[0]
+	fs := flag.NewFlagSet("audit "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	auditPath := fs.String("audit-log", "", "Path to security_audit.jsonl (default: $XDG_CONFIG_HOME/crolendar/security_audit.jsonl)")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -142,31 +161,56 @@ func runAuditCLI(prog string, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "%s audit verify error: unexpected positional arguments\n", prog)
+		fmt.Fprintf(stderr, "%s audit %s error: unexpected positional arguments\n", prog, sub)
 		return 2
 	}
+	resolved, rErr := core.ResolveSecurityAuditPath(*auditPath)
+	if rErr != nil {
+		fmt.Fprintf(stderr, "%s audit %s error: %s\n", prog, sub, core.FormatSafeError(rErr))
+		return 1
+	}
 	res, err := core.VerifySecurityAuditLog(*auditPath)
+	if sub == "status" {
+		h := core.DefaultSecurityAuditLogger().Health()
+		fmt.Fprintf(stdout, "Audit sink:    %s\n", core.SanitizeText(resolved))
+		fmt.Fprintf(stdout, "Process stats: written=%d write_errors=%d dropped=%d schema_errors=%d", h.Written, h.WriteErrors, h.Dropped, h.SchemaErrors)
+		if h.LastErrorCode != "" {
+			fmt.Fprintf(stdout, " last_error=%s", core.SanitizeText(h.LastErrorCode))
+		}
+		fmt.Fprintln(stdout)
+		if err != nil {
+			fmt.Fprintf(stderr, "Chain status:  FAILED (%s)\n", core.FormatSafeError(err))
+			return 1
+		}
+		fmt.Fprintf(stdout, "Chain status:  OK (%d event(s) across %d file(s), seq %d..%d, orphan_intents=%d)\n",
+			res.EventsVerified, res.FilesChecked, res.FirstSeq, res.LastSeq, res.OrphanIntents)
+		return 0
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "%s audit verify FAILED: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	if res.FilesChecked == 0 || res.EventsVerified == 0 {
-		fmt.Fprintf(stdout, "OK: no security audit records present yet.\n")
+		fmt.Fprintf(stdout, "OK: no security audit records present yet (%s).\n", core.SanitizeText(resolved))
 		return 0
 	}
 	scopeNote := "unbroken SHA-256 chain from genesis"
 	if res.TruncatedHistory {
 		scopeNote = fmt.Sprintf("unbroken SHA-256 chain from rotation tombstone seq %d (older archive already rotated out)", res.FirstSeq)
 	}
-	fmt.Fprintf(stdout, "OK: verified %d event(s) across %d file(s) (seq %d..%d, %s; local tamper-evidence only, same-user full rewrite not prevented).\n",
-		res.EventsVerified, res.FilesChecked, res.FirstSeq, res.LastSeq, scopeNote)
+	orphanNote := ""
+	if res.OrphanIntents > 0 {
+		orphanNote = fmt.Sprintf("; WARNING: %d orphan intent record(s) without completion (possible interrupted action)", res.OrphanIntents)
+	}
+	fmt.Fprintf(stdout, "OK: verified %d event(s) across %d file(s) (seq %d..%d, %s%s; local tamper-evidence only, verifies consistency not completeness).\n",
+		res.EventsVerified, res.FilesChecked, res.FirstSeq, res.LastSeq, scopeNote, orphanNote)
 	return 0
 }
 
 func requireInteractiveConfirm(prog, action, propPath, propID, prompt string, opts IOOptions) bool {
 	_ = propPath
 	if !opts.IsTTY() {
-		emitCLITTYDenied(prog, propID, "non_tty")
+		emitCLITTYDenied(prog, propID, "non_tty", opts.Stderr)
 		fmt.Fprintf(opts.Stderr, "%s %s error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog, action)
 		return false
 	}
@@ -174,12 +218,12 @@ func requireInteractiveConfirm(prog, action, propPath, propID, prompt string, op
 	r := bufio.NewReader(io.LimitReader(opts.Stdin, 4096))
 	line, err := r.ReadString('\n')
 	if err != nil && strings.TrimSpace(line) == "" {
-		emitCLITTYDenied(prog, propID, "operator_declined")
+		emitCLITTYDenied(prog, propID, "operator_declined", opts.Stderr)
 		fmt.Fprintf(opts.Stderr, "%s %s aborted: confirmation not given\n", prog, action)
 		return false
 	}
 	if strings.ToLower(strings.TrimSpace(line)) != "yes" {
-		emitCLITTYDenied(prog, propID, "operator_declined")
+		emitCLITTYDenied(prog, propID, "operator_declined", opts.Stderr)
 		fmt.Fprintf(opts.Stderr, "%s %s aborted: type 'yes' to confirm\n", prog, action)
 		return false
 	}
@@ -437,8 +481,10 @@ func runProposeCLI(ctx context.Context, prog string, args []string, stdout, stde
 		K8sImage:      *k8sImage,
 		K8sOutputPath: *k8sOut,
 		Proposer:      "user",
+		Channel:       auditChannelForProg(prog),
 		Reason:        *reason,
 	})
+	surfaceStoreAuditWarning(store, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s propose error: %s\n", prog, core.FormatSafeError(err))
 		return 1
@@ -536,7 +582,7 @@ func runSetK8sOutputCLI(ctx context.Context, prog string, args []string, opts IO
 	propID := fs.Arg(0)
 	outPath := fs.Arg(1)
 	if !opts.IsTTY() {
-		emitCLITTYDenied(prog, propID, "non_tty")
+		emitCLITTYDenied(prog, propID, "non_tty", opts.Stderr)
 		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog)
 		return 1
 	}
@@ -545,7 +591,7 @@ func runSetK8sOutputCLI(ctx context.Context, prog string, args []string, opts IO
 		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
-	approver, err := core.NewHumanApprover("cli")
+	approver, err := core.NewHumanApprover(approverClientKindForProg(prog))
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %s\n", prog, core.FormatSafeError(err))
 		return 1
@@ -560,6 +606,7 @@ func runSetK8sOutputCLI(ctx context.Context, prog string, args []string, opts IO
 		return 1
 	}
 	prop, err := store.SetK8sOutputPathContext(ctx, approver, propID, outPath)
+	surfaceStoreAuditWarning(store, opts.Stderr)
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: %s\n", prog, core.FormatSafeError(err))
 		return 1
@@ -594,7 +641,7 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 	}
 	propID := fs.Arg(0)
 	if !opts.IsTTY() {
-		emitCLITTYDenied(prog, propID, "non_tty")
+		emitCLITTYDenied(prog, propID, "non_tty", opts.Stderr)
 		fmt.Fprintf(opts.Stderr, "%s approve error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog)
 		return 1
 	}
@@ -603,7 +650,7 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 		fmt.Fprintf(opts.Stderr, "%s approve error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
-	approver, err := core.NewHumanApprover("cli")
+	approver, err := core.NewHumanApprover(approverClientKindForProg(prog))
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "%s approve error: %s\n", prog, core.FormatSafeError(err))
 		return 1
@@ -630,6 +677,7 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 		return 1
 	}
 	prop, err := store.ApproveAndExport(ctx, approver, propID, hashClean, exportOpts)
+	surfaceStoreAuditWarning(store, opts.Stderr)
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "%s approve/export failed: %s\n", prog, core.FormatSafeError(err))
 		if prop.Export != nil && prop.Export.FailedStep != "" {
@@ -669,12 +717,13 @@ func runRejectCLI(ctx context.Context, prog string, args []string, stdout, stder
 		fmt.Fprintf(stderr, "%s reject error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
-	approver, err := core.NewHumanApprover("cli")
+	approver, err := core.NewHumanApprover(approverClientKindForProg(prog))
 	if err != nil {
 		fmt.Fprintf(stderr, "%s reject error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	prop, err := store.RejectContext(ctx, approver, fs.Arg(0), *reason)
+	surfaceStoreAuditWarning(store, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s reject error: %s\n", prog, core.FormatSafeError(err))
 		return 1
@@ -702,12 +751,13 @@ func runWithdrawCLI(ctx context.Context, prog string, args []string, stdout, std
 		fmt.Fprintf(stderr, "%s withdraw error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
-	approver, err := core.NewHumanApprover("cli")
+	approver, err := core.NewHumanApprover(approverClientKindForProg(prog))
 	if err != nil {
 		fmt.Fprintf(stderr, "%s withdraw error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	prop, err := store.WithdrawContext(ctx, approver, fs.Arg(0))
+	surfaceStoreAuditWarning(store, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s withdraw error: %s\n", prog, core.FormatSafeError(err))
 		return 1
@@ -733,7 +783,7 @@ func runRemoveExportCLI(ctx context.Context, prog string, args []string, opts IO
 	}
 	propID := fs.Arg(0)
 	if !opts.IsTTY() {
-		emitCLITTYDenied(prog, propID, "non_tty")
+		emitCLITTYDenied(prog, propID, "non_tty", opts.Stderr)
 		fmt.Fprintf(opts.Stderr, "%s remove-export error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog)
 		return 1
 	}
@@ -742,7 +792,7 @@ func runRemoveExportCLI(ctx context.Context, prog string, args []string, opts IO
 		fmt.Fprintf(opts.Stderr, "%s remove-export error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
-	approver, err := core.NewHumanApprover("cli")
+	approver, err := core.NewHumanApprover(approverClientKindForProg(prog))
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "%s remove-export error: %s\n", prog, core.FormatSafeError(err))
 		return 1
@@ -758,6 +808,7 @@ func runRemoveExportCLI(ctx context.Context, prog string, args []string, opts IO
 		return 1
 	}
 	_, summary, err := store.RemoveExport(ctx, approver, propID, core.ExportOptions{ForceDrift: *forceDrift})
+	surfaceStoreAuditWarning(store, opts.Stderr)
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "%s remove-export error: %s\n", prog, core.FormatSafeError(err))
 		return 1

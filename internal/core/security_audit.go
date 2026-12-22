@@ -72,6 +72,7 @@ const (
 	AuditEventLogRotated              = "audit.log_rotated"
 	AuditEventTailRecovered           = "audit.tail_recovered"
 	AuditEventProposalCreated         = "proposal.created"
+	AuditEventProposalActionIntent    = "proposal.action_intent"
 	AuditEventProposalApproved        = "proposal.approved"
 	AuditEventProposalExported        = "proposal.exported"
 	AuditEventProposalExportFailed    = "proposal.export_failed"
@@ -96,6 +97,7 @@ var securityAuditCatalog = map[string]auditEventPolicy{
 	AuditEventLogRotated:              {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
 	AuditEventTailRecovered:           {AuditRequired: true, DefaultSeverity: AuditSeverityWarn},
 	AuditEventProposalCreated:         {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
+	AuditEventProposalActionIntent:    {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
 	AuditEventProposalApproved:        {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
 	AuditEventProposalExported:        {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
 	AuditEventProposalExportFailed:    {AuditRequired: true, DefaultSeverity: AuditSeverityWarn},
@@ -132,6 +134,9 @@ type SecurityAuditRecord struct {
 	ReasonCode            string `json:"reason_code,omitempty"`
 	ForceDrift            bool   `json:"force_drift,omitempty"`
 	ContentHashPrefix     string `json:"content_hash_prefix,omitempty"`
+	ProposalHash          string `json:"proposal_hash,omitempty"`
+	IntentSeq             uint64 `json:"intent_seq,omitempty"`
+	IntentHash            string `json:"intent_hash,omitempty"`
 	ContextStatus         string `json:"context_status,omitempty"`
 	RotatedTo             string `json:"rotated_to,omitempty"`
 	PreviousBytes         int64  `json:"previous_bytes,omitempty"`
@@ -152,6 +157,9 @@ type SecurityAuditInput struct {
 	ReasonCode        string // fixed snake_case reason code
 	ForceDrift        bool
 	ContentHashPrefix string // non-secret proposal content hash prefix (12 hex chars max)
+	ProposalHash      string // full 64-char SHA-256 proposal content hash for intent/completion binding
+	IntentSeq         uint64 // sequence number of correlated proposal.action_intent record
+	IntentHash        string // entry_hash of correlated proposal.action_intent record
 	OptionalInvalid   bool   // true when caller rejected malformed optional context
 }
 
@@ -231,10 +239,10 @@ func ResolveSecurityAuditPath(override string) (string, error) {
 	return filepath.Join(filepath.Dir(cfgPath), securityAuditFilename), nil
 }
 
-// EmitSecurityAudit records a Wave 0 event via the default logger without ever
-// throwing into ordinary business logic or recursing on sink errors.
-func EmitSecurityAudit(in SecurityAuditInput) {
-	_ = DefaultSecurityAuditLogger().Emit(in)
+// EmitSecurityAudit records a Wave 0 event via the default logger and returns
+// any persistence error so callers never silently discard audit failures (M-2).
+func EmitSecurityAudit(in SecurityAuditInput) error {
+	return DefaultSecurityAuditLogger().Emit(in)
 }
 
 // Health returns a point-in-time snapshot of non-recursive audit sink counters.
@@ -369,6 +377,18 @@ func (l *SecurityAuditLogger) prepareRecord(in SecurityAuditInput) (SecurityAudi
 		contextStatus = AuditContextInvalid
 	}
 
+	proposalHash := strings.ToLower(strings.TrimSpace(in.ProposalHash))
+	if proposalHash != "" && !isValidSHA256Hex(proposalHash) {
+		return SecurityAuditRecord{}, errors.New("invalid proposal_hash format (expected 64-char SHA-256 hex)")
+	}
+	intentHash := strings.ToLower(strings.TrimSpace(in.IntentHash))
+	if (in.IntentSeq != 0) != (intentHash != "") {
+		return SecurityAuditRecord{}, errors.New("intent_seq and intent_hash must be provided together")
+	}
+	if intentHash != "" && !isValidSHA256Hex(intentHash) {
+		return SecurityAuditRecord{}, errors.New("invalid intent_hash format (expected 64-char SHA-256 hex)")
+	}
+
 	rec := SecurityAuditRecord{
 		SchemaVersion:         SecurityAuditSchemaVersion,
 		EventID:               newSecurityAuditEventID(),
@@ -386,6 +406,9 @@ func (l *SecurityAuditLogger) prepareRecord(in SecurityAuditInput) (SecurityAudi
 		ReasonCode:            reasonCode,
 		ForceDrift:            in.ForceDrift,
 		ContentHashPrefix:     hashPrefix,
+		ProposalHash:          proposalHash,
+		IntentSeq:             in.IntentSeq,
+		IntentHash:            intentHash,
 		ContextStatus:         contextStatus,
 	}
 	return rec, nil
@@ -656,6 +679,7 @@ type SecurityAuditVerifyResult struct {
 	LastSeq          uint64
 	LastHash         string
 	TruncatedHistory bool // true when earliest retained record starts at an audit.log_rotated tombstone after an older .1 was overwritten
+	OrphanIntents    int  // number of proposal.action_intent records in the verified window with no correlated completion record
 }
 
 // VerifySecurityAuditLog strictly parses and verifies the SHA-256 hash chain
@@ -696,6 +720,8 @@ func VerifySecurityAuditLog(pathOverride string) (SecurityAuditVerifyResult, err
 	expectedSeq := uint64(1)
 	expectedPrev := SecurityAuditGenesisPrevHash
 	seenAny := false
+	intents := make(map[uint64]string)
+	completedIntents := make(map[uint64]bool)
 
 	for _, fpath := range files {
 		data, err := readBoundedRegularFile(fpath, maxSecurityAuditBytes*2)
@@ -752,9 +778,26 @@ func VerifySecurityAuditLog(pathOverride string) (SecurityAuditVerifyResult, err
 				expectedSeq = rec.Seq + 1
 				expectedPrev = rec.EntryHash
 			}
+			if rec.Event == AuditEventProposalActionIntent {
+				intents[rec.Seq] = rec.EntryHash
+			}
+			if rec.IntentSeq > 0 {
+				if rec.IntentSeq >= res.FirstSeq {
+					wantIntentHash, ok := intents[rec.IntentSeq]
+					if !ok || wantIntentHash != rec.IntentHash {
+						return res, fmt.Errorf("%s:%d: intent reference mismatch for intent_seq=%d", filepath.Base(fpath), lineNo, rec.IntentSeq)
+					}
+				}
+				completedIntents[rec.IntentSeq] = true
+			}
 			res.EventsVerified++
 			res.LastSeq = rec.Seq
 			res.LastHash = rec.EntryHash
+		}
+	}
+	for seq := range intents {
+		if !completedIntents[seq] {
+			res.OrphanIntents++
 		}
 	}
 	return res, nil
@@ -822,6 +865,28 @@ func validateSecurityAuditRecordSemantics(rec SecurityAuditRecord) error {
 	}
 	if rec.ContextStatus != "" && rec.ContextStatus != AuditContextOmitted && rec.ContextStatus != AuditContextInvalid {
 		return fmt.Errorf("invalid context_status %q", SanitizeText(rec.ContextStatus))
+	}
+	if rec.ProposalHash != "" && !isValidSHA256Hex(rec.ProposalHash) {
+		return errors.New("invalid proposal_hash format")
+	}
+	if (rec.IntentSeq != 0) != (rec.IntentHash != "") {
+		return errors.New("intent_seq and intent_hash must both be set or both omitted")
+	}
+	if rec.IntentSeq != 0 {
+		if rec.IntentSeq >= rec.Seq {
+			return fmt.Errorf("intent_seq %d must precede record seq %d", rec.IntentSeq, rec.Seq)
+		}
+		if !isValidSHA256Hex(rec.IntentHash) {
+			return errors.New("invalid intent_hash format")
+		}
+	}
+	if rec.Event == AuditEventProposalActionIntent {
+		if rec.Outcome != AuditOutcomeAttempted {
+			return fmt.Errorf("proposal.action_intent must have outcome %q, got %q", AuditOutcomeAttempted, SanitizeText(rec.Outcome))
+		}
+		if rec.ReasonCode == "" || !strings.HasPrefix(rec.TargetRef, "proposal:") || !isValidSHA256Hex(rec.ProposalHash) {
+			return errors.New("proposal.action_intent must bind action reason_code, proposal target_ref, and proposal_hash")
+		}
 	}
 	if rec.PrevHash != SecurityAuditGenesisPrevHash && !isValidSHA256Hex(rec.PrevHash) {
 		return errors.New("invalid prev_hash format")
@@ -1034,16 +1099,16 @@ func classifyAuditSinkError(err error) string {
 }
 
 // AuditChannelFromActor maps an internal HumanApprover/Proposer actor string
-// (e.g. "cli", "tui", "crolendar-inbox", "mcp:claude") into a verified channel
-// plus optional self-asserted client label.
+// (e.g. "user:cli", "user:tui", "user:inbox", "crolendar-inbox", "mcp:claude")
+// into a verified channel plus optional self-asserted client label (M-1).
 func AuditChannelFromActor(actor string) (channel, clientLabel string) {
 	a := strings.TrimSpace(actor)
 	switch {
-	case a == "tui" || strings.HasPrefix(a, "tui:"):
+	case a == "tui" || a == "user:tui" || strings.HasPrefix(a, "tui:"):
 		return AuditChannelTUI, ""
-	case a == "crolendar-inbox" || strings.HasPrefix(a, "inbox"):
+	case a == "crolendar-inbox" || a == "user:inbox" || a == "inbox" || strings.HasPrefix(a, "inbox:"):
 		return AuditChannelInbox, ""
-	case a == "cli" || a == "user" || strings.HasPrefix(a, "cli:"):
+	case a == "cli" || a == "user:cli" || a == "user" || strings.HasPrefix(a, "cli:"):
 		return AuditChannelCLI, ""
 	case a == "mcp":
 		return AuditChannelMCP, ""

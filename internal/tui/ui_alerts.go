@@ -39,6 +39,9 @@ type alertsCacheKey struct {
 	inboxWarnsLen  int
 	overridesLen   int
 	configHostsLen int
+	auditWriteErrs uint64
+	auditSchemaErr uint64
+	auditLastErr   string
 }
 
 type alertsCollectionCache struct {
@@ -50,6 +53,7 @@ type alertsCollectionCache struct {
 }
 
 func (m Model) alertsCacheKey() alertsCacheKey {
+	ah := core.DefaultSecurityAuditLogger().Health()
 	return alertsCacheKey{
 		dataGen:        m.view.dataGen,
 		alertsGen:      m.view.alertsGen,
@@ -67,6 +71,9 @@ func (m Model) alertsCacheKey() alertsCacheKey {
 		inboxWarnsLen:  len(m.view.inboxWarnings),
 		overridesLen:   len(m.app.Overrides),
 		configHostsLen: len(m.app.ConfigHosts),
+		auditWriteErrs: ah.WriteErrors,
+		auditSchemaErr: ah.SchemaErrors,
+		auditLastErr:   ah.LastErrorCode,
 	}
 }
 
@@ -147,6 +154,14 @@ func (m Model) collectRawAlerts() []alertItem {
 	}
 	for _, w := range m.app.ConfigWarnings {
 		add(alertWarn, "config", "config warning", w)
+	}
+	if ah := core.DefaultSecurityAuditLogger().Health(); ah.WriteErrors > 0 || ah.SchemaErrors > 0 {
+		msg := fmt.Sprintf("security_audit.jsonl recorded %d write error(s) and %d schema error(s)", ah.WriteErrors, ah.SchemaErrors)
+		if ah.LastErrorCode != "" {
+			msg += fmt.Sprintf(" (last: %s)", ah.LastErrorCode)
+		}
+		msg += "; run 'crolendar audit verify'"
+		add(alertWarn, "audit", "security audit sink warning", msg)
 	}
 
 	var suspendedLabels []string

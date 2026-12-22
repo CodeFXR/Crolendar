@@ -208,13 +208,15 @@ func (p *SSHProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 		classified := classifySSHError(p.host, stderr, exitCode, runErr, ctx.Err(), triedFallback)
 		if p.auditLogger != nil && classified != nil {
 			if reason := sshPollFailureReasonCode(classified); reason != "" {
-				_ = p.auditLogger.Emit(SecurityAuditInput{
+				if auditErr := p.auditLogger.Emit(SecurityAuditInput{
 					Event:      AuditEventSSHPollFailed,
 					Outcome:    AuditOutcomeFailure,
 					Channel:    AuditChannelSystem,
 					TargetRef:  "host:" + p.host,
 					ReasonCode: reason,
-				})
+				}); auditErr != nil {
+					return ProviderResult{}, fmt.Errorf("%w (security audit warning: %s)", classified, FormatSafeError(auditErr))
+				}
 			}
 		}
 		return ProviderResult{}, classified

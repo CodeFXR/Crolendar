@@ -1,7 +1,9 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -549,5 +551,422 @@ func TestAuditFix_M5_SingleSinkAcrossSplitConfigAndProposalsDirs(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"event":"config.write_paused"`) || !strings.Contains(string(raw), `"event":"proposal.created"`) {
 		t.Fatalf("M-5: expected both config.write_paused and proposal.created in canonical sink:\n%s", string(raw))
+	}
+}
+
+func readAllAuditRecords(t *testing.T, auditPath string) []SecurityAuditRecord {
+	t.Helper()
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit log %s: %v", auditPath, err)
+	}
+	var out []SecurityAuditRecord
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec SecurityAuditRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode audit record %q: %v", line, err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func TestAuditFix_M1_TypedChannelsAcrossTUIInboxCLIAndHostConfig(t *testing.T) {
+	xdgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	workDir := t.TempDir()
+	propPath := filepath.Join(workDir, "proposals.json")
+	store, err := NewProposalStore(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Drive tui, inbox, and cli approvers across set-k8s-output, approve, export, remove-export, reject, withdraw.
+	cases := []struct {
+		clientKind string
+		wantCh     string
+	}{
+		{"tui", AuditChannelTUI},
+		{"cli", AuditChannelCLI},
+		{"inbox", AuditChannelInbox},
+	}
+	for _, tc := range cases {
+		approver, err := NewHumanApprover(tc.clientKind)
+		if err != nil {
+			t.Fatalf("NewHumanApprover(%q) failed: %v", tc.clientKind, err)
+		}
+		if approver.Channel() != tc.wantCh {
+			t.Fatalf("M-1: approver(%q).Channel() = %q, want %q", tc.clientKind, approver.Channel(), tc.wantCh)
+		}
+		k8sOut := filepath.Join(workDir, tc.clientKind+".yaml")
+		p1, err := store.Propose(ProposeInput{
+			Title:        "M1 " + tc.clientKind + " Export",
+			Command:      "/usr/bin/true",
+			ScheduleKind: ScheduleCron,
+			ScheduleExpr: "0 4 * * *",
+			Target:       ExportTargetK8sYAML,
+			Proposer:     "user",
+			Channel:      tc.wantCh,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p1, err = store.SetK8sOutputPath(approver, p1.ID, k8sOut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p1, err = store.ApproveAndExport(context.Background(), approver, p1.ID, p1.ContentHash, ExportOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.RemoveExport(context.Background(), approver, p1.ID, ExportOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		p2, err := store.Propose(ProposeInput{
+			Title:        "M1 " + tc.clientKind + " Reject",
+			Command:      "/usr/bin/true",
+			ScheduleKind: ScheduleCron,
+			ScheduleExpr: "0 5 * * *",
+			Target:       ExportTargetSystemd,
+			Proposer:     "user",
+			Channel:      tc.wantCh,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Reject(approver, p2.ID, "nope"); err != nil {
+			t.Fatal(err)
+		}
+
+		p3, err := store.Propose(ProposeInput{
+			Title:        "M1 " + tc.clientKind + " Withdraw",
+			Command:      "/usr/bin/true",
+			ScheduleKind: ScheduleCron,
+			ScheduleExpr: "0 6 * * *",
+			Target:       ExportTargetSystemd,
+			Proposer:     "user",
+			Channel:      tc.wantCh,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Withdraw(approver, p3.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Config write paused from CLI host-init path must record channel "cli", NOT "tui".
+	cfgPath := filepath.Join(workDir, "bad_config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"version":2,"hosts":"corrupt"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgStore, err := NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewAppState(nil, nil)
+	app.AttachConfigStoreWithChannel(cfgStore, AuditChannelCLI)
+
+	auditPath, err := ResolveSecurityAuditPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs := readAllAuditRecords(t, auditPath)
+	if _, err := VerifySecurityAuditLog(auditPath); err != nil {
+		t.Fatalf("M-1: verifier failed: %v", err)
+	}
+	seenChannelEvents := make(map[string]bool)
+	for _, r := range recs {
+		if r.Event != AuditEventLogRotated && r.Event != AuditEventTailRecovered && r.Channel == AuditChannelSystem {
+			t.Fatalf("M-1: record %+v mislabeled as channel=system", r)
+		}
+		seenChannelEvents[r.Channel+":"+r.Event] = true
+	}
+	for _, ch := range []string{AuditChannelTUI, AuditChannelCLI, AuditChannelInbox} {
+		for _, ev := range []string{
+			AuditEventProposalCreated,
+			AuditEventProposalActionIntent,
+			AuditEventProposalK8sOutputSet,
+			AuditEventProposalApproved,
+			AuditEventProposalExported,
+			AuditEventProposalExportRemoved,
+			AuditEventProposalRejected,
+			AuditEventProposalWithdrawn,
+		} {
+			if !seenChannelEvents[ch+":"+ev] {
+				t.Fatalf("M-1: missing expected %s:%s record in audit log", ch, ev)
+			}
+		}
+	}
+	if !seenChannelEvents[AuditChannelCLI+":"+AuditEventConfigWritePaused] {
+		t.Fatalf("M-1: expected cli:config.write_paused record, got %+v", seenChannelEvents)
+	}
+}
+
+func TestAuditFix_M2_BranchA_IntentFirstFailClosedOrphanHashBindAndCompletionWarn(t *testing.T) {
+	t.Run("0644_and_corrupt_tail_refuse_audit_required_actions", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("0644 mode check is unix-specific")
+		}
+		xdg := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+		workDir := t.TempDir()
+		propPath := filepath.Join(workDir, "proposals.json")
+		k8sOut := filepath.Join(workDir, "out.yaml")
+		store, err := NewProposalStore(propPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := store.Propose(ProposeInput{
+			Title: "M2 Suppression Check", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 4 * * *", Target: ExportTargetK8sYAML, K8sOutputPath: k8sOut, Proposer: "user", Channel: AuditChannelCLI,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		auditPath, err := ResolveSecurityAuditPath("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Sabotage audit log with 0644 permissions.
+		if err := os.Chmod(auditPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		approver, _ := NewHumanApprover("cli")
+		if _, err := store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, ExportOptions{}); err == nil || !strings.Contains(err.Error(), "security_audit.jsonl") {
+			t.Fatalf("M-2: expected fail-closed error naming security_audit.jsonl under 0644, got: %v", err)
+		}
+		if _, err := os.Stat(k8sOut); !os.IsNotExist(err) {
+			t.Fatalf("M-2: k8s export file must not be written when audit intent fails")
+		}
+		if _, err := store.Reject(approver, p.ID, "r"); err == nil {
+			t.Fatal("M-2: expected Reject to fail closed under 0644 audit sink")
+		}
+		if _, err := store.Withdraw(approver, p.ID); err == nil {
+			t.Fatal("M-2: expected Withdraw to fail closed under 0644 audit sink")
+		}
+		if _, err := store.SetK8sOutputPath(approver, p.ID, filepath.Join(workDir, "out2.yaml")); err == nil {
+			t.Fatal("M-2: expected SetK8sOutputPath to fail closed under 0644 audit sink")
+		}
+		// Restore 0600, corrupt tail with a complete invalid JSON line ending in \n -> must refuse.
+		if err := os.Chmod(auditPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(auditPath, os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString("{\"corrupt\":true}\n")
+		f.Close()
+		if _, err := store.Approve(approver, p.ID, p.ContentHash); err == nil || !strings.Contains(err.Error(), "security_audit.jsonl") {
+			t.Fatalf("M-2: expected fail-closed refusal on corrupt audit tail, got: %v", err)
+		}
+	})
+
+	t.Run("crash_after_intent_leaves_orphan_intent_not_completed_action", func(t *testing.T) {
+		xdg := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+		workDir := t.TempDir()
+		store, err := NewProposalStore(filepath.Join(workDir, "proposals.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := store.Propose(ProposeInput{
+			Title: "M2 Crash Orphan", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 4 * * *", Target: ExportTargetSystemd, Proposer: "user", Channel: AuditChannelTUI,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.afterIntentHook = func(action string, _ *Proposal) error {
+			return errors.New("simulated crash after intent write")
+		}
+		approver, _ := NewHumanApprover("tui")
+		if _, err := store.Approve(approver, p.ID, p.ContentHash); err == nil {
+			t.Fatal("expected simulated crash error")
+		}
+		// Proposal must remain pending.
+		got, err := store.Get(p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State != ProposalPending {
+			t.Fatalf("M-2: proposal must remain pending after crash, got %s", got.State)
+		}
+		auditPath, _ := ResolveSecurityAuditPath("")
+		res, err := VerifySecurityAuditLog(auditPath)
+		if err != nil {
+			t.Fatalf("M-2: audit verify failed on orphan intent: %v", err)
+		}
+		if res.OrphanIntents != 1 {
+			t.Fatalf("M-2: expected OrphanIntents=1, got %+v", res)
+		}
+		recs := readAllAuditRecords(t, auditPath)
+		var sawIntent, sawApproved bool
+		for _, r := range recs {
+			if r.Event == AuditEventProposalActionIntent && r.Outcome == AuditOutcomeAttempted && r.ReasonCode == "approve" && r.ProposalHash == p.ContentHash {
+				sawIntent = true
+			}
+			if r.Event == AuditEventProposalApproved {
+				sawApproved = true
+			}
+		}
+		if !sawIntent || sawApproved {
+			t.Fatalf("M-2: expected orphan intent without approved completion (sawIntent=%v sawApproved=%v)", sawIntent, sawApproved)
+		}
+	})
+
+	t.Run("hash_changed_between_intent_and_mutation_refused", func(t *testing.T) {
+		xdg := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+		workDir := t.TempDir()
+		k8sOut := filepath.Join(workDir, "job.yaml")
+		store, err := NewProposalStore(filepath.Join(workDir, "proposals.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := store.Propose(ProposeInput{
+			Title: "M2 Hash Change After Intent", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 4 * * *", Target: ExportTargetK8sYAML, K8sOutputPath: k8sOut, Proposer: "user", Channel: AuditChannelCLI,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.afterIntentHook = func(action string, prop *Proposal) error {
+			prop.Command = "/usr/bin/id" // mutate command after intent was bound
+			return nil
+		}
+		approver, _ := NewHumanApprover("cli")
+		if _, err := store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, ExportOptions{}); err == nil || !strings.Contains(err.Error(), "changed after audit intent") {
+			t.Fatalf("M-2: expected refusal when proposal mutates after intent, got: %v", err)
+		}
+		if _, err := os.Stat(k8sOut); !os.IsNotExist(err) {
+			t.Fatal("M-2: artifact must not be exported after post-intent hash mutation")
+		}
+		auditPath, _ := ResolveSecurityAuditPath("")
+		res, err := VerifySecurityAuditLog(auditPath)
+		if err != nil {
+			t.Fatalf("M-2: audit verify failed: %v", err)
+		}
+		if res.OrphanIntents != 0 {
+			t.Fatalf("M-2: expected denial completion to pair with intent (OrphanIntents=0), got %+v", res)
+		}
+	})
+
+	t.Run("completion_references_intent_and_post_mutation_audit_failure_warns_loudly", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("0644 mode check is unix-specific")
+		}
+		xdg := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+		workDir := t.TempDir()
+		k8sOut := filepath.Join(workDir, "ok.yaml")
+		store, err := NewProposalStore(filepath.Join(workDir, "proposals.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := store.Propose(ProposeInput{
+			Title: "M2 Completion Link", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 4 * * *", Target: ExportTargetK8sYAML, K8sOutputPath: k8sOut, Proposer: "user", Channel: AuditChannelCLI,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		approver, _ := NewHumanApprover("cli")
+		p, err = store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, ExportOptions{})
+		if err != nil {
+			t.Fatalf("ApproveAndExport failed: %v", err)
+		}
+		auditPath, _ := ResolveSecurityAuditPath("")
+		res, err := VerifySecurityAuditLog(auditPath)
+		if err != nil {
+			t.Fatalf("verify failed: %v", err)
+		}
+		if res.OrphanIntents != 0 {
+			t.Fatalf("expected 0 orphan intents after clean ApproveAndExport, got %+v", res)
+		}
+		recs := readAllAuditRecords(t, auditPath)
+		intentBySeq := make(map[uint64]SecurityAuditRecord)
+		linkedCompletions := 0
+		for _, r := range recs {
+			if r.Event == AuditEventProposalActionIntent {
+				intentBySeq[r.Seq] = r
+			}
+			if r.Event == AuditEventProposalApproved || r.Event == AuditEventProposalExported {
+				intent, ok := intentBySeq[r.IntentSeq]
+				if !ok || r.IntentHash != intent.EntryHash || r.ProposalHash != p.ContentHash {
+					t.Fatalf("M-2: completion %+v does not validly reference intent %+v", r, intent)
+				}
+				linkedCompletions++
+			}
+		}
+		if linkedCompletions != 2 {
+			t.Fatalf("M-2: expected 2 intent-linked completions (approved+exported), got %d", linkedCompletions)
+		}
+
+		// Now simulate completion write failure AFTER RemoveExport commits.
+		store.afterSaveHook = func(action string) error {
+			return os.Chmod(auditPath, 0o644)
+		}
+		if _, _, err := store.RemoveExport(context.Background(), approver, p.ID, ExportOptions{}); err != nil {
+			t.Fatalf("M-2: RemoveExport should succeed when only post-mutation completion emit fails, got: %v", err)
+		}
+		warn := store.ConsumeAuditWarning()
+		if !strings.Contains(warn, "completion write failed") || !strings.Contains(warn, "intent record stands") {
+			t.Fatalf("M-2: expected loud completion-failure warning, got %q", warn)
+		}
+		if err := os.Chmod(auditPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res2, err := VerifySecurityAuditLog(auditPath)
+		if err != nil {
+			t.Fatalf("M-2: verifier failed after post-mutation completion failure: %v", err)
+		}
+		if res2.OrphanIntents != 1 {
+			t.Fatalf("M-2: expected standing remove_export intent (OrphanIntents=1), got %+v", res2)
+		}
+	})
+}
+
+func TestAuditFix_L4_QuarantinedProposalEmitsAuditEvent(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	workDir := t.TempDir()
+	propPath := filepath.Join(workDir, "proposals.json")
+	store, err := NewProposalStore(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Propose(ProposeInput{
+		Title: "Valid Entry", Command: "/usr/bin/true", ScheduleKind: ScheduleCron, ScheduleExpr: "0 4 * * *", Target: ExportTargetSystemd, Proposer: "user", Channel: AuditChannelCLI,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Inject a second malformed proposal entry so ListContext quarantines it.
+	corrupted := strings.Replace(string(raw), `"proposals": [`, `"proposals": [{"id":"p-bad0001","state":"bogus_state"},`, 1)
+	if err := os.WriteFile(propPath, []byte(corrupted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ps, warns, err := store.ListContext(context.Background())
+	if err != nil {
+		t.Fatalf("ListContext failed: %v", err)
+	}
+	if len(ps) != 1 || len(warns) == 0 {
+		t.Fatalf("expected 1 valid proposal + quarantine warning, got ps=%d warns=%v", len(ps), warns)
+	}
+	auditPath, _ := ResolveSecurityAuditPath("")
+	auditRaw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(auditRaw), `"event":"proposal.quarantined"`) || !strings.Contains(string(auditRaw), `"target_ref":"proposal:p-bad0001"`) {
+		t.Fatalf("L-4: expected proposal.quarantined event in audit log:\n%s", string(auditRaw))
+	}
+	if _, err := VerifySecurityAuditLog(auditPath); err != nil {
+		t.Fatalf("L-4: verifier failed: %v", err)
 	}
 }

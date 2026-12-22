@@ -111,12 +111,14 @@ func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath str
 	}
 
 	if cfgErr != "" {
-		_ = core.DefaultSecurityAuditLogger().Emit(core.SecurityAuditInput{
+		if auditErr := core.DefaultSecurityAuditLogger().Emit(core.SecurityAuditInput{
 			Event:      core.AuditEventConfigWritePaused,
 			Outcome:    core.AuditOutcomeDenied,
 			Channel:    core.AuditChannelMCP,
 			ReasonCode: "config_malformed",
-		})
+		}); auditErr != nil {
+			cfgWarnings = append(cfgWarnings, fmt.Sprintf("security audit warning (config.write_paused): %s", core.FormatSafeError(auditErr)))
+		}
 	}
 
 	return Options{
@@ -509,22 +511,28 @@ type ListSourcesOutput struct {
 	Warnings      []string            `json:"warnings,omitempty"`
 }
 
-func (s *Server) emitReadAudit(req *mcp.CallToolRequest, toolName string) {
+func (s *Server) emitReadAudit(req *mcp.CallToolRequest, toolName string, callErr error) {
 	if s == nil || !s.auditReads || s.auditLogger == nil {
 		return
 	}
+	outcome := core.AuditOutcomeSuccess
+	if callErr != nil {
+		outcome = core.AuditOutcomeFailure
+	}
 	_, clientLabel := core.AuditChannelFromActor(proposerIdentityFromRequest(req))
-	_ = s.auditLogger.Emit(core.SecurityAuditInput{
+	if err := s.auditLogger.Emit(core.SecurityAuditInput{
 		Event:       core.AuditEventMCPToolCalled,
-		Outcome:     core.AuditOutcomeSuccess,
+		Outcome:     outcome,
 		Channel:     core.AuditChannelMCP,
 		ClientLabel: clientLabel,
 		TargetRef:   "tool:" + toolName,
-	})
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar mcp security audit warning (tool:%s): %s\n", core.SanitizeText(toolName), core.FormatSafeError(err))
+	}
 }
 
-func (s *Server) handleListSources(ctx context.Context, req *mcp.CallToolRequest, _ ListSourcesInput) (*mcp.CallToolResult, ListSourcesOutput, error) {
-	s.emitReadAudit(req, "list_sources")
+func (s *Server) handleListSources(ctx context.Context, req *mcp.CallToolRequest, _ ListSourcesInput) (res *mcp.CallToolResult, out ListSourcesOutput, err error) {
+	defer func() { s.emitReadAudit(req, "list_sources", err) }()
 	snap := s.loadSnapshot(ctx)
 
 	items := make([]SourceStatusItem, 0, len(snap.statuses))
@@ -611,8 +619,8 @@ type ListJobsOutput struct {
 	Warnings      []string       `json:"warnings,omitempty"`
 }
 
-func (s *Server) handleListJobs(ctx context.Context, req *mcp.CallToolRequest, in ListJobsInput) (*mcp.CallToolResult, ListJobsOutput, error) {
-	s.emitReadAudit(req, "list_jobs")
+func (s *Server) handleListJobs(ctx context.Context, req *mcp.CallToolRequest, in ListJobsInput) (res *mcp.CallToolResult, out ListJobsOutput, err error) {
+	defer func() { s.emitReadAudit(req, "list_jobs", err) }()
 	snap := s.loadSnapshot(ctx)
 
 	limit := in.Limit
@@ -731,8 +739,8 @@ type NextRunsOutput struct {
 	Warnings      []string      `json:"warnings,omitempty"`
 }
 
-func (s *Server) handleNextRuns(ctx context.Context, req *mcp.CallToolRequest, in NextRunsInput) (*mcp.CallToolResult, NextRunsOutput, error) {
-	s.emitReadAudit(req, "next_runs")
+func (s *Server) handleNextRuns(ctx context.Context, req *mcp.CallToolRequest, in NextRunsInput) (res *mcp.CallToolResult, out NextRunsOutput, err error) {
+	defer func() { s.emitReadAudit(req, "next_runs", err) }()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -883,8 +891,8 @@ type GetRunHistoryOutput struct {
 	Warnings         []string          `json:"warnings,omitempty"`
 }
 
-func (s *Server) handleGetRunHistory(ctx context.Context, req *mcp.CallToolRequest, in GetRunHistoryInput) (*mcp.CallToolResult, GetRunHistoryOutput, error) {
-	s.emitReadAudit(req, "get_run_history")
+func (s *Server) handleGetRunHistory(ctx context.Context, req *mcp.CallToolRequest, in GetRunHistoryInput) (res *mcp.CallToolResult, out GetRunHistoryOutput, err error) {
+	defer func() { s.emitReadAudit(req, "get_run_history", err) }()
 	snap := s.loadSnapshot(ctx)
 
 	limit := in.Limit
