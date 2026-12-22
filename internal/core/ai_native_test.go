@@ -378,3 +378,217 @@ func TestAuditFix_M8_ExplainJobEngineFramingSystemdStatesVixieStepAndUnknownHeal
 		t.Fatalf("M-8: unknown latest + earlier failure must say Uncertain, got: %q", unkExpl.RunHistory.HealthSummary)
 	}
 }
+
+func TestAuditFix_R3_DistinctSameSecondRunsAndProposalHistoryDoNotCollapse(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	sameEnd := now.Add(-10 * time.Minute)
+
+	// 1. SAME job, SAME end-second, SAME outcome, DIFFERENT start/duration -> MUST yield 2 distinct events
+	// AND page exact-once across Limit=1 cursor boundary (fails behaviorally at 7812c13).
+	jobs := []JobSpec{{
+		Source: "systemd",
+		ID:     "user:backup.timer",
+		Title:  "backup.timer",
+		RecentRuns: []RunRecord{
+			{Start: sameEnd.Add(-3 * time.Second), End: &sameEnd, Duration: 3 * time.Second, HasDuration: true, Outcome: RunOutcomeSuccess},
+			{Start: sameEnd.Add(-12 * time.Second), End: &sameEnd, Duration: 12 * time.Second, HasDuration: true, Outcome: RunOutcomeSuccess},
+			// Overlapping-poll exact duplicate of run #1 MUST still deduplicate to 1.
+			{Start: sameEnd.Add(-3 * time.Second), End: &sameEnd, Duration: 3 * time.Second, HasDuration: true, Outcome: RunOutcomeSuccess},
+		},
+	}}
+
+	page1 := BuildEventStream(jobs, nil, nil, EventStreamOptions{
+		Now:   now,
+		Since: now.Add(-1 * time.Hour),
+		Limit: 1,
+	})
+	if page1.TotalMatched != 2 || len(page1.Events) != 1 || !page1.HasMore {
+		t.Fatalf("R-3: expected 2 distinct runs (not collapsed) with page1 len=1 HasMore=true, got %+v", page1)
+	}
+	page2 := BuildEventStream(jobs, nil, nil, EventStreamOptions{
+		Now:    now,
+		Since:  now.Add(-1 * time.Hour),
+		Cursor: page1.NextCursor,
+		Limit:  1,
+	})
+	if page2.TotalMatched != 1 || len(page2.Events) != 1 || page2.HasMore {
+		t.Fatalf("R-3: expected page2 to return the second same-second run cleanly, got %+v", page2)
+	}
+	if page1.Events[0].EventID == page2.Events[0].EventID {
+		t.Fatalf("R-3: distinct same-second runs produced duplicate EventID %q", page1.Events[0].EventID)
+	}
+	page3 := BuildEventStream(jobs, nil, nil, EventStreamOptions{
+		Now:    now,
+		Since:  now.Add(-1 * time.Hour),
+		Cursor: page2.NextCursor,
+		Limit:  1,
+	})
+	if len(page3.Events) != 0 || page3.HasMore {
+		t.Fatalf("R-3: expected exhausted cursor on page3, got %+v", page3)
+	}
+
+	// 2. SAME proposal, SAME timestamp, SAME action, DIFFERENT detail/actor -> MUST yield 2 distinct events
+	// while exact overlapping-poll duplicate still dedups to 1.
+	propTS := now.Add(-5 * time.Minute)
+	proposals := []Proposal{{
+		ID:     "p-same-ts",
+		Target: ExportTargetSystemd,
+		Job:    JobSpec{Title: "Same-second proposal"},
+		History: []ProposalAuditEvent{
+			{Timestamp: propTS, Action: "export_failed", Actor: "user:cli", ContentHash: strings.Repeat("a", 64), Detail: "step=write_units written=1"},
+			{Timestamp: propTS, Action: "export_failed", Actor: "user:tui", ContentHash: strings.Repeat("a", 64), Detail: "step=daemon_reload written=2"},
+			// Exact duplicate must dedup.
+			{Timestamp: propTS, Action: "export_failed", Actor: "user:cli", ContentHash: strings.Repeat("a", 64), Detail: "step=write_units written=1"},
+		},
+	}}
+	p1 := BuildEventStream(nil, nil, proposals, EventStreamOptions{Now: now, Since: now.Add(-1 * time.Hour), Limit: 1})
+	if p1.TotalMatched != 2 || len(p1.Events) != 1 || !p1.HasMore {
+		t.Fatalf("R-3: expected 2 distinct same-second proposal events, got %+v", p1)
+	}
+	p2 := BuildEventStream(nil, nil, proposals, EventStreamOptions{Now: now, Since: now.Add(-1 * time.Hour), Cursor: p1.NextCursor, Limit: 1})
+	if len(p2.Events) != 1 || p2.HasMore || p2.Events[0].EventID == p1.Events[0].EventID {
+		t.Fatalf("R-3: expected second distinct proposal event across cursor page, got p1=%+v p2=%+v", p1.Events, p2.Events)
+	}
+}
+
+func TestAuditFix_M6M7_LowRideAlongsClampFutureCursorFilterCountAndCoexistingHealth(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	futureEnd := now.Add(2 * time.Hour)
+	jobs := []JobSpec{{
+		Source:     "cron",
+		ID:         "cron:future",
+		Title:      "future",
+		RecentRuns: []RunRecord{{Start: futureEnd.Add(-5 * time.Second), End: &futureEnd, Outcome: RunOutcomeSuccess}},
+	}}
+	statuses := []ProviderStatus{{
+		Name:               "ssh:prod-1",
+		UnavailableSources: []string{"cron"},
+		Warnings:           []string{"warn-1", "warn-2", "warn-3", "warn-4"},
+	}}
+
+	// 1. M-7: Filtering to source=systemd must NOT report future-excluded count from cron.
+	filtered := BuildEventStream(jobs, statuses, nil, EventStreamOptions{
+		Now:          now,
+		Since:        now.Add(-40 * 24 * time.Hour), // >30d -> must emit clamp warning (M-6)
+		SourceFilter: "systemd",
+	})
+	joinedW := strings.Join(filtered.Warnings, "\n")
+	if strings.Contains(joinedW, "future timestamp") {
+		t.Fatalf("M-7: filtered-out cron future event must not inflate systemd future-exclusion warning: %v", filtered.Warnings)
+	}
+	if !strings.Contains(joinedW, "exceeds 30-day lookback cap") {
+		t.Fatalf("M-6: expected explicit 30-day clamp warning, got: %v", filtered.Warnings)
+	}
+
+	// 2. M-6: Future cursor must warn AND reset NextCursor to "" (never poison subsequent polls).
+	futureCur := EncodeEventCursor(now.Add(1*time.Hour), "ev-0123456789abcdef")
+	fcRes := BuildEventStream(nil, nil, nil, EventStreamOptions{Now: now, Cursor: futureCur})
+	if fcRes.NextCursor != "" || !strings.Contains(strings.Join(fcRes.Warnings, "\n"), "clock-rollback") {
+		t.Fatalf("M-6: future cursor must reset NextCursor and warn, got NextCursor=%q warns=%v", fcRes.NextCursor, fcRes.Warnings)
+	}
+
+	// 3. M-7: Coexisting unavailable + warnings must BOTH appear in source_health, surfacing >1 warning.
+	shRes := BuildEventStream(nil, statuses, nil, EventStreamOptions{Now: now})
+	if len(shRes.SourceHealth) != 2 {
+		t.Fatalf("M-7: expected both unavailable and warning source_health entries (no else-if masking), got %+v", shRes.SourceHealth)
+	}
+	var sawWarn bool
+	for _, sh := range shRes.SourceHealth {
+		if sh.Status == "warning" && strings.Contains(sh.Summary, "warn-1") && strings.Contains(sh.Summary, "warn-2") && strings.Contains(sh.Summary, "(+1 more)") {
+			sawWarn = true
+		}
+	}
+	if !sawWarn {
+		t.Fatalf("M-7: expected multi-warning summary in source_health, got %+v", shRes.SourceHealth)
+	}
+}
+
+func TestAuditFix_R4_ExplainRealProviderInactiveMonotonicAndSweptLabels(t *testing.T) {
+	now := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. REAL provider label from buildSystemdJobSpec (provider_systemd.go:842):
+	//    "user · monotonic (Boot 5min, inactive)"
+	//    At 7812c13 this fell through to "no next elapse time reported yet" (false armed!).
+	inactMonoJob, _ := buildSystemdJobSpec("user", systemdListTimerEntry{Unit: "boot-check.timer"}, systemdUnitProps{
+		ID:              "boot-check.timer",
+		Unit:            "boot-check.service",
+		ActiveState:     "inactive",
+		TimersMonotonic: []string{"Boot 5min"},
+	}, true)
+	if inactMonoJob.ScheduleLabel != "user · monotonic (Boot 5min, inactive)" {
+		t.Fatalf("expected exact provider_systemd.go:842 label, got %q", inactMonoJob.ScheduleLabel)
+	}
+	explInactMono := ExplainJob(inactMonoJob, HistorySummary{Availability: HistoryAvailable}, now, 14)
+	notesInactMono := strings.Join(explInactMono.Schedule.SemanticsNotes, "\n")
+	if !strings.Contains(notesInactMono, "inactive") || strings.Contains(notesInactMono, "no next elapse") {
+		t.Fatalf("R-4: inactive monotonic timer must explain inactive, never armed/no-next-elapse: %s", notesInactMono)
+	}
+
+	// 2. REAL provider label from buildSystemdJobSpec (provider_systemd.go:840):
+	//    "user · monotonic (Boot 5min, no next run yet)" -> active/armed with no next run.
+	armedMonoJob, _ := buildSystemdJobSpec("user", systemdListTimerEntry{Unit: "boot-armed.timer"}, systemdUnitProps{
+		ID:              "boot-armed.timer",
+		Unit:            "boot-armed.service",
+		ActiveState:     "active",
+		TimersMonotonic: []string{"Boot 5min"},
+	}, true)
+	if armedMonoJob.ScheduleLabel != "user · monotonic (Boot 5min, no next run yet)" {
+		t.Fatalf("expected exact provider_systemd.go:840 label, got %q", armedMonoJob.ScheduleLabel)
+	}
+	explArmedMono := ExplainJob(armedMonoJob, HistorySummary{Availability: HistoryAvailable}, now, 14)
+	notesArmedMono := strings.Join(explArmedMono.Schedule.SemanticsNotes, "\n")
+	if !strings.Contains(notesArmedMono, "active/armed") || strings.Contains(notesArmedMono, "inactive") {
+		t.Fatalf("R-4: armed monotonic timer without next run misexplained: %s", notesArmedMono)
+	}
+
+	// 3. REAL provider label from buildSystemdJobSpec (provider_systemd.go:850):
+	//    "user · inactive" -> inactive.
+	bareInactJob, _ := buildSystemdJobSpec("user", systemdListTimerEntry{Unit: "bare.timer"}, systemdUnitProps{
+		ID:          "bare.timer",
+		Unit:        "bare.service",
+		ActiveState: "inactive",
+	}, true)
+	explBareInact := ExplainJob(bareInactJob, HistorySummary{Availability: HistoryAvailable}, now, 14)
+	if !strings.Contains(strings.Join(explBareInact.Schedule.SemanticsNotes, "\n"), "inactive") {
+		t.Fatalf("R-4: bare inactive timer misexplained: %v", explBareInact.Schedule.SemanticsNotes)
+	}
+
+	// 4. REAL provider label for hybrid calendar+monotonic timer (provider_systemd.go:824):
+	//    must explain combined systemd next-elapse provenance honestly (M-8 Low).
+	nextUSec := now.Add(30 * time.Minute).UnixMicro()
+	hybridJob, _ := buildSystemdJobSpec("user", systemdListTimerEntry{Unit: "hybrid.timer", Next: &nextUSec}, systemdUnitProps{
+		ID:              "hybrid.timer",
+		Unit:            "hybrid.service",
+		ActiveState:     "active",
+		TimersCalendar:  []string{"daily"},
+		TimersMonotonic: []string{"Boot 5min"},
+	}, false)
+	explHybrid := ExplainJob(hybridJob, HistorySummary{Availability: HistoryAvailable}, now, 14)
+	if !strings.Contains(strings.Join(explHybrid.Schedule.SemanticsNotes, "\n"), "either the calendar or monotonic trigger") {
+		t.Fatalf("M-8: hybrid timer note must honestly explain combined next-elapse provenance: %v", explHybrid.Schedule.SemanticsNotes)
+	}
+
+	// 5. REAL @reboot cron job from parseCrontabFull (provider_cron.go): must explain startup trigger, not unparseable.
+	cronJobs, _, _ := parseCrontabFull("@reboot /usr/bin/init-hook\n", "test.crontab")
+	if len(cronJobs) != 1 {
+		t.Fatalf("expected 1 @reboot cron job, got %+v", cronJobs)
+	}
+	explReboot := ExplainJob(cronJobs[0], HistorySummary{Availability: HistoryUnavailable}, now, 14)
+	notesReboot := strings.Join(explReboot.Schedule.SemanticsNotes, "\n")
+	if !strings.Contains(notesReboot, "@reboot") || strings.Contains(notesReboot, "unparseable") {
+		t.Fatalf("M-8: @reboot cron job must not explain as unparseable: %s", notesReboot)
+	}
+
+	// 6. REAL K8s invalid-TZ label format (provider_k8s.go:1497): "prod · 0 2 * * * (invalid TZ)".
+	invTZExpl := ExplainJob(JobSpec{
+		Source:        "k8s:prod",
+		ID:            "prod/badtz",
+		Title:         "badtz",
+		RawSchedule:   "0 2 * * *",
+		ScheduleLabel: "prod · 0 2 * * * (invalid TZ)",
+		Schedule:      NewNoneSchedule(),
+	}, HistorySummary{Availability: HistoryAvailable}, now, 14)
+	if !strings.Contains(strings.Join(invTZExpl.Schedule.SemanticsNotes, "\n"), "invalid or unrecognized IANA timezone") {
+		t.Fatalf("R-4: K8s (invalid TZ) label misexplained: %v", invTZExpl.Schedule.SemanticsNotes)
+	}
+}

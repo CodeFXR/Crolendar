@@ -84,6 +84,7 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 	var warnings []string
 
 	labelLower := strings.ToLower(strings.TrimSpace(job.ScheduleLabel))
+	rawLower := strings.ToLower(strings.TrimSpace(job.RawSchedule))
 	switch job.Schedule.Kind {
 	case ScheduleCron:
 		if cronScheduleUsesVixieOR(job.Schedule) {
@@ -93,19 +94,31 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 	case ScheduleCalendar:
 		notes = append(notes, "Crolendar's schedule engine computes systemd OnCalendar runs in job timezone ("+tzDisplay+"), skipping DST spring-forward gaps and taking the earlier instant on fall-back folds (actual systemd DST handling can differ).")
 		if strings.Contains(labelLower, "+ monotonic") || len(job.Schedule.Instants) > 0 {
-			notes = append(notes, "Timer also defines monotonic trigger(s) (relative to boot, activation, or last run); Crolendar projects the calendar rule plus the single next monotonic instant reported by systemd, not future runtime-dependent monotonic firings.")
+			notes = append(notes, "Timer also defines monotonic trigger(s) (relative to boot, activation, or last run). Crolendar projects the calendar rules plus systemd's single reported next elapse instant (which may come from either the calendar or monotonic trigger), not future runtime-dependent monotonic firings.")
 		}
 	case ScheduleOnce:
-		if strings.Contains(labelLower, "monotonic") {
+		switch {
+		case strings.Contains(labelLower, "monotonic"):
 			notes = append(notes, "Monotonic systemd timer (relative to boot, activation, or last run). Crolendar can only project the single next elapse instant reported by systemd; subsequent runs depend on runtime trigger events and may repeat.")
-		} else {
+		case job.Source == "systemd" && strings.Contains(labelLower, "· next "):
+			notes = append(notes, "Active systemd timer with a single reported next elapse instant; calendar or monotonic trigger details were not available.")
+		default:
 			notes = append(notes, "One-shot schedule with fixed instant(s); Crolendar computes no additional runs after its scheduled instant(s) pass.")
 		}
 	default:
 		switch {
-		case strings.Contains(labelLower, "(inactive)") || strings.HasSuffix(labelLower, "inactive"):
-			notes = append(notes, "Timer is inactive; Crolendar computes no upcoming runs until the timer is started or enabled.")
+		case isInactiveScheduleLabel(labelLower):
+			if strings.Contains(labelLower, "monotonic") {
+				notes = append(notes, "Monotonic systemd timer is inactive (disabled/stopped); Crolendar computes no upcoming runs until the timer is started or enabled.")
+			} else {
+				notes = append(notes, "Timer is inactive (disabled/stopped); Crolendar computes no upcoming runs until the timer is started or enabled.")
+			}
 			warnings = append(warnings, "Timer is currently inactive.")
+		case rawLower == "@reboot" || labelLower == "@reboot":
+			notes = append(notes, "Cron @reboot job (fires once at system or cron daemon startup rather than on a wall-clock calendar); Crolendar computes no wall-clock occurrences.")
+		case strings.Contains(labelLower, "(invalid tz)"):
+			notes = append(notes, "Schedule specifies an invalid or unrecognized IANA timezone; Crolendar cannot compute wall-clock occurrences without guessing a timezone.")
+			warnings = append(warnings, "Job has an invalid or unrecognized timezone.")
 		case strings.Contains(labelLower, "no next run"):
 			notes = append(notes, "Timer is active/armed with no next elapse time currently reported by systemd.")
 			warnings = append(warnings, "Timer has no next elapse time reported.")
@@ -177,6 +190,16 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 		RunHistory: histExpl,
 		Warnings:   sanitizeAndCapWarnings(warnings),
 	}
+}
+
+// isInactiveScheduleLabel matches every real inactive ScheduleLabel emitted by
+// buildSystemdJobSpec: "<scope> · <base> (inactive)",
+// "<scope> · monotonic (<spec>, inactive)", and "<scope> · inactive" (R-4).
+func isInactiveScheduleLabel(labelLower string) bool {
+	return strings.Contains(labelLower, "(inactive)") ||
+		strings.Contains(labelLower, ", inactive)") ||
+		strings.HasSuffix(labelLower, "· inactive") ||
+		labelLower == "inactive"
 }
 
 func cronScheduleUsesVixieOR(s Schedule) bool {

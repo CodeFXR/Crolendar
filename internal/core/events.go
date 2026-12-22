@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -57,7 +58,8 @@ type EventStreamOptions struct {
 }
 
 // EventStreamResult is the bounded, ascending cursor-paginated output of
-// BuildEventStream (P-4, M-6, M-7).
+// BuildEventStream (P-4, M-6, M-7). TotalMatched counts matching events
+// remaining after applying Since and Cursor (before slicing to Limit).
 type EventStreamResult struct {
 	SchemaVersion int                  `json:"schema_version"`
 	Events        []ScheduleEvent      `json:"events"`
@@ -120,6 +122,7 @@ func BuildEventStream(jobs []JobSpec, statuses []ProviderStatus, proposals []Pro
 	var cursorTS time.Time
 	var cursorID string
 	hasCursor := false
+	cursorInFuture := false
 	rawCursor := strings.TrimSpace(opts.Cursor)
 	if rawCursor != "" {
 		if ts, id, err := ParseEventCursor(rawCursor); err == nil {
@@ -127,7 +130,8 @@ func BuildEventStream(jobs []JobSpec, statuses []ProviderStatus, proposals []Pro
 			cursorID = id
 			hasCursor = true
 			if cursorTS.After(now) {
-				warnings = append(warnings, "cursor timestamp is in the future relative to current time")
+				cursorInFuture = true
+				warnings = append(warnings, "cursor timestamp is in the future relative to current time; cursor reset to prevent clock-rollback blind spot")
 			}
 		} else {
 			warnings = append(warnings, fmt.Sprintf("ignored invalid event cursor: %s", SanitizeText(err.Error())))
@@ -137,6 +141,7 @@ func BuildEventStream(jobs []JobSpec, statuses []ProviderStatus, proposals []Pro
 
 	minSince := now.Add(-MaxEventStreamWindow)
 	since := opts.Since.UTC()
+	explicitSince := !since.IsZero()
 	if since.IsZero() {
 		if hasCursor {
 			since = minSince
@@ -146,6 +151,9 @@ func BuildEventStream(jobs []JobSpec, statuses []ProviderStatus, proposals []Pro
 	}
 	if since.Before(minSince) {
 		since = minSince
+		if explicitSince {
+			warnings = append(warnings, fmt.Sprintf("since timestamp exceeds 30-day lookback cap; clamped to %s", minSince.Format(time.RFC3339)))
+		}
 	}
 	if since.After(now) {
 		since = now
@@ -170,6 +178,9 @@ func BuildEventStream(jobs []JobSpec, statuses []ProviderStatus, proposals []Pro
 		if ev.ts.IsZero() || ev.ts.Before(since) {
 			return
 		}
+		if !matchesEventFilters(ev, srcFilter, kindFilter) {
+			return
+		}
 		if ev.ts.After(now) {
 			excludedFuture++
 			return
@@ -178,9 +189,6 @@ func BuildEventStream(jobs []JobSpec, statuses []ProviderStatus, proposals []Pro
 			if ev.ts.Before(cursorTS) || (ev.ts.Equal(cursorTS) && ev.EventID <= cursorID) {
 				return
 			}
-		}
-		if !matchesEventFilters(ev, srcFilter, kindFilter) {
-			return
 		}
 		dedupKey := ev.ts.UTC().Format(time.RFC3339Nano) + "|" + ev.EventID
 		if _, dup := seenKeys[dedupKey]; dup {
@@ -223,8 +231,20 @@ func BuildEventStream(jobs []JobSpec, statuses []ProviderStatus, proposals []Pro
 			if r.HasDuration && r.Duration > 0 {
 				summary = fmt.Sprintf("%s (duration %s)", summary, r.Duration.Round(time.Second))
 			}
+			// R-3: Include start time, duration, and has_duration in EventID so
+			// distinct runs of the same job ending in the same second never collapse,
+			// while exact duplicates from overlapping polls still dedup to one.
 			addEvent(ScheduleEvent{
-				EventID:   deterministicEventID(kind, cleanSrc, cleanID, evTime.Format(time.RFC3339Nano), outcome),
+				EventID: deterministicEventID(
+					kind,
+					cleanSrc,
+					cleanID,
+					r.Start.UTC().Format(time.RFC3339Nano),
+					evTime.Format(time.RFC3339Nano),
+					r.Duration.String(),
+					strconv.FormatBool(r.HasDuration),
+					outcome,
+				),
 				Timestamp: evTime.Format(time.RFC3339Nano),
 				Kind:      kind,
 				Category:  "run",
@@ -266,8 +286,20 @@ func BuildEventStream(jobs []JobSpec, statuses []ProviderStatus, proposals []Pro
 			if hashShort != "" {
 				summary = fmt.Sprintf("%s hash=%s", summary, hashShort)
 			}
+			// R-3: Include actor, artifact_hash prefix, and sanitized detail in
+			// EventID so distinct history entries at the same timestamp never collapse,
+			// while exact duplicates from overlapping polls still dedup to one.
 			addEvent(ScheduleEvent{
-				EventID:   deterministicEventID(kind, "proposals", cleanID, evTime.Format(time.RFC3339Nano), hashShort),
+				EventID: deterministicEventID(
+					kind,
+					"proposals",
+					cleanID,
+					evTime.Format(time.RFC3339Nano),
+					hashShort,
+					SanitizeText(h.Actor),
+					sanitizeHexPrefix(h.ArtifactHash, 12),
+					TruncateUTF8Bytes(SanitizeText(h.Detail), 128),
+				),
 				Timestamp: evTime.Format(time.RFC3339Nano),
 				Kind:      kind,
 				Category:  "proposal",
@@ -288,6 +320,8 @@ func BuildEventStream(jobs []JobSpec, statuses []ProviderStatus, proposals []Pro
 
 	// 3. Live source health state (separated from cursor events per M-7 so
 	// repeated polls never fabricate new events or advance the cursor).
+	// Coexisting error/unavailable/warning states are each emitted independently
+	// (no else-if masking) and multiple warnings are summarized up to 3 items.
 	var sourceHealth []SourceHealthNotice
 	includeSourceHealth := kindFilter == "" || kindFilter == "source" || strings.HasPrefix(kindFilter, "source.")
 	if includeSourceHealth {
@@ -296,35 +330,44 @@ func BuildEventStream(jobs []JobSpec, statuses []ProviderStatus, proposals []Pro
 			if !matchesSourceFilterOnly(cleanSrc, srcFilter) {
 				continue
 			}
-			if st.Err != nil {
-				if kindFilter == "" || kindFilter == "source" || kindFilter == "source.error" {
-					sourceHealth = append(sourceHealth, SourceHealthNotice{
-						Source:   cleanSrc,
-						Status:   "error",
-						Severity: "error",
-						Summary:  TruncateUTF8Bytes(SanitizeText(FormatSafeError(st.Err)), 256),
-					})
+			if st.Err != nil && (kindFilter == "" || kindFilter == "source" || kindFilter == "source.error") {
+				sourceHealth = append(sourceHealth, SourceHealthNotice{
+					Source:   cleanSrc,
+					Status:   "error",
+					Severity: "error",
+					Summary:  TruncateUTF8Bytes(SanitizeText(FormatSafeError(st.Err)), 256),
+				})
+			}
+			if (st.Unavailable || len(st.UnavailableSources) > 0) && (kindFilter == "" || kindFilter == "source" || kindFilter == "source.unavailable") {
+				summary := fmt.Sprintf("Source %s is unavailable", cleanSrc)
+				if len(st.UnavailableSources) > 0 {
+					summary = fmt.Sprintf("Source %s has unavailable scheduler(s): %s", cleanSrc, strings.Join(st.UnavailableSources, ", "))
 				}
-			} else if st.Unavailable || len(st.UnavailableSources) > 0 {
-				if kindFilter == "" || kindFilter == "source" || kindFilter == "source.unavailable" {
-					summary := fmt.Sprintf("Source %s is unavailable", cleanSrc)
-					if len(st.UnavailableSources) > 0 {
-						summary = fmt.Sprintf("Source %s has unavailable scheduler(s): %s", cleanSrc, strings.Join(st.UnavailableSources, ", "))
+				sourceHealth = append(sourceHealth, SourceHealthNotice{
+					Source:   cleanSrc,
+					Status:   "unavailable",
+					Severity: "warn",
+					Summary:  TruncateUTF8Bytes(SanitizeText(summary), 256),
+				})
+			}
+			if len(st.Warnings) > 0 && (kindFilter == "" || kindFilter == "source" || kindFilter == "source.warning") {
+				maxShow := min(len(st.Warnings), 3)
+				parts := make([]string, 0, maxShow)
+				for i := 0; i < maxShow; i++ {
+					if clean := strings.TrimSpace(SanitizeText(st.Warnings[i])); clean != "" {
+						parts = append(parts, clean)
 					}
-					sourceHealth = append(sourceHealth, SourceHealthNotice{
-						Source:   cleanSrc,
-						Status:   "unavailable",
-						Severity: "warn",
-						Summary:  TruncateUTF8Bytes(SanitizeText(summary), 256),
-					})
 				}
-			} else if len(st.Warnings) > 0 {
-				if kindFilter == "" || kindFilter == "source" || kindFilter == "source.warning" {
+				if len(parts) > 0 {
+					summary := strings.Join(parts, "; ")
+					if len(st.Warnings) > maxShow {
+						summary = fmt.Sprintf("%s (+%d more)", summary, len(st.Warnings)-maxShow)
+					}
 					sourceHealth = append(sourceHealth, SourceHealthNotice{
 						Source:   cleanSrc,
 						Status:   "warning",
 						Severity: "warn",
-						Summary:  TruncateUTF8Bytes(SanitizeText(st.Warnings[0]), 256),
+						Summary:  TruncateUTF8Bytes(summary, 256),
 					})
 				}
 			}
@@ -355,12 +398,16 @@ func BuildEventStream(jobs []JobSpec, statuses []ProviderStatus, proposals []Pro
 	}
 
 	nextCursor := rawCursor
+	if cursorInFuture {
+		// M-6: Never preserve a future cursor that would poison subsequent polls after clock rollback.
+		nextCursor = ""
+	}
 	nextSince := now.Format(time.RFC3339)
 	if len(all) > 0 {
 		last := all[len(all)-1]
 		nextCursor = EncodeEventCursor(last.ts, last.EventID)
 		nextSince = last.ts.UTC().Format(time.RFC3339Nano)
-	} else if hasCursor && !cursorTS.After(now) {
+	} else if hasCursor && !cursorInFuture {
 		nextSince = cursorTS.UTC().Format(time.RFC3339Nano)
 	}
 
