@@ -139,14 +139,15 @@ func (m Model) sourceEntries() []sourceEntry {
 }
 
 // jobSchedulerSource returns the normalized scheduler/source type for j
-// ("cron", "systemd", "crolendar", "k8s") regardless of whether j is local
-// or collected from a remote SSH host.
+// ("cron", "systemd", "anacron", "at", "crolendar", "k8s") regardless of whether j
+// is local or collected from a remote SSH host.
 func jobSchedulerSource(j core.JobSpec) string {
 	return core.JobSchedulerKind(j)
 }
 
 // schedulerEntries returns the ordered scheduler source entries ("cron", "systemd",
-// "crolendar", "k8s") with counts filtered by the active hostFilter and system-defaults toggle.
+// "anacron", "at", "crolendar", "k8s") with counts filtered by the active hostFilter
+// and system-defaults toggle.
 func (m Model) schedulerEntries() []sourceEntry {
 	var out []sourceEntry
 	idxByName := make(map[string]int)

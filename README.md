@@ -31,7 +31,7 @@ Crolendar puts scheduled jobs from `cron`, `systemd`, `anacron`, `at`, Kubernete
 - **Export Bridge** — hash-bound native `systemd` timers, `crontab` blocks, or local `k8s_yaml` requiring interactive terminal confirmation (`crolendar mcp` cannot approve). No daemon or executor.
 - **MCP server** — stdio-only read tools plus pending-only `propose_job` (`crolendar mcp`).
 
-*Coverage: Linux (`amd64`/`arm64`) and Kubernetes. macOS: legacy `crontab` only. Windows: unsupported.*
+*Coverage: Linux (`amd64`/`arm64`) and Kubernetes. macOS: legacy `crontab` (and `atq` if enabled); no `launchd`. Windows: unsupported.*
 
 ---
 
