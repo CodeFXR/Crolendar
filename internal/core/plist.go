@@ -10,14 +10,18 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
-	maxPlistBytes       = 256 * 1024 // 256 KiB per plist file
-	maxPlistDepth       = 16         // recursion depth ceiling
-	maxPlistNodes       = 4096       // total decoded objects/elements ceiling
-	maxPlistStringBytes = 4096       // single string/key byte ceiling
+	maxPlistBytes        = 256 * 1024 // 256 KiB raw plist file ceiling
+	maxPlistDepth        = 16         // recursion depth ceiling
+	maxPlistNodes        = 4096       // total decoded objects/elements ceiling
+	maxPlistStringBytes  = 4096       // strict single string/key UTF-8 byte ceiling (no silent truncation)
+	maxPlistDecodedBytes = 512 * 1024 // 512 KiB total retained/decoded bytes ceiling (bounds bplist DAG amplification)
+	plistNodeOverhead    = 64         // per-node accounting overhead toward maxPlistDecodedBytes
 )
 
 type plistKind uint8
@@ -30,7 +34,7 @@ const (
 	plistString
 	plistArray
 	plistDict
-	plistSkipped // <data> or <date> payload intentionally not retained
+	plistSkipped // <data> or <date> payload validated and intentionally not retained
 )
 
 type plistValue struct {
@@ -43,8 +47,16 @@ type plistValue struct {
 }
 
 // parsePlist decodes either an Apple binary property list ("bplist00") or an
-// XML property list (<plist>) strictly within bounded memory, depth, node, and
-// cycle limits using zero third-party dependencies.
+// XML property list (<plist>) strictly within bounded memory, depth, node,
+// decoded-byte, and cycle limits using zero third-party dependencies.
+//
+// Whole-file strict policy (uniform across XML and bplist00):
+//   - Strings or dictionary keys exceeding maxPlistStringBytes (4096 B) fail closed
+//     (never silently truncated).
+//   - Duplicate dictionary keys fail closed (never silent last-wins).
+//   - XML namespaces, non-whitespace prologue/trailing content, missing </plist>,
+//     and second root values fail closed.
+//   - Parser errors never echo raw attacker-controlled scalar values.
 func parsePlist(data []byte) (plistValue, error) {
 	if len(data) == 0 {
 		return plistValue{}, errors.New("empty plist")
@@ -62,98 +74,210 @@ func parsePlist(data []byte) (plistValue, error) {
 // Pure-Go Bounded XML Plist Parser
 // -----------------------------------------------------------------------------
 
+type xmlPlistState struct {
+	nodes        int
+	decodedBytes int
+}
+
+func (s *xmlPlistState) accountNode(extraBytes int) error {
+	s.nodes++
+	if s.nodes > maxPlistNodes {
+		return fmt.Errorf("xml plist exceeds max node count (%d)", maxPlistNodes)
+	}
+	s.decodedBytes += plistNodeOverhead + extraBytes
+	if s.decodedBytes > maxPlistDecodedBytes {
+		return fmt.Errorf("xml plist exceeds max decoded byte budget (%d)", maxPlistDecodedBytes)
+	}
+	return nil
+}
+
+func rejectXMLNamespace(name xml.Name, attrs []xml.Attr) error {
+	if name.Space != "" {
+		return errors.New("xml plist namespaces are not allowed")
+	}
+	for _, attr := range attrs {
+		if attr.Name.Space == "xmlns" || attr.Name.Local == "xmlns" || attr.Name.Space != "" {
+			return errors.New("xml plist namespaces are not allowed")
+		}
+	}
+	return nil
+}
+
 func parseXMLPlist(data []byte) (plistValue, error) {
+	if !utf8.Valid(data) {
+		return plistValue{}, errors.New("xml plist contains invalid UTF-8")
+	}
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	dec.Strict = true
 	dec.Entity = map[string]string{} // disable custom XML entity expansion
 
-	nodes := 0
-	// Locate root <plist> element.
+	var st xmlPlistState
+
+	// 1. Prologue: allow only <?xml ...?>, <!DOCTYPE ...>, comments, and whitespace
+	// before the single <plist> root element.
 	for {
 		tok, err := dec.Token()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return plistValue{}, errors.New("missing <plist> root element")
 			}
-			return plistValue{}, fmt.Errorf("xml plist decode: %w", err)
-		}
-		if se, ok := tok.(xml.StartElement); ok {
-			if se.Name.Local != "plist" {
-				return plistValue{}, fmt.Errorf("unexpected XML root element <%s>", sanitizeText(se.Name.Local))
-			}
-			break
-		}
-	}
-
-	// Expect one root value element inside <plist>.
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return plistValue{}, fmt.Errorf("xml plist root value: %w", err)
+			return plistValue{}, errors.New("malformed xml plist prologue")
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			val, err := decodeXMLPlistElement(dec, t.Name.Local, 0, &nodes)
+			if err := rejectXMLNamespace(t.Name, t.Attr); err != nil {
+				return plistValue{}, err
+			}
+			if t.Name.Local != "plist" {
+				return plistValue{}, errors.New("unexpected xml root element (expected <plist>)")
+			}
+			goto foundRoot
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) > 0 {
+				return plistValue{}, errors.New("unexpected character data in xml plist prologue")
+			}
+		case xml.ProcInst, xml.Directive, xml.Comment:
+			// Allowed standard XML prologue tokens (<?xml ...?>, <!DOCTYPE ...>, comments).
+		case xml.EndElement:
+			return plistValue{}, errors.New("unexpected closing element in xml plist prologue")
+		}
+	}
+
+foundRoot:
+	// 2. Expect exactly one root value element inside <plist>...</plist>.
+	var rootVal plistValue
+	hasRootVal := false
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return plistValue{}, errors.New("unclosed <plist> root element")
+			}
+			return plistValue{}, errors.New("malformed xml plist root")
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if err := rejectXMLNamespace(t.Name, t.Attr); err != nil {
+				return plistValue{}, err
+			}
+			if hasRootVal {
+				return plistValue{}, errors.New("multiple root values inside <plist>")
+			}
+			val, err := decodeXMLPlistElement(dec, t.Name.Local, 0, &st)
 			if err != nil {
 				return plistValue{}, err
 			}
-			return val, nil
+			rootVal = val
+			hasRootVal = true
 		case xml.EndElement:
-			if t.Name.Local == "plist" {
+			if err := rejectXMLNamespace(t.Name, nil); err != nil {
+				return plistValue{}, err
+			}
+			if t.Name.Local != "plist" {
+				return plistValue{}, errors.New("mismatched closing element inside <plist>")
+			}
+			if !hasRootVal {
 				return plistValue{}, errors.New("empty <plist> element")
 			}
+			goto afterRootClose
 		case xml.CharData:
 			if len(bytes.TrimSpace(t)) > 0 {
 				return plistValue{}, errors.New("unexpected character data inside <plist>")
 			}
+		case xml.Comment:
+			// Comments inside <plist> are permitted.
+		case xml.ProcInst, xml.Directive:
+			return plistValue{}, errors.New("unexpected xml directive inside <plist>")
+		}
+	}
+
+afterRootClose:
+	// 3. Trailing content after </plist>: allow only whitespace and comments until EOF.
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return rootVal, nil
+			}
+			return plistValue{}, errors.New("malformed trailing content after </plist>")
+		}
+		switch t := tok.(type) {
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) > 0 {
+				return plistValue{}, errors.New("unexpected trailing character data after </plist>")
+			}
+		case xml.Comment:
+			// Trailing comments after </plist> are permitted.
+		default:
+			return plistValue{}, errors.New("unexpected trailing element or directive after </plist>")
 		}
 	}
 }
 
-func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, nodes *int) (plistValue, error) {
+func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, st *xmlPlistState) (plistValue, error) {
 	if depth > maxPlistDepth {
 		return plistValue{}, fmt.Errorf("xml plist exceeds max nesting depth (%d)", maxPlistDepth)
 	}
-	*nodes++
-	if *nodes > maxPlistNodes {
-		return plistValue{}, fmt.Errorf("xml plist exceeds max node count (%d)", maxPlistNodes)
+	if err := st.accountNode(0); err != nil {
+		return plistValue{}, err
 	}
 
 	switch tag {
 	case "true":
-		if err := skipXMLElementBody(dec, tag); err != nil {
+		if err := requireEmptyXMLElementBody(dec, tag); err != nil {
 			return plistValue{}, err
 		}
 		return plistValue{kind: plistBool, boolVal: true}, nil
 	case "false":
-		if err := skipXMLElementBody(dec, tag); err != nil {
+		if err := requireEmptyXMLElementBody(dec, tag); err != nil {
 			return plistValue{}, err
 		}
 		return plistValue{kind: plistBool, boolVal: false}, nil
 	case "string":
-		s, err := readXMLTextBounded(dec, tag, maxPlistStringBytes)
+		s, err := readXMLTextStrict(dec, tag, maxPlistStringBytes)
 		if err != nil {
 			return plistValue{}, err
 		}
+		st.decodedBytes += len(s)
+		if st.decodedBytes > maxPlistDecodedBytes {
+			return plistValue{}, fmt.Errorf("xml plist exceeds max decoded byte budget (%d)", maxPlistDecodedBytes)
+		}
 		return plistValue{kind: plistString, strVal: s}, nil
 	case "integer":
-		s, err := readXMLTextBounded(dec, tag, 64)
+		s, err := readXMLTextStrict(dec, tag, 64)
+		if err != nil {
+			return plistValue{}, err
+		}
+		v, err := parseStrictDecimalInt64(strings.TrimSpace(s))
+		if err != nil {
+			return plistValue{}, errors.New("invalid xml plist integer")
+		}
+		return plistValue{kind: plistInt, intVal: v}, nil
+	case "real":
+		s, err := readXMLTextStrict(dec, tag, 64)
 		if err != nil {
 			return plistValue{}, err
 		}
 		trimmed := strings.TrimSpace(s)
-		v, err := strconv.ParseInt(trimmed, 0, 64)
-		if err != nil {
-			return plistValue{}, fmt.Errorf("invalid xml plist integer: %w", err)
+		if trimmed == "" {
+			return plistValue{}, errors.New("invalid xml plist real")
 		}
-		return plistValue{kind: plistInt, intVal: v}, nil
-	case "real":
-		if err := skipXMLElementBody(dec, tag); err != nil {
-			return plistValue{}, err
+		fv, err := strconv.ParseFloat(trimmed, 64)
+		if err != nil || math.IsNaN(fv) || math.IsInf(fv, 0) {
+			return plistValue{}, errors.New("invalid xml plist real")
 		}
 		return plistValue{kind: plistReal}, nil
-	case "data", "date":
-		if err := skipXMLElementBody(dec, tag); err != nil {
+	case "date":
+		s, err := readXMLTextStrict(dec, tag, 64)
+		if err != nil {
+			return plistValue{}, err
+		}
+		if _, err := time.Parse(time.RFC3339, strings.TrimSpace(s)); err != nil {
+			return plistValue{}, errors.New("invalid xml plist date")
+		}
+		return plistValue{kind: plistSkipped}, nil
+	case "data":
+		if err := validateXMLBase64Body(dec, tag); err != nil {
 			return plistValue{}, err
 		}
 		return plistValue{kind: plistSkipped}, nil
@@ -162,24 +286,33 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, nodes *int) 
 		for {
 			tok, err := dec.Token()
 			if err != nil {
-				return plistValue{}, fmt.Errorf("xml plist array: %w", err)
+				return plistValue{}, errors.New("malformed xml plist array")
 			}
 			switch t := tok.(type) {
 			case xml.StartElement:
-				v, err := decodeXMLPlistElement(dec, t.Name.Local, depth+1, nodes)
+				if err := rejectXMLNamespace(t.Name, t.Attr); err != nil {
+					return plistValue{}, err
+				}
+				v, err := decodeXMLPlistElement(dec, t.Name.Local, depth+1, st)
 				if err != nil {
 					return plistValue{}, err
 				}
 				items = append(items, v)
 			case xml.EndElement:
+				if err := rejectXMLNamespace(t.Name, nil); err != nil {
+					return plistValue{}, err
+				}
 				if t.Name.Local == "array" {
 					return plistValue{kind: plistArray, arrVal: items}, nil
 				}
-				return plistValue{}, fmt.Errorf("unexpected closing </%s> inside <array>", sanitizeText(t.Name.Local))
+				return plistValue{}, errors.New("mismatched closing tag inside <array>")
 			case xml.CharData:
 				if len(bytes.TrimSpace(t)) > 0 {
 					return plistValue{}, errors.New("unexpected character data inside <array>")
 				}
+			case xml.Comment:
+			default:
+				return plistValue{}, errors.New("unexpected xml token inside <array>")
 			}
 		}
 	case "dict":
@@ -189,21 +322,30 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, nodes *int) 
 		for {
 			tok, err := dec.Token()
 			if err != nil {
-				return plistValue{}, fmt.Errorf("xml plist dict: %w", err)
+				return plistValue{}, errors.New("malformed xml plist dict")
 			}
 			switch t := tok.(type) {
 			case xml.StartElement:
+				if err := rejectXMLNamespace(t.Name, t.Attr); err != nil {
+					return plistValue{}, err
+				}
 				if !hasKey {
 					if t.Name.Local != "key" {
-						return plistValue{}, fmt.Errorf("expected <key> inside <dict>, got <%s>", sanitizeText(t.Name.Local))
+						return plistValue{}, errors.New("expected <key> inside <dict>")
 					}
-					*nodes++
-					if *nodes > maxPlistNodes {
-						return plistValue{}, fmt.Errorf("xml plist exceeds max node count (%d)", maxPlistNodes)
+					if err := st.accountNode(0); err != nil {
+						return plistValue{}, err
 					}
-					k, err := readXMLTextBounded(dec, "key", maxPlistStringBytes)
+					k, err := readXMLTextStrict(dec, "key", maxPlistStringBytes)
 					if err != nil {
 						return plistValue{}, err
+					}
+					st.decodedBytes += len(k)
+					if st.decodedBytes > maxPlistDecodedBytes {
+						return plistValue{}, fmt.Errorf("xml plist exceeds max decoded byte budget (%d)", maxPlistDecodedBytes)
+					}
+					if _, dup := m[k]; dup {
+						return plistValue{}, errors.New("xml plist duplicate dictionary key")
 					}
 					pendingKey = k
 					hasKey = true
@@ -211,7 +353,7 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, nodes *int) 
 					if t.Name.Local == "key" {
 						return plistValue{}, errors.New("unexpected consecutive <key> inside <dict>")
 					}
-					v, err := decodeXMLPlistElement(dec, t.Name.Local, depth+1, nodes)
+					v, err := decodeXMLPlistElement(dec, t.Name.Local, depth+1, st)
 					if err != nil {
 						return plistValue{}, err
 					}
@@ -220,67 +362,136 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, nodes *int) 
 					hasKey = false
 				}
 			case xml.EndElement:
+				if err := rejectXMLNamespace(t.Name, nil); err != nil {
+					return plistValue{}, err
+				}
 				if t.Name.Local == "dict" {
 					if hasKey {
 						return plistValue{}, errors.New("dangling <key> without value in <dict>")
 					}
 					return plistValue{kind: plistDict, dictVal: m}, nil
 				}
-				return plistValue{}, fmt.Errorf("unexpected closing </%s> inside <dict>", sanitizeText(t.Name.Local))
+				return plistValue{}, errors.New("mismatched closing tag inside <dict>")
 			case xml.CharData:
 				if len(bytes.TrimSpace(t)) > 0 {
 					return plistValue{}, errors.New("unexpected character data inside <dict>")
 				}
+			case xml.Comment:
+			default:
+				return plistValue{}, errors.New("unexpected xml token inside <dict>")
 			}
 		}
 	default:
-		return plistValue{}, fmt.Errorf("unsupported xml plist element <%s>", sanitizeText(tag))
+		return plistValue{}, errors.New("unsupported xml plist element")
 	}
 }
 
-func readXMLTextBounded(dec *xml.Decoder, tag string, limit int) (string, error) {
+// parseStrictDecimalInt64 parses a base-10 signed integer with optional leading
+// '+' or '-' and ASCII digits only (rejects octal 010 misinterpretation via
+// base-0, 0x hex, 0b binary, and underscore separators).
+func parseStrictDecimalInt64(s string) (int64, error) {
+	if s == "" {
+		return 0, errors.New("empty integer")
+	}
+	start := 0
+	if s[0] == '+' || s[0] == '-' {
+		start = 1
+	}
+	if start >= len(s) {
+		return 0, errors.New("missing digits")
+	}
+	for i := start; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, errors.New("non-decimal digit")
+		}
+	}
+	return strconv.ParseInt(s, 10, 64)
+}
+
+// readXMLTextStrict reads the full character data of <tag>...</tag>, failing
+// closed (never silently truncating) if the payload exceeds limit bytes.
+func readXMLTextStrict(dec *xml.Decoder, tag string, limit int) (string, error) {
 	var b strings.Builder
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			return "", fmt.Errorf("xml plist <%s>: %w", tag, err)
+			return "", fmt.Errorf("malformed xml plist <%s>", tag)
 		}
 		switch t := tok.(type) {
 		case xml.CharData:
 			if b.Len()+len(t) > limit {
-				// Bound retained string bytes without failing on benign long ProgramArguments;
-				// keep prefix up to limit while draining remaining tokens.
-				if rem := limit - b.Len(); rem > 0 {
-					b.Write(t[:rem])
-				}
-			} else {
-				b.Write(t)
+				return "", fmt.Errorf("xml plist <%s> exceeds %d-byte limit", tag, limit)
 			}
+			b.Write(t)
 		case xml.EndElement:
+			if err := rejectXMLNamespace(t.Name, nil); err != nil {
+				return "", err
+			}
 			if t.Name.Local == tag {
 				return b.String(), nil
 			}
-			return "", fmt.Errorf("mismatched closing tag </%s> for <%s>", sanitizeText(t.Name.Local), tag)
+			return "", fmt.Errorf("mismatched closing tag for <%s>", tag)
 		case xml.StartElement:
-			return "", fmt.Errorf("unexpected nested element <%s> inside <%s>", sanitizeText(t.Name.Local), tag)
+			return "", fmt.Errorf("unexpected nested element inside <%s>", tag)
+		case xml.Comment:
+		default:
+			return "", fmt.Errorf("unexpected xml token inside <%s>", tag)
 		}
 	}
 }
 
-func skipXMLElementBody(dec *xml.Decoder, tag string) error {
+func requireEmptyXMLElementBody(dec *xml.Decoder, tag string) error {
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			return fmt.Errorf("xml plist <%s>: %w", tag, err)
+			return fmt.Errorf("malformed xml plist <%s>", tag)
 		}
 		switch t := tok.(type) {
 		case xml.EndElement:
+			if err := rejectXMLNamespace(t.Name, nil); err != nil {
+				return err
+			}
 			if t.Name.Local == tag {
 				return nil
 			}
-			return fmt.Errorf("mismatched closing tag </%s> for <%s>", sanitizeText(t.Name.Local), tag)
-		case xml.StartElement:
-			return fmt.Errorf("unexpected nested element <%s> inside <%s>", sanitizeText(t.Name.Local), tag)
+			return fmt.Errorf("mismatched closing tag for <%s>", tag)
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) > 0 {
+				return fmt.Errorf("unexpected text inside <%s>", tag)
+			}
+		case xml.Comment:
+		default:
+			return fmt.Errorf("unexpected nested content inside <%s>", tag)
+		}
+	}
+}
+
+func validateXMLBase64Body(dec *xml.Decoder, tag string) error {
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("malformed xml plist <%s>", tag)
+		}
+		switch t := tok.(type) {
+		case xml.CharData:
+			for _, c := range t {
+				ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+					c == '+' || c == '/' || c == '=' || c == ' ' || c == '\t' || c == '\r' || c == '\n'
+				if !ok {
+					return errors.New("invalid xml plist data")
+				}
+			}
+		case xml.EndElement:
+			if err := rejectXMLNamespace(t.Name, nil); err != nil {
+				return err
+			}
+			if t.Name.Local == tag {
+				return nil
+			}
+			return fmt.Errorf("mismatched closing tag for <%s>", tag)
+		case xml.Comment:
+		default:
+			return fmt.Errorf("unexpected nested content inside <%s>", tag)
 		}
 	}
 }
@@ -297,6 +508,7 @@ type bplistParser struct {
 	offsetTable   uint64
 	inStack       []bool
 	decodedNodes  int
+	decodedBytes  int
 }
 
 func parseBinaryPlist(data []byte) (plistValue, error) {
@@ -324,8 +536,8 @@ func parseBinaryPlist(data []byte) (plistValue, error) {
 		return plistValue{}, errors.New("binary plist offset table out of bounds")
 	}
 	tableBytes := numObjects * uint64(offsetIntSize)
-	if tableBytes/uint64(offsetIntSize) != numObjects || tableBytes > trailerStart-offsetTableOffset {
-		return plistValue{}, errors.New("binary plist offset table overflows file")
+	if tableBytes/uint64(offsetIntSize) != numObjects || tableBytes != trailerStart-offsetTableOffset {
+		return plistValue{}, errors.New("binary plist offset table size mismatch")
 	}
 
 	bp := &bplistParser{
@@ -343,8 +555,8 @@ func isValidBplistIntSize(sz int) bool {
 	return sz == 1 || sz == 2 || sz == 4 || sz == 8
 }
 
-func (p *bplistParser) readUintAt(off uint64, size int) (uint64, error) {
-	if off > uint64(len(p.data)) || uint64(size) > uint64(len(p.data))-off {
+func (p *bplistParser) readUintBounded(off uint64, size int, limit uint64) (uint64, error) {
+	if off > limit || uint64(size) > limit-off {
 		return 0, errors.New("binary plist read out of bounds")
 	}
 	b := p.data[off : off+uint64(size)]
@@ -362,12 +574,16 @@ func (p *bplistParser) readUintAt(off uint64, size int) (uint64, error) {
 	}
 }
 
+func (p *bplistParser) readDataUintAt(off uint64, size int) (uint64, error) {
+	return p.readUintBounded(off, size, p.offsetTable)
+}
+
 func (p *bplistParser) objectOffset(ref uint64) (uint64, error) {
 	if ref >= p.numObjects {
 		return 0, errors.New("binary plist object ref out of bounds")
 	}
 	entryOff := p.offsetTable + ref*uint64(p.offsetIntSize)
-	objOff, err := p.readUintAt(entryOff, p.offsetIntSize)
+	objOff, err := p.readUintBounded(entryOff, p.offsetIntSize, uint64(len(p.data)-32))
 	if err != nil {
 		return 0, err
 	}
@@ -393,14 +609,22 @@ func (p *bplistParser) readCount(off uint64, low byte) (count uint64, nextOff ui
 		return 0, 0, errors.New("binary plist extended length integer too wide")
 	}
 	intSize := 1 << exp
-	val, err := p.readUintAt(off+1, intSize)
+	val, err := p.readDataUintAt(off+1, intSize)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, errors.New("binary plist extended length out of bounds")
 	}
 	if val > maxPlistBytes {
 		return 0, 0, errors.New("binary plist extended length exceeds cap")
 	}
 	return val, off + 1 + uint64(intSize), nil
+}
+
+func (p *bplistParser) accountDecodedBytes(extra int) error {
+	p.decodedBytes += extra
+	if p.decodedBytes > maxPlistDecodedBytes {
+		return fmt.Errorf("binary plist exceeds max decoded byte budget (%d)", maxPlistDecodedBytes)
+	}
+	return nil
 }
 
 func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
@@ -410,6 +634,9 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 	p.decodedNodes++
 	if p.decodedNodes > maxPlistNodes {
 		return plistValue{}, fmt.Errorf("binary plist exceeds max node count (%d)", maxPlistNodes)
+	}
+	if err := p.accountDecodedBytes(plistNodeOverhead); err != nil {
+		return plistValue{}, err
 	}
 	if ref >= p.numObjects {
 		return plistValue{}, errors.New("binary plist object ref out of bounds")
@@ -443,7 +670,7 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 		default:
 			return plistValue{}, fmt.Errorf("binary plist unknown singleton 0x%02x", marker)
 		}
-	case 0x1: // integer (2^lo bytes)
+	case 0x1: // integer (2^lo bytes); per CFBinaryPList.c, 1/2/4-byte ints are unsigned, 8/16-byte are signed two's complement
 		if lo > 4 {
 			return plistValue{}, errors.New("binary plist integer width out of range")
 		}
@@ -460,12 +687,9 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 			}
 			return plistValue{}, errors.New("binary plist 128-bit integer overflows int64")
 		}
-		u, err := p.readUintAt(pos, intSize)
+		u, err := p.readDataUintAt(pos, intSize)
 		if err != nil {
 			return plistValue{}, err
-		}
-		if intSize == 8 {
-			return plistValue{kind: plistInt, intVal: int64(u)}, nil
 		}
 		return plistValue{kind: plistInt, intVal: int64(u)}, nil
 	case 0x2: // real (2^lo bytes)
@@ -475,6 +699,17 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 		sz := uint64(1 << lo)
 		if pos > p.offsetTable || sz > p.offsetTable-pos {
 			return plistValue{}, errors.New("binary plist real out of bounds")
+		}
+		if lo == 2 {
+			f := float64(math.Float32frombits(binary.BigEndian.Uint32(p.data[pos : pos+4])))
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return plistValue{}, errors.New("binary plist real is NaN or Inf")
+			}
+		} else {
+			f := math.Float64frombits(binary.BigEndian.Uint64(p.data[pos : pos+8]))
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return plistValue{}, errors.New("binary plist real is NaN or Inf")
+			}
 		}
 		return plistValue{kind: plistReal}, nil
 	case 0x3: // date (8 bytes)
@@ -491,7 +726,7 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 			return plistValue{}, errors.New("binary plist data out of bounds")
 		}
 		return plistValue{kind: plistSkipped}, nil
-	case 0x5: // ASCII string
+	case 0x5: // ASCII string (strict length cap, never silently truncated)
 		n, start, err := p.readCount(pos, lo)
 		if err != nil {
 			return plistValue{}, err
@@ -499,12 +734,18 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 		if start > p.offsetTable || n > p.offsetTable-start {
 			return plistValue{}, errors.New("binary plist ascii string out of bounds")
 		}
-		keep := n
-		if keep > maxPlistStringBytes {
-			keep = maxPlistStringBytes
+		if n > maxPlistStringBytes {
+			return plistValue{}, fmt.Errorf("binary plist string exceeds %d-byte limit", maxPlistStringBytes)
 		}
-		return plistValue{kind: plistString, strVal: string(p.data[start : start+keep])}, nil
-	case 0x6: // UTF-16BE string
+		raw := p.data[start : start+n]
+		if !utf8.Valid(raw) {
+			return plistValue{}, errors.New("binary plist ascii string contains invalid UTF-8")
+		}
+		if err := p.accountDecodedBytes(int(n)); err != nil {
+			return plistValue{}, err
+		}
+		return plistValue{kind: plistString, strVal: string(raw)}, nil
+	case 0x6: // UTF-16BE string (strict length cap, never silently truncated)
 		n, start, err := p.readCount(pos, lo)
 		if err != nil {
 			return plistValue{}, err
@@ -513,16 +754,21 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 		if byteLen/2 != n || start > p.offsetTable || byteLen > p.offsetTable-start {
 			return plistValue{}, errors.New("binary plist utf16 string out of bounds")
 		}
-		keepUnits := n
-		if keepUnits > maxPlistStringBytes {
-			keepUnits = maxPlistStringBytes
+		if n > maxPlistStringBytes {
+			return plistValue{}, fmt.Errorf("binary plist string exceeds %d-byte limit", maxPlistStringBytes)
 		}
-		u16 := make([]uint16, keepUnits)
-		for i := uint64(0); i < keepUnits; i++ {
+		u16 := make([]uint16, n)
+		for i := uint64(0); i < n; i++ {
 			u16[i] = binary.BigEndian.Uint16(p.data[start+i*2 : start+i*2+2])
 		}
 		s := string(utf16.Decode(u16))
-		return plistValue{kind: plistString, strVal: TruncateUTF8Bytes(s, maxPlistStringBytes)}, nil
+		if len(s) > maxPlistStringBytes {
+			return plistValue{}, fmt.Errorf("binary plist string exceeds %d-byte limit", maxPlistStringBytes)
+		}
+		if err := p.accountDecodedBytes(len(s)); err != nil {
+			return plistValue{}, err
+		}
+		return plistValue{kind: plistString, strVal: s}, nil
 	case 0x8: // UID (lo+1 bytes)
 		sz := uint64(lo) + 1
 		if pos > p.offsetTable || sz > p.offsetTable-pos {
@@ -543,7 +789,7 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 		}
 		items := make([]plistValue, 0, n)
 		for i := uint64(0); i < n; i++ {
-			childRef, err := p.readUintAt(start+i*uint64(p.objectRefSize), p.objectRefSize)
+			childRef, err := p.readDataUintAt(start+i*uint64(p.objectRefSize), p.objectRefSize)
 			if err != nil {
 				return plistValue{}, err
 			}
@@ -569,11 +815,11 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 		valBase := start + n*uint64(p.objectRefSize)
 		m := make(map[string]plistValue, n)
 		for i := uint64(0); i < n; i++ {
-			kRef, err := p.readUintAt(start+i*uint64(p.objectRefSize), p.objectRefSize)
+			kRef, err := p.readDataUintAt(start+i*uint64(p.objectRefSize), p.objectRefSize)
 			if err != nil {
 				return plistValue{}, err
 			}
-			vRef, err := p.readUintAt(valBase+i*uint64(p.objectRefSize), p.objectRefSize)
+			vRef, err := p.readDataUintAt(valBase+i*uint64(p.objectRefSize), p.objectRefSize)
 			if err != nil {
 				return plistValue{}, err
 			}
@@ -583,6 +829,9 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 			}
 			if kVal.kind != plistString {
 				return plistValue{}, errors.New("binary plist dict key must be string")
+			}
+			if _, dup := m[kVal.strVal]; dup {
+				return plistValue{}, errors.New("binary plist duplicate dictionary key")
 			}
 			vVal, err := p.decodeObject(vRef, depth+1)
 			if err != nil {
