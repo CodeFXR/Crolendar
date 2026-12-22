@@ -719,9 +719,10 @@ type ProposalStore struct {
 	muOnce      sync.Once
 	muCh        chan struct{}
 
-	auditWarnMu       sync.Mutex
-	auditWarns        []string
-	auditWarnsDropped int
+	auditWarnMu            sync.Mutex
+	auditWarns             []string
+	auditWarnsDropped      int
+	lastQuarantineAuditKey string
 
 	// Test-only hooks for deterministic M-2 Branch A verification.
 	afterIntentHook func(action string, p *Proposal) error
@@ -790,10 +791,60 @@ func (s *ProposalStore) emitAuditNonRequired(in SecurityAuditInput) error {
 // persistence failure in the store's accumulated warning queue (R-2).
 func (s *ProposalStore) emitAuditBestEffort(in SecurityAuditInput) {
 	if err := s.emitAuditNonRequired(in); err != nil {
-		// Failure is already recorded in s.auditWarns by emitAuditNonRequired
-		// and counted in s.AuditLogger().Health().
 		return
 	}
+}
+
+func (s *ProposalStore) emitQuarantineAuditDeduped(quarantined map[string]string, focusID string) error {
+	if s == nil || len(quarantined) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(quarantined))
+	for qid := range quarantined {
+		ids = append(ids, qid)
+	}
+	sort.Strings(ids)
+	var kb strings.Builder
+	for _, qid := range ids {
+		kb.WriteString(qid)
+		kb.WriteByte('=')
+		kb.WriteString(quarantined[qid])
+		kb.WriteByte('\n')
+	}
+	key := kb.String()
+	s.auditWarnMu.Lock()
+	if s.lastQuarantineAuditKey == key {
+		s.auditWarnMu.Unlock()
+		return nil
+	}
+	s.auditWarnMu.Unlock()
+
+	targetID := focusID
+	if targetID == "" {
+		targetID = ids[0]
+	}
+	err := s.emitAuditNonRequired(SecurityAuditInput{
+		Event:      AuditEventProposalQuarantined,
+		Outcome:    AuditOutcomeDenied,
+		Channel:    AuditChannelSystem,
+		TargetRef:  "proposal:" + targetID,
+		ReasonCode: "entry_quarantined",
+	})
+	if err == nil {
+		s.auditWarnMu.Lock()
+		s.lastQuarantineAuditKey = key
+		s.auditWarnMu.Unlock()
+	}
+	return err
+}
+
+func (s *ProposalStore) clearQuarantineAuditKey() {
+	if s == nil {
+		return
+	}
+	s.auditWarnMu.Lock()
+	s.lastQuarantineAuditKey = ""
+	s.auditWarnMu.Unlock()
 }
 
 func (s *ProposalStore) emitRequiredActionIntent(approver HumanApprover, action, propID, boundHash string, forceDrift bool) (SecurityAuditRecord, error) {
@@ -1261,20 +1312,11 @@ func (s *ProposalStore) ListContext(ctx context.Context) ([]Proposal, []string, 
 		return nil, warns, err
 	}
 	if len(quarantined) > 0 {
-		ids := make([]string, 0, len(quarantined))
-		for qid := range quarantined {
-			ids = append(ids, qid)
-		}
-		sort.Strings(ids)
-		if auditErr := s.emitAuditNonRequired(SecurityAuditInput{
-			Event:      AuditEventProposalQuarantined,
-			Outcome:    AuditOutcomeDenied,
-			Channel:    AuditChannelSystem,
-			TargetRef:  "proposal:" + ids[0],
-			ReasonCode: "entry_quarantined",
-		}); auditErr != nil {
+		if auditErr := s.emitQuarantineAuditDeduped(quarantined, ""); auditErr != nil {
 			warns = append(warns, fmt.Sprintf("security audit warning (proposal.quarantined): %s", FormatSafeError(auditErr)))
 		}
+	} else {
+		s.clearQuarantineAuditKey()
 	}
 	out := make([]Proposal, len(ps))
 	copy(out, ps)
@@ -1311,13 +1353,7 @@ func (s *ProposalStore) GetContext(ctx context.Context, id string) (Proposal, er
 		}
 	}
 	if reason, bad := quarantined[id]; bad {
-		if auditErr := s.emitAuditNonRequired(SecurityAuditInput{
-			Event:      AuditEventProposalQuarantined,
-			Outcome:    AuditOutcomeDenied,
-			Channel:    AuditChannelSystem,
-			TargetRef:  "proposal:" + id,
-			ReasonCode: "entry_quarantined",
-		}); auditErr != nil {
+		if auditErr := s.emitQuarantineAuditDeduped(quarantined, id); auditErr != nil {
 			return Proposal{}, fmt.Errorf("proposal %q is quarantined due to invalid store record: %s (security audit warning: %s)", id, reason, FormatSafeError(auditErr))
 		}
 		return Proposal{}, fmt.Errorf("proposal %q is quarantined due to invalid store record: %s", id, reason)

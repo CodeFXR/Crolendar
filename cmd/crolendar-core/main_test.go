@@ -516,8 +516,9 @@ func TestPreV030_DumpCustomProposalsPathNoSplitBrain(t *testing.T) {
 }
 
 func TestAuditFix_CoreZeroWriteReachability(t *testing.T) {
-	// 1. Static AST guard: cmd/crolendar-core non-test sources must never
-	// reference security audit emitters, ProposalStore, or HumanApprover.
+	// 1. Static AST guard (cmd/crolendar-core direct sources): must never
+	// reference security audit emitters, ProposalStore/mutators, or HumanApprover.
+	// Combined with the runtime zero-write check below across quarantined stores.
 	fset := token.NewFileSet()
 	entries, err := os.ReadDir(".")
 	if err != nil {
@@ -528,7 +529,20 @@ func TestAuditFix_CoreZeroWriteReachability(t *testing.T) {
 		"NewSecurityAuditLogger":     true,
 		"DefaultSecurityAuditLogger": true,
 		"EmitSecurityAudit":          true,
+		"SetAuditLogger":             true,
+		"AuditLogger":                true,
+		"ProposalStore":              true,
 		"NewProposalStore":           true,
+		"ListContext":                true,
+		"GetContext":                 true,
+		"ProposeContext":             true,
+		"ApproveContext":             true,
+		"ApproveAndExport":           true,
+		"Export":                     true,
+		"RemoveExport":               true,
+		"RejectContext":              true,
+		"WithdrawContext":            true,
+		"SetK8sOutputPathContext":    true,
 		"HumanApprover":              true,
 		"NewHumanApprover":           true,
 	}

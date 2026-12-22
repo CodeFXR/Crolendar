@@ -93,6 +93,10 @@ func (l *SecurityAuditLogger) appendChained(path string, rec SecurityAuditRecord
 	lastHash := state.lastHash
 	recoveredTorn := false
 
+	if state.lastSeq+3 >= maxSecurityAuditSeq {
+		return SecurityAuditRecord{}, fmt.Errorf("security audit sequence %d reached upper bound; archive and rotate manually", state.lastSeq)
+	}
+
 	if state.torn {
 		if err := os.Truncate(path, state.truncateToSize); err != nil {
 			return SecurityAuditRecord{}, fmt.Errorf("truncate torn security audit tail: %w", err)
@@ -100,9 +104,15 @@ func (l *SecurityAuditLogger) appendChained(path string, rec SecurityAuditRecord
 		existingSize = state.truncateToSize
 		state.needsLeadingNewline = false
 		recoveredTorn = true
+	} else if exists && existingSize > 0 && !state.hasRecords {
+		if err := os.Truncate(path, 0); err != nil {
+			return SecurityAuditRecord{}, fmt.Errorf("truncate whitespace security audit file: %w", err)
+		}
+		existingSize = 0
+		state.needsLeadingNewline = false
 	}
 
-	if (!exists || existingSize == 0) && backupExists && backupSize > 0 {
+	if (!exists || !state.hasRecords) && backupExists && backupSize > 0 {
 		bTail, bSize, _, bErr := readNonUnixAuditTail(backupPath)
 		if bErr != nil {
 			return SecurityAuditRecord{}, bErr
@@ -110,6 +120,9 @@ func (l *SecurityAuditLogger) appendChained(path string, rec SecurityAuditRecord
 		bState, bErr := inspectSecurityAuditTail(bTail, bSize)
 		if bErr != nil || bState.torn {
 			return SecurityAuditRecord{}, errors.New("security audit backup tail is corrupt")
+		}
+		if bState.lastSeq+3 >= maxSecurityAuditSeq {
+			return SecurityAuditRecord{}, fmt.Errorf("security audit backup sequence %d reached upper bound; archive and rotate manually", bState.lastSeq)
 		}
 		if bState.hasRecords {
 			tombRec, tombLine, tErr := buildSecurityAuditRotationTombstone(filepath.Base(backupPath), bSize, bState.lastSeq+1, bState.lastHash, now, rec.OSUser)

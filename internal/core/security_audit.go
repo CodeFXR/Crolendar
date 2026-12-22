@@ -415,6 +415,9 @@ func (l *SecurityAuditLogger) prepareRecord(in SecurityAuditInput) (SecurityAudi
 }
 
 func finalizeSecurityAuditLine(rec SecurityAuditRecord, seq uint64, prevHash string) (SecurityAuditRecord, []byte, error) {
+	if seq == 0 || seq >= maxSecurityAuditSeq {
+		return SecurityAuditRecord{}, nil, fmt.Errorf("security audit sequence %d exceeds valid range [1, %d); archive and rotate manually", seq, maxSecurityAuditSeq)
+	}
 	rec.Seq = seq
 	rec.PrevHash = prevHash
 	rec.EntryHash = ""
@@ -716,11 +719,16 @@ func VerifySecurityAuditLog(pathOverride string) (SecurityAuditVerifyResult, err
 		return SecurityAuditVerifyResult{}, nil
 	}
 
+	type verifiedIntent struct {
+		entryHash string
+		action    string
+		targetRef string
+	}
 	var res SecurityAuditVerifyResult
 	expectedSeq := uint64(1)
 	expectedPrev := SecurityAuditGenesisPrevHash
 	seenAny := false
-	intents := make(map[uint64]string)
+	intents := make(map[uint64]verifiedIntent)
 	completedIntents := make(map[uint64]bool)
 
 	for _, fpath := range files {
@@ -779,13 +787,29 @@ func VerifySecurityAuditLog(pathOverride string) (SecurityAuditVerifyResult, err
 				expectedPrev = rec.EntryHash
 			}
 			if rec.Event == AuditEventProposalActionIntent {
-				intents[rec.Seq] = rec.EntryHash
+				intents[rec.Seq] = verifiedIntent{
+					entryHash: rec.EntryHash,
+					action:    rec.ReasonCode,
+					targetRef: rec.TargetRef,
+				}
+			}
+			if isIntentCompletionEvent(rec.Event) && rec.IntentSeq == 0 {
+				return res, fmt.Errorf("%s:%d: completion event %q missing required intent_seq/intent_hash", filepath.Base(fpath), lineNo, rec.Event)
 			}
 			if rec.IntentSeq > 0 {
+				if completedIntents[rec.IntentSeq] {
+					return res, fmt.Errorf("%s:%d: duplicate completion referencing intent_seq=%d", filepath.Base(fpath), lineNo, rec.IntentSeq)
+				}
 				if rec.IntentSeq >= res.FirstSeq {
-					wantIntentHash, ok := intents[rec.IntentSeq]
-					if !ok || wantIntentHash != rec.IntentHash {
+					wantIntent, ok := intents[rec.IntentSeq]
+					if !ok || wantIntent.entryHash != rec.IntentHash {
 						return res, fmt.Errorf("%s:%d: intent reference mismatch for intent_seq=%d", filepath.Base(fpath), lineNo, rec.IntentSeq)
+					}
+					if wantIntent.targetRef != "" && rec.TargetRef != wantIntent.targetRef {
+						return res, fmt.Errorf("%s:%d: completion target_ref %q does not match intent target_ref %q", filepath.Base(fpath), lineNo, rec.TargetRef, wantIntent.targetRef)
+					}
+					if !isExpectedCompletionForIntentAction(wantIntent.action, rec.Event) {
+						return res, fmt.Errorf("%s:%d: event %q is not a valid completion for intent action %q", filepath.Base(fpath), lineNo, rec.Event, wantIntent.action)
 					}
 				}
 				completedIntents[rec.IntentSeq] = true
@@ -801,6 +825,43 @@ func VerifySecurityAuditLog(pathOverride string) (SecurityAuditVerifyResult, err
 		}
 	}
 	return res, nil
+}
+
+func isIntentCompletionEvent(event string) bool {
+	switch event {
+	case AuditEventProposalApproved,
+		AuditEventProposalExported,
+		AuditEventProposalExportFailed,
+		AuditEventProposalExportRemoved,
+		AuditEventProposalK8sOutputSet,
+		AuditEventProposalRejected,
+		AuditEventProposalWithdrawn:
+		return true
+	default:
+		return false
+	}
+}
+
+func isExpectedCompletionForIntentAction(action, event string) bool {
+	if event == AuditEventProposalIntegrityDenied {
+		return true
+	}
+	switch action {
+	case "approve":
+		return event == AuditEventProposalApproved
+	case "export":
+		return event == AuditEventProposalExported || event == AuditEventProposalExportFailed
+	case "remove_export":
+		return event == AuditEventProposalExportRemoved
+	case "set_k8s_output":
+		return event == AuditEventProposalK8sOutputSet
+	case "reject":
+		return event == AuditEventProposalRejected
+	case "withdraw":
+		return event == AuditEventProposalWithdrawn
+	default:
+		return false
+	}
 }
 
 func decodeStrictSecurityAuditRecord(line []byte, out *SecurityAuditRecord) error {

@@ -18,46 +18,80 @@ func TestDreadLedgerWave0_ChainRotationTamperAndStrictVerifier(t *testing.T) {
 	tmp := t.TempDir()
 	auditPath := filepath.Join(tmp, "security_audit.jsonl")
 	l := NewSecurityAuditLogger(auditPath)
-	l.maxFileBytes = 1700 // triggers exactly one rotation across 4 records (~520B each)
+	l.maxFileBytes = 2400 // triggers exactly one rotation across 6 records (~550B each)
 
-	// Emit events across multiple channels including verified vs unverified MCP client_label.
-	inputs := []SecurityAuditInput{
-		{
-			Event:             AuditEventProposalCreated,
-			Outcome:           AuditOutcomeSuccess,
-			Channel:           AuditChannelMCP,
-			ClientLabel:       "claude-code-client",
-			TargetRef:         "proposal:prop-1",
-			ContentHashPrefix: "abcdef0123456789",
-		},
-		{
-			Event:             AuditEventProposalApproved,
-			Outcome:           AuditOutcomeSuccess,
-			Channel:           AuditChannelCLI,
-			TargetRef:         "proposal:prop-1",
-			ContentHashPrefix: "abcdef012345",
-		},
-		{
-			Event:             AuditEventProposalExported,
-			Outcome:           AuditOutcomeSuccess,
-			Channel:           AuditChannelCLI,
-			TargetRef:         "proposal:prop-1",
-			ReasonCode:        "force_drift",
-			ForceDrift:        true,
-			ContentHashPrefix: "abcdef012345",
-		},
-		{
-			Event:      AuditEventCLITTYDenied,
-			Outcome:    AuditOutcomeDenied,
-			Channel:    AuditChannelInbox,
-			TargetRef:  "proposal:prop-2",
-			ReasonCode: "non_tty",
-		},
+	// Emit events across multiple channels including verified vs unverified MCP client_label,
+	// with valid intent-to-completion pairs spanning rotation.
+	propHash := strings.Repeat("a", 64)
+	if err := l.Emit(SecurityAuditInput{
+		Event:             AuditEventProposalCreated,
+		Outcome:           AuditOutcomeSuccess,
+		Channel:           AuditChannelMCP,
+		ClientLabel:       "claude-code-client",
+		TargetRef:         "proposal:prop-1",
+		ContentHashPrefix: "abcdef0123456789",
+	}); err != nil {
+		t.Fatalf("emit created failed: %v", err)
 	}
-	for i, in := range inputs {
-		if err := l.Emit(in); err != nil {
-			t.Fatalf("emit %d failed: %v", i, err)
-		}
+	approveIntent, err := l.EmitWithResult(SecurityAuditInput{
+		Event:             AuditEventProposalActionIntent,
+		Outcome:           AuditOutcomeAttempted,
+		Channel:           AuditChannelCLI,
+		TargetRef:         "proposal:prop-1",
+		ReasonCode:        "approve",
+		ContentHashPrefix: propHash,
+		ProposalHash:      propHash,
+	})
+	if err != nil {
+		t.Fatalf("emit approve intent failed: %v", err)
+	}
+	if err := l.Emit(SecurityAuditInput{
+		Event:             AuditEventProposalApproved,
+		Outcome:           AuditOutcomeSuccess,
+		Channel:           AuditChannelCLI,
+		TargetRef:         "proposal:prop-1",
+		ContentHashPrefix: propHash,
+		ProposalHash:      propHash,
+		IntentSeq:         approveIntent.Seq,
+		IntentHash:        approveIntent.EntryHash,
+	}); err != nil {
+		t.Fatalf("emit approved failed: %v", err)
+	}
+	exportIntent, err := l.EmitWithResult(SecurityAuditInput{
+		Event:             AuditEventProposalActionIntent,
+		Outcome:           AuditOutcomeAttempted,
+		Channel:           AuditChannelCLI,
+		TargetRef:         "proposal:prop-1",
+		ReasonCode:        "export",
+		ForceDrift:        true,
+		ContentHashPrefix: propHash,
+		ProposalHash:      propHash,
+	})
+	if err != nil {
+		t.Fatalf("emit export intent failed: %v", err)
+	}
+	if err := l.Emit(SecurityAuditInput{
+		Event:             AuditEventProposalExported,
+		Outcome:           AuditOutcomeSuccess,
+		Channel:           AuditChannelCLI,
+		TargetRef:         "proposal:prop-1",
+		ReasonCode:        "force_drift",
+		ForceDrift:        true,
+		ContentHashPrefix: propHash,
+		ProposalHash:      propHash,
+		IntentSeq:         exportIntent.Seq,
+		IntentHash:        exportIntent.EntryHash,
+	}); err != nil {
+		t.Fatalf("emit exported failed: %v", err)
+	}
+	if err := l.Emit(SecurityAuditInput{
+		Event:      AuditEventCLITTYDenied,
+		Outcome:    AuditOutcomeDenied,
+		Channel:    AuditChannelInbox,
+		TargetRef:  "proposal:prop-2",
+		ReasonCode: "non_tty",
+	}); err != nil {
+		t.Fatalf("emit tty denied failed: %v", err)
 	}
 
 	// Rotation must have occurred, producing .1 + active file forming ONE unbroken chain.
@@ -71,7 +105,7 @@ func TestDreadLedgerWave0_ChainRotationTamperAndStrictVerifier(t *testing.T) {
 	if res.FilesChecked != 2 {
 		t.Fatalf("expected 2 files verified (.1 + active), got %+v", res)
 	}
-	if res.EventsVerified <= len(inputs) {
+	if res.EventsVerified <= 6 {
 		t.Fatalf("expected events + rotation tombstone(s), got %+v", res)
 	}
 	if res.FirstSeq != 1 || res.TruncatedHistory {
@@ -1023,4 +1057,171 @@ func TestAuditFix_R2_ConsecutiveAuditWarningsAccumulateWithoutOverwrite(t *testi
 	if rem := store.ConsumeAuditWarnings(); len(rem) != 0 {
 		t.Fatalf("R-2: expected ConsumeAuditWarnings to clear queue, got %v", rem)
 	}
+}
+
+func TestAuditFix_LowRideAlongs_M3WhitespaceSeqBoundM2VerifierPairingAndL4Dedupe(t *testing.T) {
+	t.Run("M3_whitespace_only_active_file_resumes_from_backup", func(t *testing.T) {
+		tmp := t.TempDir()
+		auditPath := filepath.Join(tmp, "security_audit.jsonl")
+		l := NewSecurityAuditLogger(auditPath)
+		for i := 0; i < 2; i++ {
+			if err := l.Emit(SecurityAuditInput{
+				Event:     AuditEventProposalCreated,
+				Outcome:   AuditOutcomeSuccess,
+				Channel:   AuditChannelCLI,
+				TargetRef: fmt.Sprintf("proposal:ws-%d", i),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Rename(auditPath, auditPath+".1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(auditPath, []byte("   \n\t\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := l.EmitWithResult(SecurityAuditInput{
+			Event:     AuditEventProposalCreated,
+			Outcome:   AuditOutcomeSuccess,
+			Channel:   AuditChannelCLI,
+			TargetRef: "proposal:ws-after",
+		})
+		if err != nil {
+			t.Fatalf("M-3 whitespace active file emit failed: %v", err)
+		}
+		if rec.Seq != 4 {
+			t.Fatalf("M-3 whitespace active file must resume from .1 (seq 3 tombstone + seq 4 new), got seq=%d", rec.Seq)
+		}
+		if _, err := VerifySecurityAuditLog(auditPath); err != nil {
+			t.Fatalf("M-3 verifier failed after whitespace active recovery: %v", err)
+		}
+	})
+
+	t.Run("M3_seq_just_below_bound_refuses_cleanly", func(t *testing.T) {
+		tmp := t.TempDir()
+		auditPath := filepath.Join(tmp, "near_bound.jsonl")
+		nearRec := SecurityAuditRecord{
+			SchemaVersion:    SecurityAuditSchemaVersion,
+			EventID:          "sec-nearbound001",
+			Seq:              maxSecurityAuditSeq - 1,
+			Timestamp:        time.Now().UTC().Format(time.RFC3339Nano),
+			Event:            AuditEventProposalCreated,
+			Severity:         AuditSeverityInfo,
+			Outcome:          AuditOutcomeSuccess,
+			SecurityRelevant: true,
+			AuditRequired:    true,
+			Channel:          AuditChannelCLI,
+			OSUser:           "tester",
+			PrevHash:         SecurityAuditGenesisPrevHash,
+		}
+		line, err := encodeAndHashRecord(&nearRec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(auditPath, line, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		l := NewSecurityAuditLogger(auditPath)
+		if err := l.Emit(SecurityAuditInput{
+			Event:   AuditEventProposalCreated,
+			Outcome: AuditOutcomeSuccess,
+			Channel: AuditChannelCLI,
+		}); err == nil {
+			t.Fatal("M-3: expected writer to refuse near-bound seq instead of manufacturing invalid seq")
+		}
+	})
+
+	t.Run("M2_verifier_rejects_wrong_completion_type_duplicate_and_unpaired", func(t *testing.T) {
+		propHash := strings.Repeat("b", 64)
+
+		// (a) Wrong event type referencing an approve intent (e.g. proposal.rejected) MUST fail.
+		tmp1 := t.TempDir()
+		p1 := filepath.Join(tmp1, "wrong_type.jsonl")
+		l1 := NewSecurityAuditLogger(p1)
+		intent, err := l1.EmitWithResult(SecurityAuditInput{
+			Event: AuditEventProposalActionIntent, Outcome: AuditOutcomeAttempted, Channel: AuditChannelCLI,
+			TargetRef: "proposal:p-1", ReasonCode: "approve", ProposalHash: propHash, ContentHashPrefix: propHash,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l1.Emit(SecurityAuditInput{
+			Event: AuditEventProposalRejected, Outcome: AuditOutcomeSuccess, Channel: AuditChannelCLI,
+			TargetRef: "proposal:p-1", ProposalHash: propHash, ContentHashPrefix: propHash,
+			IntentSeq: intent.Seq, IntentHash: intent.EntryHash,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifySecurityAuditLog(p1); err == nil || !strings.Contains(err.Error(), "not a valid completion") {
+			t.Fatalf("M-2 verifier must reject mismatched completion event type, got: %v", err)
+		}
+
+		// (b) Duplicate completion referencing the same intent MUST fail.
+		tmp2 := t.TempDir()
+		p2 := filepath.Join(tmp2, "dup_comp.jsonl")
+		l2 := NewSecurityAuditLogger(p2)
+		intent2, err := l2.EmitWithResult(SecurityAuditInput{
+			Event: AuditEventProposalActionIntent, Outcome: AuditOutcomeAttempted, Channel: AuditChannelCLI,
+			TargetRef: "proposal:p-2", ReasonCode: "approve", ProposalHash: propHash, ContentHashPrefix: propHash,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 2; i++ {
+			if err := l2.Emit(SecurityAuditInput{
+				Event: AuditEventProposalApproved, Outcome: AuditOutcomeSuccess, Channel: AuditChannelCLI,
+				TargetRef: "proposal:p-2", ProposalHash: propHash, ContentHashPrefix: propHash,
+				IntentSeq: intent2.Seq, IntentHash: intent2.EntryHash,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := VerifySecurityAuditLog(p2); err == nil || !strings.Contains(err.Error(), "duplicate completion") {
+			t.Fatalf("M-2 verifier must reject duplicate completion for same intent, got: %v", err)
+		}
+
+		// (c) Bare completion without intent_seq MUST fail.
+		tmp3 := t.TempDir()
+		p3 := filepath.Join(tmp3, "no_intent.jsonl")
+		l3 := NewSecurityAuditLogger(p3)
+		if err := l3.Emit(SecurityAuditInput{
+			Event: AuditEventProposalApproved, Outcome: AuditOutcomeSuccess, Channel: AuditChannelCLI,
+			TargetRef: "proposal:p-3", ProposalHash: propHash, ContentHashPrefix: propHash,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifySecurityAuditLog(p3); err == nil || !strings.Contains(err.Error(), "missing required intent_seq") {
+			t.Fatalf("M-2 verifier must reject completion event without intent_seq, got: %v", err)
+		}
+	})
+
+	t.Run("L4_quarantine_audit_deduplicates_repeated_list_reads", func(t *testing.T) {
+		xdg := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+		workDir := t.TempDir()
+		propPath := filepath.Join(workDir, "proposals.json")
+		if err := os.WriteFile(propPath, []byte(`{"schema_version":1,"proposals":[{"id":"p-dupq1","state":"bogus"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		store, err := NewProposalStore(propPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 4; i++ {
+			if _, _, err := store.ListContext(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		auditPath, _ := ResolveSecurityAuditPath("")
+		recs := readAllAuditRecords(t, auditPath)
+		qCount := 0
+		for _, r := range recs {
+			if r.Event == AuditEventProposalQuarantined {
+				qCount++
+			}
+		}
+		if qCount != 1 {
+			t.Fatalf("L-4: expected repeated ListContext on unchanged quarantined store to emit 1 proposal.quarantined record (deduped), got %d", qCount)
+		}
+	})
 }
