@@ -14,18 +14,20 @@ import (
 )
 
 const (
-	anacronProviderSource  = "anacron"
-	defaultAnacrontabPath  = "/etc/anacrontab"
-	defaultAnacronSpoolDir = "/var/spool/anacron"
-	maxAnacrontabBytes     = 512 * 1024 // 512 KiB read limit
-	maxAnacronSpoolBytes   = 64         // spool timestamp is YYYYMMDD\n
-	maxAnacronJobs         = 500        // per-file entry cap (cap-before-work)
-	maxAnacronWarnings     = 20         // cap stored warning strings per load
-	maxAnacronPeriodDays   = 3660       // 10 years upper bound
-	maxAnacronDelayMinutes = 10080      // 7 days upper bound
-	maxAnacronRandomDelay  = 1440       // 24 hours upper bound
-	maxAnacronJobIDBytes   = 128
-	anacronColor           = "#D97706"
+	anacronProviderSource         = "anacron"
+	defaultAnacrontabPath         = "/etc/anacrontab"
+	defaultAnacronSpoolDir        = "/var/spool/anacron"
+	maxAnacrontabBytes            = 512 * 1024 // 512 KiB read limit
+	maxAnacronSpoolBytes          = 64         // spool timestamp is YYYYMMDD\n
+	maxAnacronJobs                = 500        // per-file entry cap (cap-before-work)
+	maxAnacronWarnings            = 20         // cap stored warning strings per load
+	maxAnacronPeriodDays          = 3660       // 10 years upper bound
+	maxAnacronDelayMinutes        = 10080      // 7 days upper bound
+	maxAnacronRandomDelay         = 1440       // 24 hours upper bound
+	maxAnacronJobIDBytes          = 128
+	maxAnacronSpoolFutureSkewDays = 1    // M-1: tolerate up to +1d clock skew; reject further future dates
+	maxAnacronDueYear             = 9998 // M-1 defense-in-depth ceiling for JSON-marshalable time.Time
+	anacronColor                  = "#D97706"
 )
 
 // AnacronProvider reads anacrontab(5) entries and optional spool timestamps
@@ -60,9 +62,24 @@ func (p *AnacronProvider) Name() string {
 }
 
 // CarryOverStateFrom preserves session-scoped availability tracking (everSucceeded)
-// across AppState.RebuildProviders when the anacron source configuration matches.
+// across AppState.RebuildProviders when the normalized anacron configuration matches.
 func (p *AnacronProvider) CarryOverStateFrom(prev *AnacronProvider) {
-	if p == nil || prev == nil || p.FilePath != prev.FilePath || p.SpoolDir != prev.SpoolDir {
+	if p == nil || prev == nil {
+		return
+	}
+	normSpool := func(s string) string {
+		if s == "" {
+			return defaultAnacronSpoolDir
+		}
+		return filepath.Clean(s)
+	}
+	normFile := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		return filepath.Clean(s)
+	}
+	if normFile(p.FilePath) != normFile(prev.FilePath) || normSpool(p.SpoolDir) != normSpool(prev.SpoolDir) {
 		return
 	}
 	prev.mu.Lock()
@@ -223,7 +240,7 @@ const (
 	anacronSpoolMalformed
 )
 
-func readAnacronSpoolDate(spoolDir, jobID string, loc *time.Location) (time.Time, anacronSpoolStatus, string) {
+func readAnacronSpoolDate(spoolDir, jobID string, today time.Time, loc *time.Location) (time.Time, anacronSpoolStatus, string) {
 	if spoolDir == "" || !isSafeAnacronJobID(jobID) {
 		return time.Time{}, anacronSpoolMissing, ""
 	}
@@ -237,7 +254,7 @@ func readAnacronSpoolDate(spoolDir, jobID string, loc *time.Location) (time.Time
 			return time.Time{}, anacronSpoolMissing, ""
 		}
 		if errors.Is(err, os.ErrPermission) {
-			return time.Time{}, anacronSpoolUnreadable, ""
+			return time.Time{}, anacronSpoolUnreadable, fmt.Sprintf("anacron spool %s: permission denied", jobID)
 		}
 		return time.Time{}, anacronSpoolUnreadable, fmt.Sprintf("anacron spool %s: %s", jobID, FormatSafeError(err))
 	}
@@ -246,7 +263,7 @@ func readAnacronSpoolDate(spoolDir, jobID string, loc *time.Location) (time.Time
 	data, err := io.ReadAll(io.LimitReader(f, maxAnacronSpoolBytes+1))
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
-			return time.Time{}, anacronSpoolUnreadable, ""
+			return time.Time{}, anacronSpoolUnreadable, fmt.Sprintf("anacron spool %s: permission denied", jobID)
 		}
 		return time.Time{}, anacronSpoolUnreadable, fmt.Sprintf("anacron spool %s: read failed", jobID)
 	}
@@ -260,6 +277,13 @@ func readAnacronSpoolDate(spoolDir, jobID string, loc *time.Location) (time.Time
 	parsed, err := time.ParseInLocation("20060102", trimmed, loc)
 	if err != nil || parsed.Format("20060102") != trimmed {
 		return time.Time{}, anacronSpoolMalformed, fmt.Sprintf("anacron spool %s: invalid calendar date", jobID)
+	}
+	// M-1: Reject future spool dates beyond +1d clock-skew tolerance so corrupt/hostile
+	// spool files (e.g. 99991231 or 20990101) cannot poison JSON marshaling or silently
+	// suppress jobs for decades. Only echo the validated 8-digit date token.
+	maxAllowed := today.AddDate(0, 0, maxAnacronSpoolFutureSkewDays)
+	if parsed.After(maxAllowed) {
+		return time.Time{}, anacronSpoolMalformed, fmt.Sprintf("anacron spool %s: rejected future timestamp %s", jobID, trimmed)
 	}
 	return parsed, anacronSpoolOK, ""
 }
@@ -302,11 +326,17 @@ func parseAnacrontabFull(ctx context.Context, content, sourceRef, spoolDir strin
 		}
 	}
 
+	if len(content) > maxAnacrontabBytes {
+		content = truncateUTF8Bytes(content, maxAnacrontabBytes)
+		addWarning(fmt.Sprintf("anacrontab input truncated at %d KiB limit", maxAnacrontabBytes/1024))
+	}
+
 	hasHoursRange := false
 	startHour := 0
 	endHour := 24
 	randomDelay := 0
 	seenIDs := make(map[string]int)
+	truncatedAtCap := false
 
 	lines := joinAnacrontabLines(content)
 	for i, ll := range lines {
@@ -328,15 +358,14 @@ func parseAnacrontabFull(ctx context.Context, content, sourceRef, spoolDir strin
 					startHour, endHour = h1, h2
 					hasHoursRange = true
 				} else {
-					hasHoursRange = false
-					startHour, endHour = 0, 24
-					addWarning(fmt.Sprintf("line %d: invalid START_HOURS_RANGE %q (using 0-24)", ll.lineNo, SanitizeText(val)))
+					// Preserve any previously valid START_HOURS_RANGE and do not echo raw value.
+					addWarning(fmt.Sprintf("line %d: invalid START_HOURS_RANGE (ignored)", ll.lineNo))
 				}
 			case "RANDOM_DELAY":
 				v, err := strconv.Atoi(strings.TrimSpace(val))
 				if err != nil || v < 0 || v > maxAnacronRandomDelay {
-					randomDelay = 0
-					addWarning(fmt.Sprintf("line %d: invalid RANDOM_DELAY %q (ignored)", ll.lineNo, SanitizeText(val)))
+					// Preserve any previously valid RANDOM_DELAY and do not echo raw value.
+					addWarning(fmt.Sprintf("line %d: invalid RANDOM_DELAY (ignored)", ll.lineNo))
 				} else {
 					randomDelay = v
 				}
@@ -347,22 +376,30 @@ func parseAnacrontabFull(ctx context.Context, content, sourceRef, spoolDir strin
 		periodToken, periodDays, isMonthly, delayMin, jobID, command, ok := parseAnacronJobLine(line)
 		if !ok {
 			skippedCount++
-			addWarning(fmt.Sprintf("line %d: skipped malformed anacron entry", ll.lineNo))
+			if !truncatedAtCap {
+				addWarning(fmt.Sprintf("line %d: skipped malformed anacron entry", ll.lineNo))
+			}
 			continue
 		}
 
 		cleanCmd := sanitizeText(command)
 		if cleanCmd == "" {
 			skippedCount++
-			addWarning(fmt.Sprintf("line %d: skipped empty anacron command", ll.lineNo))
+			if !truncatedAtCap {
+				addWarning(fmt.Sprintf("line %d: skipped empty anacron command", ll.lineNo))
+			}
 			continue
 		}
 
-		// K2 cap-before-work: stop before probing spool files or allocating JobSpecs.
+		// K2 cap-before-work: once maxAnacronJobs are collected, never probe further
+		// spool files or allocate JobSpecs, while still counting skipped entries accurately.
 		if len(jobs) >= maxAnacronJobs {
 			skippedCount++
-			addWarning(fmt.Sprintf("truncated at %d anacron jobs", maxAnacronJobs))
-			break
+			if !truncatedAtCap {
+				truncatedAtCap = true
+				addWarning(fmt.Sprintf("truncated at %d anacron jobs", maxAnacronJobs))
+			}
+			continue
 		}
 
 		if ctx != nil {
@@ -375,13 +412,13 @@ func parseAnacrontabFull(ctx context.Context, content, sourceRef, spoolDir strin
 		spoolStatus := anacronSpoolMissing
 		if spoolDir != "" {
 			var spoolWarn string
-			lastSpoolDate, spoolStatus, spoolWarn = readAnacronSpoolDate(spoolDir, jobID, loc)
+			lastSpoolDate, spoolStatus, spoolWarn = readAnacronSpoolDate(spoolDir, jobID, today, loc)
 			if spoolWarn != "" {
 				addWarning(spoolWarn)
 			}
 		}
 
-		due, overdue, dueDate := computeAnacronDue(today, startHour, delayMin, periodDays, isMonthly, lastSpoolDate, spoolStatus, loc)
+		due, overdue, dueDate, afterWindow := computeAnacronDue(now, today, hasHoursRange, startHour, endHour, delayMin, periodDays, isMonthly, lastSpoolDate, spoolStatus, loc)
 		sched, _ := NewOnceSchedule(due)
 
 		baseID := "anacron:" + jobID
@@ -393,7 +430,7 @@ func parseAnacrontabFull(ctx context.Context, content, sourceRef, spoolDir strin
 			seenIDs[baseID] = 1
 		}
 
-		schedLabel := formatAnacronScheduleLabel(periodToken, periodDays, isMonthly, delayMin, randomDelay, hasHoursRange, startHour, endHour, spoolStatus, overdue, dueDate)
+		schedLabel := formatAnacronScheduleLabel(periodToken, periodDays, isMonthly, delayMin, randomDelay, hasHoursRange, startHour, endHour, spoolStatus, overdue, dueDate, due, today, afterWindow)
 		rawSched := fmt.Sprintf("%s %d %s", periodToken, delayMin, jobID)
 
 		dueCopy := due
@@ -431,13 +468,29 @@ func parseAnacrontabFull(ctx context.Context, content, sourceRef, spoolDir strin
 	return jobs, warnings, skippedCount, nil
 }
 
-func computeAnacronDue(today time.Time, startHour, delayMin, periodDays int, isMonthly bool, lastSpoolDate time.Time, status anacronSpoolStatus, loc *time.Location) (due time.Time, overdue bool, nominalDueDate time.Time) {
+func computeAnacronDue(now, today time.Time, hasHoursRange bool, startHour, endHour, delayMin, periodDays int, isMonthly bool, lastSpoolDate time.Time, status anacronSpoolStatus, loc *time.Location) (due time.Time, overdue bool, nominalDueDate time.Time, afterWindow bool) {
 	windowInstant := func(day time.Time) time.Time {
 		return time.Date(day.Year(), day.Month(), day.Day(), startHour, 0, 0, 0, loc).
 			Add(time.Duration(delayMin) * time.Minute)
 	}
+	projectTodayOrNextWindow := func() (time.Time, bool) {
+		cand := windowInstant(today)
+		if !cand.Before(now) {
+			return cand, false
+		}
+		// P5-3A-F1: avoid emitting a past instant for today (which NextNOccurrences and
+		// ExplainJob drop). If START_HOURS_RANGE has already closed for today, project
+		// tomorrow's window start; otherwise clamp to now (due immediately in window).
+		if hasHoursRange && endHour < 24 && now.Hour() >= endHour {
+			return windowInstant(today.AddDate(0, 0, 1)), true
+		}
+		return now, false
+	}
+
 	if status != anacronSpoolOK {
-		return windowInstant(today), false, today
+		due, afterWindow = projectTodayOrNextWindow()
+		due = clampAnacronDueInstant(due, now, loc)
+		return due, false, today, afterWindow
 	}
 	if isMonthly {
 		nominalDueDate = addCalendarMonthClamped(lastSpoolDate, loc)
@@ -445,9 +498,30 @@ func computeAnacronDue(today time.Time, startHour, delayMin, periodDays int, isM
 		nominalDueDate = lastSpoolDate.AddDate(0, 0, periodDays)
 	}
 	if nominalDueDate.Before(today) {
-		return windowInstant(today), true, nominalDueDate
+		due, afterWindow = projectTodayOrNextWindow()
+		due = clampAnacronDueInstant(due, now, loc)
+		return due, true, nominalDueDate, afterWindow
 	}
-	return windowInstant(nominalDueDate), false, nominalDueDate
+	if nominalDueDate.Equal(today) {
+		due, afterWindow = projectTodayOrNextWindow()
+		due = clampAnacronDueInstant(due, now, loc)
+		return due, false, nominalDueDate, afterWindow
+	}
+	due = clampAnacronDueInstant(windowInstant(nominalDueDate), now, loc)
+	return due, false, nominalDueDate, false
+}
+
+// clampAnacronDueInstant is M-1 defense in depth: guarantees no spool date +
+// period combination can ever produce a time outside Go's JSON-marshalable
+// RFC3339 range ([0001..9998]), even if a future code path bypasses the spool check.
+func clampAnacronDueInstant(due, fallback time.Time, loc *time.Location) time.Time {
+	if due.IsZero() || due.Year() < 1 || due.Year() > maxAnacronDueYear {
+		if !fallback.IsZero() && fallback.Year() >= 1 && fallback.Year() <= maxAnacronDueYear {
+			return fallback
+		}
+		return time.Date(maxAnacronDueYear, time.December, 31, 0, 0, 0, 0, loc)
+	}
+	return due
 }
 
 // addCalendarMonthClamped advances d by one calendar month, clamping to the last
@@ -467,7 +541,7 @@ func addCalendarMonthClamped(d time.Time, loc *time.Location) time.Time {
 	return time.Date(y, m, day, 0, 0, 0, 0, loc)
 }
 
-func formatAnacronScheduleLabel(periodToken string, periodDays int, isMonthly bool, delayMin, randomDelay int, hasHoursRange bool, startHour, endHour int, status anacronSpoolStatus, overdue bool, nominalDueDate time.Time) string {
+func formatAnacronScheduleLabel(periodToken string, periodDays int, isMonthly bool, delayMin, randomDelay int, hasHoursRange bool, startHour, endHour int, status anacronSpoolStatus, overdue bool, nominalDueDate, due, today time.Time, afterWindow bool) string {
 	var periodPart string
 	switch {
 	case isMonthly:
@@ -486,19 +560,36 @@ func formatAnacronScheduleLabel(periodToken string, periodDays int, isMonthly bo
 		fmt.Fprintf(&b, ", +0-%dm rand", randomDelay)
 	}
 
+	dueDaySameAsToday := due.Year() == today.Year() && due.Month() == today.Month() && due.Day() == today.Day()
+	projectedNote := func() string {
+		if afterWindow {
+			return fmt.Sprintf("after window; projected %s", due.Format("2006-01-02"))
+		}
+		if dueDaySameAsToday {
+			return "projected today"
+		}
+		return fmt.Sprintf("projected %s", due.Format("2006-01-02"))
+	}
+
 	var notes []string
 	if hasHoursRange {
 		notes = append(notes, fmt.Sprintf("window %02d-%02d", startHour, endHour))
 	}
 	switch {
 	case overdue:
-		notes = append(notes, fmt.Sprintf("overdue since %s", nominalDueDate.Format("2006-01-02")))
+		if afterWindow {
+			notes = append(notes, fmt.Sprintf("overdue since %s; next window %s", nominalDueDate.Format("2006-01-02"), due.Format("2006-01-02")))
+		} else {
+			notes = append(notes, fmt.Sprintf("overdue since %s", nominalDueDate.Format("2006-01-02")))
+		}
 	case status == anacronSpoolMissing:
-		notes = append(notes, "no spool; projected today")
+		notes = append(notes, "no spool; "+projectedNote())
 	case status == anacronSpoolUnreadable:
-		notes = append(notes, "spool unreadable; projected today")
+		notes = append(notes, "spool unreadable; "+projectedNote())
 	case status == anacronSpoolMalformed:
-		notes = append(notes, "invalid spool; projected today")
+		notes = append(notes, "invalid spool; "+projectedNote())
+	case afterWindow:
+		notes = append(notes, projectedNote())
 	}
 	if len(notes) > 0 {
 		b.WriteString(" (")
@@ -604,18 +695,16 @@ func parseAnacronJobLine(line string) (periodToken string, periodDays int, isMon
 }
 
 // isSafeAnacronJobID validates an anacrontab job-identifier for safe single-segment
-// spool filename lookup under SpoolDir (refuses '/', '\', '..', whitespace, control chars).
+// spool filename lookup under SpoolDir (refuses '/', '\', '.', '..', whitespace,
+// and control chars; allows benign '@', '.', '_', '-' including embedded '..').
 func isSafeAnacronJobID(id string) bool {
 	if id == "" || len(id) > maxAnacronJobIDBytes || id == "." || id == ".." {
-		return false
-	}
-	if strings.Contains(id, "..") {
 		return false
 	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
 		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
-		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' && c != '@' {
 			return false
 		}
 	}

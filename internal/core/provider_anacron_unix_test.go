@@ -104,9 +104,36 @@ func TestPhase5_3A_AnacronProviderSecuritySymlinkFIFOUnreadableSpoolAndCapBefore
 	if len(capRes.Jobs) != maxAnacronJobs {
 		t.Fatalf("expected exactly %d jobs at cap, got %d", maxAnacronJobs, len(capRes.Jobs))
 	}
+	if capRes.SkippedCount != 5 {
+		t.Fatalf("expected SkippedCount=5 for 5 entries beyond cap, got %d", capRes.SkippedCount)
+	}
 	for _, w := range capRes.Warnings {
 		if strings.Contains(w, "job501") {
 			t.Fatalf("cap-before-work violated: probed spool for entry past cap: %v", capRes.Warnings)
+		}
+	}
+
+	// 5. Unreadable spool permission denied emits warning alongside spool unreadable label.
+	if os.Geteuid() != 0 {
+		permSpool := filepath.Join(tmp, "perm-spool")
+		if err := os.MkdirAll(permSpool, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		locked := filepath.Join(permSpool, "locked.job")
+		if err := os.WriteFile(locked, []byte("20260101\n"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(locked, 0o600)
+		permTab := filepath.Join(tmp, "perm.anacrontab")
+		if err := os.WriteFile(permTab, []byte("1 5 locked.job /bin/true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		permRes, err := NewAnacronProvider(permTab, permSpool).ListJobs(ctx)
+		if err != nil || len(permRes.Jobs) != 1 {
+			t.Fatalf("expected 1 job on EACCES spool, got res=%+v err=%v", permRes, err)
+		}
+		if !strings.Contains(strings.Join(permRes.Warnings, "\n"), "permission denied") {
+			t.Fatalf("expected permission denied warning for 0000 spool file, got %v", permRes.Warnings)
 		}
 	}
 }
