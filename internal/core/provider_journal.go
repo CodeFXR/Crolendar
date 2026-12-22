@@ -415,9 +415,10 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 				outJobs[jobIdx].HistoryNotCovered = true
 			}
 			for _, jobIdx := range localAnacronIdxs {
-				if outJobs[jobIdx].LastRun == nil {
-					outJobs[jobIdx].HistoryNotCovered = true
-				}
+				// Mark journald history uncovered even when a spool date exists so
+				// ExplainJob honestly reports journald unavailability while preserving
+				// the spool-derived LastRun.
+				outJobs[jobIdx].HistoryNotCovered = true
 			}
 			if isJournalUnavailable(err, stderr) {
 				unavailQueries++
@@ -1114,7 +1115,9 @@ func parseCronJournalLine(ident, msg string) (cronParsedEvent, bool) {
 	}
 
 	// Format 2: anacron: "Job `name' started" / "Job `name' terminated" / "Job 'name' terminated (exit status: N)"
-	if lowIdent == "anacron" || strings.HasPrefix(msg, "Job `") || strings.HasPrefix(msg, "Job '") {
+	// Require anacron syslog identifier (or explicit caller passing ident="anacron") so
+	// unrelated cron daemon lines cannot enter the anacron branch.
+	if lowIdent == "anacron" {
 		if strings.HasPrefix(msg, "Job `") || strings.HasPrefix(msg, "Job '") {
 			rest := msg[5:]
 			endQuote := strings.IndexByte(rest, '\'')

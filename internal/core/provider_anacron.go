@@ -113,7 +113,7 @@ func (p *AnacronProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 		}
 	}
 	spoolDir := p.SpoolDir
-	if spoolDir == "" {
+	if spoolDir == "" && (autoMode || filepath.Clean(path) == defaultAnacrontabPath) {
 		spoolDir = defaultAnacronSpoolDir
 	}
 

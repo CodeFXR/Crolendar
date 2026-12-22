@@ -143,7 +143,7 @@ func readSystemAtq(ctx context.Context) (string, bool, error) {
 		}
 		errMsg := strings.TrimSpace(stderr.String())
 		if errMsg != "" {
-			return "", false, fmt.Errorf("atq failed: %s", sanitizeText(errMsg))
+			return "", false, fmt.Errorf("atq failed: %s", truncateUTF8Bytes(sanitizeText(errMsg), 512))
 		}
 		return "", false, fmt.Errorf("atq failed: %w", err)
 	}
@@ -184,6 +184,7 @@ func parseAtqOutputFull(ctx context.Context, content string, loc *time.Location)
 	}
 
 	seenIDs := make(map[string]int)
+	truncatedAtCap := false
 	lines := strings.Split(content, "\n")
 	for idx, rawLine := range lines {
 		if idx%64 == 0 && ctx != nil {
@@ -197,18 +198,22 @@ func parseAtqOutputFull(ctx context.Context, content string, loc *time.Location)
 			continue
 		}
 
+		// K2 cap-before-work: once maxAtJobs are collected, stop allocating JobSpecs
+		// while counting remaining non-empty entries accurately in SkippedCount.
+		if len(jobs) >= maxAtJobs {
+			skippedCount++
+			if !truncatedAtCap {
+				truncatedAtCap = true
+				addWarning(fmt.Sprintf("truncated at %d at jobs", maxAtJobs))
+			}
+			continue
+		}
+
 		jobID, runAt, queue, user, ok := parseAtqLine(line, loc)
 		if !ok {
 			skippedCount++
 			addWarning(fmt.Sprintf("line %d: skipped malformed atq entry", lineNo))
 			continue
-		}
-
-		// K2 cap-before-work: stop once maxAtJobs valid entries are collected.
-		if len(jobs) >= maxAtJobs {
-			skippedCount++
-			addWarning(fmt.Sprintf("truncated at %d at jobs", maxAtJobs))
-			break
 		}
 
 		baseID := "at:" + jobID
@@ -277,7 +282,7 @@ func parseAtqLine(line string, loc *time.Location) (jobID string, runAt time.Tim
 	}
 
 	user = sanitizeText(fields[len(fields)-1])
-	if user == "" || strings.ContainsAny(user, " \t\r\n") {
+	if !isValidAtUsername(user) {
 		return "", time.Time{}, "", "", false
 	}
 
@@ -289,7 +294,7 @@ func parseAtqLine(line string, loc *time.Location) (jobID string, runAt time.Tim
 		} else {
 			runAt, err = time.ParseInLocation("2006-01-02 15:04", ts, loc)
 		}
-		if err != nil {
+		if err != nil || runAt.IsZero() || runAt.Year() < 1970 || runAt.Year() > 9999 {
 			return "", time.Time{}, "", "", false
 		}
 		return jobID, runAt, queue, user, true
@@ -302,10 +307,29 @@ func parseAtqLine(line string, loc *time.Location) (jobID string, runAt time.Tim
 	}
 	ts := fmt.Sprintf("%s %s %s %s %s", fields[1], fields[2], day, fields[4], fields[5])
 	parsed, err := time.ParseInLocation(time.ANSIC, ts, loc)
-	if err != nil {
+	if err != nil || parsed.IsZero() || parsed.Year() < 1970 || parsed.Year() > 9999 {
+		return "", time.Time{}, "", "", false
+	}
+	// Reject fake/inconsistent weekday names (Go's time.Parse ignores weekday mismatch).
+	if !strings.EqualFold(parsed.Weekday().String()[:3], fields[1]) {
 		return "", time.Time{}, "", "", false
 	}
 	return jobID, parsed, queue, user, true
+}
+
+func isValidAtUsername(user string) bool {
+	if user == "" || len(user) > 128 {
+		return false
+	}
+	for i := 0; i < len(user); i++ {
+		c := user[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == '@' || c == '$'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func isValidAtJobID(id string) bool {

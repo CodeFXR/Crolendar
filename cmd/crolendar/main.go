@@ -33,6 +33,8 @@ func runMCP(args []string) int {
 	cfgPath := fs.String("config", "", "Path to config JSON file (default: $XDG_CONFIG_HOME/crolendar/config.json)")
 	jobsPath := fs.String("jobs", "", "Path to own-jobs JSON file (default: $XDG_CONFIG_HOME/crolendar/jobs.json)")
 	proposalsPath := fs.String("proposals", "", "Path to proposals JSON file (default: $XDG_CONFIG_HOME/crolendar/proposals.json)")
+	anacronMode := fs.String("anacron", "", "Local anacron scheduler mode: auto or off (default: auto)")
+	atMode := fs.String("at", "", "Local at(1) queue mode via atq: auto or off (default: auto)")
 	auditReads := fs.Bool("audit-reads", false, "Opt-in: record MCP read-tool invocations (tool name only, never queries or payloads) in security_audit.jsonl")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -44,8 +46,18 @@ func runMCP(args []string) int {
 		fmt.Fprintf(os.Stderr, "crolendar mcp error: unexpected positional arguments\n")
 		return 2
 	}
+	disableAnacron, _, err := core.ParseAutoOffFlag("--anacron", *anacronMode)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))
+		return 2
+	}
+	disableAt, _, err := core.ParseAutoOffFlag("--at", *atMode)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))
+		return 2
+	}
 
-	opts, err := mcpserver.NewFromConfigWithProposals(core.ResolveVersion(version), *cfgPath, *jobsPath, *proposalsPath)
+	opts, err := mcpserver.NewFromConfigWithSchedulerOptions(core.ResolveVersion(version), *cfgPath, *jobsPath, *proposalsPath, disableAnacron, disableAt)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))
 		return 1
@@ -106,12 +118,12 @@ func run() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
-	disableAnacron, err := core.ParseAutoOffFlag("--anacron", *anacronMode)
+	disableAnacron, explicitAnacron, err := core.ParseAutoOffFlag("--anacron", *anacronMode)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
-	disableAt, err := core.ParseAutoOffFlag("--at", *atMode)
+	disableAt, explicitAt, err := core.ParseAutoOffFlag("--at", *atMode)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
 		return 1
@@ -144,16 +156,18 @@ func run() (exitCode int) {
 				k8sFactory = k8sprovider.NewProvider
 			}
 			providers, err = core.BuildProvidersWithOptions(core.ProviderBuildOptions{
-				CrontabPath:    *crontabPath,
-				SystemdScope:   *systemdScope,
-				AnacrontabPath: strings.TrimSpace(*anacrontabPath),
-				DisableAnacron: disableAnacron,
-				DisableAt:      disableAt,
-				KubeConfigPath: *kubeConfigPath,
-				KubeContext:    trimmedKubeCtx,
-				K8sFactory:     k8sFactory,
-				JobsPath:       strings.TrimSpace(*jobsPath),
-				ProposalsPath:  strings.TrimSpace(*proposalsPath),
+				CrontabPath:     *crontabPath,
+				SystemdScope:    *systemdScope,
+				AnacrontabPath:  strings.TrimSpace(*anacrontabPath),
+				DisableAnacron:  disableAnacron,
+				ExplicitAnacron: explicitAnacron,
+				DisableAt:       disableAt,
+				ExplicitAt:      explicitAt,
+				KubeConfigPath:  *kubeConfigPath,
+				KubeContext:     trimmedKubeCtx,
+				K8sFactory:      k8sFactory,
+				JobsPath:        strings.TrimSpace(*jobsPath),
+				ProposalsPath:   strings.TrimSpace(*proposalsPath),
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
@@ -178,7 +192,9 @@ func run() (exitCode int) {
 		app.LocalSystemdScope = *systemdScope
 		app.LocalAnacrontabPath = strings.TrimSpace(*anacrontabPath)
 		app.DisableAnacron = disableAnacron
+		app.ExplicitAnacron = explicitAnacron
 		app.DisableAt = disableAt
+		app.ExplicitAt = explicitAt
 		app.EphemeralSSHHosts = normalizedHosts
 		app.EphemeralKubeContext = trimmedKubeCtx
 		app.KubeConfigPath = strings.TrimSpace(*kubeConfigPath)

@@ -58,6 +58,12 @@ func NewFromConfig(version, configPath, jobsPath string) (Options, error) {
 
 // NewFromConfigWithProposals builds MCP Options with an optional explicit proposalsPath.
 func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath string) (Options, error) {
+	return NewFromConfigWithSchedulerOptions(version, configPath, jobsPath, proposalsPath, false, false)
+}
+
+// NewFromConfigWithSchedulerOptions builds MCP Options with optional explicit
+// proposalsPath and optional opt-out switches for local anacron/at providers.
+func NewFromConfigWithSchedulerOptions(version, configPath, jobsPath, proposalsPath string, disableAnacron, disableAt bool) (Options, error) {
 	resolvedCfg, err := core.ResolveConfigPath(configPath)
 	if err != nil {
 		if strings.TrimSpace(configPath) != "" {
@@ -94,12 +100,14 @@ func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath str
 	}
 	sshAuditLogger := core.DefaultSecurityAuditLogger()
 	providers, err := core.BuildProvidersWithOptions(core.ProviderBuildOptions{
-		SSHHosts:      sshHosts,
-		KubeContext:   cfgData.KubeContext,
-		K8sFactory:    k8sprovider.NewProvider,
-		JobsPath:      strings.TrimSpace(jobsPath),
-		ProposalsPath: strings.TrimSpace(proposalsPath),
-		AuditLogger:   sshAuditLogger,
+		SSHHosts:       sshHosts,
+		KubeContext:    cfgData.KubeContext,
+		K8sFactory:     k8sprovider.NewProvider,
+		JobsPath:       strings.TrimSpace(jobsPath),
+		ProposalsPath:  strings.TrimSpace(proposalsPath),
+		DisableAnacron: disableAnacron,
+		DisableAt:      disableAt,
+		AuditLogger:    sshAuditLogger,
 	})
 	if err != nil {
 		return Options{}, err
@@ -959,6 +967,9 @@ func (s *Server) handleGetRunHistory(ctx context.Context, req *mcp.CallToolReque
 		}
 
 		h := histForSource(j.Source)
+		if core.JobSchedulerKind(j) == "at" {
+			h = core.HistorySummary{Availability: core.HistoryUnavailable}
+		}
 		avail := h.Availability
 		if avail == "" {
 			avail = core.HistoryUnavailable

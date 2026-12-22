@@ -155,47 +155,127 @@ func TestPhase5_3A_AtProviderUnavailableEverSucceededCarryOverCapAndErrors(t *te
 	if len(capRes.Jobs) != maxAtJobs {
 		t.Fatalf("expected exactly %d jobs at cap, got %d", maxAtJobs, len(capRes.Jobs))
 	}
-	if capRes.SkippedCount == 0 || len(capRes.Warnings) == 0 {
-		t.Fatalf("expected truncation warning + SkippedCount>0, got skipped=%d warns=%v", capRes.SkippedCount, capRes.Warnings)
+	if capRes.SkippedCount != 25 || len(capRes.Warnings) == 0 {
+		t.Fatalf("expected truncation warning + exact SkippedCount=25, got skipped=%d warns=%v", capRes.SkippedCount, capRes.Warnings)
 	}
 }
 
 func TestPhase5_3A_AtProviderRealSubprocessTruncationAndNeverInvokesAtC(t *testing.T) {
-	// 1. Static AST guard (Decision A3): provider_at.go must ONLY invoke "atq",
-	//    NEVER "at" or "-c".
+	// 1. Package-wide AST guard (Decision A3): scan every non-test .go file in
+	//    internal/core, resolve os/exec imports/aliases, positively verify that
+	//    provider_at.go ONLY invokes CommandContext(ctx, "atq") with zero extra
+	//    args, and ensure no file invokes "at" or "-c".
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "provider_at.go", nil, 0)
+	entries, err := os.ReadDir(".")
 	if err != nil {
-		t.Fatalf("parse provider_at.go: %v", err)
+		t.Fatal(err)
 	}
-	ast.Inspect(f, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
+	atExecCalls := 0
+	for _, ent := range entries {
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || (sel.Sel.Name != "Command" && sel.Sel.Name != "CommandContext") {
-			return true
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
 		}
-		for _, arg := range call.Args {
-			if lit, ok := arg.(*ast.BasicLit); ok {
-				val := strings.Trim(lit.Value, `"`)
-				if val == "at" || val == "-c" {
-					t.Fatalf("Decision A3 violation: provider_at.go invokes forbidden command/flag %q", val)
+		execAliases := make(map[string]bool)
+		for _, imp := range f.Imports {
+			if strings.Trim(imp.Path.Value, `"`) == "os/exec" {
+				if imp.Name != nil {
+					execAliases[imp.Name.Name] = true
+				} else {
+					execAliases["exec"] = true
 				}
 			}
 		}
-		return true
-	})
+		if len(execAliases) == 0 {
+			continue
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || (sel.Sel.Name != "Command" && sel.Sel.Name != "CommandContext") {
+				return true
+			}
+			recv, ok := sel.X.(*ast.Ident)
+			if !ok || !execAliases[recv.Name] {
+				return true
+			}
+			cmdArgIdx := 0
+			if sel.Sel.Name == "CommandContext" {
+				cmdArgIdx = 1
+			}
+			if name == "provider_at.go" {
+				atExecCalls++
+				if sel.Sel.Name != "CommandContext" || len(call.Args) != 2 {
+					t.Fatalf("Decision A3: provider_at.go must only call CommandContext(ctx, \"atq\") with zero extra args, got %d args", len(call.Args))
+				}
+				lit, ok := call.Args[cmdArgIdx].(*ast.BasicLit)
+				if !ok || strings.Trim(lit.Value, `"`) != "atq" {
+					t.Fatalf("Decision A3: provider_at.go invoked non-atq command: %v", call.Args[cmdArgIdx])
+				}
+			}
+			if len(call.Args) > cmdArgIdx {
+				if lit, ok := call.Args[cmdArgIdx].(*ast.BasicLit); ok && strings.Trim(lit.Value, `"`) == "at" {
+					t.Fatalf("Decision A3: %s invokes forbidden 'at' command", name)
+				}
+			}
+			return true
+		})
+	}
+	if atExecCalls != 1 {
+		t.Fatalf("Decision A3: expected exactly 1 exec.CommandContext call in provider_at.go, found %d", atExecCalls)
+	}
+
+	// 2. Weekday mismatch, year-0, and bad-username rejection.
+	badSamples := strings.Join([]string{
+		"1\tMon Dec 22 09:15:00 2026 a jvm",  // 2026-12-22 is Tuesday, not Monday!
+		"2\t0000-01-01 00:00 a jvm",          // pre-1970 / zero-year
+		"3\t2026-12-22 09:15 a root/evil",    // invalid username charset
+		"4\tTue Dec 22 09:15:00 2026 a good", // valid
+	}, "\n")
+	validJobs, warns := ParseAtqOutputWithWarnings(badSamples, time.UTC)
+	if len(validJobs) != 1 || validJobs[0].ID != "at:4" || len(warns) != 3 {
+		t.Fatalf("expected only at:4 valid with 3 warnings for weekday/year/user, got jobs=%+v warns=%v", validJobs, warns)
+	}
 
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell stub skipped on Windows")
 	}
 
-	// 2. Real subprocess truncation guard: stdout > maxAtqBytes must return error,
-	//    never silently truncate.
+	// 3. Real subprocess drills: missing binary, empty queue + LC_ALL=C, bounded stderr, stdout overflow.
+	origPath := os.Getenv("PATH")
+	emptyPathDir := t.TempDir()
+	t.Setenv("PATH", emptyPathDir)
+	if res, err := NewAtProvider().ListJobs(context.Background()); err != nil || !res.Unavailable {
+		t.Fatalf("expected Unavailable=true when atq absent from PATH, got res=%+v err=%v", res, err)
+	}
+
 	binDir := t.TempDir()
 	stub := filepath.Join(binDir, "atq")
+	// Empty queue + verify LC_ALL=C is set in child environment.
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nif [ \"$LC_ALL\" != \"C\" ]; then echo \"bad LC_ALL=$LC_ALL\" >&2; exit 2; fi\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+origPath)
+	if res, err := NewAtProvider().ListJobs(context.Background()); err != nil || res.Unavailable || len(res.Jobs) != 0 {
+		t.Fatalf("expected 0 jobs and Unavailable=false for empty atq with LC_ALL=C, got res=%+v err=%v", res, err)
+	}
+
+	// Non-zero exit with >1024B stderr must be sanitized and bounded <=512B in returned error.
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nprintf '%0*d\\n' 1200 1 >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewAtProvider().ListJobs(context.Background()); err == nil || len(err.Error()) > 560 {
+		t.Fatalf("expected bounded <=512B stderr error from failing atq, got len=%d err=%v", len(fmt.Sprint(err)), err)
+	}
+
+	// Real subprocess truncation guard: stdout > maxAtqBytes must return error.
 	script := "#!/bin/sh\nawk 'BEGIN { for (i = 1; i <= 20000; i++) printf \"%d\\tTue Dec 22 09:15:00 2026 a jvm\\n\", i }'\n"
 	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -203,7 +283,6 @@ func TestPhase5_3A_AtProviderRealSubprocessTruncationAndNeverInvokesAtC(t *testi
 	if _, err := exec.LookPath("awk"); err != nil {
 		t.Skip("awk not installed")
 	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 	if _, err := NewAtProvider().ListJobs(context.Background()); err == nil || !strings.Contains(err.Error(), "512 KiB") {
 		t.Fatalf("expected 512 KiB stdout overflow refusal from real atq stub, got err=%v", err)
 	}

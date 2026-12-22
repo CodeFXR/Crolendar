@@ -744,4 +744,55 @@ func TestPhase5_3A_AnacronAndAtJournalExplainAndRemoteSchedulerKind(t *testing.T
 	if !sawAnacronCarry || !sawAtCarry {
 		t.Fatalf("RebuildProviders must carry over everSucceeded for anacron=%v and at=%v", sawAnacronCarry, sawAtCarry)
 	}
+
+	// 5. Explicit --anacron auto / --at auto with --crontab, and --anacron off + --anacrontab refusal.
+	if _, err := BuildProvidersWithOptions(ProviderBuildOptions{
+		CrontabPath:    filepath.Join(tmp, "c"),
+		AnacrontabPath: tabPath,
+		DisableAnacron: true,
+	}); err == nil || !strings.Contains(err.Error(), "cannot combine") {
+		t.Fatalf("expected error combining --anacron off with --anacrontab, got %v", err)
+	}
+	provsExplicit, err := BuildProvidersWithOptions(ProviderBuildOptions{
+		CrontabPath:     filepath.Join(tmp, "c"),
+		SystemdScope:    "off",
+		ExplicitAnacron: true,
+		ExplicitAt:      true,
+		DisableOwnJobs:  true,
+		KubeContext:     "off",
+	})
+	if err != nil {
+		t.Fatalf("explicit anacron+at with --crontab failed: %v", err)
+	}
+	var hasExpAnacron, hasExpAt bool
+	for _, pr := range provsExplicit {
+		if pr.Name() == "anacron" {
+			hasExpAnacron = true
+		}
+		if pr.Name() == "at" {
+			hasExpAt = true
+		}
+	}
+	if !hasExpAnacron || !hasExpAt {
+		t.Fatalf("explicit --anacron auto and --at auto must not be suppressed by --crontab (anacron=%v at=%v)", hasExpAnacron, hasExpAt)
+	}
+
+	// 6. Journal query failure with spool-only anacron job marks HistoryNotCovered=true
+	//    while preserving spool LastRun so ExplainJob reports journald unavailable honestly,
+	//    and non-anacron sender cannot enter anacron journal parser.
+	if _, ok := parseCronJournalLine("crond", "Job `cron.daily' started"); ok {
+		t.Fatalf("parseCronJournalLine must require anacron identifier for anacron-format messages")
+	}
+	jpFail := NewJournalHistoryProvider()
+	jpFail.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+		return nil, false, "permission denied", errors.New("exit status 1")
+	}
+	failedEnriched, failedHist := jpFail.EnrichJobs(context.Background(), anacronRes.Jobs)
+	if !failedEnriched[0].HistoryNotCovered || failedEnriched[0].LastRun == nil {
+		t.Fatalf("journal failure on spool-backed anacron job must set HistoryNotCovered=true while keeping spool LastRun: %+v", failedEnriched[0])
+	}
+	explFailed := ExplainJob(failedEnriched[0], failedHist, now, 14)
+	if !strings.Contains(explFailed.RunHistory.HealthSummary, "journald history unavailable") {
+		t.Fatalf("expected honest journald-unavailable summary for spool-only anacron on journal error, got %q", explFailed.RunHistory.HealthSummary)
+	}
 }

@@ -304,4 +304,23 @@ func TestPhase5_3A_M2_EventsCLIAnacronAndHostileRemoteRedaction(t *testing.T) {
 	if !strings.Contains(scrubStr, "[REDACTED]") {
 		t.Fatalf("M-2 Branch A events CLI scrubbed mode expected [REDACTED]:\n%s", scrubStr)
 	}
+
+	// --anacron off --at off suppresses unavailable anacron/at entries from source_health.
+	stdout.Reset()
+	stderr.Reset()
+	rc = runEventsSubcommandIO(context.Background(), []string{
+		"--json", "--anacron", "off", "--at", "off", "--config", cfgPath, "--proposals", propPath, "--jobs", jobsPath,
+	}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("events --anacron off --at off failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	var optRes core.EventStreamResult
+	if err := json.Unmarshal(stdout.Bytes(), &optRes); err != nil {
+		t.Fatal(err)
+	}
+	for _, sh := range optRes.SourceHealth {
+		if sh.Source == "anacron" || sh.Source == "at" {
+			t.Fatalf("expected --anacron off --at off to exclude %q from source_health: %+v", sh.Source, optRes.SourceHealth)
+		}
+	}
 }

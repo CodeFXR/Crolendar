@@ -1607,6 +1607,14 @@ func TestAuditFix_M6_MCPListEventsCursorPagination(t *testing.T) {
 	}
 }
 
+type phase5StubHistory struct {
+	summary core.HistorySummary
+}
+
+func (h phase5StubHistory) EnrichJobs(_ context.Context, jobs []core.JobSpec) ([]core.JobSpec, core.HistorySummary) {
+	return jobs, h.summary
+}
+
 func TestPhase5_3A_MCPAnacronTHR02TitleModeAndAtHistoryCoverage(t *testing.T) {
 	dir := t.TempDir()
 	tabPath := filepath.Join(dir, "anacrontab")
@@ -1727,10 +1735,32 @@ func TestPhase5_3A_MCPAnacronTHR02TitleModeAndAtHistoryCoverage(t *testing.T) {
 		t.Fatalf("THR-02 scrubbed mode failed for anacron: %+v", outScrub.Jobs)
 	}
 
-	// 3. at job reports HistoryState="unavailable" and honest explain_job output.
-	histOut := callToolJSON[GetRunHistoryOutput](t, sess, "get_run_history", map[string]any{"source": "at"})
-	if len(histOut.Entries) != 1 || histOut.Entries[0].HistoryState != "unavailable" {
-		t.Fatalf("Decision A3: expected at get_run_history state=unavailable, got %+v", histOut.Entries)
+	// 3. at job reports BOTH HistoryState="unavailable" AND Availability="unavailable"
+	//    even when local journald history is Available (DeepSeek #2).
+	histLoader := core.NewProviderLoaderWithHistory(
+		[]core.JobProvider{preV030MockProvider{name: "at", res: core.ProviderResult{Jobs: atJobs}}},
+		phase5StubHistory{summary: core.HistorySummary{Availability: core.HistoryAvailable, CoveredSources: []string{"cron", "systemd"}}},
+	)
+	histSrv := NewServer(Options{Version: "0.3.0-test", Loader: histLoader, ConfigPath: cfgPath})
+	histSess, histCleanup := connectInMemory(t, histSrv)
+	defer histCleanup()
+	histOut := callToolJSON[GetRunHistoryOutput](t, histSess, "get_run_history", map[string]any{"source": "at"})
+	if len(histOut.Entries) != 1 || histOut.Entries[0].HistoryState != "unavailable" || histOut.Entries[0].Availability != core.HistoryUnavailable {
+		t.Fatalf("Decision A3 / DeepSeek #2: expected at get_run_history state=unavailable AND availability=unavailable, got %+v", histOut.Entries)
+	}
+	// Verify --anacron off / --at off opt-out removes anacron & at providers cleanly.
+	optOut, err := NewFromConfigWithSchedulerOptions("0.3.0-test", cfgPath, filepath.Join(dir, "jobs.json"), filepath.Join(dir, "props.json"), true, true)
+	if err != nil {
+		t.Fatalf("NewFromConfigWithSchedulerOptions failed: %v", err)
+	}
+	optSrv := NewServer(optOut)
+	optSess, optCleanup := connectInMemory(t, optSrv)
+	defer optCleanup()
+	optSrc := callToolJSON[ListSourcesOutput](t, optSess, "list_sources", map[string]any{})
+	for _, s := range optSrc.Sources {
+		if s.Name == "anacron" || s.Name == "at" {
+			t.Fatalf("expected --anacron off --at off to exclude %q from MCP list_sources: %+v", s.Name, optSrc.Sources)
+		}
 	}
 	explAt := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "at", "id": "at:42"})
 	if !strings.Contains(strings.Join(explAt.Schedule.SemanticsNotes, "\n"), "at -c") {

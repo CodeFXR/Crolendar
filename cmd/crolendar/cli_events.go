@@ -31,6 +31,8 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 	cfgPath := fs.String("config", "", "Path to config JSON file")
 	jobsPath := fs.String("jobs", "", "Path to own-jobs JSON file")
 	proposalsPath := fs.String("proposals", "", "Path to proposals JSON file")
+	anacronMode := fs.String("anacron", "", "Local anacron scheduler mode: auto or off (default: auto)")
+	atMode := fs.String("at", "", "Local at(1) queue mode via atq: auto or off (default: auto)")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -39,6 +41,16 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "crolendar events error: unexpected positional arguments\n")
+		return 2
+	}
+	disableAnacron, _, flagErr := core.ParseAutoOffFlag("--anacron", *anacronMode)
+	if flagErr != nil {
+		fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(flagErr))
+		return 2
+	}
+	disableAt, _, flagErr := core.ParseAutoOffFlag("--at", *atMode)
+	if flagErr != nil {
+		fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(flagErr))
 		return 2
 	}
 
@@ -103,12 +115,14 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 		sshHosts = append(sshHosts, h.Target)
 	}
 	providers, err := core.BuildProvidersWithOptions(core.ProviderBuildOptions{
-		SSHHosts:      sshHosts,
-		KubeContext:   cfgData.KubeContext,
-		K8sFactory:    k8sprovider.NewProvider,
-		JobsPath:      strings.TrimSpace(*jobsPath),
-		ProposalsPath: strings.TrimSpace(*proposalsPath),
-		AuditLogger:   core.DefaultSecurityAuditLogger(),
+		SSHHosts:       sshHosts,
+		KubeContext:    cfgData.KubeContext,
+		K8sFactory:     k8sprovider.NewProvider,
+		JobsPath:       strings.TrimSpace(*jobsPath),
+		ProposalsPath:  strings.TrimSpace(*proposalsPath),
+		DisableAnacron: disableAnacron,
+		DisableAt:      disableAt,
+		AuditLogger:    core.DefaultSecurityAuditLogger(),
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(err))

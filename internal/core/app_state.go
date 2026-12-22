@@ -36,7 +36,9 @@ type AppState struct {
 	LocalAnacrontabPath  string
 	LocalAnacronSpoolDir string
 	DisableAnacron       bool
+	ExplicitAnacron      bool
 	DisableAt            bool
+	ExplicitAt           bool
 	LocalJobsPath        string
 	ProposalsPath        string
 	ProposalStore        *ProposalStore
@@ -271,7 +273,9 @@ func (s *AppState) RebuildProviders() error {
 		AnacrontabPath:  s.LocalAnacrontabPath,
 		AnacronSpoolDir: s.LocalAnacronSpoolDir,
 		DisableAnacron:  s.DisableAnacron,
+		ExplicitAnacron: s.ExplicitAnacron,
 		DisableAt:       s.DisableAt,
+		ExplicitAt:      s.ExplicitAt,
 		SSHHosts:        s.MergedSSHHosts(),
 		KubeConfigPath:  s.KubeConfigPath,
 		KubeContext:     s.EffectiveKubeContext(),
@@ -527,7 +531,9 @@ type ProviderBuildOptions struct {
 	AnacrontabPath  string
 	AnacronSpoolDir string
 	DisableAnacron  bool
+	ExplicitAnacron bool
 	DisableAt       bool
+	ExplicitAt      bool
 	SSHHosts        []string
 	KubeConfigPath  string
 	KubeContext     string
@@ -538,16 +544,20 @@ type ProviderBuildOptions struct {
 	AuditLogger     *SecurityAuditLogger
 }
 
-// ParseAutoOffFlag validates a scheduler mode flag accepting "", "auto", or "off".
-func ParseAutoOffFlag(flagName, raw string) (disabled bool, err error) {
+// ParseAutoOffFlag validates a scheduler mode flag accepting "", "auto", or "off",
+// returning whether the scheduler is disabled and whether the caller passed an
+// explicit flag value (distinguishing "" from explicit "auto").
+func ParseAutoOffFlag(flagName, raw string) (disabled, explicit bool, err error) {
 	v := strings.ToLower(strings.TrimSpace(raw))
 	switch v {
-	case "", "auto":
-		return false, nil
+	case "":
+		return false, false, nil
+	case "auto":
+		return false, true, nil
 	case "off":
-		return true, nil
+		return true, true, nil
 	default:
-		return false, fmt.Errorf("invalid %s value %q (expected auto or off)", flagName, SanitizeText(raw))
+		return false, false, fmt.Errorf("invalid %s value %q (expected auto or off)", flagName, SanitizeText(raw))
 	}
 }
 
@@ -619,8 +629,12 @@ func BuildProvidersWithOptions(opts ProviderBuildOptions) ([]JobProvider, error)
 		}
 	}
 
+	if opts.DisableAnacron && strings.TrimSpace(opts.AnacrontabPath) != "" {
+		return nil, errors.New("cannot combine --anacron off with --anacrontab")
+	}
+
 	anacronEnabled := !opts.DisableAnacron
-	if anacronEnabled && strings.TrimSpace(opts.CrontabPath) != "" && strings.TrimSpace(opts.AnacrontabPath) == "" && strings.TrimSpace(opts.AnacronSpoolDir) == "" {
+	if anacronEnabled && !opts.ExplicitAnacron && strings.TrimSpace(opts.CrontabPath) != "" && strings.TrimSpace(opts.AnacrontabPath) == "" && strings.TrimSpace(opts.AnacronSpoolDir) == "" {
 		anacronEnabled = false
 	}
 	if anacronEnabled {
@@ -628,7 +642,7 @@ func BuildProvidersWithOptions(opts ProviderBuildOptions) ([]JobProvider, error)
 	}
 
 	atEnabled := !opts.DisableAt
-	if atEnabled && strings.TrimSpace(opts.CrontabPath) != "" {
+	if atEnabled && !opts.ExplicitAt && strings.TrimSpace(opts.CrontabPath) != "" {
 		atEnabled = false
 	}
 	if atEnabled {

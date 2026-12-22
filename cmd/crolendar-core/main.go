@@ -53,12 +53,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "crolendar-core error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
-	disableAnacron, err := core.ParseAutoOffFlag("--anacron", *anacronMode)
+	disableAnacron, explicitAnacron, err := core.ParseAutoOffFlag("--anacron", *anacronMode)
 	if err != nil {
 		fmt.Fprintf(stderr, "crolendar-core error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
-	disableAt, err := core.ParseAutoOffFlag("--at", *atMode)
+	disableAt, explicitAt, err := core.ParseAutoOffFlag("--at", *atMode)
 	if err != nil {
 		fmt.Fprintf(stderr, "crolendar-core error: %s\n", core.FormatSafeError(err))
 		return 1
@@ -71,13 +71,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if !*demo {
 		var err error
 		providers, err = core.BuildProvidersWithOptions(core.ProviderBuildOptions{
-			CrontabPath:    *crontabPath,
-			SystemdScope:   *systemdScope,
-			AnacrontabPath: strings.TrimSpace(*anacrontabPath),
-			DisableAnacron: disableAnacron,
-			DisableAt:      disableAt,
-			JobsPath:       strings.TrimSpace(*jobsPath),
-			ProposalsPath:  strings.TrimSpace(*proposalsPath),
+			CrontabPath:     *crontabPath,
+			SystemdScope:    *systemdScope,
+			AnacrontabPath:  strings.TrimSpace(*anacrontabPath),
+			DisableAnacron:  disableAnacron,
+			ExplicitAnacron: explicitAnacron,
+			DisableAt:       disableAt,
+			ExplicitAt:      explicitAt,
+			JobsPath:        strings.TrimSpace(*jobsPath),
+			ProposalsPath:   strings.TrimSpace(*proposalsPath),
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "crolendar-core error: %s\n", core.FormatSafeError(err))
