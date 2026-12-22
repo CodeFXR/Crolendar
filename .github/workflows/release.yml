@@ -173,6 +173,8 @@ jobs:
           go test -fuzz=^FuzzParseCrontab$ -fuzztime=20s ./internal/core
           go test -fuzz=^FuzzParseAnacrontab$ -fuzztime=20s ./internal/core
           go test -fuzz=^FuzzParseAtqOutput$ -fuzztime=20s ./internal/core
+          go test -fuzz=^FuzzParsePlist$ -fuzztime=20s ./internal/core
+          go test -fuzz=^FuzzParseLaunchdPlist$ -fuzztime=20s ./internal/core
           go test -fuzz=^FuzzParseSystemdOnCalendar$ -fuzztime=20s ./internal/core
           go test -fuzz=^FuzzDecodeDumpEnvelope$ -fuzztime=20s ./internal/core
 

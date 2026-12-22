@@ -36,7 +36,7 @@ Instructions for coding agents working *on* this repository. (For agents *using*
   - `internal/mcp` — stdio-only MCP server (9 tools)
   - `internal/k8s` — read-only Kubernetes `batch/v1` `CronJobs`/`Jobs` adapter
 - **Single occurrence engine:** `JobSpec` is declarative data evaluated exclusively by `internal/core/schedule.go`. Decision B evaluates occurrences in the job's timezone and projects them into the viewer's timezone.
-- **Isolated providers:** All sources (`cron`, `systemd`, `anacron`, `at`, `crolendar`, `ssh:<host>`, `k8s:<ctx>`) run behind `core.ProviderLoader` with hard per-provider deadlines (`5s`), panic recovery, and last-known retention (`TR-4`) on transient failure. `anacron` reads `anacrontab(5)` + `/var/spool/anacron` strictly read-only (`O_NOFOLLOW|O_NONBLOCK`); `at` runs `atq` ONLY (never `at -c`, checked by package-wide AST guard test in `internal/core`).
+- **Isolated providers:** All sources (`cron`, `systemd`, `anacron`, `at`, `launchd`, `crolendar`, `ssh:<host>`, `k8s:<ctx>`) run behind `core.ProviderLoader` with hard per-provider deadlines (`5s`), panic recovery, and last-known retention (`TR-4`) on transient failure. `anacron` reads `anacrontab(5)` + `/var/spool/anacron` strictly read-only (`O_NOFOLLOW|O_NONBLOCK`); `at` runs `atq` ONLY (never `at -c`, checked by package-wide AST guard test in `internal/core`); `launchd` reads XML and `bplist00` plists strictly read-only (`O_NOFOLLOW|O_NONBLOCK`, 256 KiB cap, zero new deps) without executing `launchctl` or reading `Program`/`ProgramArguments`/`EnvironmentVariables`.
 - **Embedded skill single source of truth:** `skills/crolendar/SKILL.md` is embedded via `//go:embed` in `skills/embed.go` and consumed by `cmd/crolendar/cli_skill.go`. Never duplicate it as a Go string literal.
 
 ## Hard Guardrails — Do Not Cross, Do Not "Improve" Away
@@ -52,4 +52,4 @@ Instructions for coding agents working *on* this repository. (For agents *using*
 
 - **License:** AGPL-3.0 — derivatives stay open.
 - **Verify by execution:** Run `go vet`, `go test -race -count=1 ./...`, and live probes before claiming green. Audit findings carry named IDs (e.g. `EB-1`, `W-2`, `UX-2`).
-- **No overclaiming:** Public docs (`README.md`, `llms.txt`, `skills/crolendar/SKILL.md`, release notes) must state only what is true today and state platform limits plainly (Linux + Kubernetes coverage; macOS legacy crontab and `atq` if enabled, no `launchd`; no Windows Task Scheduler).
+- **No overclaiming:** Public docs (`README.md`, `llms.txt`, `skills/crolendar/SKILL.md`, release notes) must state only what is true today and state platform limits plainly (Linux + Kubernetes coverage; macOS read-only `launchd` plists + `crontab` + `atq` if enabled, build from source, no launchd run history or Export Bridge target; no Windows Task Scheduler).
