@@ -647,13 +647,49 @@ func isSynthesizedAtTitle(title string) bool {
 	return false
 }
 
+// IsPositivelyLaunchdShapedRemoteJob reports whether an ssh:-sourced JobSpec
+// satisfies strict workstation-verifiable launchd plist metadata invariants
+// (day-one M-2 Branch A governance):
+//  1. Source is SourceKindHost (ssh:<host>)
+//  2. Title is a strict single-token launchd Label ([A-Za-z0-9._@-]+, <=256 B;
+//     zero spaces, flags, URLs, '=', or shell syntax)
+//  3. TargetUnit and Alias are empty
+//  4. Schedule.Kind is ScheduleCalendar or ScheduleNone (never ScheduleCron)
+//  5. Owner is "launchd" or "launchd/<valid-launchd-scope>".
+func IsPositivelyLaunchdShapedRemoteJob(j JobSpec) bool {
+	if ClassifySourceKind(j.Source) != SourceKindHost {
+		return false
+	}
+	title := strings.TrimSpace(SanitizeText(j.Title))
+	if !isSafeLaunchdLabel(title) {
+		return false
+	}
+	if strings.TrimSpace(SanitizeText(j.TargetUnit)) != "" || strings.TrimSpace(SanitizeText(j.Alias)) != "" {
+		return false
+	}
+	switch j.Schedule.Kind {
+	case ScheduleCalendar, ScheduleNone:
+	default:
+		return false
+	}
+	owner := strings.TrimSpace(SanitizeText(j.Owner))
+	if owner == launchdProviderSource {
+		return true
+	}
+	if strings.HasPrefix(owner, launchdProviderSource+"/") {
+		return isValidLaunchdScope(strings.TrimPrefix(owner, launchdProviderSource+"/"))
+	}
+	return false
+}
+
 // ApplyTitleModeForMCP enforces THR-02 (M-2 Branch A) across Title AND the five
 // side fields (Alias, TargetUnit, RawSchedule, ScheduleLabel, RawSourceRef) for
 // MCP tools and CLI `crolendar events`:
 //   - Local sources (workstation-derived classification): governs cron and anacron.
 //   - Remote ssh: sources (fail-closed): governs Title unless the job passes
-//     IsPositivelySystemdShapedRemoteJob or IsPositivelyAtShapedRemoteJob, and
-//     ALWAYS governs all five side fields on every ssh: job when mode != "full".
+//     IsPositivelySystemdShapedRemoteJob, IsPositivelyAtShapedRemoteJob, or
+//     IsPositivelyLaunchdShapedRemoteJob, and ALWAYS governs all five side
+//     fields on every ssh: job when mode != "full".
 //   - Unrecognized modes fail closed to MCPCronTitleProgram ("program").
 func ApplyTitleModeForMCP(j JobSpec, mode string) JobSpec {
 	norm, _ := NormalizeMCPCronTitleMode(mode)
@@ -664,7 +700,7 @@ func ApplyTitleModeForMCP(j JobSpec, mode string) JobSpec {
 	switch kind {
 	case SourceKindHost:
 		governSides = true
-		if !IsPositivelySystemdShapedRemoteJob(j) && !IsPositivelyAtShapedRemoteJob(j) {
+		if !IsPositivelySystemdShapedRemoteJob(j) && !IsPositivelyAtShapedRemoteJob(j) && !IsPositivelyLaunchdShapedRemoteJob(j) {
 			governTitle = true
 		}
 	case SourceKindLocal:
@@ -791,6 +827,9 @@ func isSafeRawSchedule(s string) bool {
 		if _, _, err := parseSystemdCalendarRule(p); err == nil {
 			continue
 		}
+		if isLaunchdNonCalendarRawPart(p) {
+			continue
+		}
 		if isSafeMonotonicSpec(p) {
 			continue
 		}
@@ -879,7 +918,48 @@ func isSafeScheduleLabel(s string) bool {
 	if strings.HasPrefix(s, "at · ") {
 		return isSafeAtScheduleLabelBody(strings.TrimPrefix(s, "at · "))
 	}
+	// 5. Launchd label: "<scope> · <calendar/interval/KeepAlive/RunAtLoad>[ (disabled)]"
+	if idx := strings.Index(s, " · "); idx > 0 && isValidLaunchdScope(s[:idx]) {
+		return isSafeLaunchdScheduleLabelBody(strings.TrimSpace(s[idx+len(" · "):]))
+	}
 	return false
+}
+
+func isSafeLaunchdScheduleLabelBody(body string) bool {
+	if body == "" {
+		return false
+	}
+	body = strings.TrimSuffix(body, " (disabled)")
+	parts := strings.Split(body, " + ")
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	for i, part := range parts {
+		p := strings.TrimSpace(part)
+		switch {
+		case p == "KeepAlive", p == "RunAtLoad":
+			continue
+		case strings.HasPrefix(p, "interval ") && strings.HasSuffix(p, "s"):
+			num := p[len("interval ") : len(p)-1]
+			if v, err := strconv.ParseInt(num, 10, 64); err != nil || v < 1 || v > maxLaunchdStartInterval {
+				return false
+			}
+		case i == 0:
+			base := p
+			if idx := strings.LastIndex(base, " (+"); idx > 0 && strings.HasSuffix(base, ")") {
+				nStr := base[idx+3 : len(base)-1]
+				if n, err := strconv.Atoi(nStr); err == nil && n > 0 && n < maxCalendarExprsPerTimer {
+					base = base[:idx]
+				}
+			}
+			if _, _, err := parseSystemdCalendarRule(strings.TrimSpace(base)); err != nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func isSafeCronScheduleLabel(s string) bool {
@@ -1039,14 +1119,21 @@ func isSafeAtScheduleLabelBody(body string) bool {
 
 func isSafeSourceRef(ref string) bool {
 	switch ref {
-	case "crontab -l", "atq", "cron", "systemd", "anacron", "at", OwnJobsSource, "remote":
+	case "crontab -l", "atq", "cron", "systemd", "anacron", "at", launchdProviderSource, OwnJobsSource, "remote":
 		return true
 	}
-	if strings.HasPrefix(ref, "user:") && isValidSystemdUnitName(strings.TrimPrefix(ref, "user:")) {
+	if isValidLaunchdScope(ref) {
 		return true
 	}
-	if strings.HasPrefix(ref, "system:") && isValidSystemdUnitName(strings.TrimPrefix(ref, "system:")) {
-		return true
+	if colon := strings.IndexByte(ref, ':'); colon > 0 {
+		prefix := ref[:colon]
+		rest := ref[colon+1:]
+		if (prefix == "user" || prefix == "system") && isValidSystemdUnitName(rest) {
+			return true
+		}
+		if isValidLaunchdScope(prefix) && isSafeLaunchdFilename(rest) {
+			return true
+		}
 	}
 	// Single-token safe file path (e.g. /etc/anacrontab or custom crontab path) with no
 	// whitespace, flags, URLs, assignments, or shell syntax.

@@ -35,6 +35,7 @@ func runMCP(args []string) int {
 	proposalsPath := fs.String("proposals", "", "Path to proposals JSON file (default: $XDG_CONFIG_HOME/crolendar/proposals.json)")
 	anacronMode := fs.String("anacron", "", "Local anacron scheduler mode: auto or off (default: auto)")
 	atMode := fs.String("at", "", "Local at(1) queue mode via atq: auto or off (default: auto)")
+	launchdMode := fs.String("launchd", "", "Local macOS launchd plist mode: auto or off (default: auto on macOS, off on Linux)")
 	auditReads := fs.Bool("audit-reads", false, "Opt-in: record MCP read-tool invocations (tool name only, never queries or payloads) in security_audit.jsonl")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -56,8 +57,18 @@ func runMCP(args []string) int {
 		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))
 		return 2
 	}
+	disableLaunchd, explicitLaunchd, err := core.ParseAutoOffFlag("--launchd", *launchdMode)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))
+		return 2
+	}
 
-	opts, err := mcpserver.NewFromConfigWithSchedulerOptions(core.ResolveVersion(version), *cfgPath, *jobsPath, *proposalsPath, disableAnacron, disableAt)
+	opts, err := mcpserver.NewFromConfigWithOptions(core.ResolveVersion(version), *cfgPath, *jobsPath, *proposalsPath, mcpserver.SchedulerOptions{
+		DisableAnacron:  disableAnacron,
+		DisableAt:       disableAt,
+		DisableLaunchd:  disableLaunchd,
+		ExplicitLaunchd: explicitLaunchd,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))
 		return 1
@@ -97,6 +108,9 @@ func run() (exitCode int) {
 	anacronMode := flag.String("anacron", "", "anacron scheduler mode: auto or off (default: auto when --crontab is unset)")
 	anacrontabPath := flag.String("anacrontab", "", "Read anacrontab(5) file path (read-only; default: auto-discover /etc/anacrontab)")
 	atMode := flag.String("at", "", "at(1) queue mode via atq: auto or off (default: auto when --crontab is unset)")
+	launchdMode := flag.String("launchd", "", "macOS launchd plist mode: auto or off (default: auto on macOS when --crontab is unset, off on Linux)")
+	var launchdDirs stringSliceFlag
+	flag.Var(&launchdDirs, "launchd-dir", "Read launchd .plist files from directory (read-only; repeatable)")
 	var sshHosts stringSliceFlag
 	flag.Var(&sshHosts, "ssh", "Remote SSH host alias or user@host to query via read-only `crolendar-core --dump` (fallback: `crolendar --dump`; repeatable or comma-separated)")
 	kubeContext := flag.String("kube-context", "", "Kubernetes kubeconfig context name, 'auto', or 'off' (read-only CronJobs & Jobs)")
@@ -124,6 +138,11 @@ func run() (exitCode int) {
 		return 1
 	}
 	disableAt, explicitAt, err := core.ParseAutoOffFlag("--at", *atMode)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
+		return 1
+	}
+	disableLaunchd, explicitLaunchd, err := core.ParseAutoOffFlag("--launchd", *launchdMode)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
 		return 1
@@ -163,6 +182,9 @@ func run() (exitCode int) {
 				ExplicitAnacron: explicitAnacron,
 				DisableAt:       disableAt,
 				ExplicitAt:      explicitAt,
+				LaunchdDirs:     launchdDirs,
+				DisableLaunchd:  disableLaunchd,
+				ExplicitLaunchd: explicitLaunchd,
 				KubeConfigPath:  *kubeConfigPath,
 				KubeContext:     trimmedKubeCtx,
 				K8sFactory:      k8sFactory,
@@ -195,6 +217,9 @@ func run() (exitCode int) {
 		app.ExplicitAnacron = explicitAnacron
 		app.DisableAt = disableAt
 		app.ExplicitAt = explicitAt
+		app.LocalLaunchdDirs = launchdDirs
+		app.DisableLaunchd = disableLaunchd
+		app.ExplicitLaunchd = explicitLaunchd
 		app.EphemeralSSHHosts = normalizedHosts
 		app.EphemeralKubeContext = trimmedKubeCtx
 		app.KubeConfigPath = strings.TrimSpace(*kubeConfigPath)

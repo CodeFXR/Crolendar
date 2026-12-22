@@ -796,3 +796,106 @@ func TestPhase5_3A_AnacronAndAtJournalExplainAndRemoteSchedulerKind(t *testing.T
 		t.Fatalf("expected honest journald-unavailable summary for spool-only anacron on journal error, got %q", explFailed.RunHistory.HealthSummary)
 	}
 }
+
+func TestPhase5_3B_LaunchdExplainJournalSchedulerKindAndRebuildCarryOver(t *testing.T) {
+	tmp := t.TempDir()
+	dir := filepath.Join(tmp, "LaunchAgents")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	calPlist := `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.daily</string><key>StartCalendarInterval</key><dict><key>Hour</key><integer>9</integer><key>Minute</key><integer>0</integer></dict></dict></plist>`
+	disPlist := `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.disabled</string><key>Disabled</key><true/><key>StartCalendarInterval</key><dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>0</integer></dict></dict></plist>`
+	intPlist := `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.interval</string><key>StartInterval</key><integer>300</integer></dict></plist>`
+	for name, body := range map[string]string{
+		"a-daily.plist":    calPlist,
+		"b-disabled.plist": disPlist,
+		"c-interval.plist": intPlist,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Date(2026, time.June, 14, 8, 0, 0, 0, time.UTC)
+	lp := NewLaunchdProvider([]string{dir})
+	lp.nowFn = func() time.Time { return now }
+	res, err := lp.ListJobs(context.Background())
+	if err != nil || len(res.Jobs) != 3 {
+		t.Fatalf("expected 3 real launchd jobs, got res=%+v err=%v", res, err)
+	}
+
+	// 1. JournalHistoryProvider skips launchd without clearing HistoryNotCovered=true.
+	jp := NewJournalHistoryProvider()
+	jp.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+		t.Fatalf("journalctl must not be invoked for launchd-only job set")
+		return nil, false, "", nil
+	}
+	enriched, hist := jp.EnrichJobs(context.Background(), res.Jobs)
+	for _, j := range enriched {
+		if !j.HistoryNotCovered {
+			t.Fatalf("JournalHistoryProvider cleared HistoryNotCovered on launchd job %s", j.ID)
+		}
+	}
+
+	byID := make(map[string]JobSpec, len(enriched))
+	for _, j := range enriched {
+		byID[j.ID] = j
+	}
+
+	// 2. ExplainJob on calendar, disabled, and interval-only launchd jobs.
+	explCal := ExplainJob(byID["user-agent:com.example.daily"], hist, now, 14)
+	if !strings.Contains(strings.Join(explCal.Schedule.SemanticsNotes, "\n"), "StartCalendarInterval") ||
+		strings.Contains(explCal.Schedule.HumanSummary, "systemd") ||
+		!strings.Contains(explCal.RunHistory.HealthSummary, "launchd") ||
+		len(explCal.NextRuns) == 0 {
+		t.Fatalf("unexpected launchd calendar ExplainJob: %+v", explCal)
+	}
+
+	explDis := ExplainJob(byID["user-agent:com.example.disabled"], hist, now, 14)
+	if len(explDis.NextRuns) != 0 || !strings.Contains(strings.Join(explDis.Schedule.SemanticsNotes, "\n"), "launchctl override") {
+		t.Fatalf("disabled launchd ExplainJob must emit 0 runs and note launchctl override caveat: %+v", explDis)
+	}
+
+	explInt := ExplainJob(byID["user-agent:com.example.interval"], hist, now, 14)
+	if len(explInt.NextRuns) != 0 || !strings.Contains(strings.Join(explInt.Schedule.SemanticsNotes, "\n"), "non-wall-clock") {
+		t.Fatalf("interval-only launchd ExplainJob must explain non-wall-clock trigger honestly: %+v", explInt)
+	}
+
+	// 3. JobSchedulerKind recognizes local and remote ssh: launchd jobs.
+	if got := JobSchedulerKind(JobSpec{Source: "ssh:mac-mini", ID: "launchd:user-agent:com.example.daily", Owner: "launchd/user-agent"}); got != "launchd" {
+		t.Fatalf("expected remote launchd JobSchedulerKind=launchd, got %q", got)
+	}
+
+	// 4. Conflicting --launchd off + --launchd-dir rejected; RebuildProviders carries everSucceeded.
+	if _, err := BuildProvidersWithOptions(ProviderBuildOptions{
+		LaunchdDirs:    []string{dir},
+		DisableLaunchd: true,
+	}); err == nil || !strings.Contains(err.Error(), "cannot combine") {
+		t.Fatalf("expected error combining --launchd off with --launchd-dir, got %v", err)
+	}
+	app := NewAppState(nil, nil)
+	app.LocalSystemdScope = "off"
+	app.DisableAnacron = true
+	app.DisableAt = true
+	app.LocalLaunchdDirs = []string{dir}
+	app.EphemeralKubeContext = "off"
+	if err := app.RebuildProviders(); err != nil {
+		t.Fatalf("initial RebuildProviders failed: %v", err)
+	}
+	for _, pr := range app.Providers {
+		if l, ok := pr.(*LaunchdProvider); ok {
+			l.everSucceeded = true
+		}
+	}
+	if err := app.RebuildProviders(); err != nil {
+		t.Fatalf("second RebuildProviders failed: %v", err)
+	}
+	var sawCarry bool
+	for _, pr := range app.Providers {
+		if l, ok := pr.(*LaunchdProvider); ok {
+			sawCarry = l.everSucceeded
+		}
+	}
+	if !sawCarry {
+		t.Fatalf("RebuildProviders must carry over everSucceeded on LaunchdProvider")
+	}
+}

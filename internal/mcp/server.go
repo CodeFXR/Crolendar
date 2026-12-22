@@ -56,14 +56,31 @@ func NewFromConfig(version, configPath, jobsPath string) (Options, error) {
 	return NewFromConfigWithProposals(version, configPath, jobsPath, "")
 }
 
+// SchedulerOptions controls optional local scheduler providers in NewFromConfigWithOptions.
+type SchedulerOptions struct {
+	DisableAnacron  bool
+	DisableAt       bool
+	DisableLaunchd  bool
+	ExplicitLaunchd bool
+	LaunchdDirs     []string
+}
+
 // NewFromConfigWithProposals builds MCP Options with an optional explicit proposalsPath.
 func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath string) (Options, error) {
-	return NewFromConfigWithSchedulerOptions(version, configPath, jobsPath, proposalsPath, false, false)
+	return NewFromConfigWithOptions(version, configPath, jobsPath, proposalsPath, SchedulerOptions{})
 }
 
 // NewFromConfigWithSchedulerOptions builds MCP Options with optional explicit
 // proposalsPath and optional opt-out switches for local anacron/at providers.
 func NewFromConfigWithSchedulerOptions(version, configPath, jobsPath, proposalsPath string, disableAnacron, disableAt bool) (Options, error) {
+	return NewFromConfigWithOptions(version, configPath, jobsPath, proposalsPath, SchedulerOptions{
+		DisableAnacron: disableAnacron,
+		DisableAt:      disableAt,
+	})
+}
+
+// NewFromConfigWithOptions builds MCP Options with explicit scheduler opt-in/opt-out switches.
+func NewFromConfigWithOptions(version, configPath, jobsPath, proposalsPath string, sched SchedulerOptions) (Options, error) {
 	resolvedCfg, err := core.ResolveConfigPath(configPath)
 	if err != nil {
 		if strings.TrimSpace(configPath) != "" {
@@ -100,14 +117,17 @@ func NewFromConfigWithSchedulerOptions(version, configPath, jobsPath, proposalsP
 	}
 	sshAuditLogger := core.DefaultSecurityAuditLogger()
 	providers, err := core.BuildProvidersWithOptions(core.ProviderBuildOptions{
-		SSHHosts:       sshHosts,
-		KubeContext:    cfgData.KubeContext,
-		K8sFactory:     k8sprovider.NewProvider,
-		JobsPath:       strings.TrimSpace(jobsPath),
-		ProposalsPath:  strings.TrimSpace(proposalsPath),
-		DisableAnacron: disableAnacron,
-		DisableAt:      disableAt,
-		AuditLogger:    sshAuditLogger,
+		SSHHosts:        sshHosts,
+		KubeContext:     cfgData.KubeContext,
+		K8sFactory:      k8sprovider.NewProvider,
+		JobsPath:        strings.TrimSpace(jobsPath),
+		ProposalsPath:   strings.TrimSpace(proposalsPath),
+		DisableAnacron:  sched.DisableAnacron,
+		DisableAt:       sched.DisableAt,
+		DisableLaunchd:  sched.DisableLaunchd,
+		ExplicitLaunchd: sched.ExplicitLaunchd,
+		LaunchdDirs:     sched.LaunchdDirs,
+		AuditLogger:     sshAuditLogger,
 	})
 	if err != nil {
 		return Options{}, err
@@ -619,7 +639,7 @@ func (s *Server) handleListSources(ctx context.Context, req *mcp.CallToolRequest
 // -----------------------------------------------------------------------------
 
 type ListJobsInput struct {
-	Source    string `json:"source,omitempty" jsonschema:"Filter by exact source name (cron, systemd, anacron, at, crolendar, ssh:<host>, k8s:<ctx>) or source kind (local, host, cluster)."`
+	Source    string `json:"source,omitempty" jsonschema:"Filter by exact source name (cron, systemd, anacron, at, launchd, crolendar, ssh:<host>, k8s:<ctx>) or source kind (local, host, cluster)."`
 	Host      string `json:"host,omitempty" jsonschema:"Filter by SSH host target or configured host label."`
 	Cluster   string `json:"cluster,omitempty" jsonschema:"Filter by Kubernetes cluster context name."`
 	Namespace string `json:"namespace,omitempty" jsonschema:"Filter by Kubernetes namespace."`
@@ -729,7 +749,7 @@ func (s *Server) matchesJobFilters(j core.JobSpec, srcFilter, hostFilter, cluste
 // -----------------------------------------------------------------------------
 
 type NextRunsInput struct {
-	Source      string `json:"source,omitempty" jsonschema:"Optional source name filter (e.g. cron, systemd, anacron, at, crolendar, ssh:<host>, k8s:<ctx>)."`
+	Source      string `json:"source,omitempty" jsonschema:"Optional source name filter (e.g. cron, systemd, anacron, at, launchd, crolendar, ssh:<host>, k8s:<ctx>)."`
 	ID          string `json:"id,omitempty" jsonschema:"Optional job ID filter (combine with source to target a single job)."`
 	Count       int    `json:"count,omitempty" jsonschema:"Maximum occurrence instants to return (default 20, hard cap 200)."`
 	HorizonDays int    `json:"horizon_days,omitempty" jsonschema:"Lookahead horizon in days (default 7, hard cap 90)."`
@@ -967,7 +987,7 @@ func (s *Server) handleGetRunHistory(ctx context.Context, req *mcp.CallToolReque
 		}
 
 		h := histForSource(j.Source)
-		if core.JobSchedulerKind(j) == "at" {
+		if schedKind := core.JobSchedulerKind(j); schedKind == "at" || schedKind == "launchd" {
 			h = core.HistorySummary{Availability: core.HistoryUnavailable}
 		}
 		avail := h.Availability
@@ -1011,7 +1031,7 @@ func classifyHistoryState(j core.JobSpec, h core.HistorySummary) string {
 	if j.Source == core.OwnJobsSource || core.JobSchedulerKind(j) == core.OwnJobsSource {
 		return "no_executor"
 	}
-	if core.JobSchedulerKind(j) == "at" {
+	if schedKind := core.JobSchedulerKind(j); schedKind == "at" || schedKind == "launchd" {
 		return "unavailable"
 	}
 	if j.LastRun != nil || len(j.RecentRuns) > 0 {
@@ -1041,7 +1061,7 @@ func mcpSourceCovered(j core.JobSpec, h core.HistorySummary) bool {
 		want = "cron"
 	case "anacron":
 		want = "anacron"
-	case "at":
+	case "at", "launchd":
 		return false
 	case "k8s":
 		want = "kubernetes"

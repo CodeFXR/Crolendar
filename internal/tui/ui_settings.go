@@ -89,10 +89,12 @@ func settingsSchedSortRank(name string) int {
 		return 2
 	case "at":
 		return 3
-	case core.OwnJobsSource:
+	case "launchd":
 		return 4
-	default:
+	case core.OwnJobsSource:
 		return 5
+	default:
+		return 6
 	}
 }
 

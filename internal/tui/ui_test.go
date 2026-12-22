@@ -1765,7 +1765,58 @@ func TestPhase5_3A_TUIAnacronAndAtSidebarSettingsAndHistoryCoverage(t *testing.T
 	if !(settingsSchedSortRank("cron") < settingsSchedSortRank("systemd") &&
 		settingsSchedSortRank("systemd") < settingsSchedSortRank("anacron") &&
 		settingsSchedSortRank("anacron") < settingsSchedSortRank("at") &&
-		settingsSchedSortRank("at") < settingsSchedSortRank(core.OwnJobsSource)) {
+		settingsSchedSortRank("at") < settingsSchedSortRank("launchd") &&
+		settingsSchedSortRank("launchd") < settingsSchedSortRank(core.OwnJobsSource)) {
 		t.Fatalf("unexpected settingsSchedSortRank ordering")
+	}
+}
+
+func TestPhase5_3B_TUILaunchdSystemDefaultToggleSidebarAndHistoryCoverage(t *testing.T) {
+	userJob := core.JobSpec{
+		SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+		ID:                "user-agent:com.example.user",
+		Source:            "launchd",
+		Owner:             "user-agent",
+		Title:             "com.example.user",
+		HistoryNotCovered: true,
+		Schedule:          core.NewNoneSchedule(),
+	}
+	sysJob := core.JobSpec{
+		SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+		ID:                "system-daemon:com.apple.sysmaint",
+		Source:            "launchd",
+		Owner:             "system-daemon",
+		Title:             "com.apple.sysmaint",
+		HistoryNotCovered: true,
+		Schedule:          core.NewNoneSchedule(),
+	}
+	remoteSysJob := core.JobSpec{
+		SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+		ID:                "launchd:system-agent:com.apple.agent",
+		Source:            "ssh:mac-mini",
+		Owner:             "launchd/system-agent",
+		Title:             "com.apple.agent",
+		HistoryNotCovered: true,
+		Schedule:          core.NewNoneSchedule(),
+	}
+
+	if isSystemDefaultJob(userJob) {
+		t.Fatalf("user-agent launchd job must NOT be classified as system default")
+	}
+	if !isSystemDefaultJob(sysJob) || !isSystemDefaultJob(remoteSysJob) {
+		t.Fatalf("/System/Library/* launchd jobs (local and remote ssh:) must be classified as system defaults")
+	}
+
+	app := core.NewAppState([]core.JobSpec{userJob, sysJob, remoteSysJob}, nil)
+	app.HideSystemDefaults = true
+	m := NewModel(context.Background(), app)
+	vis := m.visibleJobs()
+	if len(vis) != 1 || vis[0].ID != userJob.ID {
+		t.Fatalf("HideSystemDefaults must hide /System/Library/* launchd jobs while keeping user-agent, got %+v", vis)
+	}
+
+	hist := core.HistorySummary{Availability: core.HistoryAvailable, CoveredSources: []string{"cron", "systemd", "anacron"}}
+	if sourceHistoryCovered(userJob, hist) {
+		t.Fatalf("launchd jobs must NEVER report sourceHistoryCovered=true")
 	}
 }

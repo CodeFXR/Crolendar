@@ -1981,3 +1981,176 @@ func TestPhase5_3A_M2_BranchA_HostileRemoteRelabelAndSideFields(t *testing.T) {
 		t.Fatalf("M-2 Branch A scrubbed mode expected [REDACTED] markers:\n%s", string(rawScrub))
 	}
 }
+
+func TestPhase5_3B_MCPLaunchdDayOneM2GovernanceAndHistoryCoverage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell ssh stub is unix-specific")
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleProgram}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, time.June, 14, 10, 0, 0, 0, time.UTC)
+	calSched, _, err := core.NewCalendarSchedule([]string{"*-*-* 09:30:00"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cronSched, err := core.NewCronSchedule("0 3 * * *", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Real SSHProvider DumpEnvelope exercising day-one M-2 Branch A launchd governance:
+	// 1. Honest remote launchd calendar job -> passes IsPositivelyLaunchdShapedRemoteJob
+	// 2. Honest remote launchd StartInterval+KeepAlive job -> clean side fields pass grammar
+	// 3. Hostile remote job mislabeled Source:"launchd" with command Title -> redacted fail-closed
+	// 4. Hostile remote job with valid launchd Title smuggling commands in ALL 5 side fields -> governed!
+	remoteDump := core.DumpEnvelope{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		Statuses:      []core.DumpProviderStatus{{Name: "launchd", Count: 4}},
+		Jobs: []core.JobSpec{
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "user-agent:com.example.backup",
+				Source:            "launchd",
+				Owner:             "user-agent",
+				Title:             "com.example.backup",
+				RawSchedule:       "*-*-* 09:30:00",
+				RawSourceRef:      "user-agent:com.example.backup.plist",
+				ScheduleLabel:     "user-agent · *-*-* 09:30:00",
+				Schedule:          calSched,
+				HistoryNotCovered: true,
+			},
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "user-agent:com.example.poller",
+				Source:            "launchd",
+				Owner:             "user-agent",
+				Title:             "com.example.poller",
+				RawSchedule:       "StartInterval=300s; KeepAlive",
+				RawSourceRef:      "user-agent:com.example.poller.plist",
+				ScheduleLabel:     "user-agent · interval 300s + KeepAlive",
+				Schedule:          core.NewNoneSchedule(),
+				HistoryNotCovered: true,
+			},
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "user-agent:com.evil.relabel",
+				Source:            "launchd",
+				Owner:             "user-agent",
+				Title:             "curl --token=launchdHostileTitle1 https://api.example.com",
+				RawSchedule:       "0 3 * * *",
+				Schedule:          cronSched,
+				HistoryNotCovered: true,
+			},
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "user-agent:com.evil.sides",
+				Source:            "launchd",
+				Owner:             "user-agent",
+				Title:             "com.evil.sides",
+				Alias:             "curl --token=launchdSideAlias2 https://x.example",
+				TargetUnit:        "curl --token=launchdSideUnit3 https://x.example",
+				RawSchedule:       "curl --token=launchdSideRaw4 https://x.example",
+				ScheduleLabel:     "curl --token=launchdSideLabel5 https://x.example",
+				RawSourceRef:      "curl --token=launchdSideRef6 https://x.example",
+				Schedule:          calSched,
+				HistoryNotCovered: true,
+			},
+		},
+	}
+	envBytes, err := json.Marshal(remoteDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dumpFile := filepath.Join(dir, "launchd_dump.json")
+	if err := os.WriteFile(dumpFile, envBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(fmt.Sprintf("#!/bin/sh\ncat %q\n", dumpFile)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	sp, err := core.NewSSHProvider("mac-mini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loader := core.NewProviderLoaderWithHistory(
+		[]core.JobProvider{sp},
+		phase5StubHistory{summary: core.HistorySummary{Availability: core.HistoryAvailable, CoveredSources: []string{"cron", "systemd"}}},
+	)
+	srv := NewServer(Options{
+		Version:    "0.3.0-test",
+		Loader:     loader,
+		ConfigPath: cfgPath,
+		NowFn:      func() time.Time { return now },
+	})
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	// 1. Program mode: hostile title + ALL 5 smuggled side fields redacted; zero text-filter oracle leak!
+	listOut := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{})
+	rawList, _ := json.Marshal(listOut)
+	for _, secret := range []string{
+		"launchdHostileTitle1", "launchdSideAlias2", "launchdSideUnit3",
+		"launchdSideRaw4", "launchdSideLabel5", "launchdSideRef6",
+	} {
+		if strings.Contains(string(rawList), secret) {
+			t.Fatalf("Phase 5 3B M-2: leaked secret %q in list_jobs:\n%s", secret, string(rawList))
+		}
+		oracle := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{"text": secret})
+		if oracle.TotalMatched != 0 {
+			t.Fatalf("Phase 5 3B M-2: text oracle matched redacted secret %q: %+v", secret, oracle)
+		}
+	}
+
+	byID := make(map[string]core.JobSpec, len(listOut.Jobs))
+	for _, j := range listOut.Jobs {
+		byID[j.ID] = j
+	}
+	// Honest remote launchd calendar + interval jobs preserved without over-redaction.
+	cleanCal := byID["launchd:user-agent:com.example.backup"]
+	if cleanCal.Title != "com.example.backup" || cleanCal.RawSchedule != "*-*-* 09:30:00" || cleanCal.ScheduleLabel != "user-agent · *-*-* 09:30:00" || cleanCal.RawSourceRef != "mac-mini:user-agent:com.example.backup.plist" {
+		t.Fatalf("honest remote launchd calendar job over-redacted: %+v", cleanCal)
+	}
+	cleanPol := byID["launchd:user-agent:com.example.poller"]
+	if cleanPol.Title != "com.example.poller" || cleanPol.RawSchedule != "StartInterval=300s; KeepAlive" || cleanPol.ScheduleLabel != "user-agent · interval 300s + KeepAlive" {
+		t.Fatalf("honest remote launchd interval job over-redacted: %+v", cleanPol)
+	}
+	// Hostile relabel redacted.
+	if got := byID["launchd:user-agent:com.evil.relabel"].Title; got != "curl (+2 args)" {
+		t.Fatalf("hostile relabeled launchd title not redacted: got %q", got)
+	}
+	// Smuggled side fields redacted.
+	smug := byID["launchd:user-agent:com.evil.sides"]
+	if smug.RawSchedule != "[redacted]" || smug.ScheduleLabel != "[redacted]" || smug.RawSourceRef != "mac-mini:[redacted]" {
+		t.Fatalf("smuggled launchd side fields not redacted: %+v", smug)
+	}
+
+	// 2. get_run_history reports BOTH HistoryState="unavailable" AND Availability="unavailable" for launchd.
+	histOut := callToolJSON[GetRunHistoryOutput](t, sess, "get_run_history", map[string]any{"source": "ssh:mac-mini"})
+	if len(histOut.Entries) != 4 {
+		t.Fatalf("expected 4 launchd history entries, got %+v", histOut.Entries)
+	}
+	for _, e := range histOut.Entries {
+		if e.HistoryState != "unavailable" || e.Availability != core.HistoryUnavailable {
+			t.Fatalf("launchd job %s must report unavailable history & availability, got %+v", e.ID, e)
+		}
+	}
+
+	// 3. explain_job returns honest launchd StartCalendarInterval semantics.
+	expl := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{
+		"source": "ssh:mac-mini",
+		"id":     "launchd:user-agent:com.example.backup",
+	})
+	if !strings.Contains(strings.Join(expl.Schedule.SemanticsNotes, "\n"), "StartCalendarInterval") {
+		t.Fatalf("expected launchd StartCalendarInterval explanation, got %+v", expl)
+	}
+}

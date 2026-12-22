@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 )
 
@@ -39,6 +40,9 @@ type AppState struct {
 	ExplicitAnacron      bool
 	DisableAt            bool
 	ExplicitAt           bool
+	LocalLaunchdDirs     []string
+	DisableLaunchd       bool
+	ExplicitLaunchd      bool
 	LocalJobsPath        string
 	ProposalsPath        string
 	ProposalStore        *ProposalStore
@@ -276,6 +280,9 @@ func (s *AppState) RebuildProviders() error {
 		ExplicitAnacron: s.ExplicitAnacron,
 		DisableAt:       s.DisableAt,
 		ExplicitAt:      s.ExplicitAt,
+		LaunchdDirs:     cloneStrings(s.LocalLaunchdDirs),
+		DisableLaunchd:  s.DisableLaunchd,
+		ExplicitLaunchd: s.ExplicitLaunchd,
 		SSHHosts:        s.MergedSSHHosts(),
 		KubeConfigPath:  s.KubeConfigPath,
 		KubeContext:     s.EffectiveKubeContext(),
@@ -291,6 +298,7 @@ func (s *AppState) RebuildProviders() error {
 	var prevSystemd *SystemdProvider
 	var prevAnacron *AnacronProvider
 	var prevAt *AtProvider
+	var prevLaunchd *LaunchdProvider
 	for _, pp := range prevProviders {
 		switch p := pp.(type) {
 		case *CronProvider:
@@ -301,6 +309,8 @@ func (s *AppState) RebuildProviders() error {
 			prevAnacron = p
 		case *AtProvider:
 			prevAt = p
+		case *LaunchdProvider:
+			prevLaunchd = p
 		}
 	}
 	for _, np := range providers {
@@ -313,6 +323,8 @@ func (s *AppState) RebuildProviders() error {
 			p.CarryOverStateFrom(prevAnacron)
 		case *AtProvider:
 			p.CarryOverStateFrom(prevAt)
+		case *LaunchdProvider:
+			p.CarryOverStateFrom(prevLaunchd)
 		}
 	}
 	if s.historyEnricher == nil {
@@ -327,8 +339,8 @@ func (s *AppState) RebuildProviders() error {
 // given job's Source (ProviderStatus.History for ssh:<host>, k8s:<context>,
 // and crolendar own jobs; or AppState.LocalHistory for local cron/systemd).
 func (s AppState) HistorySummaryForSource(source string) HistorySummary {
-	if source == OwnJobsSource || source == atProviderSource {
-		// Own jobs have no executor; `at` deletes jobs upon execution and keeps no built-in history.
+	if source == OwnJobsSource || source == atProviderSource || source == launchdProviderSource {
+		// Own jobs have no executor; `at` and `launchd` keep no built-in per-job run history database.
 		return HistorySummary{Availability: HistoryUnavailable}
 	}
 	kind := ClassifySourceKind(source)
@@ -534,6 +546,9 @@ type ProviderBuildOptions struct {
 	ExplicitAnacron bool
 	DisableAt       bool
 	ExplicitAt      bool
+	LaunchdDirs     []string
+	DisableLaunchd  bool
+	ExplicitLaunchd bool
 	SSHHosts        []string
 	KubeConfigPath  string
 	KubeContext     string
@@ -571,6 +586,7 @@ func BuildProviders(crontabPath, systemdRaw string) ([]JobProvider, error) {
 		KubeContext:    "off",
 		DisableAnacron: true,
 		DisableAt:      true,
+		DisableLaunchd: true,
 		DisableOwnJobs: true,
 	})
 }
@@ -585,6 +601,7 @@ func BuildProvidersWithSSH(crontabPath, systemdRaw string, sshHosts []string) ([
 		KubeContext:    "off",
 		DisableAnacron: true,
 		DisableAt:      true,
+		DisableLaunchd: true,
 		DisableOwnJobs: true,
 	})
 }
@@ -647,6 +664,21 @@ func BuildProvidersWithOptions(opts ProviderBuildOptions) ([]JobProvider, error)
 	}
 	if atEnabled {
 		providers = append(providers, NewAtProvider())
+	}
+
+	if opts.DisableLaunchd && len(opts.LaunchdDirs) > 0 {
+		return nil, errors.New("cannot combine --launchd off with --launchd-dir")
+	}
+	launchdEnabled := false
+	if !opts.DisableLaunchd {
+		if len(opts.LaunchdDirs) > 0 || opts.ExplicitLaunchd {
+			launchdEnabled = true
+		} else if runtime.GOOS == "darwin" && strings.TrimSpace(opts.CrontabPath) == "" {
+			launchdEnabled = true
+		}
+	}
+	if launchdEnabled {
+		providers = append(providers, NewLaunchdProvider(opts.LaunchdDirs))
 	}
 
 	ownEnabled := !opts.DisableOwnJobs

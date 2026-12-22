@@ -14,6 +14,14 @@ import (
 // version is overridden at release build time via -ldflags "-X main.version=...".
 var version = "dev"
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("crolendar-core", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -25,6 +33,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	anacronMode := fs.String("anacron", "", "anacron scheduler mode: auto or off (default: auto when --crontab is unset)")
 	anacrontabPath := fs.String("anacrontab", "", "Read anacrontab(5) file path (read-only; default: auto-discover /etc/anacrontab)")
 	atMode := fs.String("at", "", "at(1) queue mode via atq: auto or off (default: auto when --crontab is unset)")
+	launchdMode := fs.String("launchd", "", "macOS launchd plist mode: auto or off (default: auto on macOS when --crontab is unset, off on Linux)")
+	var launchdDirs stringSliceFlag
+	fs.Var(&launchdDirs, "launchd-dir", "Read launchd .plist files from directory (read-only; repeatable)")
 	jobsPath := fs.String("jobs", "", "Path to Crolendar own-jobs JSON file (default: $XDG_CONFIG_HOME/crolendar/jobs.json)")
 	proposalsPath := fs.String("proposals", "", "Path to Crolendar proposals JSON file for read-only summary (default: $XDG_CONFIG_HOME/crolendar/proposals.json)")
 	showVersion := fs.Bool("version", false, "Print version and exit")
@@ -63,6 +74,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "crolendar-core error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
+	disableLaunchd, explicitLaunchd, err := core.ParseAutoOffFlag("--launchd", *launchdMode)
+	if err != nil {
+		fmt.Fprintf(stderr, "crolendar-core error: %s\n", core.FormatSafeError(err))
+		return 1
+	}
 
 	ctx, stop := core.NotifyShutdownContext(context.Background())
 	defer stop()
@@ -78,6 +94,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			ExplicitAnacron: explicitAnacron,
 			DisableAt:       disableAt,
 			ExplicitAt:      explicitAt,
+			LaunchdDirs:     launchdDirs,
+			DisableLaunchd:  disableLaunchd,
+			ExplicitLaunchd: explicitLaunchd,
 			JobsPath:        strings.TrimSpace(*jobsPath),
 			ProposalsPath:   strings.TrimSpace(*proposalsPath),
 		})

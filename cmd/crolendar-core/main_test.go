@@ -727,3 +727,63 @@ func TestPhase5_3A_CoreDumpAndFlagsWithAnacronAndAt(t *testing.T) {
 		t.Fatalf("crolendar-core zero-write violation with anacron+at: created %v in XDG", xdgEntries)
 	}
 }
+
+func TestPhase5_3B_CoreDumpAndFlagsWithLaunchd(t *testing.T) {
+	tmp := t.TempDir()
+	plistDir := filepath.Join(tmp, "LaunchAgents")
+	if err := os.MkdirAll(plistDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	xmlPlist := `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.core</string><key>StartCalendarInterval</key><dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>30</integer></dict></dict></plist>`
+	if err := os.WriteFile(filepath.Join(plistDir, "com.example.core.plist"), []byte(xmlPlist), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Invalid --launchd flag and conflicting --launchd off + --launchd-dir fail cleanly.
+	for _, badArgs := range [][]string{
+		{"--dump", "--launchd", "bogus"},
+		{"--dump", "--launchd", "off", "--launchd-dir", plistDir},
+	} {
+		var out, errBuf bytes.Buffer
+		if rc := run(badArgs, &out, &errBuf); rc != 1 || out.Len() != 0 {
+			t.Fatalf("args %v expected exit=1 empty stdout, got rc=%d stdout=%q stderr=%q", badArgs, rc, out.String(), errBuf.String())
+		}
+	}
+
+	// 2. Host-local --dump with --launchd-dir emits launchd jobs with ZERO writes to XDG.
+	xdgDir := filepath.Join(tmp, "xdg")
+	if err := os.MkdirAll(xdgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	emptyCron := filepath.Join(tmp, "empty.crontab")
+	if err := os.WriteFile(emptyCron, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	rc := run([]string{"--dump", "--crontab", emptyCron, "--systemd", "off", "--anacron", "off", "--at", "off", "--launchd-dir", plistDir}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("crolendar-core --dump --launchd-dir failed rc=%d stderr=%q", rc, stderr.String())
+	}
+	env, err := core.DecodeDumpEnvelope(stdout.Bytes())
+	if err != nil {
+		t.Fatalf("DecodeDumpEnvelope failed: %v", err)
+	}
+	var sawLaunchd bool
+	for _, j := range env.Jobs {
+		if j.Source == "launchd" && j.Title == "com.example.core" && j.HistoryNotCovered && j.Schedule.Kind == core.ScheduleCalendar {
+			sawLaunchd = true
+		}
+	}
+	if !sawLaunchd {
+		t.Fatalf("expected launchd job in crolendar-core --dump envelope, got jobs=%+v", env.Jobs)
+	}
+	xdgEntries, err := os.ReadDir(xdgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(xdgEntries) != 0 {
+		t.Fatalf("crolendar-core zero-write violation with launchd: created %v in XDG", xdgEntries)
+	}
+}

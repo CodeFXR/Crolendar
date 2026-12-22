@@ -139,15 +139,15 @@ func (m Model) sourceEntries() []sourceEntry {
 }
 
 // jobSchedulerSource returns the normalized scheduler/source type for j
-// ("cron", "systemd", "anacron", "at", "crolendar", "k8s") regardless of whether j
-// is local or collected from a remote SSH host.
+// ("cron", "systemd", "anacron", "at", "launchd", "crolendar", "k8s") regardless
+// of whether j is local or collected from a remote SSH host.
 func jobSchedulerSource(j core.JobSpec) string {
 	return core.JobSchedulerKind(j)
 }
 
 // schedulerEntries returns the ordered scheduler source entries ("cron", "systemd",
-// "anacron", "at", "crolendar", "k8s") with counts filtered by the active hostFilter
-// and system-defaults toggle.
+// "anacron", "at", "launchd", "crolendar", "k8s") with counts filtered by the active
+// hostFilter and system-defaults toggle.
 func (m Model) schedulerEntries() []sourceEntry {
 	var out []sourceEntry
 	idxByName := make(map[string]int)
@@ -331,12 +331,19 @@ func (m Model) clusterNamespaces() []string {
 }
 
 // isSystemDefaultJob reports whether j is an OS-shipped system maintenance timer
-// (systemd system-scope units across local/SSH hosts, plus well-known distro
-// user maintenance timers such as systemd-tmpfiles-clean, grub-boot-success,
-// and launchpadlib-cache-clean). User crontabs, Crolendar own/exported jobs,
-// custom user timers, and Kubernetes CronJobs always return false.
+// or daemon (systemd system-scope units across local/SSH hosts, macOS launchd
+// /System/Library/* system agents/daemons, plus well-known distro user
+// maintenance timers such as systemd-tmpfiles-clean, grub-boot-success, and
+// launchpadlib-cache-clean). User crontabs, Crolendar own/exported jobs, custom
+// user timers, user/global launchd plists, and Kubernetes CronJobs return false.
 func isSystemDefaultJob(j core.JobSpec) bool {
 	if j.Owner == "system" || strings.HasPrefix(j.ID, "system:") || strings.HasPrefix(j.ID, "systemd:system:") {
+		return true
+	}
+	if j.Owner == "system-agent" || j.Owner == "system-daemon" ||
+		j.Owner == "launchd/system-agent" || j.Owner == "launchd/system-daemon" ||
+		strings.HasPrefix(j.ID, "system-agent:") || strings.HasPrefix(j.ID, "system-daemon:") ||
+		strings.HasPrefix(j.ID, "launchd:system-agent:") || strings.HasPrefix(j.ID, "launchd:system-daemon:") {
 		return true
 	}
 	unit := j.ID
@@ -736,7 +743,7 @@ func sourceHistoryCovered(job core.JobSpec, hist core.HistorySummary) bool {
 		want = "cron"
 	case "anacron":
 		want = "anacron"
-	case "at":
+	case "at", "launchd":
 		return false
 	case "k8s":
 		want = "kubernetes"

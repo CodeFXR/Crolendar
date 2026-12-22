@@ -92,9 +92,16 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 		}
 		notes = append(notes, "Crolendar's schedule engine computes upcoming runs in job timezone ("+tzDisplay+"), skipping DST spring-forward gaps and taking the earlier instant on fall-back folds (actual cron/Kubernetes scheduler DST handling can differ).")
 	case ScheduleCalendar:
-		notes = append(notes, "Crolendar's schedule engine computes systemd OnCalendar runs in job timezone ("+tzDisplay+"), skipping DST spring-forward gaps and taking the earlier instant on fall-back folds (actual systemd DST handling can differ).")
-		if strings.Contains(labelLower, "+ monotonic") || len(job.Schedule.Instants) > 0 {
-			notes = append(notes, "Timer also defines monotonic trigger(s) (relative to boot, activation, or last run). Crolendar projects the calendar rules plus systemd's single reported next elapse instant (which may come from either the calendar or monotonic trigger), not future runtime-dependent monotonic firings.")
+		if JobSchedulerKind(job) == launchdProviderSource {
+			notes = append(notes, "Crolendar's schedule engine computes macOS launchd StartCalendarInterval runs in job timezone ("+tzDisplay+") using strict AND semantics when both Day and Weekday are specified (skipping DST spring-forward gaps and taking the earlier instant on fall-back folds; actual launchd DST and wake-from-sleep catch-up behavior can differ).")
+			if strings.Contains(labelLower, "+ interval ") || strings.Contains(labelLower, "+ keepalive") || strings.Contains(labelLower, "+ runatload") {
+				notes = append(notes, "Launchd plist also defines non-wall-clock trigger(s) (StartInterval, KeepAlive, or RunAtLoad); Crolendar projects only StartCalendarInterval calendar occurrences.")
+			}
+		} else {
+			notes = append(notes, "Crolendar's schedule engine computes systemd OnCalendar runs in job timezone ("+tzDisplay+"), skipping DST spring-forward gaps and taking the earlier instant on fall-back folds (actual systemd DST handling can differ).")
+			if strings.Contains(labelLower, "+ monotonic") || len(job.Schedule.Instants) > 0 {
+				notes = append(notes, "Timer also defines monotonic trigger(s) (relative to boot, activation, or last run). Crolendar projects the calendar rules plus systemd's single reported next elapse instant (which may come from either the calendar or monotonic trigger), not future runtime-dependent monotonic firings.")
+			}
 		}
 	case ScheduleOnce:
 		schedKind := JobSchedulerKind(job)
@@ -117,6 +124,9 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 		}
 	default:
 		switch {
+		case JobSchedulerKind(job) == launchdProviderSource:
+			notes = append(notes, "macOS launchd job configured with non-wall-clock trigger(s) (StartInterval, KeepAlive, or RunAtLoad) and no StartCalendarInterval; Crolendar computes no guessed wall-clock occurrences.")
+			warnings = append(warnings, "Job has no computed wall-clock occurrences.")
 		case isInactiveScheduleLabel(labelLower):
 			if strings.Contains(labelLower, "monotonic") {
 				notes = append(notes, "Monotonic systemd timer is inactive (disabled/stopped); Crolendar computes no upcoming runs until the timer is started or enabled.")
@@ -142,7 +152,11 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 	}
 
 	if job.Suspended {
-		notes = append(notes, "Job is suspended; zero upcoming runs will fire until resumed.")
+		if JobSchedulerKind(job) == launchdProviderSource {
+			notes = append(notes, "Launchd plist has Disabled=true; zero upcoming runs are projected (note: reflects the plist file and may not reflect runtime launchctl override databases).")
+		} else {
+			notes = append(notes, "Job is suspended; zero upcoming runs will fire until resumed.")
+		}
 		warnings = append(warnings, "Job is currently suspended.")
 	}
 	if job.ConcurrencyPolicy != "" {
@@ -271,6 +285,8 @@ func explainRunHistory(job JobSpec, histSummary HistorySummary) (RunHistoryExpla
 	switch {
 	case JobSchedulerKind(job) == atProviderSource:
 		expl.HealthSummary = "Run history is not available for `at` jobs (one-shot queue entries are deleted on execution)."
+	case JobSchedulerKind(job) == launchdProviderSource:
+		expl.HealthSummary = "Run history is not available for launchd jobs (macOS launchd plists keep no per-job run history database)."
 	case JobSchedulerKind(job) == anacronProviderSource && len(runs) > 0 && (job.HistoryNotCovered || avail == string(HistoryUnavailable)):
 		expl.HealthSummary = "Last spool date recorded with unknown outcome (journald history unavailable)."
 	case job.HistoryNotCovered || avail == string(HistoryUnavailable):

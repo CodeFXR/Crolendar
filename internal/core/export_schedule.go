@@ -498,6 +498,9 @@ func HumanScheduleSummary(job JobSpec) string {
 	case ScheduleCron:
 		return fmt.Sprintf("Cron %s (%s)", SanitizeText(job.Schedule.CronExpr), SanitizeText(tzNote))
 	case ScheduleCalendar:
+		if JobSchedulerKind(job) == launchdProviderSource && strings.TrimSpace(job.ScheduleLabel) != "" {
+			return SanitizeText(job.ScheduleLabel)
+		}
 		return fmt.Sprintf("systemd OnCalendar %s (%s)", SanitizeText(strings.Join(job.Schedule.Calendars, "; ")), SanitizeText(tzNote))
 	case ScheduleOnce:
 		if kind := JobSchedulerKind(job); (kind == anacronProviderSource || kind == atProviderSource) && strings.TrimSpace(job.ScheduleLabel) != "" {
