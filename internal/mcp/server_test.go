@@ -2246,3 +2246,250 @@ func TestPhase5_3B_M2_WarningChannelNoFilenameOrPathLeakAndSuppressFabricatedRun
 		}
 	}
 }
+
+func TestPhase5_3B_M5_SideFieldGrammarBlocksSpaceSeparatedFragmentsAndPreservesHonestForms(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell ssh stub is unix-specific")
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleProgram}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, time.June, 14, 10, 0, 0, 0, time.UTC)
+	calSched, _, err := core.NewCalendarSchedule([]string{"*-*-* 03:00:00 America/New_York"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cronSched, err := core.NewCronSchedule("15 4 * * *", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	onceSched := core.Schedule{Kind: core.ScheduleOnce, Instants: []time.Time{now.Add(2 * time.Hour)}}
+
+	// Real SSHProvider DumpEnvelope combining:
+	// A. Hostile M-5 bypass attempts (space-separated command fragments, fake calendar TZ,
+	//    secret-prefixed single-token Alias/TargetUnit/RawSourceRef/Title) — ALL MUST BE BLOCKED!
+	// B. Honest real provider-emitted forms across systemd (monotonic + calendar+TZ),
+	//    cron, anacron, at, and launchd — ALL MUST PASS UNREDACTED in program mode!
+	remoteDump := core.DumpEnvelope{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		Statuses: []core.DumpProviderStatus{
+			{Name: "systemd", Count: 5},
+			{Name: "cron", Count: 1},
+			{Name: "anacron", Count: 1},
+			{Name: "at", Count: 1},
+			{Name: "launchd", Count: 1},
+		},
+		Jobs: []core.JobSpec{
+			// Hostile 1: space-separated 3-word fragment in RawSchedule + fake monotonic in ScheduleLabel
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "user:hostile-mono.timer",
+				Source:        "systemd",
+				Owner:         "user",
+				Title:         "hostile-mono.timer",
+				TargetUnit:    "hostile-mono.service",
+				RawSchedule:   "curl token ghp_M5MonoRawSecret111111",
+				ScheduleLabel: "user · monotonic (curl token ghp_M5MonoLblSecret222222)",
+				RawSourceRef:  "ghp_M5BareRefSecret333333",
+				Alias:         "ghp_M5AliasSecret444444",
+				Schedule:      onceSched,
+			},
+			// Hostile 2: 2-word and 4-word fragments + fake calendar timezone token carrying secret
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "user:hostile-tz.timer",
+				Source:        "systemd",
+				Owner:         "user",
+				Title:         "hostile-tz.timer",
+				TargetUnit:    "ghp_M5UnitSecret555555",
+				RawSchedule:   "*-*-* 03:00:00 ghp_M5FakeTZRawSecret666666; curl secretword",
+				ScheduleLabel: "user · *-*-* 03:00:00 ghp_M5FakeTZLblSecret777777",
+				RawSourceRef:  "/tmp/ghp_M5PathRefSecret888888",
+				Alias:         "ghp_M5FirstTokAlias999999 secondword",
+				Schedule:      calSched,
+			},
+			// Hostile 3: single-token secret in launchd positive-shape Title
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "user-agent:secret-title",
+				Source:            "launchd",
+				Owner:             "user-agent",
+				Title:             "ghp_M5LaunchdTitleSecret000000",
+				RawSchedule:       "StartInterval=60s",
+				ScheduleLabel:     "user-agent · interval 60s",
+				RawSourceRef:      "user-agent:ghp_M5LaunchdRefSecret121212.plist",
+				Schedule:          core.NewNoneSchedule(),
+				HistoryNotCovered: true,
+			},
+			// Honest 1: systemd monotonic timer (real extractTimersMonotonicSpec output)
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "system:clean-mono.timer",
+				Source:        "systemd",
+				Owner:         "system",
+				Title:         "clean-mono.timer",
+				TargetUnit:    "clean-mono.service",
+				RawSchedule:   "Boot 5min; UnitActive 1h 30min",
+				ScheduleLabel: "system · monotonic (Boot 5min)",
+				RawSourceRef:  "system:clean-mono.timer",
+				Schedule:      onceSched,
+			},
+			// Honest 2: systemd calendar timer with real IANA TZ
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "user:clean-cal.timer",
+				Source:        "systemd",
+				Owner:         "user",
+				Title:         "clean-cal.timer",
+				TargetUnit:    "clean-cal.service",
+				RawSchedule:   "*-*-* 03:00:00 America/New_York",
+				ScheduleLabel: "user · *-*-* 03:00:00 America/New_York",
+				RawSourceRef:  "user:clean-cal.timer",
+				Schedule:      calSched,
+			},
+			// Honest 3: cron job
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "cron-clean",
+				Source:        "cron",
+				Owner:         "cron",
+				Title:         "/usr/local/bin/backup --full",
+				RawSchedule:   "15 4 * * *",
+				ScheduleLabel: "15 4 * * * (UTC)",
+				RawSourceRef:  "crontab -l",
+				Schedule:      cronSched,
+			},
+			// Honest 4: anacron job
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "anacron:cron.daily",
+				Source:        "anacron",
+				Owner:         "anacron",
+				Title:         "run-parts /etc/cron.daily",
+				Alias:         "cron.daily",
+				TargetUnit:    "cron.daily",
+				RawSchedule:   "@daily 5 cron.daily",
+				ScheduleLabel: "anacron · every 1d (@daily), +5m delay (window 3-22)",
+				RawSourceRef:  "/etc/anacrontab",
+				Schedule:      onceSched,
+			},
+			// Honest 5: at job
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "at:42",
+				Source:            "at",
+				Owner:             "alice",
+				Title:             "at job #42 (queue a)",
+				RawSchedule:       "2026-06-14 12:00",
+				ScheduleLabel:     "at · once 2026-06-14 12:00 (queue a)",
+				RawSourceRef:      "atq",
+				Schedule:          onceSched,
+				HistoryNotCovered: true,
+			},
+			// Honest 6: launchd calendar + interval job
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "user-agent:com.example.sync",
+				Source:            "launchd",
+				Owner:             "user-agent",
+				Title:             "com.example.sync",
+				RawSchedule:       "*-*-* 09:30:00; StartInterval=300s; KeepAlive",
+				ScheduleLabel:     "user-agent · *-*-* 09:30:00 + interval 300s + KeepAlive",
+				RawSourceRef:      "user-agent:com.example.sync.plist",
+				Schedule:          calSched,
+				HistoryNotCovered: true,
+			},
+		},
+	}
+
+	envBytes, err := json.Marshal(remoteDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dumpFile := filepath.Join(dir, "m5_dump.json")
+	if err := os.WriteFile(dumpFile, envBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(fmt.Sprintf("#!/bin/sh\ncat %q\n", dumpFile)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	sp, err := core.NewSSHProvider("m5-box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loader := core.NewProviderLoaderWithHistory(
+		[]core.JobProvider{sp},
+		phase5StubHistory{summary: core.HistorySummary{Availability: core.HistoryAvailable, CoveredSources: []string{"cron", "systemd"}}},
+	)
+	srv := NewServer(Options{
+		Version:    "0.3.0-test",
+		Loader:     loader,
+		ConfigPath: cfgPath,
+		NowFn:      func() time.Time { return now },
+	})
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	listOut := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{})
+	evOut := callToolJSON[ListEventsOutput](t, sess, "list_events", map[string]any{})
+	explMono := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "ssh:m5-box", "id": "systemd:user:hostile-mono.timer"})
+	explTZ := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "ssh:m5-box", "id": "systemd:user:hostile-tz.timer"})
+
+	rawAll, _ := json.Marshal(map[string]any{
+		"list": listOut, "events": evOut, "explMono": explMono, "explTZ": explTZ,
+	})
+	canaries := []string{
+		"M5MonoRawSecret111111", "M5MonoLblSecret222222", "M5BareRefSecret333333",
+		"M5AliasSecret444444", "M5UnitSecret555555", "M5FakeTZRawSecret666666",
+		"M5FakeTZLblSecret777777", "M5PathRefSecret888888", "M5FirstTokAlias999999",
+		"M5LaunchdTitleSecret000000", "M5LaunchdRefSecret121212", "secretword",
+	}
+	for _, c := range canaries {
+		if strings.Contains(string(rawAll), c) {
+			t.Fatalf("M-5: leaked canary %q into MCP output:\n%s", c, string(rawAll))
+		}
+		oracle := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{"text": c})
+		if oracle.TotalMatched != 0 {
+			t.Fatalf("M-5: list_jobs text oracle matched canary %q", c)
+		}
+	}
+
+	// Honest-path regression: EVERY real provider-emitted form passes unredacted in program mode!
+	byID := make(map[string]core.JobSpec, len(listOut.Jobs))
+	for _, j := range listOut.Jobs {
+		byID[j.ID] = j
+	}
+	hMono := byID["systemd:system:clean-mono.timer"]
+	if hMono.RawSchedule != "Boot 5min; UnitActive 1h 30min" || hMono.ScheduleLabel != "system · monotonic (Boot 5min)" || hMono.TargetUnit != "clean-mono.service" || hMono.RawSourceRef != "m5-box:system:clean-mono.timer" {
+		t.Fatalf("M-5 honest regression: systemd monotonic job over-redacted: %+v", hMono)
+	}
+	hCal := byID["systemd:user:clean-cal.timer"]
+	if hCal.RawSchedule != "*-*-* 03:00:00 America/New_York" || hCal.ScheduleLabel != "user · *-*-* 03:00:00 America/New_York" {
+		t.Fatalf("M-5 honest regression: systemd calendar+IANA-TZ job over-redacted: %+v", hCal)
+	}
+	hCron := byID["cron:cron-clean"]
+	if hCron.RawSchedule != "15 4 * * *" || hCron.ScheduleLabel != "15 4 * * * (UTC)" || hCron.RawSourceRef != "m5-box:crontab -l" {
+		t.Fatalf("M-5 honest regression: cron job over-redacted: %+v", hCron)
+	}
+	hAna := byID["anacron:anacron:cron.daily"]
+	if hAna.Alias != "cron.daily" || hAna.TargetUnit != "cron.daily" || hAna.RawSchedule != "@daily 5 cron.daily" || hAna.ScheduleLabel != "anacron · every 1d (@daily), +5m delay (window 3-22)" || hAna.RawSourceRef != "m5-box:/etc/anacrontab" {
+		t.Fatalf("M-5 honest regression: anacron job over-redacted: %+v", hAna)
+	}
+	hAt := byID["at:at:42"]
+	if hAt.Title != "at job #42 (queue a)" || hAt.RawSchedule != "2026-06-14 12:00" || hAt.ScheduleLabel != "at · once 2026-06-14 12:00 (queue a)" || hAt.RawSourceRef != "m5-box:atq" {
+		t.Fatalf("M-5 honest regression: at job over-redacted: %+v", hAt)
+	}
+	hLaunchd := byID["launchd:user-agent:com.example.sync"]
+	if hLaunchd.Title != "com.example.sync" || hLaunchd.RawSchedule != "*-*-* 09:30:00; StartInterval=300s; KeepAlive" || hLaunchd.ScheduleLabel != "user-agent · *-*-* 09:30:00 + interval 300s + KeepAlive" || hLaunchd.RawSourceRef != "m5-box:user-agent:com.example.sync.plist" {
+		t.Fatalf("M-5 honest regression: launchd job over-redacted: %+v", hLaunchd)
+	}
+}

@@ -324,3 +324,90 @@ func TestPhase5_3A_M2_EventsCLIAnacronAndHostileRemoteRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase5_3B_M5_EventsCLILaunchdFlagsAndSpaceSeparatedRedaction(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell ssh stub is unix-specific")
+	}
+	workDir := t.TempDir()
+	plistDir := filepath.Join(workDir, "plists")
+	if err := os.MkdirAll(plistDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plistDir, "token=EventsFileCanary444.plist"), []byte("<plist><dict>bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Conflicting --launchd off --launchd-dir rejected with exit code 2.
+	var stdout, stderr bytes.Buffer
+	if rc := runEventsSubcommandIO(context.Background(), []string{
+		"--json", "--launchd", "off", "--launchd-dir", plistDir,
+	}, &stdout, &stderr); rc != 2 {
+		t.Fatalf("expected exit 2 for --launchd off --launchd-dir, got rc=%d stderr=%s", rc, stderr.String())
+	}
+
+	// M-5 + M-2 in CLI events: no filename canary leak and no space-separated RawSchedule/Title leak.
+	now := time.Now().UTC()
+	recentRun := core.RunRecord{Start: now.Add(-10 * time.Minute), Outcome: core.RunOutcomeFailure}
+	onceSched := core.Schedule{Kind: core.ScheduleOnce, Instants: []time.Time{now.Add(time.Hour)}}
+	remoteDump := core.DumpEnvelope{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		Statuses:      []core.DumpProviderStatus{{Name: "systemd", Count: 1}},
+		Jobs: []core.JobSpec{
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "user:m5-ev.timer",
+				Source:        "systemd",
+				Owner:         "user",
+				Title:         "ghp_EventsTitleSecret555555.timer",
+				RawSchedule:   "curl token ghp_EventsRawSecret666666",
+				ScheduleLabel: "user · *-*-* 03:00:00 ghp_EventsTZSecret777777",
+				Schedule:      onceSched,
+				LastRun:       &recentRun,
+				RecentRuns:    []core.RunRecord{recentRun},
+			},
+		},
+	}
+	dumpBytes, err := json.Marshal(remoteDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dumpFile := filepath.Join(workDir, "m5_events_dump.json")
+	if err := os.WriteFile(dumpFile, dumpBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(fmt.Sprintf("#!/bin/sh\ncat %q\n", dumpFile)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfgPath := filepath.Join(workDir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{
+		MCPCronTitleMode: core.MCPCronTitleProgram,
+		Hosts:            []core.HostConfig{{Target: "m5-ev-host"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	rc := runEventsSubcommandIO(context.Background(), []string{
+		"--json", "--config", cfgPath,
+		"--proposals", filepath.Join(workDir, "proposals.json"),
+		"--jobs", filepath.Join(workDir, "jobs.json"),
+		"--launchd-dir", plistDir,
+	}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("events --json --launchd-dir failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	outStr := stdout.String()
+	for _, secret := range []string{"EventsFileCanary444", "EventsTitleSecret555555", "EventsRawSecret666666", "EventsTZSecret777777"} {
+		if strings.Contains(outStr, secret) {
+			t.Fatalf("M-2/M-5 CLI events leaked %q:\n%s", secret, outStr)
+		}
+	}
+}

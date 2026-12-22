@@ -133,6 +133,8 @@ func formatCronProgramOnlyForMCP(clean string) string {
 	prog = strings.TrimSpace(prog)
 	if prog == "" || prog == "." || prog == "/" || isEnvAssignmentToken(prog) {
 		prog = "(command)"
+	} else if looksLikeSecretToken(prog) || looksLikeSecretToken(strings.TrimSuffix(prog, ".timer")) {
+		prog = "[REDACTED]"
 	}
 	prog = TruncateUTF8Bytes(prog, 128)
 
@@ -591,8 +593,11 @@ func IsPositivelySystemdShapedRemoteJob(j JobSpec) bool {
 	if !isValidSystemdUnitName(title) || !strings.HasSuffix(title, ".timer") {
 		return false
 	}
+	if looksLikeSecretToken(strings.TrimSuffix(title, ".timer")) {
+		return false
+	}
 	tu := strings.TrimSpace(SanitizeText(j.TargetUnit))
-	if tu != "" && !isValidSystemdUnitName(tu) {
+	if tu != "" && !isSafeSystemdUnitTarget(tu) {
 		return false
 	}
 	switch j.Schedule.Kind {
@@ -661,7 +666,7 @@ func IsPositivelyLaunchdShapedRemoteJob(j JobSpec) bool {
 		return false
 	}
 	title := strings.TrimSpace(SanitizeText(j.Title))
-	if !isSafeLaunchdLabel(title) {
+	if !isSafeLaunchdLabel(title) || looksLikeSecretToken(title) {
 		return false
 	}
 	if strings.TrimSpace(SanitizeText(j.TargetUnit)) != "" || strings.TrimSpace(SanitizeText(j.Alias)) != "" {
@@ -726,11 +731,13 @@ func ApplyTitleModeForMCP(j JobSpec, mode string) JobSpec {
 	}
 
 	// Side-field governance for mode == "program" or "scrubbed".
+	// In program mode, any side field failing its strict enumerated grammar is
+	// replaced with "[redacted]" (never exposing a raw first token).
 	cleanAlias := strings.TrimSpace(SanitizeText(j.Alias))
 	if cleanAlias != "" {
 		if norm == MCPCronTitleProgram {
-			if !isSafeAnacronJobID(cleanAlias) {
-				cleanAlias = FormatCronTitleForMCP(cleanAlias, MCPCronTitleProgram)
+			if !isSafeAnacronJobID(cleanAlias) || looksLikeSecretToken(cleanAlias) {
+				cleanAlias = redactedFieldPlaceholder
 			}
 		} else {
 			cleanAlias = FormatCronTitleForMCP(cleanAlias, MCPCronTitleScrubbed)
@@ -739,9 +746,9 @@ func ApplyTitleModeForMCP(j JobSpec, mode string) JobSpec {
 	j.Alias = TruncateUTF8Bytes(cleanAlias, maxJobSpecAliasBytes)
 
 	cleanTU := strings.TrimSpace(SanitizeText(j.TargetUnit))
-	if cleanTU != "" && !isValidSystemdUnitName(cleanTU) && !isSafeAnacronJobID(cleanTU) {
+	if cleanTU != "" && !isSafeTargetUnit(cleanTU) {
 		if norm == MCPCronTitleProgram {
-			cleanTU = FormatCronTitleForMCP(cleanTU, MCPCronTitleProgram)
+			cleanTU = redactedFieldPlaceholder
 		} else {
 			cleanTU = FormatCronTitleForMCP(cleanTU, MCPCronTitleScrubbed)
 		}
@@ -824,7 +831,7 @@ func isSafeRawSchedule(s string) bool {
 		if p == "" {
 			return false
 		}
-		if _, _, err := parseSystemdCalendarRule(p); err == nil {
+		if isSafeSystemdCalendarExpr(p) {
 			continue
 		}
 		if isLaunchdNonCalendarRawPart(p) {
@@ -836,6 +843,38 @@ func isSafeRawSchedule(s string) bool {
 		return false
 	}
 	return true
+}
+
+// isSafeSystemdCalendarExpr validates a systemd OnCalendar rule strictly,
+// requiring err == nil AND warn == "" so unknown/fake trailing timezone tokens
+// (which parseSystemdCalendarRule otherwise warns on and falls back to local)
+// cannot smuggle arbitrary words or secrets through RawSchedule/ScheduleLabel (M-5).
+func isSafeSystemdCalendarExpr(expr string) bool {
+	_, warn, err := parseSystemdCalendarRule(expr)
+	return err == nil && warn == ""
+}
+
+func isSafeSystemdUnitTarget(unit string) bool {
+	if !isValidSystemdUnitName(unit) {
+		return false
+	}
+	for _, suf := range []string{
+		".service", ".timer", ".socket", ".target",
+		".mount", ".automount", ".swap", ".path", ".slice", ".scope",
+	} {
+		if strings.HasSuffix(unit, suf) {
+			base := strings.TrimSuffix(unit, suf)
+			return base != "" && !looksLikeSecretToken(base)
+		}
+	}
+	return false
+}
+
+func isSafeTargetUnit(unit string) bool {
+	if isSafeSystemdUnitTarget(unit) {
+		return true
+	}
+	return isSafeAnacronJobID(unit) && !looksLikeSecretToken(unit)
 }
 
 func isSafeAtTimestamp(s string) bool {
@@ -870,28 +909,77 @@ func isSafeAnacronRawSchedule(s string) bool {
 	if err != nil || delay < 0 || delay > maxAnacronDelayMinutes {
 		return false
 	}
-	return isSafeAnacronJobID(fields[2])
+	return isSafeAnacronJobID(fields[2]) && !looksLikeSecretToken(fields[2])
 }
 
+// isSafeMonotonicSpec strictly matches the systemd monotonic timer spec syntax
+// emitted by extractTimersMonotonicSpec (M-5):
+//
+//	<Trigger> <timespan> [timespan...]   (1..4 timespan tokens)
+//
+// where <Trigger> is one of the 5 systemd.timer(5) monotonic trigger keywords
+// ("Active", "Boot", "Startup", "UnitActive", "UnitInactive") and every
+// timespan token is a strict systemd.time(7) numeric duration with optional
+// enumerated time unit. Arbitrary words are rejected.
 func isSafeMonotonicSpec(s string) bool {
 	if s == "" || len(s) > 64 {
 		return false
 	}
-	if strings.Contains(s, "--") || strings.Contains(s, "://") {
-		return false
-	}
 	fields := strings.Fields(s)
-	if len(fields) < 1 || len(fields) > 4 {
+	if len(fields) < 2 || len(fields) > 5 {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ' ' || c == '.' || c == '-' || c == '_'
-		if !ok {
+	switch fields[0] {
+	case "Active", "Boot", "Startup", "UnitActive", "UnitInactive":
+	default:
+		return false
+	}
+	for _, tok := range fields[1:] {
+		if !isSafeSystemdTimespanToken(tok) {
 			return false
 		}
 	}
 	return true
+}
+
+func isSafeSystemdTimespanToken(tok string) bool {
+	if tok == "" || len(tok) > 16 {
+		return false
+	}
+	i := 0
+	digitsBefore := 0
+	for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' {
+		digitsBefore++
+		i++
+	}
+	if digitsBefore == 0 {
+		return false
+	}
+	if i < len(tok) && tok[i] == '.' {
+		i++
+		digitsAfter := 0
+		for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' {
+			digitsAfter++
+			i++
+		}
+		if digitsAfter == 0 {
+			return false
+		}
+	}
+	unit := tok[i:]
+	switch unit {
+	case "", "us", "usec", "ms", "msec",
+		"s", "sec", "second", "seconds",
+		"m", "min", "minute", "minutes",
+		"h", "hr", "hour", "hours",
+		"d", "day", "days",
+		"w", "week", "weeks",
+		"month", "months", "M",
+		"y", "year", "years":
+		return true
+	default:
+		return false
+	}
 }
 
 func isSafeScheduleLabel(s string) bool {
@@ -952,7 +1040,7 @@ func isSafeLaunchdScheduleLabelBody(body string) bool {
 					base = base[:idx]
 				}
 			}
-			if _, _, err := parseSystemdCalendarRule(strings.TrimSpace(base)); err != nil {
+			if !isSafeSystemdCalendarExpr(strings.TrimSpace(base)) {
 				return false
 			}
 		default:
@@ -1014,8 +1102,7 @@ func isSafeSystemdScheduleLabelBody(body string) bool {
 			base = base[:idx]
 		}
 	}
-	_, _, err := parseSystemdCalendarRule(strings.TrimSpace(base))
-	return err == nil
+	return isSafeSystemdCalendarExpr(strings.TrimSpace(base))
 }
 
 func isSafeAnacronScheduleLabelBody(body string) bool {
@@ -1128,20 +1215,44 @@ func isSafeSourceRef(ref string) bool {
 	if colon := strings.IndexByte(ref, ':'); colon > 0 {
 		prefix := ref[:colon]
 		rest := ref[colon+1:]
-		if (prefix == "user" || prefix == "system") && isValidSystemdUnitName(rest) {
+		if (prefix == "user" || prefix == "system") && isSafeSystemdUnitTarget(rest) {
 			return true
 		}
-		if isValidLaunchdScope(prefix) && isSafeLaunchdFilename(rest) {
+		if isValidLaunchdScope(prefix) && isSafeLaunchdFilename(rest) && !looksLikeSecretToken(strings.TrimSuffix(rest, ".plist")) {
 			return true
 		}
 	}
-	// Single-token safe file path (e.g. /etc/anacrontab or custom crontab path) with no
-	// whitespace, flags, URLs, assignments, or shell syntax.
-	if len(ref) == 0 || len(ref) > 256 {
+	// Clean absolute scheduler file paths only (no spaces, flags, URLs, assignments,
+	// shell syntax, traversal, secret-looking segments, or arbitrary non-scheduler files).
+	if len(ref) == 0 || len(ref) > 256 || !strings.HasPrefix(ref, "/") {
 		return false
 	}
 	if strings.ContainsAny(ref, " \t\r\n\"'`|$&<>=") || strings.Contains(ref, "--") || strings.Contains(ref, "://") {
 		return false
 	}
-	return strings.HasPrefix(ref, "/") || isSafeAnacronJobID(ref)
+	segs := strings.Split(ref, "/")
+	for _, seg := range segs {
+		if seg == ".." || (seg != "" && looksLikeSecretToken(seg)) {
+			return false
+		}
+	}
+	base := segs[len(segs)-1]
+	if base == "" {
+		return false
+	}
+	switch base {
+	case "anacrontab", "crontab":
+		return true
+	}
+	for _, ext := range []string{".cron", ".crontab", ".anacrontab", ".plist", ".timer"} {
+		if strings.HasSuffix(base, ext) {
+			return true
+		}
+	}
+	for _, pref := range []string{"/etc/cron", "/var/spool/cron/", "/etc/anacron", "/var/spool/anacron/", "/Library/Launch", "/System/Library/Launch"} {
+		if strings.HasPrefix(ref, pref) {
+			return true
+		}
+	}
+	return false
 }
