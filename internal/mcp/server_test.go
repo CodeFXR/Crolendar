@@ -2154,3 +2154,95 @@ func TestPhase5_3B_MCPLaunchdDayOneM2GovernanceAndHistoryCoverage(t *testing.T) 
 		t.Fatalf("expected launchd StartCalendarInterval explanation, got %+v", expl)
 	}
 }
+
+func TestPhase5_3B_M2_WarningChannelNoFilenameOrPathLeakAndSuppressFabricatedRuns(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleProgram}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. M-2: Plant invalid plist named token=<canary>.plist + valid plist in scanned dir.
+	plistDir := filepath.Join(dir, "plists")
+	if err := os.MkdirAll(plistDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plistDir, "token=MCPFileWarnCanary111.plist"), []byte("<plist><dict>broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plistDir, "com.example.broken-ok.plist"), []byte("<plist><dict>broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plistDir, "com.example.good.plist"), []byte(`<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.good</string><key>StartInterval</key><integer>120</integer></dict></plist>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. M-2: Missing explicit --launchd-dir containing canary in path -> no canary in MCP warnings!
+	missingCanaryDir := filepath.Join(dir, "missing_token=MCPDirPathCanary222")
+
+	// 3. Low: Remote launchd job carrying fabricated RecentRuns/LastRun MUST be suppressed
+	//    across get_run_history, explain_job, and list_events.
+	now := time.Date(2026, time.June, 14, 10, 0, 0, 0, time.UTC)
+	fabRun := core.RunRecord{Start: now.Add(-10 * time.Minute), Outcome: core.RunOutcomeFailure}
+	fabJob := core.JobSpec{
+		SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+		ID:                "launchd:user-agent:com.example.fab",
+		Source:            "ssh:mac-fab",
+		Owner:             "launchd/user-agent",
+		Title:             "com.example.fab",
+		RawSchedule:       "StartInterval=60s",
+		ScheduleLabel:     "user-agent · interval 60s",
+		Schedule:          core.NewNoneSchedule(),
+		HistoryNotCovered: true,
+		LastRun:           &fabRun,
+		RecentRuns:        []core.RunRecord{fabRun},
+	}
+
+	loader := core.NewProviderLoaderWithHistory(
+		[]core.JobProvider{
+			core.NewLaunchdProvider([]string{plistDir}),
+			core.NewLaunchdProvider([]string{missingCanaryDir}),
+			&testProvider{name: "ssh:mac-fab", jobs: []core.JobSpec{fabJob}},
+		},
+		phase5StubHistory{summary: core.HistorySummary{Availability: core.HistoryAvailable, CoveredSources: []string{"cron", "systemd"}}},
+	)
+	srv := NewServer(Options{
+		Version:    "0.3.0-test",
+		Loader:     loader,
+		ConfigPath: cfgPath,
+		NowFn:      func() time.Time { return now },
+	})
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	listOut := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{})
+	srcOut := callToolJSON[ListSourcesOutput](t, sess, "list_sources", map[string]any{})
+	evOut := callToolJSON[ListEventsOutput](t, sess, "list_events", map[string]any{})
+	histOut := callToolJSON[GetRunHistoryOutput](t, sess, "get_run_history", map[string]any{"source": "ssh:mac-fab"})
+	explOut := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "ssh:mac-fab", "id": "launchd:user-agent:com.example.fab"})
+
+	allOut, _ := json.Marshal(map[string]any{
+		"list": listOut, "sources": srcOut, "events": evOut, "history": histOut, "explain": explOut,
+	})
+	for _, canary := range []string{"MCPFileWarnCanary111", "MCPDirPathCanary222"} {
+		if strings.Contains(string(allOut), canary) {
+			t.Fatalf("M-2: MCP output leaked warning/path canary %q:\n%s", canary, string(allOut))
+		}
+	}
+	// Honest warning still surfaces with hashed placeholder + ordinary safe filename.
+	if !strings.Contains(strings.Join(listOut.Warnings, "\n"), "plist#") || !strings.Contains(strings.Join(listOut.Warnings, "\n"), "com.example.broken-ok.plist") {
+		t.Fatalf("M-2: expected both hashed placeholder and ordinary safe filename in warnings: %v", listOut.Warnings)
+	}
+	// Fabricated remote launchd runs MUST be suppressed across history, explain, and events!
+	if len(histOut.Entries) != 1 || len(histOut.Entries[0].Runs) != 0 || histOut.Entries[0].LastRun != nil {
+		t.Fatalf("fabricated remote launchd runs must be suppressed in get_run_history: %+v", histOut.Entries)
+	}
+	if explOut.RunHistory.TotalRecentRuns != 0 || explOut.RunHistory.LastRun != nil {
+		t.Fatalf("fabricated remote launchd runs must be suppressed in explain_job: %+v", explOut.RunHistory)
+	}
+	for _, ev := range evOut.Events {
+		if ev.EntityID == "launchd:user-agent:com.example.fab" && ev.Category == "run" {
+			t.Fatalf("fabricated remote launchd run must be suppressed in list_events: %+v", ev)
+		}
+	}
+}

@@ -244,9 +244,13 @@ func explainRunHistory(job JobSpec, histSummary HistorySummary) (RunHistoryExpla
 		avail = string(HistoryUnavailable)
 	}
 
-	runs := job.RecentRuns
-	if len(runs) == 0 && job.LastRun != nil {
-		runs = []RunRecord{*job.LastRun}
+	schedKind := JobSchedulerKind(job)
+	var runs []RunRecord
+	if schedKind != atProviderSource && schedKind != launchdProviderSource {
+		runs = job.RecentRuns
+		if len(runs) == 0 && job.LastRun != nil {
+			runs = []RunRecord{*job.LastRun}
+		}
 	}
 
 	expl := RunHistoryExplanation{

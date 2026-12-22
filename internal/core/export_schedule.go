@@ -508,6 +508,9 @@ func HumanScheduleSummary(job JobSpec) string {
 		}
 		return fmt.Sprintf("One-shot (%d instant(s), %s)", len(job.Schedule.Instants), SanitizeText(tzNote))
 	default:
+		if JobSchedulerKind(job) == launchdProviderSource && strings.TrimSpace(job.ScheduleLabel) != "" {
+			return SanitizeText(job.ScheduleLabel)
+		}
 		return "Unscheduled (none)"
 	}
 }

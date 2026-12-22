@@ -36,6 +36,8 @@ func runMCP(args []string) int {
 	anacronMode := fs.String("anacron", "", "Local anacron scheduler mode: auto or off (default: auto)")
 	atMode := fs.String("at", "", "Local at(1) queue mode via atq: auto or off (default: auto)")
 	launchdMode := fs.String("launchd", "", "Local macOS launchd plist mode: auto or off (default: auto on macOS, off on Linux)")
+	var launchdDirs stringSliceFlag
+	fs.Var(&launchdDirs, "launchd-dir", "Read-only macOS launchd plist directory path (repeatable)")
 	auditReads := fs.Bool("audit-reads", false, "Opt-in: record MCP read-tool invocations (tool name only, never queries or payloads) in security_audit.jsonl")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -62,12 +64,17 @@ func runMCP(args []string) int {
 		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))
 		return 2
 	}
+	if disableLaunchd && len(launchdDirs) > 0 {
+		fmt.Fprintf(os.Stderr, "crolendar mcp error: --launchd off cannot be combined with --launchd-dir\n")
+		return 2
+	}
 
 	opts, err := mcpserver.NewFromConfigWithOptions(core.ResolveVersion(version), *cfgPath, *jobsPath, *proposalsPath, mcpserver.SchedulerOptions{
 		DisableAnacron:  disableAnacron,
 		DisableAt:       disableAt,
 		DisableLaunchd:  disableLaunchd,
 		ExplicitLaunchd: explicitLaunchd,
+		LaunchdDirs:     []string(launchdDirs),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))

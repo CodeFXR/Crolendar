@@ -842,7 +842,7 @@ func TestPhase5_3B_LaunchdExplainJournalSchedulerKindAndRebuildCarryOver(t *test
 	}
 
 	// 2. ExplainJob on calendar, disabled, and interval-only launchd jobs.
-	explCal := ExplainJob(byID["user-agent:com.example.daily"], hist, now, 14)
+	explCal := ExplainJob(byID["custom:com.example.daily"], hist, now, 14)
 	if !strings.Contains(strings.Join(explCal.Schedule.SemanticsNotes, "\n"), "StartCalendarInterval") ||
 		strings.Contains(explCal.Schedule.HumanSummary, "systemd") ||
 		!strings.Contains(explCal.RunHistory.HealthSummary, "launchd") ||
@@ -850,13 +850,13 @@ func TestPhase5_3B_LaunchdExplainJournalSchedulerKindAndRebuildCarryOver(t *test
 		t.Fatalf("unexpected launchd calendar ExplainJob: %+v", explCal)
 	}
 
-	explDis := ExplainJob(byID["user-agent:com.example.disabled"], hist, now, 14)
+	explDis := ExplainJob(byID["custom:com.example.disabled"], hist, now, 14)
 	if len(explDis.NextRuns) != 0 || !strings.Contains(strings.Join(explDis.Schedule.SemanticsNotes, "\n"), "launchctl override") {
 		t.Fatalf("disabled launchd ExplainJob must emit 0 runs and note launchctl override caveat: %+v", explDis)
 	}
 
-	explInt := ExplainJob(byID["user-agent:com.example.interval"], hist, now, 14)
-	if len(explInt.NextRuns) != 0 || !strings.Contains(strings.Join(explInt.Schedule.SemanticsNotes, "\n"), "non-wall-clock") {
+	explInt := ExplainJob(byID["custom:com.example.interval"], hist, now, 14)
+	if len(explInt.NextRuns) != 0 || !strings.Contains(strings.Join(explInt.Schedule.SemanticsNotes, "\n"), "non-wall-clock") || !strings.Contains(explInt.Schedule.HumanSummary, "interval 300s") {
 		t.Fatalf("interval-only launchd ExplainJob must explain non-wall-clock trigger honestly: %+v", explInt)
 	}
 

@@ -987,7 +987,9 @@ func (s *Server) handleGetRunHistory(ctx context.Context, req *mcp.CallToolReque
 		}
 
 		h := histForSource(j.Source)
-		if schedKind := core.JobSchedulerKind(j); schedKind == "at" || schedKind == "launchd" {
+		schedKind := core.JobSchedulerKind(j)
+		suppressRuns := schedKind == "at" || schedKind == "launchd"
+		if suppressRuns {
 			h = core.HistorySummary{Availability: core.HistoryUnavailable}
 		}
 		avail := h.Availability
@@ -996,10 +998,14 @@ func (s *Server) handleGetRunHistory(ctx context.Context, req *mcp.CallToolReque
 		}
 
 		runs := make([]core.RunRecord, 0, len(j.RecentRuns))
-		if len(j.RecentRuns) > 0 {
-			runs = append(runs, j.RecentRuns...)
-		} else if j.LastRun != nil {
-			runs = append(runs, *j.LastRun)
+		var lastRun *core.RunRecord
+		if !suppressRuns {
+			lastRun = j.LastRun
+			if len(j.RecentRuns) > 0 {
+				runs = append(runs, j.RecentRuns...)
+			} else if j.LastRun != nil {
+				runs = append(runs, *j.LastRun)
+			}
 		}
 
 		state := classifyHistoryState(j, h)
@@ -1010,7 +1016,7 @@ func (s *Server) handleGetRunHistory(ctx context.Context, req *mcp.CallToolReque
 			Namespace:          j.Namespace,
 			Availability:       avail,
 			HistoryState:       state,
-			LastRun:            j.LastRun,
+			LastRun:            lastRun,
 			Runs:               runs,
 			LastScheduleTime:   j.LastScheduleTime,
 			LastSuccessfulTime: j.LastSuccessfulTime,

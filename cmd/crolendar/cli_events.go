@@ -34,6 +34,8 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 	anacronMode := fs.String("anacron", "", "Local anacron scheduler mode: auto or off (default: auto)")
 	atMode := fs.String("at", "", "Local at(1) queue mode via atq: auto or off (default: auto)")
 	launchdMode := fs.String("launchd", "", "Local macOS launchd plist mode: auto or off (default: auto on macOS, off on Linux)")
+	var launchdDirs stringSliceFlag
+	fs.Var(&launchdDirs, "launchd-dir", "Read-only macOS launchd plist directory path (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -57,6 +59,10 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 	disableLaunchd, explicitLaunchd, flagErr := core.ParseAutoOffFlag("--launchd", *launchdMode)
 	if flagErr != nil {
 		fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(flagErr))
+		return 2
+	}
+	if disableLaunchd && len(launchdDirs) > 0 {
+		fmt.Fprintf(stderr, "crolendar events error: --launchd off cannot be combined with --launchd-dir\n")
 		return 2
 	}
 
@@ -130,6 +136,7 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 		DisableAt:       disableAt,
 		DisableLaunchd:  disableLaunchd,
 		ExplicitLaunchd: explicitLaunchd,
+		LaunchdDirs:     []string(launchdDirs),
 		AuditLogger:     core.DefaultSecurityAuditLogger(),
 	})
 	if err != nil {

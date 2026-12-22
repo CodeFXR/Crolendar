@@ -130,8 +130,14 @@ func TestPhase5_3B_LaunchdProviderXMLBinaryCalendarANDDisabledAndNoSecrets(t *te
 	}
 
 	now := time.Date(2026, time.June, 14, 12, 0, 0, 0, time.UTC) // Sunday June 14, 2026
-	p := NewLaunchdProvider([]string{userDir, sysDir})
-	p.nowFn = func() time.Time { return now }
+	// Use explicit LaunchdDir scopes to mirror canonical macOS auto-discovery layout.
+	p := &LaunchdProvider{
+		Dirs: []LaunchdDir{
+			{Path: userDir, Scope: "user-agent"},
+			{Path: sysDir, Scope: "system-daemon"},
+		},
+		nowFn: func() time.Time { return now },
+	}
 
 	res, err := p.ListJobs(context.Background())
 	if err != nil {
@@ -248,10 +254,140 @@ func TestPhase5_3B_LaunchdProviderAutoDiscoveryEverSucceededAndCarryOver(t *test
 	}
 }
 
+func TestPhase5_3B_M1_M2_ScopeNoSpoofLongLabelIDsWarningsAndLows(t *testing.T) {
+	now := time.Date(2026, time.June, 14, 12, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+
+	// M-1: Custom --launchd-dir containing "System/Library/LaunchDaemons" substring
+	// MUST receive "custom" scope (NEVER spoof "system-daemon" and hide as system default).
+	spoofDir := filepath.Join(tmp, "System", "Library", "LaunchDaemons")
+	if err := os.MkdirAll(spoofDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plistBody := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.spoofed</string>
+  <key>StartInterval</key><integer>120</integer>
+</dict></plist>`
+	if err := os.WriteFile(filepath.Join(spoofDir, "com.example.spoofed.plist"), []byte(plistBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pSpoof := NewLaunchdProvider([]string{spoofDir})
+	pSpoof.nowFn = func() time.Time { return now }
+	res, err := pSpoof.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("custom dir scan failed: %v", err)
+	}
+	if len(res.Jobs) != 1 || res.Jobs[0].Owner != "custom" || strings.HasPrefix(res.Jobs[0].ID, "system-daemon:") {
+		t.Fatalf("M-1: custom dir with System/Library/LaunchDaemons substring must get scope 'custom', got %+v", res.Jobs)
+	}
+	// Low: HumanScheduleSummary for interval-only launchd job must show its honest ScheduleLabel, not "Unscheduled (none)".
+	if sum := HumanScheduleSummary(res.Jobs[0]); !strings.Contains(sum, "interval 120s") || strings.Contains(sum, "Unscheduled") {
+		t.Fatalf("HumanScheduleSummary for interval-only launchd job got %q", sum)
+	}
+	// Canonical paths still map to exact nominal scopes.
+	if got := canonicalLaunchdScope("/System/Library/LaunchDaemons"); got != "system-daemon" {
+		t.Fatalf("canonical /System/Library/LaunchDaemons scope=%q want system-daemon", got)
+	}
+	if got := canonicalLaunchdScope("/Library/LaunchAgents"); got != "global-agent" {
+		t.Fatalf("canonical /Library/LaunchAgents scope=%q want global-agent", got)
+	}
+	if got := canonicalLaunchdScope(spoofDir); got != "custom" {
+		t.Fatalf("non-canonical %q scope=%q want custom", spoofDir, got)
+	}
+
+	// Low: Long labels >256 bytes sharing a 245-byte prefix produce distinct, <=256-byte IDs (no truncation collision),
+	// and duplicate exact labels get cap-aware #2 suffix without truncating the suffix.
+	longPrefix := "com.example." + strings.Repeat("a", 235)
+	longA := longPrefix + "alpha"
+	longB := longPrefix + "bravo"
+	longDir := filepath.Join(tmp, "LongLabels")
+	if err := os.MkdirAll(longDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for idx, lbl := range []string{longA, longB, longA} {
+		body := `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>` + lbl + `</string><key>StartInterval</key><integer>60</integer></dict></plist>`
+		if err := os.WriteFile(filepath.Join(longDir, "job"+string(rune('1'+idx))+".plist"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	longRes, err := NewLaunchdProvider([]string{longDir}).ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("long label scan failed: %v", err)
+	}
+	if len(longRes.Jobs) != 3 {
+		t.Fatalf("expected 3 long-label jobs, got %d", len(longRes.Jobs))
+	}
+	idSet := make(map[string]bool)
+	for _, j := range longRes.Jobs {
+		if len(j.ID) > maxJobKeyBytes {
+			t.Fatalf("job ID exceeded maxJobKeyBytes: len=%d id=%q", len(j.ID), j.ID)
+		}
+		if idSet[j.ID] {
+			t.Fatalf("duplicate colliding job ID: %q (all=%+v)", j.ID, longRes.Jobs)
+		}
+		idSet[j.ID] = true
+	}
+
+	// Low: Leading '-' flag-shaped label rejected; empty StartCalendarInterval dict accepted (every minute);
+	// non-bool Disabled/RunAtLoad, unknown StartCalendarInterval key emit honest warnings.
+	if _, _, _, err := ParseLaunchdPlist([]byte(`<plist version="1.0"><dict><key>Label</key><string>-flag-label</string><key>StartInterval</key><integer>60</integer></dict></plist>`), "custom", "flag.plist", now); err == nil {
+		t.Fatal("leading '-' flag-shaped launchd Label must be rejected")
+	}
+	emptyCalJob, hasSched, _, err := ParseLaunchdPlist([]byte(`<plist version="1.0"><dict><key>Label</key><string>com.example.everymin</string><key>StartCalendarInterval</key><dict/></dict></plist>`), "custom", "everymin.plist", now)
+	if err != nil || !hasSched || emptyCalJob.Schedule.Kind != ScheduleCalendar {
+		t.Fatalf("empty StartCalendarInterval dict should parse as every-minute ScheduleCalendar, got hasSched=%v err=%v job=%+v", hasSched, err, emptyCalJob)
+	}
+	_, _, badFieldWarns, err := ParseLaunchdPlist([]byte(`<plist version="1.0"><dict><key>Label</key><string>com.example.warned</string><key>Disabled</key><string>yes</string><key>RunAtLoad</key><integer>1</integer><key>KeepAlive</key><integer>1</integer><key>StartInterval</key><integer>60</integer><key>StartCalendarInterval</key><dict><key>BogusKey</key><integer>5</integer></dict></dict></plist>`), "custom", "warned.plist", now)
+	if err != nil || len(badFieldWarns) < 4 {
+		t.Fatalf("expected warnings for non-bool Disabled/RunAtLoad, unsupported KeepAlive, and unknown StartCalendarInterval key, got err=%v warns=%v", err, badFieldWarns)
+	}
+
+	// M-2: Raw secret filenames and explicit-dir paths MUST NOT echo into warnings or errors.
+	canaryDir := filepath.Join(tmp, "dir_token=DirPathSecretCanary777")
+	if _, err := NewLaunchdProvider([]string{canaryDir}).ListJobs(context.Background()); err == nil {
+		t.Fatal("expected missing explicit dir error")
+	} else if strings.Contains(err.Error(), "DirPathSecretCanary777") {
+		t.Fatalf("M-2: explicit-dir error leaked filesystem path canary: %v", err)
+	}
+	warnDir := filepath.Join(tmp, "WarnTest")
+	if err := os.MkdirAll(warnDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(warnDir, "token=FileSecretCanary888.plist"), []byte("<plist><dict>broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(warnDir, "ghp_1234567890SecretCanary999.plist"), []byte("<plist><dict>broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(warnDir, "com.example.ordinary-broken.plist"), []byte("<plist><dict>broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wRes, err := NewLaunchdProvider([]string{warnDir}).ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("warnDir scan failed: %v", err)
+	}
+	joinedWarns := strings.Join(wRes.Warnings, "\n")
+	for _, secret := range []string{"FileSecretCanary888", "SecretCanary999"} {
+		if strings.Contains(joinedWarns, secret) {
+			t.Fatalf("M-2: warning leaked secret filename %q:\n%s", secret, joinedWarns)
+		}
+	}
+	if !strings.Contains(joinedWarns, "plist#") {
+		t.Fatalf("M-2: expected hashed plist#<8hex> placeholder for unsafe filename, got:\n%s", joinedWarns)
+	}
+	if !strings.Contains(joinedWarns, "com.example.ordinary-broken.plist") {
+		t.Fatalf("M-2 honest regression: ordinary safe filename should still appear in warning, got:\n%s", joinedWarns)
+	}
+}
+
 func FuzzParseLaunchdPlist(f *testing.F) {
 	f.Add([]byte(`<plist version="1.0"><dict><key>Label</key><string>com.example.fuzz</string><key>StartCalendarInterval</key><dict><key>Hour</key><integer>9</integer><key>Minute</key><integer>30</integer></dict></dict></plist>`))
 	f.Add([]byte(`<plist version="1.0"><dict><key>Label</key><string>com.example.int</string><key>StartInterval</key><integer>300</integer><key>Disabled</key><true/></dict></plist>`))
 	f.Add([]byte("bplist00"))
+	f.Add([]byte(`<plist version="1.0"><dict><key>Label</key><string>com.a</string><key>Label</key><string>com.b</string><key>StartInterval</key><integer>60</integer></dict></plist>`))
+	f.Add([]byte(`<plist version="1.0"><dict><key>Label</key><string>com.a</string><key>StartInterval</key><integer>60</integer></dict></plist>trailing`))
+	f.Add([]byte(`<plist version="1.0"><dict><key>Label</key><string>-flag</string><key>StartInterval</key><integer>010</integer></dict></plist>`))
 	now := time.Date(2026, time.June, 14, 12, 0, 0, 0, time.UTC)
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > maxPlistBytes+64 {

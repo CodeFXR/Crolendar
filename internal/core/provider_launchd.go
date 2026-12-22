@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,8 +18,10 @@ import (
 
 const (
 	launchdProviderSource   = "launchd"
-	maxLaunchdFiles         = 1000 // cap-before-work across all scanned dirs
-	maxLaunchdJobs          = 500  // cap-before-work emitted jobs
+	maxLaunchdDirEntries    = 2000 // cap-before-work on directory entries enumerated during streaming ReadDir
+	launchdReadDirBatch     = 128  // batch size for streaming directory enumeration
+	maxLaunchdFiles         = 1000 // cap-before-work on .plist files opened across all scanned dirs
+	maxLaunchdJobs          = 500  // cap-before-work on emitted scheduled/persistent jobs
 	maxLaunchdWarnings      = 20
 	maxLaunchdLabelBytes    = 256
 	maxLaunchdStartInterval = 31536000 // 365 days in seconds
@@ -26,27 +30,44 @@ const (
 
 // LaunchdDir configures one directory scanned by LaunchdProvider with its
 // normalized launchd scope ("user-agent", "global-agent", "global-daemon",
-// "system-agent", or "system-daemon").
+// "system-agent", "system-daemon", or "custom").
 type LaunchdDir struct {
 	Path  string
 	Scope string
 }
 
 // LaunchdProvider reads macOS launchd.plist(5) files (both XML and bplist00)
-// strictly read-only without executing launchctl or exposing Program,
-// ProgramArguments, or EnvironmentVariables.
+// strictly read-only without executing launchctl and without retaining Program,
+// ProgramArguments, or EnvironmentVariables in JobSpec or warnings.
 //
-// In auto-discovery mode (len(Dirs) == 0), absence of all standard macOS
-// LaunchAgents/LaunchDaemons directories reports Unavailable=true on initial
-// discovery; if launchd previously succeeded in the same session and later
-// disappears, ListJobs fails loudly instead of silently dropping coverage.
+// Declared M-1 policies:
+//   - Symlink policy: both auto-discovery and explicit --launchd-dir directories
+//     are opened with O_NOFOLLOW|O_DIRECTORY|O_NONBLOCK|O_CLOEXEC on Unix
+//     (best-effort Lstat+Stat on non-Unix) and refused if symlinked.
+//   - Streaming directory enumeration cap: ReadDir(128) stops at
+//     maxLaunchdDirEntries (2000) across the scan before sorting or opening files,
+//     with a 1-entry probe so exact-cap directories never falsely report truncation.
+//   - Scan order: user/global directories are scanned before /System/Library/*
+//     so system plists do not starve user agents under cap limits.
+//   - Canonical-only scope: exact canonical path match against the 5 standard
+//     macOS directories; any custom --launchd-dir receives scope "custom"
+//     regardless of path substrings.
+//
+// Declared M-2 warning scheme:
+//   - Plist filenames passing isSafeLaunchdFilename and !looksLikeSecretToken
+//     appear as-is in warnings; any other filename is replaced with a
+//     non-reversible "plist#<8hex>" SHA-256 prefix.
+//   - Explicit --launchd-dir errors never echo the filesystem path (indexed as
+//     "launchd explicit directory #N" with path-stripped OS reasons).
 type LaunchdProvider struct {
 	Dirs        []LaunchdDir
 	defaultDirs func() []LaunchdDir // optional test seam for auto-discovery dirs
 	nowFn       func() time.Time
 
-	mu            sync.Mutex
-	everSucceeded bool
+	mu                    sync.Mutex
+	everSucceeded         bool
+	everReadableDirs      map[string]bool
+	lastEntriesEnumerated int // observable in unit tests for M-1 cap-before-work proof
 }
 
 // NewLaunchdProvider creates a read-only LaunchdProvider. Passing nil/empty
@@ -61,7 +82,7 @@ func NewLaunchdProvider(dirPaths []string) *LaunchdProvider {
 		clean := filepath.Clean(trimmed)
 		dirs = append(dirs, LaunchdDir{
 			Path:  clean,
-			Scope: inferLaunchdScope(clean),
+			Scope: canonicalLaunchdScope(clean),
 		})
 	}
 	return &LaunchdProvider{Dirs: dirs}
@@ -71,8 +92,9 @@ func (p *LaunchdProvider) Name() string {
 	return launchdProviderSource
 }
 
-// CarryOverStateFrom preserves session-scoped availability tracking (everSucceeded)
-// across AppState.RebuildProviders when the normalized launchd directories match.
+// CarryOverStateFrom preserves session-scoped availability tracking
+// (everSucceeded and everReadableDirs) across AppState.RebuildProviders when
+// the normalized launchd directories match.
 func (p *LaunchdProvider) CarryOverStateFrom(prev *LaunchdProvider) {
 	if p == nil || prev == nil || len(p.Dirs) != len(prev.Dirs) {
 		return
@@ -84,20 +106,35 @@ func (p *LaunchdProvider) CarryOverStateFrom(prev *LaunchdProvider) {
 	}
 	prev.mu.Lock()
 	prevOK := prev.everSucceeded
+	var prevDirs map[string]bool
+	if len(prev.everReadableDirs) > 0 {
+		prevDirs = make(map[string]bool, len(prev.everReadableDirs))
+		for k, v := range prev.everReadableDirs {
+			prevDirs[k] = v
+		}
+	}
 	prev.mu.Unlock()
-	if !prevOK {
+	if !prevOK && len(prevDirs) == 0 {
 		return
 	}
 	p.mu.Lock()
-	p.everSucceeded = true
+	if prevOK {
+		p.everSucceeded = true
+	}
+	if len(prevDirs) > 0 {
+		p.everReadableDirs = prevDirs
+	}
 	p.mu.Unlock()
 }
 
+// defaultMacOSLaunchdDirs returns the 5 standard macOS launchd directories in
+// user-first priority order so /System/Library/* cannot exhaust caps before
+// user or local admin agents are scanned.
 func defaultMacOSLaunchdDirs() []LaunchdDir {
 	var dirs []LaunchdDir
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		dirs = append(dirs, LaunchdDir{
-			Path:  filepath.Join(home, "Library", "LaunchAgents"),
+			Path:  filepath.Clean(filepath.Join(home, "Library", "LaunchAgents")),
 			Scope: "user-agent",
 		})
 	}
@@ -110,20 +147,17 @@ func defaultMacOSLaunchdDirs() []LaunchdDir {
 	return dirs
 }
 
-func inferLaunchdScope(cleanPath string) string {
-	slash := filepath.ToSlash(cleanPath)
-	switch {
-	case strings.Contains(slash, "/System/Library/LaunchDaemons"):
-		return "system-daemon"
-	case strings.Contains(slash, "/System/Library/LaunchAgents"):
-		return "system-agent"
-	case strings.HasPrefix(slash, "/Library/LaunchDaemons") || strings.HasSuffix(slash, "/Library/LaunchDaemons"):
-		return "global-daemon"
-	case strings.HasPrefix(slash, "/Library/LaunchAgents") || strings.HasSuffix(slash, "/Library/LaunchAgents"):
-		return "global-agent"
-	default:
-		return "user-agent"
+// canonicalLaunchdScope classifies a cleaned path ONLY by exact canonical
+// equality against the 5 standard macOS launchd directories (M-1). Any other
+// explicit --launchd-dir receives "custom" regardless of substrings so an
+// attacker-influenced path can never spoof system-agent/system-daemon scope.
+func canonicalLaunchdScope(cleanPath string) string {
+	for _, std := range defaultMacOSLaunchdDirs() {
+		if cleanPath == std.Path {
+			return std.Scope
+		}
 	}
+	return "custom"
 }
 
 func (p *LaunchdProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
@@ -139,6 +173,10 @@ func (p *LaunchdProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 
 	p.mu.Lock()
 	prevEverSucceeded := p.everSucceeded
+	prevReadableDirs := make(map[string]bool, len(p.everReadableDirs))
+	for k, v := range p.everReadableDirs {
+		prevReadableDirs[k] = v
+	}
 	defaultDirsFn := p.defaultDirs
 	nowFn := p.nowFn
 	p.mu.Unlock()
@@ -173,40 +211,94 @@ func (p *LaunchdProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 			suppressedWarnings++
 		}
 	}
+	finalizeWarnings := func() []string {
+		if suppressedWarnings > 0 {
+			return append(warnings, formatSuppressedWarnings(suppressedWarnings))
+		}
+		return warnings
+	}
 
 	existingDirs := 0
+	readableNow := make(map[string]bool)
+	entriesEnumerated := 0
 	filesOpened := 0
+	cappedEntries := false
 	cappedFiles := false
 	cappedJobs := false
 	seenIDs := make(map[string]int)
 
-	for _, dirSpec := range dirs {
+	for dirIdx, dirSpec := range dirs {
 		if err := ctx.Err(); err != nil {
 			return ProviderResult{}, fmt.Errorf("launchd load cancelled: %w", err)
 		}
 		if strings.ContainsAny(dirSpec.Path, "\x00\r\n") {
 			if !autoMode {
-				return ProviderResult{}, errors.New("invalid launchd directory path")
+				return ProviderResult{}, fmt.Errorf("invalid launchd explicit directory #%d", dirIdx+1)
 			}
 			continue
 		}
-		entries, err := os.ReadDir(dirSpec.Path)
+		dirFile, err := openDirNoFollowReadOnly(dirSpec.Path, "launchd directory")
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				if !autoMode {
-					return ProviderResult{}, fmt.Errorf("launchd directory not found: %s", SanitizeText(dirSpec.Path))
+					return ProviderResult{}, fmt.Errorf("launchd explicit directory #%d not found", dirIdx+1)
+				}
+				if prevReadableDirs[dirSpec.Path] {
+					addWarning(fmt.Sprintf("launchd %s: directory no longer exists (previously readable)", dirSpec.Scope))
 				}
 				continue
 			}
 			if !autoMode {
-				return ProviderResult{}, fmt.Errorf("read launchd directory %s: %s", SanitizeText(dirSpec.Path), FormatSafeError(err))
+				return ProviderResult{}, fmt.Errorf("read launchd explicit directory #%d: %s", dirIdx+1, formatLaunchdPathSafeError(err))
 			}
-			addWarning(fmt.Sprintf("launchd %s: %s", dirSpec.Scope, FormatSafeError(err)))
+			addWarning(fmt.Sprintf("launchd %s: %s", dirSpec.Scope, formatLaunchdPathSafeError(err)))
 			continue
 		}
-		existingDirs++
 
-		// Deterministic sorted filename traversal.
+		existingDirs++
+		readableNow[dirSpec.Path] = true
+
+		// M-1 true cap-before-work: stream directory entries in bounded batches,
+		// stopping immediately at maxLaunchdDirEntries before sorting or opening files.
+		remainingEntries := maxLaunchdDirEntries - entriesEnumerated
+		if remainingEntries <= 0 {
+			// Probe one entry to check whether this directory actually had entries we skipped.
+			probe, probeErr := dirFile.ReadDir(1)
+			_ = dirFile.Close()
+			if len(probe) > 0 {
+				skippedCount += len(probe)
+				if !cappedEntries {
+					cappedEntries = true
+					addWarning(fmt.Sprintf("truncated directory scan at %d launchd entries", maxLaunchdDirEntries))
+				}
+			} else if probeErr != nil && !errors.Is(probeErr, io.EOF) {
+				addWarning(fmt.Sprintf("launchd %s: %s", dirSpec.Scope, formatLaunchdPathSafeError(probeErr)))
+			}
+			continue
+		}
+
+		entries, hitCap, readDirErr := readBoundedDirEntries(ctx, dirFile, remainingEntries)
+		entriesEnumerated += len(entries)
+		if readDirErr != nil {
+			_ = dirFile.Close()
+			if ctx.Err() != nil {
+				return ProviderResult{}, fmt.Errorf("launchd load cancelled: %w", ctx.Err())
+			}
+			if !autoMode {
+				return ProviderResult{}, fmt.Errorf("read launchd explicit directory #%d: %s", dirIdx+1, formatLaunchdPathSafeError(readDirErr))
+			}
+			addWarning(fmt.Sprintf("launchd %s: %s", dirSpec.Scope, formatLaunchdPathSafeError(readDirErr)))
+			continue
+		}
+		if hitCap {
+			skippedCount++
+			if !cappedEntries {
+				cappedEntries = true
+				addWarning(fmt.Sprintf("truncated directory scan at %d launchd entries", maxLaunchdDirEntries))
+			}
+		}
+
+		// Deterministic sorted order over the bounded enumerated slice only.
 		sort.Slice(entries, func(i, j int) bool {
 			return entries[i].Name() < entries[j].Name()
 		})
@@ -214,6 +306,7 @@ func (p *LaunchdProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 		for idx, ent := range entries {
 			if idx%16 == 0 {
 				if err := ctx.Err(); err != nil {
+					_ = dirFile.Close()
 					return ProviderResult{}, fmt.Errorf("launchd load cancelled: %w", err)
 				}
 			}
@@ -222,8 +315,7 @@ func (p *LaunchdProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 				continue
 			}
 
-			// K2 cap-before-work: stop opening/parsing further plist files once
-			// either the file cap or job cap is reached, while counting skipped files.
+			// Cap-before-work on opened files and emitted jobs.
 			if len(jobs) >= maxLaunchdJobs {
 				skippedCount++
 				if !cappedJobs {
@@ -242,11 +334,10 @@ func (p *LaunchdProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 			}
 			filesOpened++
 
-			fullPath := filepath.Join(dirSpec.Path, name)
-			raw, readErr := readLaunchdPlistFile(fullPath)
+			raw, readErr := readLaunchdPlistFileAt(dirFile, name)
 			if readErr != nil {
 				skippedCount++
-				addWarning(fmt.Sprintf("launchd %s:%s: %s", dirSpec.Scope, SanitizeText(name), FormatSafeError(readErr)))
+				addWarning(fmt.Sprintf("launchd %s:%s: %s", dirSpec.Scope, safeLaunchdWarningFileID(name), formatLaunchdPathSafeError(readErr)))
 				continue
 			}
 
@@ -256,48 +347,101 @@ func (p *LaunchdProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 			}
 			if parseErr != nil {
 				skippedCount++
-				addWarning(fmt.Sprintf("launchd %s:%s: %s", dirSpec.Scope, SanitizeText(name), FormatSafeError(parseErr)))
+				addWarning(fmt.Sprintf("launchd %s:%s: %s", dirSpec.Scope, safeLaunchdWarningFileID(name), formatLaunchdPathSafeError(parseErr)))
 				continue
 			}
 			if !hasSchedule {
-				// Pure on-demand XPC/MachServices/socket plist with no schedule/interval/KeepAlive/RunAtLoad.
+				// Pure on-demand XPC/MachServices/WatchPaths/QueueDirectories/socket plist.
 				continue
 			}
 
 			baseID := job.ID
 			if count, exists := seenIDs[baseID]; exists {
 				seenIDs[baseID] = count + 1
-				job.ID = truncateUTF8Bytes(fmt.Sprintf("%s#%d", baseID, count+1), maxJobKeyBytes)
+				suffix := fmt.Sprintf("#%d", count+1)
+				job.ID = truncateUTF8Bytes(baseID, maxJobKeyBytes-len(suffix)) + suffix
 			} else {
 				seenIDs[baseID] = 1
 			}
 			jobs = append(jobs, job)
 		}
+		_ = dirFile.Close()
 	}
+
+	p.mu.Lock()
+	p.lastEntriesEnumerated = entriesEnumerated
+	p.mu.Unlock()
 
 	if autoMode && existingDirs == 0 {
 		if prevEverSucceeded {
 			return ProviderResult{}, errors.New("launchd directories not found (previously available)")
 		}
-		return ProviderResult{Unavailable: true}, nil
+		// Preserve accumulated permission/symlink warnings instead of dropping them on Unavailable.
+		return ProviderResult{
+			Unavailable:  true,
+			Warnings:     finalizeWarnings(),
+			SkippedCount: skippedCount,
+		}, nil
 	}
 
 	p.mu.Lock()
 	p.everSucceeded = true
+	if p.everReadableDirs == nil {
+		p.everReadableDirs = make(map[string]bool, len(readableNow))
+	}
+	for k := range readableNow {
+		p.everReadableDirs[k] = true
+	}
 	p.mu.Unlock()
 
-	if suppressedWarnings > 0 {
-		warnings = append(warnings, formatSuppressedWarnings(suppressedWarnings))
-	}
 	return ProviderResult{
 		Jobs:         jobs,
-		Warnings:     warnings,
+		Warnings:     finalizeWarnings(),
 		SkippedCount: skippedCount,
 	}, nil
 }
 
-func readLaunchdPlistFile(path string) ([]byte, error) {
-	f, err := openRegularFileNoFollowReadOnly(path, "launchd plist")
+// readBoundedDirEntries streams entries from dirFile in batches up to limit,
+// stopping immediately when limit is reached and issuing a single 1-entry probe
+// to distinguish exact-limit from genuine truncation.
+func readBoundedDirEntries(ctx context.Context, dirFile *os.File, limit int) ([]os.DirEntry, bool, error) {
+	if limit <= 0 {
+		return nil, false, nil
+	}
+	var out []os.DirEntry
+	for len(out) < limit {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		want := launchdReadDirBatch
+		if rem := limit - len(out); rem < want {
+			want = rem
+		}
+		batch, err := dirFile.ReadDir(want)
+		out = append(out, batch...)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return out, false, nil
+			}
+			return nil, false, err
+		}
+		if len(batch) == 0 {
+			return out, false, nil
+		}
+	}
+	// Exact-cap probe: check if at least one more entry exists beyond limit.
+	probe, err := dirFile.ReadDir(1)
+	if len(probe) > 0 {
+		return out, true, nil
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return out, false, err
+	}
+	return out, false, nil
+}
+
+func readLaunchdPlistFileAt(dirFile *os.File, name string) ([]byte, error) {
+	f, err := openRegularFileAtNoFollowReadOnly(dirFile, name, "launchd plist")
 	if err != nil {
 		return nil, err
 	}
@@ -311,6 +455,59 @@ func readLaunchdPlistFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("plist exceeds %d KiB limit", maxPlistBytes/1024)
 	}
 	return data, nil
+}
+
+// formatLaunchdPathSafeError formats OS/parser errors without echoing raw
+// filesystem paths from *os.PathError / *os.LinkError (M-2).
+func formatLaunchdPathSafeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var pe *os.PathError
+	if errors.As(err, &pe) && pe.Err != nil {
+		return FormatSafeError(pe.Err)
+	}
+	var le *os.LinkError
+	if errors.As(err, &le) && le.Err != nil {
+		return FormatSafeError(le.Err)
+	}
+	return FormatSafeError(err)
+}
+
+func shortLaunchdHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+// safeLaunchdWarningFileID applies the declared M-2 warning filename scheme:
+// ordinary grammar-safe single-token filenames that do not look like secret
+// tokens appear as-is; all other filenames are replaced by a non-reversible
+// "plist#<8hex>" SHA-256 prefix.
+func safeLaunchdWarningFileID(name string) string {
+	base := filepath.Base(name)
+	if isSafeLaunchdFilename(base) && !looksLikeSecretToken(strings.TrimSuffix(base, ".plist")) {
+		return base
+	}
+	return "plist#" + shortLaunchdHash(name)
+}
+
+func safeLaunchdWarningLabel(label string) string {
+	if isSafeLaunchdLabel(label) && !looksLikeSecretToken(label) {
+		return label
+	}
+	return "label#" + shortLaunchdHash(label)
+}
+
+// launchdJobID builds a collision-resistant JobSpec.ID strictly within
+// maxJobKeyBytes (256 B), using a deterministic SHA-256 suffix when
+// scope+":"+label exceeds the cap (mirroring systemdJobID).
+func launchdJobID(scope, label string) string {
+	full := scope + ":" + label
+	if len(full) <= maxJobKeyBytes {
+		return full
+	}
+	suffix := "-" + shortLaunchdHash(full)
+	return truncateUTF8Bytes(full, maxJobKeyBytes-len(suffix)) + suffix
 }
 
 // ParseLaunchdPlist parses a single XML or bplist00 launchd.plist(5) document
@@ -342,13 +539,18 @@ func parseLaunchdPlist(data []byte, scope, filename string, now time.Time) (JobS
 	}
 
 	if !isValidLaunchdScope(scope) {
-		scope = "user-agent"
+		scope = "custom"
 	}
 
+	warnLabel := safeLaunchdWarningLabel(label)
 	var warnings []string
 	disabled := false
-	if disVal, exists := root.dictVal["Disabled"]; exists && disVal.kind == plistBool {
-		disabled = disVal.boolVal
+	if disVal, exists := root.dictVal["Disabled"]; exists {
+		if disVal.kind == plistBool {
+			disabled = disVal.boolVal
+		} else {
+			warnings = append(warnings, fmt.Sprintf("launchd %s: ignored non-boolean Disabled", warnLabel))
+		}
 	}
 
 	// 1. StartCalendarInterval (dict or array of dicts) -> ScheduleCalendar (AND semantics for DOM+DOW).
@@ -361,22 +563,22 @@ func parseLaunchdPlist(data []byte, scope, filename string, now time.Time) (JobS
 		case plistArray:
 			for _, elem := range sciVal.arrVal {
 				if elem.kind != plistDict {
-					warnings = append(warnings, fmt.Sprintf("launchd %s: skipped non-dict StartCalendarInterval element", label))
+					warnings = append(warnings, fmt.Sprintf("launchd %s: skipped non-dict StartCalendarInterval element", warnLabel))
 					continue
 				}
 				dicts = append(dicts, elem.dictVal)
 			}
 		default:
-			warnings = append(warnings, fmt.Sprintf("launchd %s: invalid StartCalendarInterval type", label))
+			warnings = append(warnings, fmt.Sprintf("launchd %s: invalid StartCalendarInterval type", warnLabel))
 		}
 		if len(dicts) > maxCalendarExprsPerTimer {
-			warnings = append(warnings, fmt.Sprintf("launchd %s: truncated StartCalendarInterval entries at %d", label, maxCalendarExprsPerTimer))
+			warnings = append(warnings, fmt.Sprintf("launchd %s: truncated StartCalendarInterval entries at %d", warnLabel, maxCalendarExprsPerTimer))
 			dicts = dicts[:maxCalendarExprsPerTimer]
 		}
 		for _, d := range dicts {
 			expr, ok := launchdCalendarDictToOnCalendar(d)
 			if !ok {
-				warnings = append(warnings, fmt.Sprintf("launchd %s: skipped out-of-range StartCalendarInterval entry", label))
+				warnings = append(warnings, fmt.Sprintf("launchd %s: skipped invalid StartCalendarInterval entry", warnLabel))
 				continue
 			}
 			calExprs = append(calExprs, expr)
@@ -389,14 +591,18 @@ func parseLaunchdPlist(data []byte, scope, filename string, now time.Time) (JobS
 		if siVal.kind == plistInt && siVal.intVal >= 1 && siVal.intVal <= maxLaunchdStartInterval {
 			startInterval = siVal.intVal
 		} else {
-			warnings = append(warnings, fmt.Sprintf("launchd %s: ignored out-of-range StartInterval", label))
+			warnings = append(warnings, fmt.Sprintf("launchd %s: ignored out-of-range StartInterval", warnLabel))
 		}
 	}
 
 	// 3. RunAtLoad and KeepAlive (boolean or dict presence only).
 	runAtLoad := false
-	if ralVal, exists := root.dictVal["RunAtLoad"]; exists && ralVal.kind == plistBool {
-		runAtLoad = ralVal.boolVal
+	if ralVal, exists := root.dictVal["RunAtLoad"]; exists {
+		if ralVal.kind == plistBool {
+			runAtLoad = ralVal.boolVal
+		} else {
+			warnings = append(warnings, fmt.Sprintf("launchd %s: ignored non-boolean RunAtLoad", warnLabel))
+		}
 	}
 	keepAlive := false
 	if kaVal, exists := root.dictVal["KeepAlive"]; exists {
@@ -405,10 +611,13 @@ func parseLaunchdPlist(data []byte, scope, filename string, now time.Time) (JobS
 			keepAlive = kaVal.boolVal
 		case plistDict:
 			keepAlive = len(kaVal.dictVal) > 0
+		default:
+			warnings = append(warnings, fmt.Sprintf("launchd %s: ignored unsupported KeepAlive type", warnLabel))
 		}
 	}
 
-	// Skip pure on-demand XPC/MachServices/socket helpers with zero schedule/interval/persistence triggers.
+	// Skip pure on-demand XPC/MachServices/WatchPaths/QueueDirectories/socket helpers
+	// with zero calendar/interval/persistence triggers.
 	if len(calExprs) == 0 && startInterval == 0 && !runAtLoad && !keepAlive {
 		return JobSpec{}, false, warnings, nil
 	}
@@ -419,7 +628,7 @@ func parseLaunchdPlist(data []byte, scope, filename string, now time.Time) (JobS
 		calSched, calWarns, calErr := NewCalendarSchedule(calExprs, nil)
 		warnings = append(warnings, calWarns...)
 		if calErr != nil {
-			warnings = append(warnings, fmt.Sprintf("launchd %s: calendar compile error: %s", label, FormatSafeError(calErr)))
+			warnings = append(warnings, fmt.Sprintf("launchd %s: calendar compile error: %s", warnLabel, FormatSafeError(calErr)))
 		} else {
 			sched = calSched
 			if !disabled {
@@ -438,13 +647,13 @@ func parseLaunchdPlist(data []byte, scope, filename string, now time.Time) (JobS
 	rawSched, schedLabel := formatLaunchdScheduleStrings(scope, calExprs, startInterval, keepAlive, runAtLoad, disabled)
 	cleanFile := filepath.Base(SanitizeText(filename))
 	rawRef := scope
-	if isSafeLaunchdFilename(cleanFile) {
+	if isSafeLaunchdFilename(cleanFile) && !looksLikeSecretToken(strings.TrimSuffix(cleanFile, ".plist")) {
 		rawRef = scope + ":" + cleanFile
 	}
 
 	job := JobSpec{
 		SchemaVersion:     CurrentJobSpecSchemaVersion,
-		ID:                truncateUTF8Bytes(scope+":"+label, maxJobKeyBytes),
+		ID:                launchdJobID(scope, label),
 		Title:             truncateUTF8Bytes(label, maxJobSpecTitleBytes),
 		Source:            launchdProviderSource,
 		Owner:             scope,
@@ -464,8 +673,16 @@ var launchdWeekdayNames = [8]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "S
 
 // launchdCalendarDictToOnCalendar converts one launchd.plist(5)
 // StartCalendarInterval dict into an OnCalendar expression using strict AND
-// semantics for Day + Weekday. Omitted keys become '*'.
+// semantics for Day + Weekday. Omitted keys become '*'. Unknown keys or
+// out-of-range/non-integer values fail closed.
 func launchdCalendarDictToOnCalendar(d map[string]plistValue) (string, bool) {
+	for k := range d {
+		switch k {
+		case "Month", "Day", "Weekday", "Hour", "Minute":
+		default:
+			return "", false
+		}
+	}
 	readOptInt := func(key string, minVal, maxVal int64) (val int64, present bool, ok bool) {
 		v, exists := d[key]
 		if !exists {
@@ -563,7 +780,7 @@ func formatLaunchdScheduleStrings(scope string, calExprs []string, startInterval
 
 func isValidLaunchdScope(scope string) bool {
 	switch scope {
-	case "user-agent", "global-agent", "global-daemon", "system-agent", "system-daemon":
+	case "user-agent", "global-agent", "global-daemon", "system-agent", "system-daemon", "custom":
 		return true
 	default:
 		return false
@@ -571,9 +788,10 @@ func isValidLaunchdScope(scope string) bool {
 }
 
 // isSafeLaunchdLabel validates a launchd Label (typically reverse-DNS like
-// com.example.backup): single-token [A-Za-z0-9._@-]+, 1..256 bytes, not "."/"..".
+// com.example.backup): single-token [A-Za-z0-9._@-]+, 1..256 bytes, not
+// "."/"..", and no leading '-' (no flag-shaped labels).
 func isSafeLaunchdLabel(label string) bool {
-	if label == "" || len(label) > maxLaunchdLabelBytes || label == "." || label == ".." {
+	if label == "" || len(label) > maxLaunchdLabelBytes || label == "." || label == ".." || label[0] == '-' {
 		return false
 	}
 	for i := 0; i < len(label); i++ {
@@ -594,7 +812,7 @@ func isSafeLaunchdFilename(name string) bool {
 	return isSafeLaunchdLabel(strings.TrimSuffix(name, ".plist"))
 }
 
-// isLaunchdIntervalRawPart matches "StartInterval=<1..31536000>s", "KeepAlive", or "RunAtLoad"
+// isLaunchdNonCalendarRawPart matches "StartInterval=<1..31536000>s", "KeepAlive", or "RunAtLoad"
 // for day-one M-2 Branch A grammar governance.
 func isLaunchdNonCalendarRawPart(s string) bool {
 	if s == "KeepAlive" || s == "RunAtLoad" {
