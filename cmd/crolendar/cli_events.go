@@ -154,7 +154,7 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 	}
 	preparedJobs := make([]core.JobSpec, len(res.Jobs))
 	for i, j := range res.Jobs {
-		if core.JobSchedulerKind(j) == "cron" {
+		if schedKind := core.JobSchedulerKind(j); schedKind == "cron" || schedKind == "anacron" {
 			j.Title = core.FormatCronTitleForMCP(j.Title, titleMode)
 		}
 		preparedJobs[i] = j

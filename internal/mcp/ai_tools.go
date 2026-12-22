@@ -13,7 +13,7 @@ import (
 
 // ExplainJobInput identifies one job to explain deterministically (P-6).
 type ExplainJobInput struct {
-	Source      string `json:"source" jsonschema:"Exact job source (e.g. cron, systemd, ssh:prod-1, k8s:prod)"`
+	Source      string `json:"source" jsonschema:"Exact job source (e.g. cron, systemd, anacron, at, ssh:prod-1, k8s:prod)"`
 	ID          string `json:"id" jsonschema:"Exact job ID returned by list_jobs"`
 	HorizonDays int    `json:"horizon_days,omitempty" jsonschema:"Days ahead to compute upcoming runs (default 14, max 90)"`
 }

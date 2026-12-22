@@ -728,18 +728,24 @@ func sourceHistoryCovered(job core.JobSpec, hist core.HistorySummary) bool {
 		return false
 	}
 	want := ""
-	switch {
-	case job.Source == "systemd":
+	switch core.JobSchedulerKind(job) {
+	case "systemd":
 		want = "systemd"
-	case job.Source == "cron":
+	case "cron":
 		want = "cron"
-	case job.SourceKind() == core.SourceKindCluster:
+	case "anacron":
+		want = "anacron"
+	case "at":
+		return false
+	case "k8s":
 		want = "kubernetes"
-	case strings.HasPrefix(job.Source, "ssh:"):
-		if job.TargetUnit != "" || strings.HasPrefix(strings.ToLower(job.RawSourceRef), "systemd") {
-			want = "systemd"
-		} else if strings.HasPrefix(strings.ToLower(job.RawSourceRef), "crontab") || strings.HasPrefix(job.ID, "cron:") {
-			want = "cron"
+	default:
+		if strings.HasPrefix(job.Source, "ssh:") {
+			if job.TargetUnit != "" || strings.HasPrefix(strings.ToLower(job.RawSourceRef), "systemd") {
+				want = "systemd"
+			} else if strings.HasPrefix(strings.ToLower(job.RawSourceRef), "crontab") || strings.HasPrefix(job.ID, "cron:") {
+				want = "cron"
+			}
 		}
 	}
 	if want == "" {

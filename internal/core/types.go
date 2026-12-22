@@ -35,8 +35,8 @@ func ClassifySourceKind(source string) SourceKind {
 }
 
 // JobSchedulerKind returns the normalized scheduler/source type for j
-// ("cron", "systemd", "crolendar", "k8s", or "other") regardless of whether j
-// is local or collected from a remote SSH host.
+// ("cron", "systemd", "anacron", "at", "crolendar", "k8s", or "other")
+// regardless of whether j is local or collected from a remote SSH host.
 func JobSchedulerKind(j JobSpec) string {
 	src := sanitizeText(j.Source)
 	switch ClassifySourceKind(src) {
@@ -45,7 +45,7 @@ func JobSchedulerKind(j JobSpec) string {
 	case SourceKindHost:
 		if idx := strings.IndexByte(j.ID, ':'); idx > 0 {
 			switch j.ID[:idx] {
-			case "cron", "systemd", OwnJobsSource:
+			case "cron", "systemd", anacronProviderSource, atProviderSource, OwnJobsSource:
 				return j.ID[:idx]
 			}
 		}
@@ -54,7 +54,7 @@ func JobSchedulerKind(j JobSpec) string {
 				owner = owner[:idx]
 			}
 			switch owner {
-			case "cron", "systemd", OwnJobsSource:
+			case "cron", "systemd", anacronProviderSource, atProviderSource, OwnJobsSource:
 				return owner
 			}
 		}

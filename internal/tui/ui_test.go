@@ -1714,3 +1714,58 @@ func TestRC2_Item3_TUIUnavailableHostRowAlertsAndLocalDistinction(t *testing.T) 
 		t.Fatalf("RC Item 3: expected Hosts view Local summary to show 'cron (0)' when cron is installed and empty:\n%s", hostsViewEmpty)
 	}
 }
+
+func TestPhase5_3A_TUIAnacronAndAtSidebarSettingsAndHistoryCoverage(t *testing.T) {
+	// 1. Unavailable local anacron/at with 0 jobs stay hidden from sidebar schedulerEntries;
+	//    active anacron/at appear cleanly.
+	app := core.NewAppState(nil, nil)
+	app.ProviderStatuses = []core.ProviderStatus{
+		{Name: "cron", Count: 1},
+		{Name: "anacron", Unavailable: true},
+		{Name: "at", Unavailable: true},
+	}
+	m := NewModel(context.Background(), app)
+	entries := m.schedulerEntries()
+	for _, e := range entries {
+		if e.Name == "anacron" || e.Name == "at" {
+			t.Fatalf("unavailable local %q with 0 jobs/errors should stay hidden in TUI sidebar, got %+v", e.Name, entries)
+		}
+	}
+
+	atJobs, _ := core.ParseAtqOutputWithWarnings("42\tTue Dec 22 09:15:00 2026 a jvm\n", time.UTC)
+	anacronJobs, _ := core.ParseAnacrontabWithWarnings("1 5 cron.daily /bin/true\n", "", time.Date(2026, 6, 2, 10, 0, 0, 0, time.UTC))
+	app.Jobs = append(anacronJobs, atJobs...)
+	app.ProviderStatuses = []core.ProviderStatus{
+		{Name: "cron", Count: 0},
+		{Name: "anacron", Count: 1},
+		{Name: "at", Count: 1},
+	}
+	m = NewModel(context.Background(), app)
+	seen := make(map[string]int)
+	for _, e := range m.schedulerEntries() {
+		seen[e.Name] = e.Count
+	}
+	if seen["anacron"] != 1 || seen["at"] != 1 {
+		t.Fatalf("expected active anacron (1) and at (1) in sidebar schedulerEntries, got %+v", seen)
+	}
+
+	// 2. sourceHistoryCovered: anacron covered when in CoveredSources; at always false.
+	hist := core.HistorySummary{
+		Availability:   core.HistoryAvailable,
+		CoveredSources: []string{"cron", "systemd", "anacron"},
+	}
+	if !sourceHistoryCovered(anacronJobs[0], hist) {
+		t.Fatalf("expected anacron job to be history-covered when journald covers anacron")
+	}
+	if sourceHistoryCovered(atJobs[0], hist) {
+		t.Fatalf("expected at job to NEVER be history-covered")
+	}
+
+	// 3. settingsSchedSortRank ordering.
+	if !(settingsSchedSortRank("cron") < settingsSchedSortRank("systemd") &&
+		settingsSchedSortRank("systemd") < settingsSchedSortRank("anacron") &&
+		settingsSchedSortRank("anacron") < settingsSchedSortRank("at") &&
+		settingsSchedSortRank("at") < settingsSchedSortRank(core.OwnJobsSource)) {
+		t.Fatalf("unexpected settingsSchedSortRank ordering")
+	}
+}

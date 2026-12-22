@@ -500,6 +500,9 @@ func HumanScheduleSummary(job JobSpec) string {
 	case ScheduleCalendar:
 		return fmt.Sprintf("systemd OnCalendar %s (%s)", SanitizeText(strings.Join(job.Schedule.Calendars, "; ")), SanitizeText(tzNote))
 	case ScheduleOnce:
+		if kind := JobSchedulerKind(job); (kind == anacronProviderSource || kind == atProviderSource) && strings.TrimSpace(job.ScheduleLabel) != "" {
+			return SanitizeText(job.ScheduleLabel)
+		}
 		return fmt.Sprintf("One-shot (%d instant(s), %s)", len(job.Schedule.Instants), SanitizeText(tzNote))
 	default:
 		return "Unscheduled (none)"

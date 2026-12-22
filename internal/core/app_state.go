@@ -33,6 +33,10 @@ type AppState struct {
 	K8sFactory           KubeProviderFactory
 	LocalCrontabPath     string
 	LocalSystemdScope    string
+	LocalAnacrontabPath  string
+	LocalAnacronSpoolDir string
+	DisableAnacron       bool
+	DisableAt            bool
 	LocalJobsPath        string
 	ProposalsPath        string
 	ProposalStore        *ProposalStore
@@ -262,27 +266,37 @@ func (s *AppState) RebuildProviders() error {
 		auditLogger = s.ProposalStore.AuditLogger()
 	}
 	providers, err := BuildProvidersWithOptions(ProviderBuildOptions{
-		CrontabPath:    s.LocalCrontabPath,
-		SystemdScope:   s.LocalSystemdScope,
-		SSHHosts:       s.MergedSSHHosts(),
-		KubeConfigPath: s.KubeConfigPath,
-		KubeContext:    s.EffectiveKubeContext(),
-		K8sFactory:     s.K8sFactory,
-		JobsPath:       s.LocalJobsPath,
-		ProposalsPath:  s.ProposalsPath,
-		AuditLogger:    auditLogger,
+		CrontabPath:     s.LocalCrontabPath,
+		SystemdScope:    s.LocalSystemdScope,
+		AnacrontabPath:  s.LocalAnacrontabPath,
+		AnacronSpoolDir: s.LocalAnacronSpoolDir,
+		DisableAnacron:  s.DisableAnacron,
+		DisableAt:       s.DisableAt,
+		SSHHosts:        s.MergedSSHHosts(),
+		KubeConfigPath:  s.KubeConfigPath,
+		KubeContext:     s.EffectiveKubeContext(),
+		K8sFactory:      s.K8sFactory,
+		JobsPath:        s.LocalJobsPath,
+		ProposalsPath:   s.ProposalsPath,
+		AuditLogger:     auditLogger,
 	})
 	if err != nil {
 		return err
 	}
 	var prevCron *CronProvider
 	var prevSystemd *SystemdProvider
+	var prevAnacron *AnacronProvider
+	var prevAt *AtProvider
 	for _, pp := range prevProviders {
 		switch p := pp.(type) {
 		case *CronProvider:
 			prevCron = p
 		case *SystemdProvider:
 			prevSystemd = p
+		case *AnacronProvider:
+			prevAnacron = p
+		case *AtProvider:
+			prevAt = p
 		}
 	}
 	for _, np := range providers {
@@ -291,6 +305,10 @@ func (s *AppState) RebuildProviders() error {
 			p.CarryOverStateFrom(prevCron)
 		case *SystemdProvider:
 			p.CarryOverStateFrom(prevSystemd)
+		case *AnacronProvider:
+			p.CarryOverStateFrom(prevAnacron)
+		case *AtProvider:
+			p.CarryOverStateFrom(prevAt)
 		}
 	}
 	if s.historyEnricher == nil {
@@ -305,8 +323,8 @@ func (s *AppState) RebuildProviders() error {
 // given job's Source (ProviderStatus.History for ssh:<host>, k8s:<context>,
 // and crolendar own jobs; or AppState.LocalHistory for local cron/systemd).
 func (s AppState) HistorySummaryForSource(source string) HistorySummary {
-	if source == OwnJobsSource {
-		// Own jobs have no executor yet (Step 9): always honestly unavailable.
+	if source == OwnJobsSource || source == atProviderSource {
+		// Own jobs have no executor; `at` deletes jobs upon execution and keeps no built-in history.
 		return HistorySummary{Availability: HistoryUnavailable}
 	}
 	kind := ClassifySourceKind(source)
@@ -504,25 +522,45 @@ func (s AppState) HasDuplicateKey(key JobKey) bool {
 
 // ProviderBuildOptions configures the read-only local, own-jobs, SSH, and optional Kubernetes providers.
 type ProviderBuildOptions struct {
-	CrontabPath    string
-	SystemdScope   string
-	SSHHosts       []string
-	KubeConfigPath string
-	KubeContext    string
-	K8sFactory     KubeProviderFactory
-	JobsPath       string
-	ProposalsPath  string
-	DisableOwnJobs bool
-	AuditLogger    *SecurityAuditLogger
+	CrontabPath     string
+	SystemdScope    string
+	AnacrontabPath  string
+	AnacronSpoolDir string
+	DisableAnacron  bool
+	DisableAt       bool
+	SSHHosts        []string
+	KubeConfigPath  string
+	KubeContext     string
+	K8sFactory      KubeProviderFactory
+	JobsPath        string
+	ProposalsPath   string
+	DisableOwnJobs  bool
+	AuditLogger     *SecurityAuditLogger
+}
+
+// ParseAutoOffFlag validates a scheduler mode flag accepting "", "auto", or "off".
+func ParseAutoOffFlag(flagName, raw string) (disabled bool, err error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", "auto":
+		return false, nil
+	case "off":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid %s value %q (expected auto or off)", flagName, SanitizeText(raw))
+	}
 }
 
 // BuildProviders constructs the configured read-only local job providers from
-// CLI options (crontab file path and systemd scope), with Kubernetes and own jobs disabled.
+// CLI options (crontab file path and systemd scope), with Kubernetes, anacron,
+// at, and own jobs disabled.
 func BuildProviders(crontabPath, systemdRaw string) ([]JobProvider, error) {
 	return BuildProvidersWithOptions(ProviderBuildOptions{
 		CrontabPath:    crontabPath,
 		SystemdScope:   systemdRaw,
 		KubeContext:    "off",
+		DisableAnacron: true,
+		DisableAt:      true,
 		DisableOwnJobs: true,
 	})
 }
@@ -535,6 +573,8 @@ func BuildProvidersWithSSH(crontabPath, systemdRaw string, sshHosts []string) ([
 		SystemdScope:   systemdRaw,
 		SSHHosts:       sshHosts,
 		KubeContext:    "off",
+		DisableAnacron: true,
+		DisableAt:      true,
 		DisableOwnJobs: true,
 	})
 }
@@ -577,6 +617,22 @@ func BuildProvidersWithOptions(opts ProviderBuildOptions) ([]JobProvider, error)
 		} else if strings.TrimSpace(opts.CrontabPath) == "" {
 			providers = append(providers, NewSystemdProvider(SystemdScopeAuto, false))
 		}
+	}
+
+	anacronEnabled := !opts.DisableAnacron
+	if anacronEnabled && strings.TrimSpace(opts.CrontabPath) != "" && strings.TrimSpace(opts.AnacrontabPath) == "" && strings.TrimSpace(opts.AnacronSpoolDir) == "" {
+		anacronEnabled = false
+	}
+	if anacronEnabled {
+		providers = append(providers, NewAnacronProvider(opts.AnacrontabPath, opts.AnacronSpoolDir))
+	}
+
+	atEnabled := !opts.DisableAt
+	if atEnabled && strings.TrimSpace(opts.CrontabPath) != "" {
+		atEnabled = false
+	}
+	if atEnabled {
+		providers = append(providers, NewAtProvider())
 	}
 
 	ownEnabled := !opts.DisableOwnJobs

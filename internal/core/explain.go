@@ -97,7 +97,17 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 			notes = append(notes, "Timer also defines monotonic trigger(s) (relative to boot, activation, or last run). Crolendar projects the calendar rules plus systemd's single reported next elapse instant (which may come from either the calendar or monotonic trigger), not future runtime-dependent monotonic firings.")
 		}
 	case ScheduleOnce:
+		schedKind := JobSchedulerKind(job)
 		switch {
+		case schedKind == anacronProviderSource || strings.HasPrefix(labelLower, "anacron"):
+			notes = append(notes, "Anacron periodic job (runs after its configured period in days and startup delay within START_HOURS_RANGE, not on a fixed cron clock). Crolendar projects the next due instant from /var/spool/anacron (or today if overdue or spool is absent/unreadable); subsequent runs repeat after each completion.")
+			if strings.Contains(labelLower, "overdue since") {
+				warnings = append(warnings, "Anacron job is overdue based on its spool timestamp.")
+			} else if strings.Contains(labelLower, "spool unreadable") || strings.Contains(labelLower, "invalid spool") {
+				warnings = append(warnings, "Anacron spool timestamp was unreadable or invalid; next due instant is projected for today.")
+			}
+		case schedKind == atProviderSource || strings.HasPrefix(labelLower, "at ·"):
+			notes = append(notes, "One-shot `at` job read from `atq` metadata only (Crolendar never runs `at -c`, so command body and captured shell environment are intentionally not read). The job is removed by `atd` once executed and keeps no built-in run history.")
 		case strings.Contains(labelLower, "monotonic"):
 			notes = append(notes, "Monotonic systemd timer (relative to boot, activation, or last run). Crolendar can only project the single next elapse instant reported by systemd; subsequent runs depend on runtime trigger events and may repeat.")
 		case job.Source == "systemd" && strings.Contains(labelLower, "· next "):
@@ -259,6 +269,10 @@ func explainRunHistory(job JobSpec, histSummary HistorySummary) (RunHistoryExpla
 
 	var warns []string
 	switch {
+	case JobSchedulerKind(job) == atProviderSource:
+		expl.HealthSummary = "Run history is not available for `at` jobs (one-shot queue entries are deleted on execution)."
+	case JobSchedulerKind(job) == anacronProviderSource && len(runs) > 0 && (job.HistoryNotCovered || avail == string(HistoryUnavailable)):
+		expl.HealthSummary = "Last spool date recorded with unknown outcome (journald history unavailable)."
 	case job.HistoryNotCovered || avail == string(HistoryUnavailable):
 		expl.HealthSummary = "Run history is unavailable for this source."
 	case len(runs) == 0 && job.HistoryPruned:

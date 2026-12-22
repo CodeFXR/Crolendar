@@ -22,6 +22,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	demo := fs.Bool("demo", false, "Emit sample scheduled jobs in --dump output")
 	crontabPath := fs.String("crontab", "", "Read user-format crontab file path (5 fields, read-only; focuses on cron unless --systemd is also set)")
 	systemdScope := fs.String("systemd", "", "systemd timers scope: auto, all, user, system, or off (default: auto when --crontab is unset)")
+	anacronMode := fs.String("anacron", "", "anacron scheduler mode: auto or off (default: auto when --crontab is unset)")
+	anacrontabPath := fs.String("anacrontab", "", "Read anacrontab(5) file path (read-only; default: auto-discover /etc/anacrontab)")
+	atMode := fs.String("at", "", "at(1) queue mode via atq: auto or off (default: auto when --crontab is unset)")
 	jobsPath := fs.String("jobs", "", "Path to Crolendar own-jobs JSON file (default: $XDG_CONFIG_HOME/crolendar/jobs.json)")
 	proposalsPath := fs.String("proposals", "", "Path to Crolendar proposals JSON file for read-only summary (default: $XDG_CONFIG_HOME/crolendar/proposals.json)")
 	showVersion := fs.Bool("version", false, "Print version and exit")
@@ -50,6 +53,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "crolendar-core error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
+	disableAnacron, err := core.ParseAutoOffFlag("--anacron", *anacronMode)
+	if err != nil {
+		fmt.Fprintf(stderr, "crolendar-core error: %s\n", core.FormatSafeError(err))
+		return 1
+	}
+	disableAt, err := core.ParseAutoOffFlag("--at", *atMode)
+	if err != nil {
+		fmt.Fprintf(stderr, "crolendar-core error: %s\n", core.FormatSafeError(err))
+		return 1
+	}
 
 	ctx, stop := core.NotifyShutdownContext(context.Background())
 	defer stop()
@@ -58,10 +71,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if !*demo {
 		var err error
 		providers, err = core.BuildProvidersWithOptions(core.ProviderBuildOptions{
-			CrontabPath:   *crontabPath,
-			SystemdScope:  *systemdScope,
-			JobsPath:      strings.TrimSpace(*jobsPath),
-			ProposalsPath: strings.TrimSpace(*proposalsPath),
+			CrontabPath:    *crontabPath,
+			SystemdScope:   *systemdScope,
+			AnacrontabPath: strings.TrimSpace(*anacrontabPath),
+			DisableAnacron: disableAnacron,
+			DisableAt:      disableAt,
+			JobsPath:       strings.TrimSpace(*jobsPath),
+			ProposalsPath:  strings.TrimSpace(*proposalsPath),
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "crolendar-core error: %s\n", core.FormatSafeError(err))

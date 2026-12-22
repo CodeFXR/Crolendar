@@ -163,12 +163,14 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 	omittedUnits := 0
 
 	cronIdxByCmd := make(map[string][]int)
+	anacronIdxByID := make(map[string][]int)
 	var localCronIdxs []int
+	var localAnacronIdxs []int
 
 	for i, j := range outJobs {
-		if strings.HasPrefix(j.Source, sshSourcePrefix) || strings.HasPrefix(j.Source, k8sSourcePrefix) || j.Source == OwnJobsSource {
+		if strings.HasPrefix(j.Source, sshSourcePrefix) || strings.HasPrefix(j.Source, k8sSourcePrefix) || j.Source == OwnJobsSource || j.Source == atProviderSource {
 			// Remote SSH jobs bring history via --dump; Kubernetes CronJobs bring history from
-			// batch/v1 Jobs; Crolendar own jobs have no executor yet (Step 9).
+			// batch/v1 Jobs; Crolendar own jobs have no executor; `at` keeps no built-in history.
 			continue
 		}
 		outJobs[i].HistoryNotCovered = false
@@ -205,9 +207,16 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 			if cmd != "" {
 				cronIdxByCmd[cmd] = append(cronIdxByCmd[cmd], i)
 			}
+		} else if j.Source == anacronProviderSource {
+			localAnacronIdxs = append(localAnacronIdxs, i)
+			jobID := normalizeCronMatchCommand(j.TargetUnit)
+			if jobID != "" {
+				anacronIdxByID[jobID] = append(anacronIdxByID[jobID], i)
+			}
 		}
 	}
 	hasLocalCron := len(localCronIdxs) > 0
+	hasLocalAnacron := len(localAnacronIdxs) > 0
 
 	summary := HistorySummary{
 		Availability: HistoryUnavailable,
@@ -383,8 +392,8 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 		addCovered("systemd")
 	}
 
-	// 2. Cron daemon logs via journald (J-2, J-3, J-8).
-	if hasLocalCron {
+	// 2. Cron and anacron daemon logs via journald (J-2, J-3, J-8).
+	if hasLocalCron || hasLocalAnacron {
 		args := []string{
 			"--no-pager",
 			"--output=json",
@@ -405,6 +414,11 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 			for _, jobIdx := range localCronIdxs {
 				outJobs[jobIdx].HistoryNotCovered = true
 			}
+			for _, jobIdx := range localAnacronIdxs {
+				if outJobs[jobIdx].LastRun == nil {
+					outJobs[jobIdx].HistoryNotCovered = true
+				}
+			}
 			if isJournalUnavailable(err, stderr) {
 				unavailQueries++
 			} else {
@@ -414,7 +428,12 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 			}
 		} else {
 			succeededQueries++
-			addCovered("cron")
+			if hasLocalCron {
+				addCovered("cron")
+			}
+			if hasLocalAnacron {
+				addCovered("anacron")
+			}
 			events, lineCount, oversized := parseJournalJSONLines(stdout)
 			cronTruncated := byteTrunc || lineCount >= maxLines || oversized > 0
 			if oversized > 0 {
@@ -430,8 +449,11 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 				for _, jobIdx := range localCronIdxs {
 					cleanQueriedJobIdx[jobIdx] = true
 				}
+				for _, jobIdx := range localAnacronIdxs {
+					cleanQueriedJobIdx[jobIdx] = true
+				}
 			}
-			cronRuns, unattributed := buildCronRuns(events, cronIdxByCmd, p.currentUser)
+			cronRuns, unattributed := buildCronAndAnacronRuns(events, cronIdxByCmd, anacronIdxByID, p.currentUser)
 			summary.UnattributedRuns += unattributed
 			for jobIdx, runs := range cronRuns {
 				runsByJobIdx[jobIdx] = append(runsByJobIdx[jobIdx], runs...)
@@ -545,7 +567,7 @@ func (p *JournalHistoryProvider) applyRetainedCronRuns(jobs []JobSpec, dst map[i
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for idx, j := range jobs {
-		if j.Source == cronProviderSource && j.HasStableKey() {
+		if (j.Source == cronProviderSource || j.Source == anacronProviderSource) && j.HasStableKey() {
 			if prev, ok := p.lastHistory[j.Key()]; ok && len(prev) > 0 {
 				dst[idx] = append(dst[idx], prev...)
 			}
@@ -1049,10 +1071,11 @@ func classifySystemdEvent(ev journalEvent) (isFail, isSuccess, isTerminal bool) 
 // -----------------------------------------------------------------------------
 
 type cronParsedEvent struct {
-	kind    string // "start", "end", "fail"
-	user    string
-	cmd     string
-	outcome RunOutcome
+	kind      string // "start", "end", "fail"
+	user      string
+	cmd       string
+	outcome   RunOutcome
+	isAnacron bool
 }
 
 func normalizeCronMatchCommand(s string) string {
@@ -1100,7 +1123,7 @@ func parseCronJournalLine(ident, msg string) (cronParsedEvent, bool) {
 				tail := strings.TrimSpace(rest[endQuote+1:])
 				lowTail := strings.ToLower(tail)
 				if strings.HasPrefix(lowTail, "started") {
-					return cronParsedEvent{kind: "start", cmd: jobName, outcome: RunOutcomeUnknown}, jobName != ""
+					return cronParsedEvent{kind: "start", cmd: jobName, outcome: RunOutcomeUnknown, isAnacron: true}, jobName != ""
 				}
 				if strings.HasPrefix(lowTail, "terminated") {
 					outcome := RunOutcomeUnknown
@@ -1115,7 +1138,7 @@ func parseCronJournalLine(ident, msg string) (cronParsedEvent, bool) {
 							}
 						}
 					}
-					return cronParsedEvent{kind: "end", cmd: jobName, outcome: outcome}, jobName != ""
+					return cronParsedEvent{kind: "end", cmd: jobName, outcome: outcome, isAnacron: true}, jobName != ""
 				}
 			}
 		}
@@ -1125,6 +1148,10 @@ func parseCronJournalLine(ident, msg string) (cronParsedEvent, bool) {
 }
 
 func buildCronRuns(events []journalEvent, cronIdxByCmd map[string][]int, currentUser string) (map[int][]RunRecord, int) {
+	return buildCronAndAnacronRuns(events, cronIdxByCmd, nil, currentUser)
+}
+
+func buildCronAndAnacronRuns(events []journalEvent, cronIdxByCmd, anacronIdxByID map[string][]int, currentUser string) (map[int][]RunRecord, int) {
 	type openCronRun struct {
 		start     time.Time
 		startMono int64
@@ -1143,8 +1170,17 @@ func buildCronRuns(events []journalEvent, cronIdxByCmd map[string][]int, current
 		if norm == "" || strings.HasSuffix(norm, "...") {
 			return -1, false
 		}
-		matches := cronIdxByCmd[norm]
-		// J-3: match ONLY when exactly ONE cron job matches unambiguously.
+		var matches []int
+		if parsed.isAnacron {
+			if len(anacronIdxByID) > 0 {
+				matches = anacronIdxByID[norm]
+			} else {
+				matches = cronIdxByCmd[norm]
+			}
+		} else {
+			matches = cronIdxByCmd[norm]
+		}
+		// J-3: match ONLY when exactly ONE job matches unambiguously.
 		if len(matches) != 1 {
 			return -1, false
 		}

@@ -1,8 +1,11 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -590,5 +593,155 @@ func TestAuditFix_R4_ExplainRealProviderInactiveMonotonicAndSweptLabels(t *testi
 	}, HistorySummary{Availability: HistoryAvailable}, now, 14)
 	if !strings.Contains(strings.Join(invTZExpl.Schedule.SemanticsNotes, "\n"), "invalid or unrecognized IANA timezone") {
 		t.Fatalf("R-4: K8s (invalid TZ) label misexplained: %v", invTZExpl.Schedule.SemanticsNotes)
+	}
+}
+
+func TestPhase5_3A_AnacronAndAtJournalExplainAndRemoteSchedulerKind(t *testing.T) {
+	tmp := t.TempDir()
+	tabPath := filepath.Join(tmp, "anacrontab")
+	spoolDir := filepath.Join(tmp, "spool")
+	if err := os.MkdirAll(spoolDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tab := "START_HOURS_RANGE=3-22\n1 5 cron.daily /usr/local/bin/daily-job --key=abc\n7 10 cron.weekly /usr/local/bin/weekly-job\n"
+	if err := os.WriteFile(tabPath, []byte(tab), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spoolDir, "cron.daily"), []byte("20260601\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spoolDir, "cron.weekly"), []byte("20260515\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, time.June, 2, 10, 0, 0, 0, time.UTC)
+
+	ap := NewAnacronProvider(tabPath, spoolDir)
+	ap.nowFn = func() time.Time { return now }
+	anacronRes, err := ap.ListJobs(context.Background())
+	if err != nil || len(anacronRes.Jobs) != 2 {
+		t.Fatalf("expected 2 real anacron jobs, got res=%+v err=%v", anacronRes, err)
+	}
+
+	atp := NewAtProvider()
+	atp.locFn = func() *time.Location { return time.UTC }
+	atp.runCmd = func(ctx context.Context) (string, bool, error) {
+		return "42\tTue Jun  2 15:30:00 2026 a jvm\n", false, nil
+	}
+	atRes, err := atp.ListJobs(context.Background())
+	if err != nil || len(atRes.Jobs) != 1 {
+		t.Fatalf("expected 1 real at job, got res=%+v err=%v", atRes, err)
+	}
+
+	// 1. JournalHistoryProvider enriches anacron via SYSLOG_IDENTIFIER=anacron,
+	//    preserves spool LastRun on jobs without journald entries, and skips `at`.
+	startUS := now.Add(-2 * time.Hour).UnixMicro()
+	endUS := now.Add(-2*time.Hour + 4*time.Second).UnixMicro()
+	journalOut := fmt.Sprintf(
+		"{\"SYSLOG_IDENTIFIER\":\"anacron\",\"_COMM\":\"anacron\",\"_UID\":\"0\",\"_PID\":\"77\",\"__REALTIME_TIMESTAMP\":\"%d\",\"__MONOTONIC_TIMESTAMP\":\"1000000\",\"_BOOT_ID\":\"b1\",\"MESSAGE\":\"Job `cron.daily' started\"}\n"+
+			"{\"SYSLOG_IDENTIFIER\":\"anacron\",\"_COMM\":\"anacron\",\"_UID\":\"0\",\"_PID\":\"77\",\"__REALTIME_TIMESTAMP\":\"%d\",\"__MONOTONIC_TIMESTAMP\":\"5000000\",\"_BOOT_ID\":\"b1\",\"MESSAGE\":\"Job `cron.daily' terminated (exit status: 0)\"}\n",
+		startUS, endUS,
+	)
+	jp := NewJournalHistoryProvider()
+	jp.runner = func(ctx context.Context, args ...string) ([]byte, bool, string, error) {
+		return []byte(journalOut), false, "", nil
+	}
+	combined := append(append([]JobSpec{}, anacronRes.Jobs...), atRes.Jobs...)
+	enriched, hist := jp.EnrichJobs(context.Background(), combined)
+	if hist.Availability != HistoryAvailable {
+		t.Fatalf("expected HistoryAvailable for anacron journal query, got %+v", hist)
+	}
+	hasAnacronCovered := false
+	for _, c := range hist.CoveredSources {
+		if c == "anacron" {
+			hasAnacronCovered = true
+		}
+	}
+	if !hasAnacronCovered {
+		t.Fatalf("expected CoveredSources to include anacron, got %v", hist.CoveredSources)
+	}
+	// cron.daily enriched with journald success + 4s duration.
+	if enriched[0].LastRun == nil || enriched[0].LastRun.Outcome != RunOutcomeSuccess || !enriched[0].LastRun.HasDuration || enriched[0].LastRun.Duration != 4*time.Second {
+		t.Fatalf("expected journald-enriched 4s success run for cron.daily, got %+v", enriched[0].LastRun)
+	}
+	// cron.weekly had no journald lines -> preserves spool LastRun (2026-05-15, unknown).
+	if enriched[1].LastRun == nil || enriched[1].LastRun.Outcome != RunOutcomeUnknown || !enriched[1].LastRun.Start.Equal(time.Date(2026, time.May, 15, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("expected cron.weekly to preserve spool LastRun, got %+v", enriched[1].LastRun)
+	}
+	// at job stays untouched with HistoryNotCovered=true.
+	if !enriched[2].HistoryNotCovered || enriched[2].LastRun != nil {
+		t.Fatalf("expected at job to remain HistoryNotCovered=true with nil LastRun, got %+v", enriched[2])
+	}
+
+	// 2. ExplainJob on real anacron (upcoming + overdue + spool-only) and real at jobs.
+	explDaily := ExplainJob(enriched[0], hist, now, 14)
+	dailyNotes := strings.Join(explDaily.Schedule.SemanticsNotes, "\n")
+	if !strings.Contains(dailyNotes, "Anacron periodic job") || strings.Contains(dailyNotes, "no additional runs") {
+		t.Fatalf("anacron ExplainJob must explain periodic spool projection, not one-shot end: %s", dailyNotes)
+	}
+	if !strings.HasPrefix(explDaily.Schedule.HumanSummary, "anacron ·") {
+		t.Fatalf("anacron HumanSummary should preserve honest anacron label, got %q", explDaily.Schedule.HumanSummary)
+	}
+
+	explWeeklyUnavail := ExplainJob(enriched[1], HistorySummary{Availability: HistoryUnavailable}, now, 14)
+	if !strings.Contains(explWeeklyUnavail.RunHistory.HealthSummary, "Last spool date recorded") {
+		t.Fatalf("anacron spool-only HealthSummary unexpected: %q", explWeeklyUnavail.RunHistory.HealthSummary)
+	}
+	foundOverdueWarn := false
+	for _, w := range explWeeklyUnavail.Warnings {
+		if strings.Contains(strings.ToLower(w), "overdue") {
+			foundOverdueWarn = true
+		}
+	}
+	if !foundOverdueWarn {
+		t.Fatalf("overdue anacron job expected overdue warning, got %v", explWeeklyUnavail.Warnings)
+	}
+
+	explAt := ExplainJob(enriched[2], hist, now, 14)
+	atNotes := strings.Join(explAt.Schedule.SemanticsNotes, "\n")
+	if !strings.Contains(atNotes, "at -c") || !strings.Contains(explAt.RunHistory.HealthSummary, "`at` jobs") {
+		t.Fatalf("at ExplainJob missing atq-only or history note: notes=%q health=%q", atNotes, explAt.RunHistory.HealthSummary)
+	}
+
+	// 3. Remote SSH JobSchedulerKind recognition for anacron and at.
+	remoteAnacron := JobSpec{Source: "ssh:prod", ID: "anacron:cron.daily", Owner: "anacron"}
+	remoteAt := JobSpec{Source: "ssh:prod", ID: "at:42", Owner: "at/jvm"}
+	if got := JobSchedulerKind(remoteAnacron); got != "anacron" {
+		t.Fatalf("expected remote anacron JobSchedulerKind=anacron, got %q", got)
+	}
+	if got := JobSchedulerKind(remoteAt); got != "at" {
+		t.Fatalf("expected remote at JobSchedulerKind=at, got %q", got)
+	}
+
+	// 4. AppState.RebuildProviders preserves everSucceeded on AnacronProvider and AtProvider.
+	app := NewAppState(nil, nil)
+	app.LocalAnacrontabPath = tabPath
+	app.LocalAnacronSpoolDir = spoolDir
+	app.LocalSystemdScope = "off"
+	app.EphemeralKubeContext = "off"
+	if err := app.RebuildProviders(); err != nil {
+		t.Fatalf("initial RebuildProviders failed: %v", err)
+	}
+	for _, pr := range app.Providers {
+		switch p := pr.(type) {
+		case *AnacronProvider:
+			p.everSucceeded = true
+		case *AtProvider:
+			p.everSucceeded = true
+		}
+	}
+	if err := app.RebuildProviders(); err != nil {
+		t.Fatalf("second RebuildProviders failed: %v", err)
+	}
+	var sawAnacronCarry, sawAtCarry bool
+	for _, pr := range app.Providers {
+		switch p := pr.(type) {
+		case *AnacronProvider:
+			sawAnacronCarry = p.everSucceeded
+		case *AtProvider:
+			sawAtCarry = p.everSucceeded
+		}
+	}
+	if !sawAnacronCarry || !sawAtCarry {
+		t.Fatalf("RebuildProviders must carry over everSucceeded for anacron=%v and at=%v", sawAnacronCarry, sawAtCarry)
 	}
 }

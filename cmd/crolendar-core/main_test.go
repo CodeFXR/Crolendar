@@ -394,7 +394,7 @@ if [ ! -x "$REMOTE_BIN_DIR/$bin" ]; then
   echo "sh: 1: $bin: not found" >&2
   exit 127
 fi
-exec env PATH="$REMOTE_BIN_DIR:%s:/usr/bin:/bin" HOME=%q XDG_CONFIG_HOME=%q KUBECONFIG=%q TZ=UTC "$REMOTE_BIN_DIR/$bin" --dump --systemd user
+exec env PATH="$REMOTE_BIN_DIR:%s:/usr/bin:/bin" HOME=%q XDG_CONFIG_HOME=%q KUBECONFIG=%q TZ=UTC "$REMOTE_BIN_DIR/$bin" --dump --systemd user --anacron off --at off
 `, stubBin, fixDir, xdgDir, kubeConfigFile)
 	if err := os.WriteFile(filepath.Join(sshShimDir, "ssh"), []byte(sshShimScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -649,5 +649,81 @@ func TestAuditFix_R1_IsolatedXDGInCoreTests(t *testing.T) {
 	}
 	if _, err := os.Stat(auditPath); err != nil {
 		t.Fatalf("R-1: expected audit log inside isolated temp XDG %s: %v", auditPath, err)
+	}
+}
+
+func TestPhase5_3A_CoreDumpAndFlagsWithAnacronAndAt(t *testing.T) {
+	// 1. Invalid --anacron / --at flag values exit 1 cleanly with empty stdout.
+	for _, badArgs := range [][]string{
+		{"--dump", "--anacron", "bogus"},
+		{"--dump", "--at", "bogus"},
+	} {
+		var out, errBuf bytes.Buffer
+		if rc := run(badArgs, &out, &errBuf); rc != 1 || out.Len() != 0 {
+			t.Fatalf("args %v expected exit=1 empty stdout, got rc=%d stdout=%q stderr=%q", badArgs, rc, out.String(), errBuf.String())
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stub skipped on Windows")
+	}
+
+	// 2. Host-local --dump with real fixture anacrontab + stub atq + empty crontab:
+	//    verifies zero writes to XDG and valid remote SSH decode with anacron/at kinds.
+	tmp := t.TempDir()
+	xdgDir := filepath.Join(tmp, "xdg")
+	if err := os.MkdirAll(xdgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+
+	tabPath := filepath.Join(tmp, "anacrontab")
+	if err := os.WriteFile(tabPath, []byte("START_HOURS_RANGE=3-22\n1 5 cron.daily /usr/local/bin/daily-backup\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "crontab"), []byte("#!/bin/sh\necho 'no crontab for test' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "atq"), []byte("#!/bin/sh\nprintf '42\\tTue Dec 22 09:15:00 2026 a jvm\\n'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+
+	var stdout, stderr bytes.Buffer
+	rc := run([]string{"--dump", "--systemd", "off", "--anacrontab", tabPath}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("crolendar-core --dump with anacron+at failed rc=%d stderr=%q", rc, stderr.String())
+	}
+	env, err := core.DecodeDumpEnvelope(stdout.Bytes())
+	if err != nil {
+		t.Fatalf("DecodeDumpEnvelope failed: %v", err)
+	}
+	var sawAnacron, sawAt bool
+	for _, j := range env.Jobs {
+		switch j.Source {
+		case "anacron":
+			if j.ID == "anacron:cron.daily" && j.Alias == "cron.daily" {
+				sawAnacron = true
+			}
+		case "at":
+			if j.ID == "at:42" && j.HistoryNotCovered {
+				sawAt = true
+			}
+		}
+	}
+	if !sawAnacron || !sawAt {
+		t.Fatalf("expected both anacron and at jobs in --dump envelope, got jobs=%+v statuses=%+v", env.Jobs, env.Statuses)
+	}
+	// Verify zero-write invariant in XDG_CONFIG_HOME.
+	xdgEntries, err := os.ReadDir(xdgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(xdgEntries) != 0 {
+		t.Fatalf("crolendar-core zero-write violation with anacron+at: created %v in XDG", xdgEntries)
 	}
 }

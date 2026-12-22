@@ -85,10 +85,14 @@ func settingsSchedSortRank(name string) int {
 		return 0
 	case "systemd":
 		return 1
-	case core.OwnJobsSource:
+	case "anacron":
 		return 2
-	default:
+	case "at":
 		return 3
+	case core.OwnJobsSource:
+		return 4
+	default:
+		return 5
 	}
 }
 

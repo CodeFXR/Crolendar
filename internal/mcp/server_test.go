@@ -1605,3 +1605,89 @@ func TestAuditFix_M6_MCPListEventsCursorPagination(t *testing.T) {
 		t.Fatalf("M-6 MCP: expected all 15 events exactly once, got %d", len(seen))
 	}
 }
+
+func TestPhase5_3A_MCPAnacronTHR02TitleModeAndAtHistoryCoverage(t *testing.T) {
+	dir := t.TempDir()
+	tabPath := filepath.Join(dir, "anacrontab")
+	if err := os.WriteFile(tabPath, []byte("START_HOURS_RANGE=3-22\n@monthly 10 cron.monthly /usr/local/bin/monthly-report --token=superSecret42\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleProgram}); err != nil {
+		t.Fatal(err)
+	}
+
+	anacronProv := core.NewAnacronProvider(tabPath, filepath.Join(dir, "empty-spool"))
+	atJobs, _ := core.ParseAtqOutputWithWarnings("42\tTue Dec 22 09:15:00 2026 a jvm\n", time.UTC)
+	if len(atJobs) != 1 {
+		t.Fatalf("expected 1 parsed at job, got %+v", atJobs)
+	}
+	remoteAnacron := core.JobSpec{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		ID:            "anacron:cron.daily",
+		Source:        "ssh:prod",
+		Owner:         "anacron",
+		Alias:         "cron.daily",
+		Title:         "/usr/local/bin/sync-db --password=remoteSecret99",
+		ScheduleLabel: "anacron · every 1d, +5m delay",
+		Schedule:      atJobs[0].Schedule,
+	}
+
+	loader := core.NewProviderLoader([]core.JobProvider{
+		anacronProv,
+		preV030MockProvider{name: "at", res: core.ProviderResult{Jobs: atJobs}},
+		preV030MockProvider{name: "ssh:prod", res: core.ProviderResult{Jobs: []core.JobSpec{remoteAnacron}}},
+	})
+	srv := NewServer(Options{
+		Version:    "0.3.0-test",
+		Loader:     loader,
+		ConfigPath: cfgPath,
+	})
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	// 1. Default "program" mode must redact BOTH local and remote SSH anacron titles (THR-02).
+	outProg := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{})
+	byKey := make(map[string]core.JobSpec, len(outProg.Jobs))
+	for _, j := range outProg.Jobs {
+		byKey[j.Source+"/"+j.ID] = j
+	}
+	localAnacron := byKey["anacron/anacron:cron.monthly"]
+	if localAnacron.Title != "monthly-report (+1 arg)" || strings.Contains(localAnacron.Title, "superSecret42") {
+		t.Fatalf("THR-02: local anacron title not redacted in program mode: %+v", localAnacron)
+	}
+	if localAnacron.Alias != "cron.monthly" {
+		t.Fatalf("expected safe anacron Alias preserved, got %q", localAnacron.Alias)
+	}
+	remAnacron := byKey["ssh:prod/anacron:cron.daily"]
+	if remAnacron.Title != "sync-db (+1 arg)" || strings.Contains(remAnacron.Title, "remoteSecret99") {
+		t.Fatalf("THR-02: remote SSH anacron title not redacted in program mode: %+v", remAnacron)
+	}
+	oracle := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{"text": "superSecret42"})
+	if oracle.TotalMatched != 0 {
+		t.Fatalf("THR-02 oracle leak: text filter matched redacted anacron secret: %+v", oracle)
+	}
+
+	// 2. Live switch to scrubbed masks secret without restart.
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleScrubbed}); err != nil {
+		t.Fatal(err)
+	}
+	outScrub := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{"source": "anacron"})
+	if len(outScrub.Jobs) != 1 || !strings.Contains(outScrub.Jobs[0].Title, "--token=[REDACTED]") || strings.Contains(outScrub.Jobs[0].Title, "superSecret42") {
+		t.Fatalf("THR-02 scrubbed mode failed for anacron: %+v", outScrub.Jobs)
+	}
+
+	// 3. at job reports HistoryState="unavailable" and honest explain_job output.
+	histOut := callToolJSON[GetRunHistoryOutput](t, sess, "get_run_history", map[string]any{"source": "at"})
+	if len(histOut.Entries) != 1 || histOut.Entries[0].HistoryState != "unavailable" {
+		t.Fatalf("Decision A3: expected at get_run_history state=unavailable, got %+v", histOut.Entries)
+	}
+	explAt := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "at", "id": "at:42"})
+	if !strings.Contains(strings.Join(explAt.Schedule.SemanticsNotes, "\n"), "at -c") {
+		t.Fatalf("expected explain_job for at to document atq-only / never at -c: %+v", explAt)
+	}
+	explAnacron := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "anacron", "id": "anacron:cron.monthly"})
+	if !strings.Contains(strings.Join(explAnacron.Schedule.SemanticsNotes, "\n"), "Anacron periodic job") || strings.Contains(explAnacron.Title, "superSecret42") {
+		t.Fatalf("expected honest redacted explain_job for anacron: %+v", explAnacron)
+	}
+}

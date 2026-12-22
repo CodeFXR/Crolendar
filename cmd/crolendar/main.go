@@ -82,6 +82,9 @@ func run() (exitCode int) {
 	demo := flag.Bool("demo", false, "Populate UI with sample scheduled jobs")
 	crontabPath := flag.String("crontab", "", "Read user-format crontab file path (5 fields, read-only; focuses on cron unless --systemd is also set)")
 	systemdScope := flag.String("systemd", "", "systemd timers scope: auto, all, user, system, or off (default: auto when --crontab is unset)")
+	anacronMode := flag.String("anacron", "", "anacron scheduler mode: auto or off (default: auto when --crontab is unset)")
+	anacrontabPath := flag.String("anacrontab", "", "Read anacrontab(5) file path (read-only; default: auto-discover /etc/anacrontab)")
+	atMode := flag.String("at", "", "at(1) queue mode via atq: auto or off (default: auto when --crontab is unset)")
 	var sshHosts stringSliceFlag
 	flag.Var(&sshHosts, "ssh", "Remote SSH host alias or user@host to query via read-only `crolendar-core --dump` (fallback: `crolendar --dump`; repeatable or comma-separated)")
 	kubeContext := flag.String("kube-context", "", "Kubernetes kubeconfig context name, 'auto', or 'off' (read-only CronJobs & Jobs)")
@@ -99,6 +102,16 @@ func run() (exitCode int) {
 	}
 
 	trimmedKubeCtx, err := core.ValidateCommonDumpFlags(*systemdScope, *kubeContext, *demo)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
+		return 1
+	}
+	disableAnacron, err := core.ParseAutoOffFlag("--anacron", *anacronMode)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
+		return 1
+	}
+	disableAt, err := core.ParseAutoOffFlag("--at", *atMode)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
 		return 1
@@ -133,6 +146,9 @@ func run() (exitCode int) {
 			providers, err = core.BuildProvidersWithOptions(core.ProviderBuildOptions{
 				CrontabPath:    *crontabPath,
 				SystemdScope:   *systemdScope,
+				AnacrontabPath: strings.TrimSpace(*anacrontabPath),
+				DisableAnacron: disableAnacron,
+				DisableAt:      disableAt,
 				KubeConfigPath: *kubeConfigPath,
 				KubeContext:    trimmedKubeCtx,
 				K8sFactory:     k8sFactory,
@@ -160,6 +176,9 @@ func run() (exitCode int) {
 		app = core.NewAppState(nil, nil)
 		app.LocalCrontabPath = *crontabPath
 		app.LocalSystemdScope = *systemdScope
+		app.LocalAnacrontabPath = strings.TrimSpace(*anacrontabPath)
+		app.DisableAnacron = disableAnacron
+		app.DisableAt = disableAt
 		app.EphemeralSSHHosts = normalizedHosts
 		app.EphemeralKubeContext = trimmedKubeCtx
 		app.KubeConfigPath = strings.TrimSpace(*kubeConfigPath)
