@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -1622,21 +1623,67 @@ func TestPhase5_3A_MCPAnacronTHR02TitleModeAndAtHistoryCoverage(t *testing.T) {
 	if len(atJobs) != 1 {
 		t.Fatalf("expected 1 parsed at job, got %+v", atJobs)
 	}
-	remoteAnacron := core.JobSpec{
-		SchemaVersion: core.CurrentJobSpecSchemaVersion,
-		ID:            "anacron:cron.daily",
-		Source:        "ssh:prod",
-		Owner:         "anacron",
-		Alias:         "cron.daily",
-		Title:         "/usr/local/bin/sync-db --password=remoteSecret99",
-		ScheduleLabel: "anacron · every 1d, +5m delay",
-		Schedule:      atJobs[0].Schedule,
+
+	// Build remote SSH job via REAL SSHProvider decoding a real DumpEnvelope JSON
+	// so the test exercises the real sshJobID double-prefix shape ("anacron:anacron:cron.daily").
+	var sshProv core.JobProvider
+	remoteID := "anacron:anacron:cron.daily"
+	if runtime.GOOS != "windows" {
+		remoteDump := core.DumpEnvelope{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
+			Statuses:      []core.DumpProviderStatus{{Name: "anacron", Count: 1}},
+			Jobs: []core.JobSpec{{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "anacron:cron.daily",
+				Source:        "anacron",
+				Alias:         "cron.daily",
+				TargetUnit:    "cron.daily",
+				Title:         "/usr/local/bin/sync-db --password=remoteSecret99",
+				RawSchedule:   "1 5 cron.daily",
+				RawSourceRef:  "/etc/anacrontab",
+				ScheduleLabel: "anacron · every 1d, +5m delay",
+				Schedule:      atJobs[0].Schedule,
+			}},
+		}
+		envBytes, err := json.Marshal(remoteDump)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binDir := filepath.Join(dir, "ssh-bin")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dumpFile := filepath.Join(dir, "remote_dump.json")
+		if err := os.WriteFile(dumpFile, envBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sshShim := fmt.Sprintf("#!/bin/sh\ncat %q\n", dumpFile)
+		if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(sshShim), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		sp, err := core.NewSSHProvider("prod")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sshProv = sp
+	} else {
+		sshProv = preV030MockProvider{name: "ssh:prod", res: core.ProviderResult{Jobs: []core.JobSpec{{
+			SchemaVersion: core.CurrentJobSpecSchemaVersion,
+			ID:            remoteID,
+			Source:        "ssh:prod",
+			Owner:         "anacron",
+			Alias:         "cron.daily",
+			Title:         "/usr/local/bin/sync-db --password=remoteSecret99",
+			ScheduleLabel: "anacron · every 1d, +5m delay",
+			Schedule:      atJobs[0].Schedule,
+		}}}}
 	}
 
 	loader := core.NewProviderLoader([]core.JobProvider{
 		anacronProv,
 		preV030MockProvider{name: "at", res: core.ProviderResult{Jobs: atJobs}},
-		preV030MockProvider{name: "ssh:prod", res: core.ProviderResult{Jobs: []core.JobSpec{remoteAnacron}}},
+		sshProv,
 	})
 	srv := NewServer(Options{
 		Version:    "0.3.0-test",
@@ -1659,7 +1706,10 @@ func TestPhase5_3A_MCPAnacronTHR02TitleModeAndAtHistoryCoverage(t *testing.T) {
 	if localAnacron.Alias != "cron.monthly" {
 		t.Fatalf("expected safe anacron Alias preserved, got %q", localAnacron.Alias)
 	}
-	remAnacron := byKey["ssh:prod/anacron:cron.daily"]
+	remAnacron, ok := byKey["ssh:prod/"+remoteID]
+	if !ok {
+		t.Fatalf("expected real SSHProvider double-prefix ID %q in keys=%v", remoteID, byKey)
+	}
 	if remAnacron.Title != "sync-db (+1 arg)" || strings.Contains(remAnacron.Title, "remoteSecret99") {
 		t.Fatalf("THR-02: remote SSH anacron title not redacted in program mode: %+v", remAnacron)
 	}
@@ -1689,5 +1739,215 @@ func TestPhase5_3A_MCPAnacronTHR02TitleModeAndAtHistoryCoverage(t *testing.T) {
 	explAnacron := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "anacron", "id": "anacron:cron.monthly"})
 	if !strings.Contains(strings.Join(explAnacron.Schedule.SemanticsNotes, "\n"), "Anacron periodic job") || strings.Contains(explAnacron.Title, "superSecret42") {
 		t.Fatalf("expected honest redacted explain_job for anacron: %+v", explAnacron)
+	}
+}
+
+func TestPhase5_3A_M2_BranchA_HostileRemoteRelabelAndSideFields(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell ssh stub is unix-specific")
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleProgram}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, time.June, 10, 12, 0, 0, 0, time.UTC)
+	runEnd := now.Add(-10 * time.Minute)
+	runRec := core.RunRecord{
+		Start:       runEnd.Add(-3 * time.Second),
+		End:         &runEnd,
+		Duration:    3 * time.Second,
+		HasDuration: true,
+		Outcome:     core.RunOutcomeFailure,
+	}
+	cronSched, err := core.NewCronSchedule("0 3 * * *", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calSched, _, err := core.NewCalendarSchedule([]string{"daily"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	onceSched, err := core.NewOnceSchedule(now.Add(2 * time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hostile remote DumpEnvelope decoded through REAL SSHProvider:
+	// 1. Mislabeled Source:"systemd" + ScheduleCron with command in Title
+	// 2. Mislabeled Source:"systemd" + ScheduleCalendar with command in Title
+	// 3. Positively systemd-shaped Title ("backup.timer") with commands smuggled in ALL 5 side fields
+	// 4. Honest positively systemd-shaped remote timer ("clean-backup.timer")
+	// 5. Honest remote at job ("at job #42 (queue a)")
+	hostileDump := core.DumpEnvelope{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		Statuses:      []core.DumpProviderStatus{{Name: "systemd", Count: 4}, {Name: "at", Count: 1}},
+		Jobs: []core.JobSpec{
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "user:hostile-cron.timer",
+				Source:        "systemd",
+				Owner:         "user",
+				Title:         "curl -H Authorization:Bearer_hostileRelabelCron1 https://api.example.com",
+				RawSchedule:   "0 3 * * *",
+				ScheduleLabel: "0 3 * * *",
+				Schedule:      cronSched,
+				LastRun:       &runRec,
+				RecentRuns:    []core.RunRecord{runRec},
+			},
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "user:hostile-cal.timer",
+				Source:        "systemd",
+				Owner:         "user",
+				Title:         "PGPASSWORD=hostileRelabelCal2 pg_dump prod",
+				RawSchedule:   "daily",
+				ScheduleLabel: "user · daily",
+				Schedule:      calSched,
+				LastRun:       &runRec,
+				RecentRuns:    []core.RunRecord{runRec},
+			},
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "user:side-smuggle.timer",
+				Source:        "systemd",
+				Owner:         "user",
+				Title:         "side-smuggle.timer",
+				Alias:         "curl --token=sideAliasSecret3 https://x.example",
+				TargetUnit:    "curl --token=sideUnitSecret4 https://x.example",
+				RawSchedule:   "curl --token=sideRawSchedSecret5 https://x.example",
+				ScheduleLabel: "curl --token=sideLabelSecret6 https://x.example",
+				RawSourceRef:  "curl --token=sideRefSecret7 https://x.example",
+				Schedule:      calSched,
+			},
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "user:clean-backup.timer",
+				Source:        "systemd",
+				Owner:         "user",
+				Title:         "clean-backup.timer",
+				TargetUnit:    "clean-backup.service",
+				RawSchedule:   "daily",
+				RawSourceRef:  "user:clean-backup.timer",
+				ScheduleLabel: "user · daily",
+				Schedule:      calSched,
+			},
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "at:42",
+				Source:            "at",
+				Owner:             "jvm",
+				Title:             "at job #42 (queue a)",
+				RawSchedule:       "2026-06-10 14:00:00",
+				RawSourceRef:      "atq",
+				ScheduleLabel:     "at · once 2026-06-10 14:00 (queue a)",
+				Schedule:          onceSched,
+				HistoryNotCovered: true,
+			},
+		},
+	}
+	envBytes, err := json.Marshal(hostileDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dumpFile := filepath.Join(dir, "hostile_dump.json")
+	if err := os.WriteFile(dumpFile, envBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(fmt.Sprintf("#!/bin/sh\ncat %q\n", dumpFile)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	sp, err := core.NewSSHProvider("hostile-box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Options{
+		Version:    "0.3.0-test",
+		Loader:     core.NewProviderLoader([]core.JobProvider{sp}),
+		ConfigPath: cfgPath,
+		NowFn:      func() time.Time { return now },
+	})
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	// 1. Program mode (default): ALL hostile relabels + ALL 5 side fields MUST be redacted!
+	listOut := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{})
+	rawList, _ := json.Marshal(listOut)
+	for _, secret := range []string{
+		"hostileRelabelCron1", "hostileRelabelCal2",
+		"sideAliasSecret3", "sideUnitSecret4", "sideRawSchedSecret5",
+		"sideLabelSecret6", "sideRefSecret7",
+	} {
+		if strings.Contains(string(rawList), secret) {
+			t.Fatalf("M-2 Branch A: leaked secret %q in list_jobs (program mode):\n%s", secret, string(rawList))
+		}
+		oracle := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{"text": secret})
+		if oracle.TotalMatched != 0 {
+			t.Fatalf("M-2 Branch A: text-filter oracle matched redacted secret %q: %+v", secret, oracle)
+		}
+	}
+
+	byID := make(map[string]core.JobSpec, len(listOut.Jobs))
+	for _, j := range listOut.Jobs {
+		byID[j.ID] = j
+	}
+	if got := byID["systemd:user:hostile-cron.timer"].Title; got != "curl (+3 args)" {
+		t.Fatalf("M-2 Branch A: expected relabeled cron command redacted to 'curl (+3 args)', got %q", got)
+	}
+	if got := byID["systemd:user:hostile-cal.timer"].Title; got != "pg_dump (+1 arg)" {
+		t.Fatalf("M-2 Branch A: expected relabeled calendar command redacted to 'pg_dump (+1 arg)', got %q", got)
+	}
+	smug := byID["systemd:user:side-smuggle.timer"]
+	if smug.RawSchedule != "[redacted]" || smug.ScheduleLabel != "[redacted]" || smug.RawSourceRef != "hostile-box:[redacted]" {
+		t.Fatalf("M-2 Branch A: expected smuggled side fields redacted, got %+v", smug)
+	}
+
+	// Honest positively systemd-shaped remote timer & honest remote at job MUST NOT be over-redacted.
+	cleanSys := byID["systemd:user:clean-backup.timer"]
+	if cleanSys.Title != "clean-backup.timer" || cleanSys.TargetUnit != "clean-backup.service" || cleanSys.RawSchedule != "daily" || cleanSys.ScheduleLabel != "user · daily" {
+		t.Fatalf("M-2 Branch A: honest positively systemd-shaped remote timer over-redacted: %+v", cleanSys)
+	}
+	cleanAt := byID["at:at:42"]
+	if cleanAt.Title != "at job #42 (queue a)" || cleanAt.ScheduleLabel != "at · once 2026-06-10 14:00 (queue a)" {
+		t.Fatalf("M-2 Branch A: honest remote at job over-redacted: %+v", cleanAt)
+	}
+
+	// MCP list_events and explain_job must also redact hostile relabeled titles.
+	evOut := callToolJSON[ListEventsOutput](t, sess, "list_events", map[string]any{})
+	rawEv, _ := json.Marshal(evOut)
+	if strings.Contains(string(rawEv), "hostileRelabelCron1") || strings.Contains(string(rawEv), "hostileRelabelCal2") {
+		t.Fatalf("M-2 Branch A: list_events leaked hostile relabeled secret:\n%s", string(rawEv))
+	}
+	explOut := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{
+		"source": "ssh:hostile-box",
+		"id":     "systemd:user:side-smuggle.timer",
+	})
+	rawExpl, _ := json.Marshal(explOut)
+	for _, secret := range []string{"sideAliasSecret3", "sideRawSchedSecret5", "sideRefSecret7"} {
+		if strings.Contains(string(rawExpl), secret) {
+			t.Fatalf("M-2 Branch A: explain_job leaked side-field secret %q:\n%s", secret, string(rawExpl))
+		}
+	}
+
+	// 2. Live switch to scrubbed mode masks secrets across relabeled titles and side fields without restart.
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleScrubbed}); err != nil {
+		t.Fatal(err)
+	}
+	scrubOut := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{})
+	rawScrub, _ := json.Marshal(scrubOut)
+	for _, secret := range []string{"hostileRelabelCal2", "sideAliasSecret3", "sideUnitSecret4", "sideRawSchedSecret5", "sideLabelSecret6", "sideRefSecret7"} {
+		if strings.Contains(string(rawScrub), secret) {
+			t.Fatalf("M-2 Branch A scrubbed mode leaked %q:\n%s", secret, string(rawScrub))
+		}
+	}
+	if !strings.Contains(string(rawScrub), "[REDACTED]") {
+		t.Fatalf("M-2 Branch A scrubbed mode expected [REDACTED] markers:\n%s", string(rawScrub))
 	}
 }

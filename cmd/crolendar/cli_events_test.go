@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
 )
@@ -156,4 +158,150 @@ func TestAuditFix_R2_CLIEventsSSHPollAuditMalformedConfigAndListWarnings(t *test
 			t.Fatalf("R-2: expected ssh.poll_failed for host:prod-fail in audit log:\n%s", string(raw))
 		}
 	})
+}
+
+func TestPhase5_3A_M2_EventsCLIAnacronAndHostileRemoteRedaction(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell ssh stub is unix-specific")
+	}
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	workDir := t.TempDir()
+
+	now := time.Now().UTC()
+	end := now.Add(-5 * time.Minute)
+	failRun := core.RunRecord{
+		Start:       end.Add(-2 * time.Second),
+		End:         &end,
+		Duration:    2 * time.Second,
+		HasDuration: true,
+		Outcome:     core.RunOutcomeFailure,
+	}
+	cronSched, err := core.NewCronSchedule("0 3 * * *", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calSched, _, err := core.NewCalendarSchedule([]string{"daily"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	onceSched, err := core.NewOnceSchedule(now.Add(1 * time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remoteDump := core.DumpEnvelope{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		Statuses:      []core.DumpProviderStatus{{Name: "anacron", Count: 1}, {Name: "systemd", Count: 2}},
+		Jobs: []core.JobSpec{
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "anacron:cron.daily",
+				Source:        "anacron",
+				Alias:         "cron.daily",
+				TargetUnit:    "cron.daily",
+				Title:         "/usr/local/bin/anacron-sync --token=eventsAnacronSecret1",
+				RawSchedule:   "1 5 cron.daily",
+				ScheduleLabel: "anacron · every 1d, +5m delay",
+				Schedule:      onceSched,
+				LastRun:       &failRun,
+				RecentRuns:    []core.RunRecord{failRun},
+			},
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "user:hostile-relabel.timer",
+				Source:        "systemd",
+				Owner:         "user",
+				Title:         "PGPASSWORD=eventsRelabelSecret2 pg_dump prod",
+				RawSchedule:   "0 3 * * *",
+				Schedule:      cronSched,
+				LastRun:       &failRun,
+				RecentRuns:    []core.RunRecord{failRun},
+			},
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "user:side-alias.timer",
+				Source:        "systemd",
+				Owner:         "user",
+				Title:         "side-alias.timer",
+				Alias:         "curl --token=eventsAliasSecret3 https://x.example",
+				Schedule:      calSched,
+				LastRun:       &failRun,
+				RecentRuns:    []core.RunRecord{failRun},
+			},
+		},
+	}
+	envBytes, err := json.Marshal(remoteDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dumpFile := filepath.Join(workDir, "dump.json")
+	if err := os.WriteFile(dumpFile, envBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(fmt.Sprintf("#!/bin/sh\ncat %q\n", dumpFile)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfgPath := filepath.Join(workDir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"version":2,"hosts":[{"target":"prod-ev","label":"Prod Ev"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	propPath := filepath.Join(workDir, "proposals.json")
+	jobsPath := filepath.Join(workDir, "jobs.json")
+
+	// Default program mode: neither remote anacron, hostile-relabeled systemd, nor smuggled Alias secret leaks.
+	var stdout, stderr bytes.Buffer
+	rc := runEventsSubcommandIO(context.Background(), []string{
+		"--json", "--config", cfgPath, "--proposals", propPath, "--jobs", jobsPath,
+	}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("events --json failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	outStr := stdout.String()
+	for _, secret := range []string{"eventsAnacronSecret1", "eventsRelabelSecret2", "eventsAliasSecret3"} {
+		if strings.Contains(outStr, secret) {
+			t.Fatalf("M-2 Branch A events CLI leaked secret %q in program mode:\n%s", secret, outStr)
+		}
+	}
+	if !strings.Contains(outStr, "pg_dump (+1 arg)") || !strings.Contains(outStr, "anacron-sync (+1 arg)") || !strings.Contains(outStr, "side-alias.timer") {
+		t.Fatalf("M-2 Branch A events CLI expected redacted summaries in program mode:\n%s", outStr)
+	}
+
+	// Local anacron job through ApplyTitleModeForMCP + BuildEventStream (program vs scrubbed).
+	localAnacronJobs, _ := core.ParseAnacrontabWithWarnings("1 5 cron.daily /usr/local/bin/local-sync --token=localEventsSecret4\n", "", now)
+	if len(localAnacronJobs) != 1 {
+		t.Fatalf("expected 1 local anacron job")
+	}
+	localAnacronJobs[0].LastRun = &failRun
+	localAnacronJobs[0].RecentRuns = []core.RunRecord{failRun}
+	localStream := core.BuildEventStream([]core.JobSpec{core.ApplyTitleModeForMCP(localAnacronJobs[0], core.MCPCronTitleProgram)}, nil, nil, core.EventStreamOptions{Now: now})
+	localJSON, _ := json.Marshal(localStream)
+	if strings.Contains(string(localJSON), "localEventsSecret4") || !strings.Contains(string(localJSON), "local-sync (+1 arg)") {
+		t.Fatalf("M-2 Branch A local anacron events stream failed redaction:\n%s", string(localJSON))
+	}
+
+	// Scrubbed mode masks secrets while preserving shape.
+	stdout.Reset()
+	stderr.Reset()
+	rc = runEventsSubcommandIO(context.Background(), []string{
+		"--json", "--title-mode", "scrubbed", "--config", cfgPath, "--proposals", propPath, "--jobs", jobsPath,
+	}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("events --json --title-mode scrubbed failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	scrubStr := stdout.String()
+	for _, secret := range []string{"eventsAnacronSecret1", "eventsRelabelSecret2", "eventsAliasSecret3"} {
+		if strings.Contains(scrubStr, secret) {
+			t.Fatalf("M-2 Branch A events CLI scrubbed mode leaked %q:\n%s", secret, scrubStr)
+		}
+	}
+	if !strings.Contains(scrubStr, "[REDACTED]") {
+		t.Fatalf("M-2 Branch A events CLI scrubbed mode expected [REDACTED]:\n%s", scrubStr)
+	}
 }

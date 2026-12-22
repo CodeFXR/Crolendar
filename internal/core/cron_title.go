@@ -3,7 +3,9 @@ package core
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // MCPCronTitleMode controls how crontab command lines (stored in JobSpec.Title)
@@ -564,4 +566,495 @@ func looksLikeSecretToken(v string) bool {
 		return true
 	}
 	return false
+}
+
+// -----------------------------------------------------------------------------
+// M-2 Branch A: Fail-Closed THR-02 Governance for Remote ssh: Jobs & Side Fields
+// -----------------------------------------------------------------------------
+
+const redactedFieldPlaceholder = "[redacted]"
+
+// IsPositivelySystemdShapedRemoteJob reports whether an ssh:-sourced JobSpec
+// satisfies strict workstation-verifiable systemd timer structural invariants,
+// without trusting the remote's self-declared Source or ID prefix alone:
+//  1. Source is SourceKindHost (ssh:<host>)
+//  2. Title is a strict systemd timer unit name (isValidSystemdUnitName + ".timer";
+//     single token [A-Za-z0-9:_.@-]+, zero spaces/flags/URLs/shell syntax)
+//  3. TargetUnit is empty or satisfies isValidSystemdUnitName
+//  4. Schedule.Kind is ScheduleCalendar, ScheduleOnce, or ScheduleNone (never ScheduleCron)
+//  5. Owner is "systemd", "systemd/user", or "systemd/system".
+func IsPositivelySystemdShapedRemoteJob(j JobSpec) bool {
+	if ClassifySourceKind(j.Source) != SourceKindHost {
+		return false
+	}
+	title := strings.TrimSpace(SanitizeText(j.Title))
+	if !isValidSystemdUnitName(title) || !strings.HasSuffix(title, ".timer") {
+		return false
+	}
+	tu := strings.TrimSpace(SanitizeText(j.TargetUnit))
+	if tu != "" && !isValidSystemdUnitName(tu) {
+		return false
+	}
+	switch j.Schedule.Kind {
+	case ScheduleCalendar, ScheduleOnce, ScheduleNone:
+	default:
+		return false
+	}
+	owner := strings.TrimSpace(SanitizeText(j.Owner))
+	switch owner {
+	case "systemd", "systemd/user", "systemd/system":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsPositivelyAtShapedRemoteJob reports whether an ssh:-sourced JobSpec matches
+// the exact synthesized AtProvider metadata shape ("at job #<digits> (queue <letter>)"
+// or "at job #<digits> (running)") with empty Alias/TargetUnit and ScheduleOnce,
+// which cannot carry arbitrary command or argument strings.
+func IsPositivelyAtShapedRemoteJob(j JobSpec) bool {
+	if ClassifySourceKind(j.Source) != SourceKindHost {
+		return false
+	}
+	if j.Schedule.Kind != ScheduleOnce {
+		return false
+	}
+	if strings.TrimSpace(SanitizeText(j.TargetUnit)) != "" || strings.TrimSpace(SanitizeText(j.Alias)) != "" {
+		return false
+	}
+	return isSynthesizedAtTitle(strings.TrimSpace(SanitizeText(j.Title)))
+}
+
+func isSynthesizedAtTitle(title string) bool {
+	const prefix = "at job #"
+	if !strings.HasPrefix(title, prefix) {
+		return false
+	}
+	rest := title[len(prefix):]
+	sp := strings.IndexByte(rest, ' ')
+	if sp <= 0 || !isValidAtJobID(rest[:sp]) {
+		return false
+	}
+	suffix := rest[sp+1:]
+	if suffix == "(running)" {
+		return true
+	}
+	if strings.HasPrefix(suffix, "(queue ") && strings.HasSuffix(suffix, ")") && len(suffix) == len("(queue X)") {
+		q := suffix[len("(queue ") : len(suffix)-1]
+		return isValidAtQueue(q) && q != "="
+	}
+	return false
+}
+
+// ApplyTitleModeForMCP enforces THR-02 (M-2 Branch A) across Title AND the five
+// side fields (Alias, TargetUnit, RawSchedule, ScheduleLabel, RawSourceRef) for
+// MCP tools and CLI `crolendar events`:
+//   - Local sources (workstation-derived classification): governs cron and anacron.
+//   - Remote ssh: sources (fail-closed): governs Title unless the job passes
+//     IsPositivelySystemdShapedRemoteJob or IsPositivelyAtShapedRemoteJob, and
+//     ALWAYS governs all five side fields on every ssh: job when mode != "full".
+//   - Unrecognized modes fail closed to MCPCronTitleProgram ("program").
+func ApplyTitleModeForMCP(j JobSpec, mode string) JobSpec {
+	norm, _ := NormalizeMCPCronTitleMode(mode)
+	kind := ClassifySourceKind(j.Source)
+
+	governTitle := false
+	governSides := false
+	switch kind {
+	case SourceKindHost:
+		governSides = true
+		if !IsPositivelySystemdShapedRemoteJob(j) && !IsPositivelyAtShapedRemoteJob(j) {
+			governTitle = true
+		}
+	case SourceKindLocal:
+		if j.Source == cronProviderSource || j.Source == anacronProviderSource {
+			governTitle = true
+			governSides = true
+		}
+	}
+
+	if governTitle {
+		j.Title = FormatCronTitleForMCP(j.Title, norm)
+	} else {
+		j.Title = TruncateUTF8Bytes(SanitizeText(j.Title), maxJobSpecTitleBytes)
+	}
+
+	if !governSides || norm == MCPCronTitleFull {
+		j.Alias = TruncateUTF8Bytes(SanitizeText(j.Alias), maxJobSpecAliasBytes)
+		j.TargetUnit = TruncateUTF8Bytes(SanitizeText(j.TargetUnit), maxJobKeyBytes)
+		j.RawSchedule = TruncateUTF8Bytes(SanitizeText(j.RawSchedule), maxJobSpecRawScheduleBytes)
+		j.ScheduleLabel = TruncateUTF8Bytes(SanitizeText(j.ScheduleLabel), maxJobSpecScheduleLabelBytes)
+		j.RawSourceRef = TruncateUTF8Bytes(SanitizeText(j.RawSourceRef), maxJobSpecRawSourceRefBytes)
+		return j
+	}
+
+	// Side-field governance for mode == "program" or "scrubbed".
+	cleanAlias := strings.TrimSpace(SanitizeText(j.Alias))
+	if cleanAlias != "" {
+		if norm == MCPCronTitleProgram {
+			if !isSafeAnacronJobID(cleanAlias) {
+				cleanAlias = FormatCronTitleForMCP(cleanAlias, MCPCronTitleProgram)
+			}
+		} else {
+			cleanAlias = FormatCronTitleForMCP(cleanAlias, MCPCronTitleScrubbed)
+		}
+	}
+	j.Alias = TruncateUTF8Bytes(cleanAlias, maxJobSpecAliasBytes)
+
+	cleanTU := strings.TrimSpace(SanitizeText(j.TargetUnit))
+	if cleanTU != "" && !isValidSystemdUnitName(cleanTU) && !isSafeAnacronJobID(cleanTU) {
+		if norm == MCPCronTitleProgram {
+			cleanTU = FormatCronTitleForMCP(cleanTU, MCPCronTitleProgram)
+		} else {
+			cleanTU = FormatCronTitleForMCP(cleanTU, MCPCronTitleScrubbed)
+		}
+	}
+	j.TargetUnit = TruncateUTF8Bytes(cleanTU, maxJobKeyBytes)
+
+	cleanRawSched := strings.TrimSpace(SanitizeText(j.RawSchedule))
+	if cleanRawSched != "" && !isSafeRawSchedule(cleanRawSched) {
+		if norm == MCPCronTitleProgram {
+			cleanRawSched = redactedFieldPlaceholder
+		} else {
+			cleanRawSched = FormatCronTitleForMCP(cleanRawSched, MCPCronTitleScrubbed)
+		}
+	}
+	j.RawSchedule = TruncateUTF8Bytes(cleanRawSched, maxJobSpecRawScheduleBytes)
+
+	cleanSchedLabel := strings.TrimSpace(SanitizeText(j.ScheduleLabel))
+	if cleanSchedLabel != "" && !isSafeScheduleLabel(cleanSchedLabel) {
+		if norm == MCPCronTitleProgram {
+			cleanSchedLabel = redactedFieldPlaceholder
+		} else {
+			cleanSchedLabel = FormatCronTitleForMCP(cleanSchedLabel, MCPCronTitleScrubbed)
+		}
+	}
+	j.ScheduleLabel = TruncateUTF8Bytes(cleanSchedLabel, maxJobSpecScheduleLabelBytes)
+
+	cleanRef := strings.TrimSpace(SanitizeText(j.RawSourceRef))
+	if cleanRef != "" {
+		if kind == SourceKindHost {
+			host := strings.TrimPrefix(SanitizeText(j.Source), sshSourcePrefix)
+			inner := cleanRef
+			hasHostPrefix := false
+			if host != "" && strings.HasPrefix(cleanRef, host+":") {
+				inner = cleanRef[len(host)+1:]
+				hasHostPrefix = true
+			}
+			if !isSafeSourceRef(inner) {
+				if norm == MCPCronTitleProgram {
+					if hasHostPrefix {
+						cleanRef = host + ":" + redactedFieldPlaceholder
+					} else {
+						cleanRef = redactedFieldPlaceholder
+					}
+				} else {
+					cleanRef = FormatCronTitleForMCP(cleanRef, MCPCronTitleScrubbed)
+				}
+			}
+		} else if !isSafeSourceRef(cleanRef) {
+			if norm == MCPCronTitleProgram {
+				cleanRef = redactedFieldPlaceholder
+			} else {
+				cleanRef = FormatCronTitleForMCP(cleanRef, MCPCronTitleScrubbed)
+			}
+		}
+	}
+	j.RawSourceRef = TruncateUTF8Bytes(cleanRef, maxJobSpecRawSourceRefBytes)
+	return j
+}
+
+func isSafeRawSchedule(s string) bool {
+	if s == "" || len(s) > 512 {
+		return false
+	}
+	if strings.EqualFold(s, "@reboot") {
+		return true
+	}
+	if _, err := NewCronSchedule(s, ""); err == nil {
+		return true
+	}
+	if isSafeAtTimestamp(s) || isSafeAnacronRawSchedule(s) {
+		return true
+	}
+	// Semicolon-separated OnCalendar expressions or systemd monotonic specs.
+	parts := strings.Split(s, ";")
+	if len(parts) > maxCalendarExprsPerTimer {
+		return false
+	}
+	for _, part := range parts {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			return false
+		}
+		if _, _, err := parseSystemdCalendarRule(p); err == nil {
+			continue
+		}
+		if isSafeMonotonicSpec(p) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isSafeAtTimestamp(s string) bool {
+	if len(s) == len("2006-01-02 15:04:05") {
+		if t, err := time.Parse("2006-01-02 15:04:05", s); err == nil && t.Format("2006-01-02 15:04:05") == s {
+			return true
+		}
+	}
+	if len(s) == len("2006-01-02 15:04") {
+		if t, err := time.Parse("2006-01-02 15:04", s); err == nil && t.Format("2006-01-02 15:04") == s {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeAnacronRawSchedule(s string) bool {
+	fields := strings.Fields(s)
+	if len(fields) != 3 {
+		return false
+	}
+	p := strings.ToLower(fields[0])
+	switch p {
+	case "@daily", "@weekly", "@monthly":
+	default:
+		days, err := strconv.Atoi(fields[0])
+		if err != nil || days < 1 || days > maxAnacronPeriodDays {
+			return false
+		}
+	}
+	delay, err := strconv.Atoi(fields[1])
+	if err != nil || delay < 0 || delay > maxAnacronDelayMinutes {
+		return false
+	}
+	return isSafeAnacronJobID(fields[2])
+}
+
+func isSafeMonotonicSpec(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	if strings.Contains(s, "--") || strings.Contains(s, "://") {
+		return false
+	}
+	fields := strings.Fields(s)
+	if len(fields) < 1 || len(fields) > 4 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ' ' || c == '.' || c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeScheduleLabel(s string) bool {
+	if s == "" || len(s) > 256 {
+		return false
+	}
+	if strings.ContainsAny(s, "\"'`|$&<>\\=") || strings.Contains(s, "--") || strings.Contains(s, "://") {
+		return false
+	}
+	// 1. Plain cron or @reboot label (with optional trailing " (TZ)" or " TZ").
+	if isSafeCronScheduleLabel(s) {
+		return true
+	}
+	// 2. Systemd timer label: "<user|system> · <body...>"
+	if strings.HasPrefix(s, "user · ") || strings.HasPrefix(s, "system · ") {
+		idx := strings.Index(s, " · ")
+		return isSafeSystemdScheduleLabelBody(strings.TrimSpace(s[idx+len(" · "):]))
+	}
+	// 3. Anacron label: "anacron · <period>, +<N>m delay..."
+	if strings.HasPrefix(s, "anacron · ") {
+		return isSafeAnacronScheduleLabelBody(strings.TrimPrefix(s, "anacron · "))
+	}
+	// 4. At label: "at · once|running YYYY-MM-DD HH:MM (queue X|=)"
+	if strings.HasPrefix(s, "at · ") {
+		return isSafeAtScheduleLabelBody(strings.TrimPrefix(s, "at · "))
+	}
+	return false
+}
+
+func isSafeCronScheduleLabel(s string) bool {
+	if strings.EqualFold(s, "@reboot") {
+		return true
+	}
+	if _, err := NewCronSchedule(s, ""); err == nil {
+		return true
+	}
+	// Optional trailing "(IANA/TZ)" or "(invalid TZ)"
+	if open := strings.LastIndex(s, " ("); open > 0 && strings.HasSuffix(s, ")") {
+		base := strings.TrimSpace(s[:open])
+		tag := s[open+2 : len(s)-1]
+		if _, err := NewCronSchedule(base, ""); err == nil {
+			if tag == "invalid TZ" {
+				return true
+			}
+			if _, tzErr := loadCachedLocation(tag); tzErr == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSafeSystemdScheduleLabelBody(body string) bool {
+	if body == "" {
+		return false
+	}
+	switch body {
+	case "inactive", "no next run":
+		return true
+	}
+	if strings.HasPrefix(body, "next ") {
+		_, err := time.Parse("Mon 15:04", strings.TrimPrefix(body, "next "))
+		return err == nil
+	}
+	if strings.HasPrefix(body, "monotonic (") && strings.HasSuffix(body, ")") {
+		inner := body[len("monotonic (") : len(body)-1]
+		inner = strings.TrimSuffix(inner, ", inactive")
+		inner = strings.TrimSuffix(inner, ", no next run yet")
+		return isSafeMonotonicSpec(strings.TrimSpace(inner))
+	}
+	// Calendar label: strip known suffixes then parse as OnCalendar rule.
+	base := body
+	base = strings.TrimSuffix(base, " (inactive)")
+	base = strings.TrimSuffix(base, " (no next run)")
+	base = strings.TrimSuffix(base, " + monotonic")
+	if idx := strings.LastIndex(base, " (+"); idx > 0 && strings.HasSuffix(base, ")") {
+		nStr := base[idx+3 : len(base)-1]
+		if n, err := strconv.Atoi(nStr); err == nil && n > 0 {
+			base = base[:idx]
+		}
+	}
+	_, _, err := parseSystemdCalendarRule(strings.TrimSpace(base))
+	return err == nil
+}
+
+func isSafeAnacronScheduleLabelBody(body string) bool {
+	mainPart := body
+	var parenPart string
+	if open := strings.Index(body, " ("); open > 0 && strings.HasSuffix(body, ")") {
+		// Distinguish "every 1d (@daily), +5m delay (...)" from trailing notes.
+		if closeIdx := strings.LastIndex(body, ")"); closeIdx == len(body)-1 {
+			if noteOpen := strings.LastIndex(body, " ("); noteOpen > 0 && !strings.HasPrefix(body[noteOpen:], " (@") {
+				mainPart = body[:noteOpen]
+				parenPart = body[noteOpen+2 : closeIdx]
+			}
+		}
+	}
+	segs := strings.Split(mainPart, ", ")
+	if len(segs) < 2 || len(segs) > 3 {
+		return false
+	}
+	pSeg := segs[0]
+	switch {
+	case pSeg == "@monthly", pSeg == "every 1d (@daily)", pSeg == "every 7d (@weekly)":
+	case strings.HasPrefix(pSeg, "every ") && strings.HasSuffix(pSeg, "d"):
+		nStr := pSeg[len("every ") : len(pSeg)-1]
+		if n, err := strconv.Atoi(nStr); err != nil || n < 1 || n > maxAnacronPeriodDays {
+			return false
+		}
+	default:
+		return false
+	}
+	dSeg := segs[1]
+	if !strings.HasPrefix(dSeg, "+") || !strings.HasSuffix(dSeg, "m delay") {
+		return false
+	}
+	if d, err := strconv.Atoi(dSeg[1 : len(dSeg)-len("m delay")]); err != nil || d < 0 || d > maxAnacronDelayMinutes {
+		return false
+	}
+	if len(segs) == 3 {
+		rSeg := segs[2]
+		if !strings.HasPrefix(rSeg, "+0-") || !strings.HasSuffix(rSeg, "m rand") {
+			return false
+		}
+		if r, err := strconv.Atoi(rSeg[len("+0-") : len(rSeg)-len("m rand")]); err != nil || r < 0 || r > maxAnacronRandomDelay {
+			return false
+		}
+	}
+	if parenPart != "" {
+		for _, note := range strings.Split(parenPart, "; ") {
+			if !isSafeAnacronLabelNote(note) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isSafeAnacronLabelNote(note string) bool {
+	switch note {
+	case "no spool", "spool unreadable", "invalid spool", "after window", "projected today":
+		return true
+	}
+	if strings.HasPrefix(note, "window ") {
+		_, _, ok := parseAnacronHoursRange(strings.TrimPrefix(note, "window "))
+		return ok
+	}
+	for _, pref := range []string{"overdue since ", "next window ", "projected "} {
+		if strings.HasPrefix(note, pref) {
+			d := strings.TrimPrefix(note, pref)
+			if t, err := time.Parse("2006-01-02", d); err == nil && t.Format("2006-01-02") == d {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSafeAtScheduleLabelBody(body string) bool {
+	var rest string
+	switch {
+	case strings.HasPrefix(body, "once "):
+		rest = strings.TrimPrefix(body, "once ")
+	case strings.HasPrefix(body, "running "):
+		rest = strings.TrimPrefix(body, "running ")
+	default:
+		return false
+	}
+	// Expected: "YYYY-MM-DD HH:MM (queue X)"
+	if len(rest) != len("2006-01-02 15:04 (queue X)") {
+		return false
+	}
+	ts := rest[:len("2006-01-02 15:04")]
+	if !isSafeAtTimestamp(ts) {
+		return false
+	}
+	qPart := rest[len("2006-01-02 15:04 "):]
+	if !strings.HasPrefix(qPart, "(queue ") || !strings.HasSuffix(qPart, ")") {
+		return false
+	}
+	q := qPart[len("(queue ") : len(qPart)-1]
+	return isValidAtQueue(q)
+}
+
+func isSafeSourceRef(ref string) bool {
+	switch ref {
+	case "crontab -l", "atq", "cron", "systemd", "anacron", "at", OwnJobsSource, "remote":
+		return true
+	}
+	if strings.HasPrefix(ref, "user:") && isValidSystemdUnitName(strings.TrimPrefix(ref, "user:")) {
+		return true
+	}
+	if strings.HasPrefix(ref, "system:") && isValidSystemdUnitName(strings.TrimPrefix(ref, "system:")) {
+		return true
+	}
+	// Single-token safe file path (e.g. /etc/anacrontab or custom crontab path) with no
+	// whitespace, flags, URLs, assignments, or shell syntax.
+	if len(ref) == 0 || len(ref) > 256 {
+		return false
+	}
+	if strings.ContainsAny(ref, " \t\r\n\"'`|$&<>=") || strings.Contains(ref, "--") || strings.Contains(ref, "://") {
+		return false
+	}
+	return strings.HasPrefix(ref, "/") || isSafeAnacronJobID(ref)
 }

@@ -463,17 +463,26 @@ func (s *Server) executeLoad(loadCtx context.Context) loadedSnapshot {
 }
 
 func (s *Server) prepareJobForMCP(j core.JobSpec, titleMode string) (core.JobSpec, bool) {
+	var ov core.JobOverride
+	var hasOv bool
 	if j.HasStableKey() {
-		if ov, ok := s.overrides[j.Key()]; ok {
-			if ov.HasAlias {
-				j.Alias = ov.Alias
-			}
-			if ov.Color != "" {
-				j.Color = ov.Color
-			}
+		ov, hasOv = s.overrides[j.Key()]
+	}
+	clean, ok := sanitizeJobSpecForMCP(j, titleMode)
+	if !ok {
+		return core.JobSpec{}, false
+	}
+	// Workstation-local user overrides from config.json are operator-authored (not
+	// remote-supplied), so overlay them after governing remote-supplied fields.
+	if hasOv {
+		if ov.HasAlias {
+			clean.Alias = truncateBytes(core.SanitizeText(ov.Alias), 1024)
+		}
+		if ov.Color != "" {
+			clean.Color = truncateBytes(core.SanitizeText(ov.Color), 32)
 		}
 	}
-	return sanitizeJobSpecForMCP(j, titleMode)
+	return clean, true
 }
 
 func (s *Server) hostLabelForTarget(target string) string {
@@ -1050,26 +1059,18 @@ func sanitizeJobSpecForMCP(j core.JobSpec, cronTitleMode string) (core.JobSpec, 
 	if j.ID == "" || j.Source == "" {
 		return core.JobSpec{}, false
 	}
-	// THR-02: crontab and anacrontab entries store the command line in Title. Apply
-	// configured mcp_cron_title_mode (default "program", optional "scrubbed"
-	// best-effort or "full") BEFORE MCP filtering/output so redacted arguments cannot
-	// be probed via list_jobs text search.
-	if schedKind := core.JobSchedulerKind(j); schedKind == "cron" || schedKind == "anacron" {
-		j.Title = core.FormatCronTitleForMCP(j.Title, cronTitleMode)
-	} else {
-		j.Title = truncateBytes(core.SanitizeText(j.Title), 1024)
-	}
+	// THR-02 / M-2 Branch A: fail-closed title and side-field governance across
+	// local cron/anacron and all remote ssh: jobs (regardless of remote-claimed
+	// Source/kind) BEFORE MCP filtering/output so redacted arguments cannot be
+	// probed via list_jobs text search.
+	j = core.ApplyTitleModeForMCP(j, cronTitleMode)
 	if j.Title == "" {
 		// M-2: an all-control-character hostile title must never break JobSpec.MarshalJSON.
 		j.Title = "(sanitized)"
 	}
-	j.Alias = truncateBytes(core.SanitizeText(j.Alias), 1024)
 	j.Owner = truncateBytes(core.SanitizeText(j.Owner), 256)
 	j.Namespace = truncateBytes(core.SanitizeText(j.Namespace), 256)
-	j.TargetUnit = truncateBytes(core.SanitizeText(j.TargetUnit), 256)
-	j.RawSchedule = truncateBytes(core.SanitizeText(j.RawSchedule), 1024)
-	j.RawSourceRef = truncateBytes(core.SanitizeText(j.RawSourceRef), 1024)
-	j.ScheduleLabel = truncateBytes(core.SanitizeText(j.ScheduleLabel), 1024)
+	j.RawSchedule = truncateBytes(j.RawSchedule, 1024)
 	j.TimeZone = truncateBytes(core.SanitizeText(j.TimeZone), 128)
 	j.Color = truncateBytes(core.SanitizeText(j.Color), 32)
 	return j, true
