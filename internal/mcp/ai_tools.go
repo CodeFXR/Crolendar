@@ -25,15 +25,17 @@ type ExplainJobOutput struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
-// ListEventsInput filters Crolendar's bounded pull-based event stream (P-4).
+// ListEventsInput filters Crolendar's bounded pull-based event stream (P-4, M-6, M-7).
 type ListEventsInput struct {
-	Since  string `json:"since,omitempty" jsonschema:"RFC3339 lower bound timestamp (default: 24h ago; max lookback 30d)"`
+	Since  string `json:"since,omitempty" jsonschema:"RFC3339 lower bound timestamp (default: 24h ago, or 30d floor when cursor is set; clamped to [now-30d, now])"`
+	Cursor string `json:"cursor,omitempty" jsonschema:"Opaque ascending pagination cursor returned by a previous call's next_cursor for lossless polling"`
 	Source string `json:"source,omitempty" jsonschema:"Optional source filter (exact source name or tier: local, host, cluster)"`
 	Kind   string `json:"kind,omitempty" jsonschema:"Optional category (run, proposal, source) or exact event kind (e.g. run.failed, proposal.exported)"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum events returned (default 50, max 200)"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum events returned per page in ascending order (default 50, max 200)"`
 }
 
-// ListEventsOutput returns bounded chronological schedule/proposal/source events (P-4).
+// ListEventsOutput returns bounded ascending cursor-paginated schedule/proposal
+// events plus live source_health state (P-4, M-6, M-7).
 type ListEventsOutput struct {
 	core.EventStreamResult
 	Partial  bool     `json:"partial"`
@@ -44,14 +46,14 @@ func (s *Server) registerAINativeTools(srv *mcp.Server, readOnlyAnn *mcp.ToolAnn
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "explain_job",
 		Title:       "Explain Scheduled Job",
-		Description: "Return a deterministic explanation of one scheduled job's schedule semantics, timezone/DST rules, upcoming occurrences, and observed run history health.",
+		Description: "Return a deterministic explanation of one scheduled job's schedule semantics as computed by Crolendar's engine, upcoming occurrences, and observed run history health.",
 		Annotations: readOnlyAnn,
 	}, s.handleExplainJob)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_events",
 		Title:       "List Schedule & Lifecycle Events",
-		Description: "Return a bounded, cursor-addressed chronological stream of recent job runs, proposal lifecycle events (metadata only), and source health anomalies.",
+		Description: "Return an ascending, cursor-paginated stream of recent job runs and proposal lifecycle events (metadata only) plus current live source_health state.",
 		Annotations: readOnlyAnn,
 	}, s.handleListEvents)
 }
@@ -102,11 +104,17 @@ func (s *Server) handleListEvents(ctx context.Context, req *mcp.CallToolRequest,
 
 	var since time.Time
 	if rawSince := strings.TrimSpace(in.Since); rawSince != "" {
-		parsed, err := time.Parse(time.RFC3339, rawSince)
-		if err != nil {
+		parsed, parseErr := time.Parse(time.RFC3339Nano, rawSince)
+		if parseErr != nil {
 			return nil, ListEventsOutput{}, fmt.Errorf("invalid since timestamp %q: expected RFC3339", core.SanitizeText(rawSince))
 		}
 		since = parsed.UTC()
+	}
+	rawCursor := strings.TrimSpace(in.Cursor)
+	if rawCursor != "" {
+		if _, _, cErr := core.ParseEventCursor(rawCursor); cErr != nil {
+			return nil, ListEventsOutput{}, fmt.Errorf("invalid cursor: %w", cErr)
+		}
 	}
 
 	snap := s.loadSnapshot(ctx)
@@ -130,13 +138,17 @@ func (s *Server) handleListEvents(ctx context.Context, req *mcp.CallToolRequest,
 		}
 	}
 
+	activeMode, _ := s.resolveMCPCronTitleMode()
 	stream := core.BuildEventStream(snap.jobs, snap.statuses, proposals, core.EventStreamOptions{
-		Now:          now,
-		Since:        since,
-		SourceFilter: clampFilter(in.Source),
-		KindFilter:   clampFilter(in.Kind),
-		Limit:        in.Limit,
+		Now:                 now,
+		Since:               since,
+		Cursor:              rawCursor,
+		SourceFilter:        clampFilter(in.Source),
+		KindFilter:          clampFilter(in.Kind),
+		Limit:               in.Limit,
+		ScrubProposalTitles: activeMode != core.MCPCronTitleFull,
 	})
+	warns = append(warns, stream.Warnings...)
 
 	out = ListEventsOutput{
 		EventStreamResult: stream,

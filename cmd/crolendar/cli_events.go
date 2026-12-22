@@ -21,10 +21,12 @@ func runEventsSubcommand(args []string) int {
 func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("events", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	sinceRaw := fs.String("since", "24h", "Lookback duration (e.g. 6h, 24h) or RFC3339 timestamp (max 30d)")
+	sinceRaw := fs.String("since", "", "Lookback duration (e.g. 6h, 24h) or RFC3339 timestamp (default: 24h, or 30d floor when --cursor is set; max 30d)")
+	cursorRaw := fs.String("cursor", "", "Opaque ascending pagination cursor from previous next_cursor (lossless paging)")
 	sourceFilter := fs.String("source", "", "Optional source filter (exact source or tier: local, host, cluster)")
 	kindFilter := fs.String("kind", "", "Optional category (run, proposal, source) or exact event kind (e.g. run.failed)")
-	limit := fs.Int("limit", core.DefaultEventStreamLimit, "Maximum events to return (max 200)")
+	limit := fs.Int("limit", core.DefaultEventStreamLimit, "Maximum events to return per page in ascending order (max 200)")
+	titleModeFlag := fs.String("title-mode", "", "Cron title visibility: program, scrubbed, or full (default: config mcp_cron_title_mode, fail-closed to program)")
 	asJSON := fs.Bool("json", false, "Emit structured JSON EventStreamResult")
 	cfgPath := fs.String("config", "", "Path to config JSON file")
 	jobsPath := fs.String("jobs", "", "Path to own-jobs JSON file")
@@ -41,10 +43,21 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 	}
 
 	now := time.Now().UTC()
-	since, err := parseSinceArg(*sinceRaw, now)
-	if err != nil {
-		fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(err))
-		return 2
+	var since time.Time
+	if strings.TrimSpace(*sinceRaw) != "" {
+		parsed, parseErr := parseSinceArg(*sinceRaw, now)
+		if parseErr != nil {
+			fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(parseErr))
+			return 2
+		}
+		since = parsed
+	}
+	cleanCursor := strings.TrimSpace(*cursorRaw)
+	if cleanCursor != "" {
+		if _, _, cErr := core.ParseEventCursor(cleanCursor); cErr != nil {
+			fmt.Fprintf(stderr, "crolendar events error: invalid --cursor: %s\n", core.FormatSafeError(cErr))
+			return 2
+		}
 	}
 
 	resolvedCfg, cfgErr := core.ResolveConfigPath(*cfgPath)
@@ -92,12 +105,37 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 		}
 	}
 
-	stream := core.BuildEventStream(res.Jobs, res.Statuses, proposals, core.EventStreamOptions{
-		Now:          now,
-		Since:        since,
-		SourceFilter: *sourceFilter,
-		KindFilter:   *kindFilter,
-		Limit:        *limit,
+	// L-2: Govern cron and proposal titles consistently with config mcp_cron_title_mode
+	// (fail-closed default: program), overridable via --title-mode for local CLI use.
+	titleMode := core.MCPCronTitleProgram
+	if strings.TrimSpace(*titleModeFlag) != "" {
+		norm, ok := core.NormalizeMCPCronTitleMode(*titleModeFlag)
+		if !ok {
+			fmt.Fprintf(stderr, "crolendar events error: invalid --title-mode %q (allowed: program, scrubbed, full)\n", core.SanitizeText(*titleModeFlag))
+			return 2
+		}
+		titleMode = norm
+	} else if cfgData.MCPCronTitleMode != "" {
+		if norm, ok := core.NormalizeMCPCronTitleMode(cfgData.MCPCronTitleMode); ok {
+			titleMode = norm
+		}
+	}
+	preparedJobs := make([]core.JobSpec, len(res.Jobs))
+	for i, j := range res.Jobs {
+		if core.JobSchedulerKind(j) == "cron" {
+			j.Title = core.FormatCronTitleForMCP(j.Title, titleMode)
+		}
+		preparedJobs[i] = j
+	}
+
+	stream := core.BuildEventStream(preparedJobs, res.Statuses, proposals, core.EventStreamOptions{
+		Now:                 now,
+		Since:               since,
+		Cursor:              cleanCursor,
+		SourceFilter:        *sourceFilter,
+		KindFilter:          *kindFilter,
+		Limit:               *limit,
+		ScrubProposalTitles: titleMode != core.MCPCronTitleFull,
 	})
 
 	if *asJSON {
@@ -110,7 +148,7 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 		return 0
 	}
 
-	if len(stream.Events) == 0 {
+	if len(stream.Events) == 0 && len(stream.SourceHealth) == 0 {
 		fmt.Fprintf(stdout, "No events since %s.\n", stream.Since)
 		return 0
 	}
@@ -118,9 +156,16 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 		fmt.Fprintf(stdout, "%s  %-5s  %-22s  %-14s  %s\n",
 			ev.Timestamp, strings.ToUpper(ev.Severity), ev.Kind, ev.Source, ev.Summary)
 	}
-	if stream.Truncated {
-		fmt.Fprintf(stdout, "... showing %d of %d matching event(s); next cursor: --since %s\n",
-			len(stream.Events), stream.TotalMatched, stream.NextSince)
+	for _, sh := range stream.SourceHealth {
+		fmt.Fprintf(stdout, "LIVE-STATE            %-5s  source.%-15s  %-14s  %s\n",
+			strings.ToUpper(sh.Severity), sh.Status, sh.Source, sh.Summary)
+	}
+	if stream.HasMore && stream.NextCursor != "" {
+		fmt.Fprintf(stdout, "... showing %d of %d matching event(s); next page: --cursor %s\n",
+			len(stream.Events), stream.TotalMatched, stream.NextCursor)
+	}
+	for _, w := range stream.Warnings {
+		fmt.Fprintf(stderr, "warning: %s\n", core.SanitizeText(w))
 	}
 	return 0
 }
@@ -136,7 +181,7 @@ func parseSinceArg(raw string, now time.Time) (time.Time, error) {
 		}
 		return now.Add(-d), nil
 	}
-	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
 		return ts.UTC(), nil
 	}
 	return time.Time{}, fmt.Errorf("invalid --since %q: expected Go duration (e.g. 24h) or RFC3339 timestamp", core.SanitizeText(s))

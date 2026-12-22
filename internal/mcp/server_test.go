@@ -1338,8 +1338,9 @@ func TestPhase5_MCPExplainJobAndListEventsRespectTitleModeAndReadAudit(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = store.Propose(core.ProposeInput{
 		Title:        "Secret Proposal Check",
 		Command:      "TOKEN=proposal_secret_777 /usr/bin/true",
@@ -1351,6 +1352,7 @@ func TestPhase5_MCPExplainJobAndListEventsRespectTitleModeAndReadAudit(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	now := time.Now().UTC().Add(1 * time.Second)
 
 	sched, err := core.NewCronSchedule("0 9 15 * 1", "UTC")
 	if err != nil {
@@ -1402,7 +1404,7 @@ func TestPhase5_MCPExplainJobAndListEventsRespectTitleModeAndReadAudit(t *testin
 	if expl.Title != "pg_dump (+3 args)" || strings.Contains(expl.Title, "cron_secret_888") {
 		t.Fatalf("P-6/THR-02: explain_job did not honor program title mode: %+v", expl)
 	}
-	if len(expl.NextRuns) == 0 || !strings.Contains(strings.Join(expl.Schedule.SemanticsNotes, "\n"), "OR when both day-of-month and day-of-week") {
+	if len(expl.NextRuns) == 0 || !strings.Contains(strings.Join(expl.Schedule.SemanticsNotes, "\n"), "Vixie cron OR semantics") {
 		t.Fatalf("P-6: explain_job missing expected next_runs or Vixie OR note: %+v", expl)
 	}
 
@@ -1541,5 +1543,65 @@ func TestAuditFix_L3_MCPReadAuditRecordsActualOutcome(t *testing.T) {
 	}
 	if _, err := core.VerifySecurityAuditLog(auditPath); err != nil {
 		t.Fatalf("L-3: audit chain verify failed: %v", err)
+	}
+}
+
+func TestAuditFix_M6_MCPListEventsCursorPagination(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var runs []core.RunRecord
+	for i := 0; i < 15; i++ {
+		end := now.Add(-time.Duration(20-i) * time.Minute)
+		runs = append(runs, core.RunRecord{
+			Start:   end.Add(-5 * time.Second),
+			End:     &end,
+			Outcome: core.RunOutcomeSuccess,
+		})
+	}
+	loader := core.NewProviderLoader([]core.JobProvider{
+		preV030MockProvider{
+			name: "systemd",
+			res: core.ProviderResult{
+				Jobs: []core.JobSpec{{
+					SchemaVersion: core.CurrentJobSpecSchemaVersion,
+					Source:        "systemd",
+					ID:            "user:pager.timer",
+					Title:         "pager.timer",
+					RecentRuns:    runs,
+				}},
+			},
+		},
+	})
+	srv := NewServer(Options{
+		Version: "0.3.0-test",
+		Loader:  loader,
+		NowFn:   func() time.Time { return now },
+	})
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	seen := make(map[string]int)
+	cursor := ""
+	for page := 0; page < 10; page++ {
+		args := map[string]any{
+			"since": now.Add(-1 * time.Hour).Format(time.RFC3339),
+			"limit": 4,
+		}
+		if cursor != "" {
+			args["cursor"] = cursor
+		}
+		out := callToolJSON[ListEventsOutput](t, sess, "list_events", args)
+		for _, ev := range out.Events {
+			seen[ev.EventID]++
+			if seen[ev.EventID] > 1 {
+				t.Fatalf("M-6 MCP: duplicate event %s on page %d", ev.EventID, page)
+			}
+		}
+		cursor = out.NextCursor
+		if !out.HasMore {
+			break
+		}
+	}
+	if len(seen) != 15 {
+		t.Fatalf("M-6 MCP: expected all 15 events exactly once, got %d", len(seen))
 	}
 }

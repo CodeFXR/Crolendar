@@ -83,19 +83,39 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 	var notes []string
 	var warnings []string
 
+	labelLower := strings.ToLower(strings.TrimSpace(job.ScheduleLabel))
 	switch job.Schedule.Kind {
 	case ScheduleCron:
-		if cronHasDOMAndDOWRestriction(job.RawSchedule) {
-			notes = append(notes, "5-field Vixie cron uses OR when both day-of-month and day-of-week are restricted (fires if either matches).")
+		if cronScheduleUsesVixieOR(job.Schedule) {
+			notes = append(notes, "Crolendar's schedule engine applies 5-field Vixie cron OR semantics because both day-of-month and day-of-week are restricted (fires if either matches).")
 		}
-		notes = append(notes, "Evaluated in job timezone ("+tzDisplay+"); DST spring-forward gaps are skipped and fall-back folds take the earlier instant.")
+		notes = append(notes, "Crolendar's schedule engine computes upcoming runs in job timezone ("+tzDisplay+"), skipping DST spring-forward gaps and taking the earlier instant on fall-back folds (actual cron/Kubernetes scheduler DST handling can differ).")
 	case ScheduleCalendar:
-		notes = append(notes, "systemd OnCalendar schedule evaluated in job timezone ("+tzDisplay+"); DST gaps are skipped and fall-back folds take the earlier instant.")
+		notes = append(notes, "Crolendar's schedule engine computes systemd OnCalendar runs in job timezone ("+tzDisplay+"), skipping DST spring-forward gaps and taking the earlier instant on fall-back folds (actual systemd DST handling can differ).")
+		if strings.Contains(labelLower, "+ monotonic") || len(job.Schedule.Instants) > 0 {
+			notes = append(notes, "Timer also defines monotonic trigger(s) (relative to boot, activation, or last run); Crolendar projects the calendar rule plus the single next monotonic instant reported by systemd, not future runtime-dependent monotonic firings.")
+		}
 	case ScheduleOnce:
-		notes = append(notes, "One-shot schedule with fixed instant(s); will not repeat after its scheduled instant(s) pass.")
+		if strings.Contains(labelLower, "monotonic") {
+			notes = append(notes, "Monotonic systemd timer (relative to boot, activation, or last run). Crolendar can only project the single next elapse instant reported by systemd; subsequent runs depend on runtime trigger events and may repeat.")
+		} else {
+			notes = append(notes, "One-shot schedule with fixed instant(s); Crolendar computes no additional runs after its scheduled instant(s) pass.")
+		}
 	default:
-		notes = append(notes, "No calendar/cron wall-clock schedule available (for example, monotonic boot/idle timer or unparseable schedule expression).")
-		warnings = append(warnings, "Job has no computed wall-clock occurrences.")
+		switch {
+		case strings.Contains(labelLower, "(inactive)") || strings.HasSuffix(labelLower, "inactive"):
+			notes = append(notes, "Timer is inactive; Crolendar computes no upcoming runs until the timer is started or enabled.")
+			warnings = append(warnings, "Timer is currently inactive.")
+		case strings.Contains(labelLower, "no next run"):
+			notes = append(notes, "Timer is active/armed with no next elapse time currently reported by systemd.")
+			warnings = append(warnings, "Timer has no next elapse time reported.")
+		case strings.Contains(labelLower, "monotonic"):
+			notes = append(notes, "Monotonic systemd timer with no next elapse time reported yet (relative to boot or unit activation rather than a wall-clock calendar).")
+			warnings = append(warnings, "Job has no computed wall-clock occurrences.")
+		default:
+			notes = append(notes, "No computable wall-clock schedule available (unparseable or non-calendar schedule expression).")
+			warnings = append(warnings, "Job has no computed wall-clock occurrences.")
+		}
 	}
 
 	if job.Suspended {
@@ -159,13 +179,13 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 	}
 }
 
-func cronHasDOMAndDOWRestriction(raw string) bool {
-	fields := strings.Fields(strings.TrimSpace(raw))
-	if len(fields) != 5 {
-		return false
+func cronScheduleUsesVixieOR(s Schedule) bool {
+	for _, r := range s.resolvedRules() {
+		if r.mode == matchVixieOR && !r.domWild && !r.dowWild {
+			return true
+		}
 	}
-	dom, dow := fields[2], fields[4]
-	return dom != "*" && dom != "?" && dow != "*" && dow != "?"
+	return false
 }
 
 func explainRunHistory(job JobSpec, histSummary HistorySummary) (RunHistoryExplanation, []string) {
@@ -226,6 +246,11 @@ func explainRunHistory(job JobSpec, histSummary HistorySummary) (RunHistoryExpla
 	case expl.LastRun != nil && expl.LastRun.Outcome == RunOutcomeFailure:
 		expl.HealthSummary = fmt.Sprintf("Degraded: latest run failed (%d failure(s) in %d recent run(s)).", expl.FailureCount, expl.TotalRecentRuns)
 		warns = append(warns, fmt.Sprintf("Latest recorded run failed (%d/%d recent failures).", expl.FailureCount, expl.TotalRecentRuns))
+	case expl.LastRun != nil && expl.LastRun.Outcome == RunOutcomeUnknown && expl.FailureCount > 0:
+		expl.HealthSummary = fmt.Sprintf("Uncertain: latest run outcome is unknown, with %d earlier failure(s) in %d recent run(s).", expl.FailureCount, expl.TotalRecentRuns)
+		warns = append(warns, fmt.Sprintf("Latest recorded run outcome is unknown after %d earlier failure(s).", expl.FailureCount))
+	case expl.LastRun != nil && expl.LastRun.Outcome == RunOutcomeUnknown:
+		expl.HealthSummary = fmt.Sprintf("Uncertain: latest run outcome is unknown (%d unknown, %d succeeded in %d recent run(s)).", expl.UnknownCount, expl.SuccessCount, expl.TotalRecentRuns)
 	case expl.FailureCount > 0:
 		expl.HealthSummary = fmt.Sprintf("Recovered: latest run succeeded, with %d earlier failure(s) in %d recent run(s).", expl.FailureCount, expl.TotalRecentRuns)
 	case expl.UnknownCount == expl.TotalRecentRuns:
