@@ -23,9 +23,9 @@
 
 ---
 
-Crolendar puts scheduled jobs from `cron`, `systemd`, Kubernetes, and remote SSH hosts onto one terminal timeline, with an interactive hash-bound Export Bridge (`propose -> approve -> create`). See interactive demos and full docs at **[crolendar.codefxr.com](https://crolendar.codefxr.com)**.
+Crolendar puts scheduled jobs from `cron`, `systemd`, `anacron`, `at`, Kubernetes, and remote SSH hosts onto one terminal timeline, with an interactive hash-bound Export Bridge (`propose -> approve -> create`). See interactive demos and full docs at **[crolendar.codefxr.com](https://crolendar.codefxr.com)**.
 
-- **Cron & systemd** — local crontab (`CRON_TZ`) and timers with `journald` run history.
+- **Cron, systemd, anacron & at** — local crontab (`CRON_TZ`), systemd timers, `anacron` (`anacrontab` + `/var/spool/anacron` projection), and one-shot `at` queues (`atq`-only, never `at -c`) with `journald` run history for `cron`, `systemd`, and `anacron`.
 - **SSH remotes** — read-only via `crolendar-core --dump` over OpenSSH (`BatchMode=yes`, strict `known_hosts`).
 - **Kubernetes** — read-only `batch/v1` `CronJobs` and `Jobs` via kubeconfig (nothing installed on cluster nodes).
 - **Export Bridge** — hash-bound native `systemd` timers, `crontab` blocks, or local `k8s_yaml` requiring interactive terminal confirmation (`crolendar mcp` cannot approve). No daemon or executor.

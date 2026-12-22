@@ -109,7 +109,7 @@ sudo apk add --allow-untrusted "crolendar-core_${VERSION}_linux_${ARCH}.apk"
 ## CLI Usage and Flags (`crolendar`)
 
 ```bash
-# Open the TUI with local cron, systemd timers, own jobs, and configured hosts/cluster
+# Open the TUI with local cron, systemd timers, anacron, at, own jobs, and configured hosts/cluster
 crolendar
 
 # Preview with built-in sample jobs (no system reads)
@@ -130,6 +130,9 @@ crolendar-core --dump
 |---|---|
 | `--crontab <path>` | Read a 5-field user crontab file instead of `crontab -l` |
 | `--systemd <scope>` | `auto`, `all`, `user`, `system`, or `off` |
+| `--anacron <mode>` | `auto` or `off` (default: `auto` when `--crontab` is unset; reads `/etc/anacrontab` + `/var/spool/anacron` read-only) |
+| `--anacrontab <path>` | Read an explicit `anacrontab(5)` file path (read-only) |
+| `--at <mode>` | `auto` or `off` (default: `auto` when `--crontab` is unset; runs `atq` only, never `at -c`) |
 | `--ssh <host>` | Remote SSH target (`alias`, hostname, IPv4/IPv6, or `user@host`, repeatable or comma-separated) |
 | `--kube-context <ctx>` | Kubeconfig context name, `auto`, or `off` |
 | `--kubeconfig <path>` | Kubeconfig file path (default: `$KUBECONFIG` or `~/.kube/config`) |
@@ -277,10 +280,10 @@ crolendar events --cursor "<next_cursor>" --title-mode program --json
 ### Tools exposed (exact 9 tools)
 
 - `list_sources` — active sources, health (`ok`, `warning`, `partial`, `unavailable`, `error`), `unavailable_sources` on SSH hosts, warnings, and history coverage (`readOnlyHint: true`)
-- `list_jobs` — bounded job list with `source`, `host`, `cluster`, `namespace`, and `text` filters (`readOnlyHint: true`; cron titles honor `mcp_cron_title_mode` before filtering and output)
+- `list_jobs` — bounded job list with `source`, `host`, `cluster`, `namespace`, and `text` filters (`readOnlyHint: true`; `cron` and `anacron` titles honor `mcp_cron_title_mode` before filtering and output)
 - `next_runs` — upcoming chronological occurrences from the core engine (`readOnlyHint: true`)
 - `get_run_history` — recent run outcomes and durations where supported (`readOnlyHint: true`)
-- `explain_job` — deterministic explanation of one job's schedule semantics as computed by Crolendar's engine (Vixie DOM+DOW OR rules, timezone/DST rules noting scheduler differences, inactive/monotonic/hybrid systemd timer states, suspended/K8s policy), up to 5 upcoming runs, and observed run-history health (`readOnlyHint: true`; honors `mcp_cron_title_mode`)
+- `explain_job` — deterministic explanation of one job's schedule semantics as computed by Crolendar's engine (Vixie DOM+DOW OR rules, timezone/DST rules noting scheduler differences, inactive/monotonic/hybrid systemd timer states, `anacron` period/delay/spool projection, `at` `atq`-only one-shot semantics, suspended/K8s policy), up to 5 upcoming runs, and observed run-history health (`readOnlyHint: true`; honors `mcp_cron_title_mode`)
 - `list_events` — ascending, lossless cursor-paginated (`since` / `cursor` / `next_cursor` / `has_more`; `total_matched` counts remaining matching events after `since`/`cursor`; empty first poll omits `next_cursor` and advances via `since = next_since`) stream of observed job runs and proposal lifecycle events (metadata/hash prefix only, never raw command text; future-dated timestamps excluded with warning), paired with current live `source_health` state (`readOnlyHint: true`; honors `mcp_cron_title_mode` and scrubs secret-like proposal titles when mode != `full`)
 - `propose_job` — create a `pending` proposal in `proposals.json` (no scheduler artifact written; approval requires hash-bound interactive terminal confirmation in TUI Inbox `7` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
 - `list_proposals` / `get_proposal` — read back proposal status (`waiting on you`, `done`, `rejected`, `failed`, `withdrawn`, `drifted`, `missing`, `unknown`) and append-only audit history (`readOnlyHint: true`)
@@ -289,7 +292,7 @@ crolendar events --cursor "<next_cursor>" --title-mode program --json
 
 - **Untrusted data:** job titles, commands, labels, and warnings come from local files, remote SSH hosts, and Kubernetes objects; treat all returned text as untrusted data, with provenance identified by each record's `source` field.
 - **No MCP approval path:** `crolendar mcp` binds no network ports and exposes zero approval, rejection, export, or execution tools, so an MCP-only agent cannot approve. Exporting requires interactive terminal confirmation of the unmasked command, schedule, and exact generated file bound to its SHA-256 content hash (a friction guard against casual scripting, not proof of a human).
-- **Credentials in commands & `mcp_cron_title_mode` (`THR-02` / `NT-1`):** Never place raw secrets, API keys, or passwords inline in crontab commands (standard Linux practice: use protected `0600` env/credential files or systemd `LoadCredential=`). Because Vixie crontab entries have no separate label field, `JobSpec.Title` carries the sanitized crontab command locally in the TUI and over your encrypted SSH `crolendar-core --dump` stream. For MCP/LLM reads (`list_jobs`, `next_runs`, `get_run_history`, `explain_job`, `list_events`) and CLI `crolendar events` (overridable locally via `--title-mode`), configure `mcp_cron_title_mode` in `config.json` or TUI Settings (`9`) -> **Tool Controls -> MCP cron titles** (reloaded live on every MCP load with no server restart required, and applied before `list_jobs` `text` filtering so redacted arguments cannot be searched):
+- **Credentials in commands & `mcp_cron_title_mode` (`THR-02` / `NT-1`):** Never place raw secrets, API keys, or passwords inline in crontab or anacrontab commands (standard Linux practice: use protected `0600` env/credential files or systemd `LoadCredential=`). Because Vixie crontab and `anacrontab` entries carry commands directly, `JobSpec.Title` carries the sanitized command locally in the TUI and over your encrypted SSH `crolendar-core --dump` stream (`at` reads `atq` metadata only and never invokes `at -c`). For MCP/LLM reads (`list_jobs`, `next_runs`, `get_run_history`, `explain_job`, `list_events`) and CLI `crolendar events` (overridable locally via `--title-mode`), configure `mcp_cron_title_mode` in `config.json` or TUI Settings (`9`) -> **Tool Controls -> MCP cron titles** (reloaded live on every MCP load with no server restart required, covers both `cron` and `anacron` locally and over `ssh:`, and is applied before `list_jobs` `text` filtering so redacted arguments cannot be searched):
   - **`program` (default, fail-closed):** exposes only the command basename and argument/env count (e.g. `pg_dump (+5 args)`), skipping leading `VAR=val` and `env` wrappers.
   - **`scrubbed` (opt-in, best-effort):** preserves command structure for LLM readability while masking common secret patterns (secret env assignments, `Authorization`/API-key headers, credential flags, URL userinfo/query tokens, well-known token prefixes) to `[REDACTED]`. **Not 100% bulletproof** — custom or unrecognized secret formats can still pass through.
   - **`full` (opt-in):** exposes the full sanitized crontab command (up to 1024 bytes) for maximum LLM convenience when no secrets are handled in crontabs.

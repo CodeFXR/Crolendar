@@ -36,7 +36,7 @@ Instructions for coding agents working *on* this repository. (For agents *using*
   - `internal/mcp` — stdio-only MCP server (9 tools)
   - `internal/k8s` — read-only Kubernetes `batch/v1` `CronJobs`/`Jobs` adapter
 - **Single occurrence engine:** `JobSpec` is declarative data evaluated exclusively by `internal/core/schedule.go`. Decision B evaluates occurrences in the job's timezone and projects them into the viewer's timezone.
-- **Isolated providers:** All sources (`cron`, `systemd`, `crolendar`, `ssh:<host>`, `k8s:<ctx>`) run behind `core.ProviderLoader` with hard per-provider deadlines (`5s`), panic recovery, and last-known retention (`TR-4`) on transient failure.
+- **Isolated providers:** All sources (`cron`, `systemd`, `anacron`, `at`, `crolendar`, `ssh:<host>`, `k8s:<ctx>`) run behind `core.ProviderLoader` with hard per-provider deadlines (`5s`), panic recovery, and last-known retention (`TR-4`) on transient failure. `anacron` reads `anacrontab(5)` + `/var/spool/anacron` strictly read-only (`O_NOFOLLOW|O_NONBLOCK`); `at` runs `atq` ONLY (never `at -c`, enforced by AST guard).
 - **Embedded skill single source of truth:** `skills/crolendar/SKILL.md` is embedded via `//go:embed` in `skills/embed.go` and consumed by `cmd/crolendar/cli_skill.go`. Never duplicate it as a Go string literal.
 
 ## Hard Guardrails — Do Not Cross, Do Not "Improve" Away
