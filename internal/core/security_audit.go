@@ -25,9 +25,10 @@ const (
 	SecurityAuditSchemaVersion = 1
 
 	securityAuditFilename     = "security_audit.jsonl"
-	maxSecurityAuditBytes     = 1 << 20 // 1 MiB per file (rotates to .1)
-	maxSecurityAuditLineBytes = 4096    // hard cap on one encoded JSONL record
-	maxSecurityAuditTailBytes = 16384   // bounded tail read for hash-chain continuation
+	maxSecurityAuditBytes     = 1 << 20               // 1 MiB per file (rotates to .1)
+	maxSecurityAuditLineBytes = 4096                  // hard cap on one encoded JSONL record
+	maxSecurityAuditTailBytes = 16384                 // bounded tail read for hash-chain continuation
+	maxSecurityAuditSeq       = (uint64(1) << 53) - 1 // sanity bound against forged u64-max tails (M-3)
 
 	// SecurityAuditGenesisPrevHash is the prev_hash sentinel for sequence 1.
 	SecurityAuditGenesisPrevHash = "genesis"
@@ -69,6 +70,7 @@ const (
 // Stable Wave 0 application event catalog.
 const (
 	AuditEventLogRotated              = "audit.log_rotated"
+	AuditEventTailRecovered           = "audit.tail_recovered"
 	AuditEventProposalCreated         = "proposal.created"
 	AuditEventProposalApproved        = "proposal.approved"
 	AuditEventProposalExported        = "proposal.exported"
@@ -92,6 +94,7 @@ type auditEventPolicy struct {
 
 var securityAuditCatalog = map[string]auditEventPolicy{
 	AuditEventLogRotated:              {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
+	AuditEventTailRecovered:           {AuditRequired: true, DefaultSeverity: AuditSeverityWarn},
 	AuditEventProposalCreated:         {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
 	AuditEventProposalApproved:        {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
 	AuditEventProposalExported:        {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
@@ -259,23 +262,39 @@ func (l *SecurityAuditLogger) recordErr(code string, schemaErr bool) {
 	l.lastErrorCode.Store(code)
 }
 
+// Path returns the resolved security_audit.jsonl path targeted by this logger.
+func (l *SecurityAuditLogger) Path() (string, error) {
+	if l == nil {
+		return "", errors.New("security audit logger is nil")
+	}
+	return ResolveSecurityAuditPath(l.pathOverride)
+}
+
 // Emit validates, sanitizes, chains, and durably appends one Wave 0 security
-// audit event. Returns a safe bounded error code if persistence failed, while
+// audit event. Returns a safe bounded error if persistence failed, while
 // updating non-recursive health counters.
 func (l *SecurityAuditLogger) Emit(in SecurityAuditInput) error {
+	_, err := l.EmitWithResult(in)
+	return err
+}
+
+// EmitWithResult validates, sanitizes, chains, and durably appends one Wave 0
+// security audit event and returns the persisted record (including assigned Seq
+// and EntryHash) for intent-to-completion correlation.
+func (l *SecurityAuditLogger) EmitWithResult(in SecurityAuditInput) (SecurityAuditRecord, error) {
 	if l == nil {
-		return errors.New("security audit logger is nil")
+		return SecurityAuditRecord{}, errors.New("security audit logger is nil")
 	}
 	path, err := ResolveSecurityAuditPath(l.pathOverride)
 	if err != nil {
 		l.recordErr("path_resolve_failed", false)
-		return fmt.Errorf("resolve security audit path: %w", err)
+		return SecurityAuditRecord{}, fmt.Errorf("resolve security audit path: %w", err)
 	}
 
 	rec, err := l.prepareRecord(in)
 	if err != nil {
 		l.recordErr("schema_invalid", true)
-		return err
+		return SecurityAuditRecord{}, err
 	}
 
 	l.mu.Lock()
@@ -285,12 +304,13 @@ func (l *SecurityAuditLogger) Emit(in SecurityAuditInput) error {
 	if maxBytes <= 0 {
 		maxBytes = maxSecurityAuditBytes
 	}
-	if err := l.appendChained(path, rec, maxBytes); err != nil {
+	persisted, err := l.appendChained(path, rec, maxBytes)
+	if err != nil {
 		l.recordErr(classifyAuditSinkError(err), false)
-		return err
+		return SecurityAuditRecord{}, err
 	}
 	l.written.Add(1)
-	return nil
+	return persisted, nil
 }
 
 func (l *SecurityAuditLogger) prepareRecord(in SecurityAuditInput) (SecurityAuditRecord, error) {
@@ -445,27 +465,187 @@ func buildSecurityAuditRotationTombstone(backupName string, prevBytes int64, seq
 	return finalizeSecurityAuditLine(tomb, seq, prevHash)
 }
 
-func parseLastChainState(tail []byte) (lastSeq uint64, lastHash string, ok bool, err error) {
-	trimmed := bytes.TrimSpace(tail)
-	if len(trimmed) == 0 {
-		return 0, SecurityAuditGenesisPrevHash, false, nil
+func buildSecurityAuditTailRecovery(seq uint64, prevHash string, now time.Time, osUser string) (SecurityAuditRecord, []byte, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
 	}
-	lines := bytes.Split(trimmed, []byte("\n"))
+	if osUser == "" {
+		osUser = "unknown"
+	}
+	rec := SecurityAuditRecord{
+		SchemaVersion:    SecurityAuditSchemaVersion,
+		EventID:          newSecurityAuditEventID(),
+		Timestamp:        now.Format(time.RFC3339Nano),
+		Event:            AuditEventTailRecovered,
+		Severity:         AuditSeverityWarn,
+		Outcome:          AuditOutcomeSuccess,
+		SecurityRelevant: true,
+		AuditRequired:    true,
+		Channel:          AuditChannelSystem,
+		OSUser:           osUser,
+		ReasonCode:       "torn_tail_truncated",
+	}
+	return finalizeSecurityAuditLine(rec, seq, prevHash)
+}
+
+type securityAuditTailState struct {
+	lastSeq             uint64
+	lastHash            string
+	hasRecords          bool
+	needsLeadingNewline bool
+	torn                bool
+	truncateToSize      int64
+}
+
+func validateTailAuditRecord(line []byte) (SecurityAuditRecord, error) {
+	var rec SecurityAuditRecord
+	if err := decodeStrictSecurityAuditRecord(line, &rec); err != nil {
+		return SecurityAuditRecord{}, fmt.Errorf("existing security audit tail is corrupt: %w", err)
+	}
+	if err := validateSecurityAuditRecordSemantics(rec); err != nil {
+		return SecurityAuditRecord{}, fmt.Errorf("existing security audit tail is corrupt: %w", err)
+	}
+	wantHash, err := computeExpectedEntryHash(rec)
+	if err != nil {
+		return SecurityAuditRecord{}, fmt.Errorf("existing security audit tail is corrupt: %w", err)
+	}
+	if rec.EntryHash != wantHash {
+		return SecurityAuditRecord{}, errors.New("existing security audit tail is corrupt: entry_hash mismatch")
+	}
+	return rec, nil
+}
+
+func findLastNonEmptyLine(buf []byte) []byte {
+	lines := bytes.Split(buf, []byte("\n"))
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := bytes.TrimSpace(lines[i])
-		if len(line) == 0 {
-			continue
+		if len(line) > 0 {
+			return line
 		}
-		var rec SecurityAuditRecord
-		if err := decodeStrictSecurityAuditRecord(line, &rec); err != nil {
-			return 0, "", false, fmt.Errorf("existing security audit tail is corrupt: %w", err)
-		}
-		if rec.Seq == 0 || !isValidSHA256Hex(rec.EntryHash) {
-			return 0, "", false, errors.New("existing security audit tail has invalid chain fields")
-		}
-		return rec.Seq, rec.EntryHash, true, nil
 	}
-	return 0, SecurityAuditGenesisPrevHash, false, nil
+	return nil
+}
+
+// inspectSecurityAuditTail validates the tail of an audit file before chaining
+// onto it (M-3):
+//   - Complete newline-terminated lines must decode strictly, satisfy semantics
+//     (including seq < maxSecurityAuditSeq), and match recomputed entry_hash.
+//   - A valid final line missing its trailing newline sets needsLeadingNewline.
+//   - A syntactically incomplete trailing line (torn partial write after a crash)
+//     sets torn=true with truncateToSize pointing to the last intact newline,
+//     after verifying the preceding complete record.
+//   - Complete-but-forged JSON records (e.g. seq=2^64-1 or tampered entry_hash,
+//     with or without trailing newline) are refused loudly as corrupt.
+func inspectSecurityAuditTail(tail []byte, fileSize int64) (securityAuditTailState, error) {
+	if fileSize == 0 || len(tail) == 0 {
+		return securityAuditTailState{lastHash: SecurityAuditGenesisPrevHash}, nil
+	}
+	baseOffset := fileSize - int64(len(tail))
+	if len(bytes.TrimSpace(tail)) == 0 {
+		if baseOffset == 0 {
+			return securityAuditTailState{lastHash: SecurityAuditGenesisPrevHash}, nil
+		}
+		return securityAuditTailState{}, errors.New("existing security audit tail is corrupt: blank tail window")
+	}
+
+	if tail[len(tail)-1] == '\n' {
+		lastLine := findLastNonEmptyLine(tail)
+		if len(lastLine) == 0 {
+			return securityAuditTailState{lastHash: SecurityAuditGenesisPrevHash}, nil
+		}
+		rec, err := validateTailAuditRecord(lastLine)
+		if err != nil {
+			return securityAuditTailState{}, err
+		}
+		return securityAuditTailState{
+			lastSeq:    rec.Seq,
+			lastHash:   rec.EntryHash,
+			hasRecords: true,
+		}, nil
+	}
+
+	// File does not end with a newline.
+	lastNL := bytes.LastIndexByte(tail, '\n')
+	var finalSeg []byte
+	if lastNL >= 0 {
+		finalSeg = tail[lastNL+1:]
+	} else {
+		finalSeg = tail
+	}
+	finalTrim := bytes.TrimSpace(finalSeg)
+
+	if len(finalTrim) == 0 {
+		// Trailing horizontal whitespace after the last newline.
+		prevLine := findLastNonEmptyLine(tail[:lastNL])
+		if len(prevLine) == 0 {
+			if baseOffset == 0 {
+				return securityAuditTailState{lastHash: SecurityAuditGenesisPrevHash}, nil
+			}
+			return securityAuditTailState{}, errors.New("existing security audit tail is corrupt: missing preceding record")
+		}
+		rec, err := validateTailAuditRecord(prevLine)
+		if err != nil {
+			return securityAuditTailState{}, err
+		}
+		return securityAuditTailState{
+			lastSeq:             rec.Seq,
+			lastHash:            rec.EntryHash,
+			hasRecords:          true,
+			needsLeadingNewline: true,
+		}, nil
+	}
+
+	// If the trailing non-newline-terminated line is a valid complete record,
+	// normalize by prepending a newline before the next append.
+	if rec, err := validateTailAuditRecord(finalTrim); err == nil {
+		return securityAuditTailState{
+			lastSeq:             rec.Seq,
+			lastHash:            rec.EntryHash,
+			hasRecords:          true,
+			needsLeadingNewline: true,
+		}, nil
+	} else if json.Valid(finalTrim) {
+		// Syntactically complete JSON that failed semantics or hash checks is a
+		// forged/tampered record, never a torn write.
+		return securityAuditTailState{}, err
+	}
+
+	// Syntactically incomplete trailing segment: treat as torn partial write
+	// only if it fits within one audit line cap.
+	if len(finalSeg) > maxSecurityAuditLineBytes || (lastNL == -1 && baseOffset > 0) {
+		return securityAuditTailState{}, errors.New("existing security audit tail is corrupt: oversized unterminated line")
+	}
+	if lastNL == -1 {
+		return securityAuditTailState{
+			lastHash:       SecurityAuditGenesisPrevHash,
+			torn:           true,
+			truncateToSize: 0,
+		}, nil
+	}
+	prevLine := findLastNonEmptyLine(tail[:lastNL])
+	if len(prevLine) == 0 {
+		if baseOffset == 0 {
+			return securityAuditTailState{
+				lastHash:       SecurityAuditGenesisPrevHash,
+				torn:           true,
+				truncateToSize: 0,
+			}, nil
+		}
+		return securityAuditTailState{}, errors.New("existing security audit tail is corrupt: missing intact record before torn tail")
+	}
+	prevRec, err := validateTailAuditRecord(prevLine)
+	if err != nil {
+		return securityAuditTailState{}, err
+	}
+	return securityAuditTailState{
+		lastSeq:        prevRec.Seq,
+		lastHash:       prevRec.EntryHash,
+		hasRecords:     true,
+		torn:           true,
+		truncateToSize: baseOffset + int64(lastNL) + 1,
+	}, nil
 }
 
 // SecurityAuditVerifyResult summarizes a read-only hash-chain verification run.
@@ -606,8 +786,8 @@ func validateSecurityAuditRecordSemantics(rec SecurityAuditRecord) error {
 	if !strings.HasPrefix(rec.EventID, "sec-") || len(rec.EventID) < 12 {
 		return errors.New("invalid event_id")
 	}
-	if rec.Seq == 0 {
-		return errors.New("seq must be >= 1")
+	if rec.Seq == 0 || rec.Seq >= maxSecurityAuditSeq {
+		return fmt.Errorf("seq %d out of valid range [1, %d)", rec.Seq, maxSecurityAuditSeq)
 	}
 	if _, err := time.Parse(time.RFC3339Nano, rec.Timestamp); err != nil {
 		return errors.New("invalid UTC RFC3339 timestamp")
@@ -664,7 +844,7 @@ func computeExpectedEntryHash(rec SecurityAuditRecord) (string, error) {
 }
 
 func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := openAuditFileReadOnlyNonBlock(path)
 	if err != nil {
 		return nil, err
 	}
@@ -840,6 +1020,8 @@ func classifyAuditSinkError(err error) string {
 	switch {
 	case strings.Contains(msg, "symlink"):
 		return "symlink_refused"
+	case strings.Contains(msg, "non-regular") || strings.Contains(msg, "fifo"):
+		return "non_regular_refused"
 	case strings.Contains(msg, "group") || strings.Contains(msg, "world") || strings.Contains(msg, "owned"):
 		return "mode_or_owner_refused"
 	case strings.Contains(msg, "timed out"):

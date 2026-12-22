@@ -3,7 +3,6 @@ package core
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 )
 
@@ -63,7 +62,11 @@ func (s *AppState) AttachConfigStore(store *ConfigStore) {
 	s.ConfigStore = store
 	defer func() {
 		if s.ConfigLoadFailed && store.Path() != "" {
-			_ = NewSecurityAuditLogger(filepath.Join(filepath.Dir(store.Path()), securityAuditFilename)).Emit(SecurityAuditInput{
+			auditLogger := DefaultSecurityAuditLogger()
+			if s.ProposalStore != nil && s.ProposalStore.AuditLogger() != nil {
+				auditLogger = s.ProposalStore.AuditLogger()
+			}
+			_ = auditLogger.Emit(SecurityAuditInput{
 				Event:      AuditEventConfigWritePaused,
 				Outcome:    AuditOutcomeDenied,
 				Channel:    AuditChannelTUI,
@@ -242,8 +245,8 @@ func (s AppState) HostLabel(source string) string {
 // attaching the local journald history enricher (which quietly reports unavailable when absent: J-1).
 func (s *AppState) RebuildProviders() error {
 	prevProviders := s.Providers
-	var auditLogger *SecurityAuditLogger
-	if s.ProposalStore != nil {
+	auditLogger := DefaultSecurityAuditLogger()
+	if s.ProposalStore != nil && s.ProposalStore.AuditLogger() != nil {
 		auditLogger = s.ProposalStore.AuditLogger()
 	}
 	providers, err := BuildProvidersWithOptions(ProviderBuildOptions{

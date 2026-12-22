@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/CodeFXR/Crolendar/internal/core"
 )
 
 func TestAuditM3M4_CLISanitizationAndInteractiveConfirm(t *testing.T) {
@@ -294,11 +296,17 @@ func TestRC1_T03_CLIPromptsIncludeK8sMetaSetK8sContextAndPreviewError(t *testing
 }
 
 func TestDreadLedgerWave0_AuditVerifyCLIAndTTYDenialLogging(t *testing.T) {
-	dir := t.TempDir()
-	propPath := filepath.Join(dir, "proposals.json")
-	auditPath := filepath.Join(dir, "security_audit.jsonl")
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	propDir := t.TempDir()
+	propPath := filepath.Join(propDir, "proposals.json")
+	auditPath, err := core.ResolveSecurityAuditPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	// 1. Propose a job via CLI -> writes proposal.created to sibling security_audit.jsonl.
+	// 1. Propose a job via CLI with a split --proposals directory -> writes
+	// proposal.created to the single canonical XDG security_audit.jsonl (M-5).
 	var out, errBuf bytes.Buffer
 	rc := RunSubcommandWithOptions(context.Background(), "crolendar", "propose", []string{
 		"--proposals", propPath,
@@ -306,7 +314,7 @@ func TestDreadLedgerWave0_AuditVerifyCLIAndTTYDenialLogging(t *testing.T) {
 		"--command", "/usr/bin/true",
 		"--schedule", "0 4 * * *",
 		"--target", "k8s_yaml",
-		"--k8s-output", filepath.Join(dir, "job.yaml"),
+		"--k8s-output", filepath.Join(propDir, "job.yaml"),
 	}, IOOptions{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }})
 	if rc != 0 {
 		t.Fatalf("propose failed: rc=%d stderr=%s", rc, errBuf.String())

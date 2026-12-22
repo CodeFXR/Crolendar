@@ -11,97 +11,177 @@ import (
 	"time"
 )
 
-func (l *SecurityAuditLogger) appendChained(path string, rec SecurityAuditRecord, maxBytes int64) error {
+func openAuditFileReadOnlyNonBlock(path string) (*os.File, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, errors.New("refusing symlink or non-regular security audit file")
+	}
+	return os.Open(path)
+}
+
+func readNonUnixAuditTail(path string) (tail []byte, size int64, exists bool, err error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, false, nil
+		}
+		return nil, 0, false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, 0, false, errors.New("refusing symlink or non-regular security audit file")
+	}
+	size = info.Size()
+	if size == 0 {
+		return nil, 0, true, nil
+	}
+	rf, err := os.Open(path)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer rf.Close()
+	start := int64(0)
+	if size > maxSecurityAuditTailBytes {
+		start = size - maxSecurityAuditTailBytes
+	}
+	if _, err := rf.Seek(start, io.SeekStart); err != nil {
+		return nil, 0, false, err
+	}
+	tail, err = io.ReadAll(io.LimitReader(rf, maxSecurityAuditTailBytes))
+	if err != nil {
+		return nil, 0, false, err
+	}
+	return tail, size, true, nil
+}
+
+func (l *SecurityAuditLogger) appendChained(path string, rec SecurityAuditRecord, maxBytes int64) (SecurityAuditRecord, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create security audit directory: %w", err)
+		return SecurityAuditRecord{}, fmt.Errorf("create security audit directory: %w", err)
 	}
 	backupPath := path + ".1"
+	backupExists := false
+	var backupSize int64
 	if info, err := os.Lstat(backupPath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return errors.New("refusing symlink or non-regular security audit backup")
+			return SecurityAuditRecord{}, errors.New("refusing symlink or non-regular security audit backup")
 		}
+		backupExists = true
+		backupSize = info.Size()
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect security audit backup: %w", err)
+		return SecurityAuditRecord{}, fmt.Errorf("inspect security audit backup: %w", err)
 	}
 
-	var tail []byte
-	var existingSize int64
-	exists := false
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return errors.New("refusing symlink or non-regular security audit file")
-		}
-		exists = true
-		existingSize = info.Size()
-		if existingSize > 0 {
-			rf, rErr := os.Open(path)
-			if rErr != nil {
-				return fmt.Errorf("open security audit file: %w", rErr)
-			}
-			start := int64(0)
-			if existingSize > maxSecurityAuditTailBytes {
-				start = existingSize - maxSecurityAuditTailBytes
-			}
-			_, sErr := rf.Seek(start, io.SeekStart)
-			if sErr == nil {
-				tail, rErr = io.ReadAll(io.LimitReader(rf, maxSecurityAuditTailBytes))
-			}
-			_ = rf.Close()
-			if sErr != nil {
-				return fmt.Errorf("seek security audit tail: %w", sErr)
-			}
-			if rErr != nil {
-				return fmt.Errorf("read security audit tail: %w", rErr)
-			}
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect security audit file: %w", err)
+	tail, existingSize, exists, err := readNonUnixAuditTail(path)
+	if err != nil {
+		return SecurityAuditRecord{}, err
+	}
+	state, err := inspectSecurityAuditTail(tail, existingSize)
+	if err != nil {
+		return SecurityAuditRecord{}, err
 	}
 
-	lastSeq, lastHash, _, err := parseLastChainState(tail)
-	if err != nil {
-		return err
+	now := time.Now().UTC()
+	if l.nowFn != nil {
+		now = l.nowFn().UTC()
 	}
-	nextSeq := lastSeq + 1
-	_, candidateLine, err := finalizeSecurityAuditLine(rec, nextSeq, lastHash)
+
+	var prefixBytes []byte
+	lastSeq := state.lastSeq
+	lastHash := state.lastHash
+	recoveredTorn := false
+
+	if state.torn {
+		if err := os.Truncate(path, state.truncateToSize); err != nil {
+			return SecurityAuditRecord{}, fmt.Errorf("truncate torn security audit tail: %w", err)
+		}
+		existingSize = state.truncateToSize
+		state.needsLeadingNewline = false
+		recoveredTorn = true
+	}
+
+	if (!exists || existingSize == 0) && backupExists && backupSize > 0 {
+		bTail, bSize, _, bErr := readNonUnixAuditTail(backupPath)
+		if bErr != nil {
+			return SecurityAuditRecord{}, bErr
+		}
+		bState, bErr := inspectSecurityAuditTail(bTail, bSize)
+		if bErr != nil || bState.torn {
+			return SecurityAuditRecord{}, errors.New("security audit backup tail is corrupt")
+		}
+		if bState.hasRecords {
+			tombRec, tombLine, tErr := buildSecurityAuditRotationTombstone(filepath.Base(backupPath), bSize, bState.lastSeq+1, bState.lastHash, now, rec.OSUser)
+			if tErr != nil {
+				return SecurityAuditRecord{}, tErr
+			}
+			prefixBytes = append(prefixBytes, tombLine...)
+			lastSeq = tombRec.Seq
+			lastHash = tombRec.EntryHash
+		}
+	}
+
+	if recoveredTorn {
+		recovRec, recovLine, rErr := buildSecurityAuditTailRecovery(lastSeq+1, lastHash, now, rec.OSUser)
+		if rErr != nil {
+			return SecurityAuditRecord{}, rErr
+		}
+		prefixBytes = append(prefixBytes, recovLine...)
+		lastSeq = recovRec.Seq
+		lastHash = recovRec.EntryHash
+	}
+
+	finalRec, candidateLine, err := finalizeSecurityAuditLine(rec, lastSeq+1, lastHash)
 	if err != nil {
-		return err
+		return SecurityAuditRecord{}, err
 	}
 
 	var toWrite []byte
-	if exists && existingSize+int64(len(candidateLine)) > maxBytes {
-		now := time.Now().UTC()
-		if l.nowFn != nil {
-			now = l.nowFn().UTC()
+	if exists && existingSize > 0 && existingSize+int64(len(prefixBytes))+int64(len(candidateLine)) > maxBytes {
+		tombRec, tombLine, tErr := buildSecurityAuditRotationTombstone(filepath.Base(backupPath), existingSize, state.lastSeq+1, state.lastHash, now, rec.OSUser)
+		if tErr != nil {
+			return SecurityAuditRecord{}, tErr
 		}
-		tombRec, tombLine, err := buildSecurityAuditRotationTombstone(filepath.Base(backupPath), existingSize, nextSeq, lastHash, now, rec.OSUser)
+		curSeq := tombRec.Seq
+		curHash := tombRec.EntryHash
+		toWrite = append(toWrite, tombLine...)
+		if recoveredTorn {
+			recovRec, recovLine, rErr := buildSecurityAuditTailRecovery(curSeq+1, curHash, now, rec.OSUser)
+			if rErr != nil {
+				return SecurityAuditRecord{}, rErr
+			}
+			toWrite = append(toWrite, recovLine...)
+			curSeq = recovRec.Seq
+			curHash = recovRec.EntryHash
+		}
+		finalRec, candidateLine, err = finalizeSecurityAuditLine(rec, curSeq+1, curHash)
 		if err != nil {
-			return err
+			return SecurityAuditRecord{}, err
 		}
-		_, chainedLine, err := finalizeSecurityAuditLine(rec, nextSeq+1, tombRec.EntryHash)
-		if err != nil {
-			return err
-		}
+		toWrite = append(toWrite, candidateLine...)
 		_ = os.Remove(backupPath)
 		if err := os.Rename(path, backupPath); err != nil {
-			return fmt.Errorf("rotate security audit file: %w", err)
+			return SecurityAuditRecord{}, fmt.Errorf("rotate security audit file: %w", err)
 		}
-		toWrite = append(tombLine, chainedLine...)
 	} else {
-		toWrite = candidateLine
+		if state.needsLeadingNewline {
+			toWrite = append(toWrite, '\n')
+		}
+		toWrite = append(toWrite, prefixBytes...)
+		toWrite = append(toWrite, candidateLine...)
 	}
 
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
-		return fmt.Errorf("open security audit file: %w", err)
+		return SecurityAuditRecord{}, fmt.Errorf("open security audit file: %w", err)
 	}
 	defer f.Close()
 	if _, err := f.Write(toWrite); err != nil {
-		return fmt.Errorf("write security audit entry: %w", err)
+		return SecurityAuditRecord{}, fmt.Errorf("write security audit entry: %w", err)
 	}
 	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync security audit file: %w", err)
+		return SecurityAuditRecord{}, fmt.Errorf("sync security audit file: %w", err)
 	}
-	return nil
+	return finalRec, nil
 }

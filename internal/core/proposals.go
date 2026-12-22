@@ -715,12 +715,28 @@ func (s *ProposalStore) emitAudit(in SecurityAuditInput) {
 	_ = s.auditLogger.Emit(in)
 }
 
-// AuditLogger returns the sibling Wave 0 security audit logger bound to this store's directory.
+// AuditLogger returns the Wave 0 security audit logger bound to this store.
 func (s *ProposalStore) AuditLogger() *SecurityAuditLogger {
 	if s == nil {
 		return nil
 	}
+	if s.auditLogger == nil {
+		return DefaultSecurityAuditLogger()
+	}
 	return s.auditLogger
+}
+
+// SetAuditLogger overrides the Wave 0 security audit logger for this store
+// (nil restores DefaultSecurityAuditLogger).
+func (s *ProposalStore) SetAuditLogger(l *SecurityAuditLogger) {
+	if s == nil {
+		return
+	}
+	if l == nil {
+		s.auditLogger = DefaultSecurityAuditLogger()
+		return
+	}
+	s.auditLogger = l
 }
 
 func (s *ProposalStore) initMu() {
@@ -758,7 +774,7 @@ func NewProposalStore(path string) (*ProposalStore, error) {
 	}
 	s := &ProposalStore{
 		path:        resolved,
-		auditLogger: NewSecurityAuditLogger(filepath.Join(filepath.Dir(resolved), securityAuditFilename)),
+		auditLogger: DefaultSecurityAuditLogger(),
 		nowFn:       time.Now,
 	}
 	s.initMu()

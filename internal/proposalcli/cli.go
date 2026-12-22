@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -109,12 +108,8 @@ func auditChannelForProg(prog string) string {
 	return core.AuditChannelCLI
 }
 
-func emitCLITTYDenied(prog, propPath, propID, reasonCode string) {
-	auditPath := ""
-	if strings.TrimSpace(propPath) != "" {
-		auditPath = filepath.Join(filepath.Dir(filepath.Clean(propPath)), "security_audit.jsonl")
-	}
-	l := core.NewSecurityAuditLogger(auditPath)
+func emitCLITTYDenied(prog, propID, reasonCode string) {
+	l := core.DefaultSecurityAuditLogger()
 	targetRef := ""
 	if strings.TrimSpace(propID) != "" {
 		targetRef = "proposal:" + core.SanitizeText(strings.TrimSpace(propID))
@@ -169,8 +164,9 @@ func runAuditCLI(prog string, args []string, stdout, stderr io.Writer) int {
 }
 
 func requireInteractiveConfirm(prog, action, propPath, propID, prompt string, opts IOOptions) bool {
+	_ = propPath
 	if !opts.IsTTY() {
-		emitCLITTYDenied(prog, propPath, propID, "non_tty")
+		emitCLITTYDenied(prog, propID, "non_tty")
 		fmt.Fprintf(opts.Stderr, "%s %s error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog, action)
 		return false
 	}
@@ -178,12 +174,12 @@ func requireInteractiveConfirm(prog, action, propPath, propID, prompt string, op
 	r := bufio.NewReader(io.LimitReader(opts.Stdin, 4096))
 	line, err := r.ReadString('\n')
 	if err != nil && strings.TrimSpace(line) == "" {
-		emitCLITTYDenied(prog, propPath, propID, "operator_declined")
+		emitCLITTYDenied(prog, propID, "operator_declined")
 		fmt.Fprintf(opts.Stderr, "%s %s aborted: confirmation not given\n", prog, action)
 		return false
 	}
 	if strings.ToLower(strings.TrimSpace(line)) != "yes" {
-		emitCLITTYDenied(prog, propPath, propID, "operator_declined")
+		emitCLITTYDenied(prog, propID, "operator_declined")
 		fmt.Fprintf(opts.Stderr, "%s %s aborted: type 'yes' to confirm\n", prog, action)
 		return false
 	}
@@ -540,7 +536,7 @@ func runSetK8sOutputCLI(ctx context.Context, prog string, args []string, opts IO
 	propID := fs.Arg(0)
 	outPath := fs.Arg(1)
 	if !opts.IsTTY() {
-		emitCLITTYDenied(prog, *propPath, propID, "non_tty")
+		emitCLITTYDenied(prog, propID, "non_tty")
 		fmt.Fprintf(opts.Stderr, "%s set-k8s-output error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog)
 		return 1
 	}
@@ -598,7 +594,7 @@ func runApproveCLI(ctx context.Context, prog string, args []string, opts IOOptio
 	}
 	propID := fs.Arg(0)
 	if !opts.IsTTY() {
-		emitCLITTYDenied(prog, *propPath, propID, "non_tty")
+		emitCLITTYDenied(prog, propID, "non_tty")
 		fmt.Fprintf(opts.Stderr, "%s approve error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog)
 		return 1
 	}
@@ -737,7 +733,7 @@ func runRemoveExportCLI(ctx context.Context, prog string, args []string, opts IO
 	}
 	propID := fs.Arg(0)
 	if !opts.IsTTY() {
-		emitCLITTYDenied(prog, *propPath, propID, "non_tty")
+		emitCLITTYDenied(prog, propID, "non_tty")
 		fmt.Fprintf(opts.Stderr, "%s remove-export error: interactive terminal (TTY) required for confirmation (non-interactive stdin refused; run in a terminal or use the TUI)\n", prog)
 		return 1
 	}

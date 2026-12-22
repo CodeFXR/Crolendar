@@ -6,7 +6,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -93,10 +92,7 @@ func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath str
 	for _, h := range cfgData.Hosts {
 		sshHosts = append(sshHosts, h.Target)
 	}
-	var sshAuditLogger *core.SecurityAuditLogger
-	if resolvedCfg != "" {
-		sshAuditLogger = core.NewSecurityAuditLogger(filepath.Join(filepath.Dir(resolvedCfg), "security_audit.jsonl"))
-	}
+	sshAuditLogger := core.DefaultSecurityAuditLogger()
 	providers, err := core.BuildProvidersWithOptions(core.ProviderBuildOptions{
 		SSHHosts:      sshHosts,
 		KubeContext:   cfgData.KubeContext,
@@ -114,14 +110,8 @@ func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath str
 		return Options{}, fmt.Errorf("proposals store error: %w", propErr)
 	}
 
-	var auditLogPath string
-	if resolvedCfg != "" {
-		auditLogPath = filepath.Join(filepath.Dir(resolvedCfg), "security_audit.jsonl")
-	} else if propStore != nil && propStore.Path() != "" {
-		auditLogPath = filepath.Join(filepath.Dir(propStore.Path()), "security_audit.jsonl")
-	}
-	if cfgErr != "" && auditLogPath != "" {
-		_ = core.NewSecurityAuditLogger(auditLogPath).Emit(core.SecurityAuditInput{
+	if cfgErr != "" {
+		_ = core.DefaultSecurityAuditLogger().Emit(core.SecurityAuditInput{
 			Event:      core.AuditEventConfigWritePaused,
 			Outcome:    core.AuditOutcomeDenied,
 			Channel:    core.AuditChannelMCP,
@@ -139,7 +129,6 @@ func NewFromConfigWithProposals(version, configPath, jobsPath, proposalsPath str
 		ConfigErr:        cfgErr,
 		ConfigPath:       resolvedCfg,
 		MCPCronTitleMode: cfgData.MCPCronTitleMode,
-		AuditLogPath:     auditLogPath,
 	}, nil
 }
 
@@ -192,13 +181,11 @@ func NewServer(opts Options) *Server {
 	titleMode, _ := core.NormalizeMCPCronTitleMode(opts.MCPCronTitleMode)
 	var auditLogger *core.SecurityAuditLogger
 	if opts.AuditReads {
-		auditPath := strings.TrimSpace(opts.AuditLogPath)
-		if auditPath == "" && strings.TrimSpace(opts.ConfigPath) != "" {
-			auditPath = filepath.Join(filepath.Dir(strings.TrimSpace(opts.ConfigPath)), "security_audit.jsonl")
-		} else if auditPath == "" && opts.ProposalStore != nil && opts.ProposalStore.Path() != "" {
-			auditPath = filepath.Join(filepath.Dir(opts.ProposalStore.Path()), "security_audit.jsonl")
+		if auditPath := strings.TrimSpace(opts.AuditLogPath); auditPath != "" {
+			auditLogger = core.NewSecurityAuditLogger(auditPath)
+		} else {
+			auditLogger = core.DefaultSecurityAuditLogger()
 		}
-		auditLogger = core.NewSecurityAuditLogger(auditPath)
 	}
 	s := &Server{
 		loader:           opts.Loader,

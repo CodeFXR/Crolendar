@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestDreadLedgerWave0_ChainRotationTamperAndStrictVerifier(t *testing.T) {
@@ -283,5 +284,270 @@ func TestDreadLedgerWave0_SymlinkPermissiveModeAndConcurrentWriters(t *testing.T
 	}
 	if res.EventsVerified != workers*perWorker || res.LastSeq != workers*perWorker {
 		t.Fatalf("expected %d verified concurrent events, got %+v", workers*perWorker, res)
+	}
+}
+
+func TestAuditFix_M3_CrashAfterRenameTornTailNewlineAndForgedTail(t *testing.T) {
+	t.Run("crash_after_rotation_rename_resumes_from_backup", func(t *testing.T) {
+		tmp := t.TempDir()
+		auditPath := filepath.Join(tmp, "security_audit.jsonl")
+		l := NewSecurityAuditLogger(auditPath)
+		for i := 0; i < 3; i++ {
+			if err := l.Emit(SecurityAuditInput{
+				Event:     AuditEventProposalCreated,
+				Outcome:   AuditOutcomeSuccess,
+				Channel:   AuditChannelCLI,
+				TargetRef: fmt.Sprintf("proposal:p-%d", i),
+			}); err != nil {
+				t.Fatalf("emit %d failed: %v", i, err)
+			}
+		}
+		// Simulate crash right after Renameat(active -> .1) before writing tombstone.
+		if err := os.Rename(auditPath, auditPath+".1"); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := l.EmitWithResult(SecurityAuditInput{
+			Event:     AuditEventProposalCreated,
+			Outcome:   AuditOutcomeSuccess,
+			Channel:   AuditChannelCLI,
+			TargetRef: "proposal:p-after-crash",
+		})
+		if err != nil {
+			t.Fatalf("M-3: emit after crash-after-rename failed: %v", err)
+		}
+		// Seq 4 must be audit.log_rotated tombstone, seq 5 must be our record (no fork to seq 1).
+		if rec.Seq != 5 {
+			t.Fatalf("M-3: expected resumed seq=5 after 3 backup records + tombstone, got seq=%d", rec.Seq)
+		}
+		res, err := VerifySecurityAuditLog(auditPath)
+		if err != nil {
+			t.Fatalf("M-3: verifier failed after crash-after-rename recovery: %v", err)
+		}
+		if res.FilesChecked != 2 || res.EventsVerified != 5 || res.LastSeq != 5 {
+			t.Fatalf("M-3: unexpected verify result: %+v", res)
+		}
+	})
+
+	t.Run("torn_partial_final_line_recovers_cleanly", func(t *testing.T) {
+		tmp := t.TempDir()
+		auditPath := filepath.Join(tmp, "security_audit.jsonl")
+		l := NewSecurityAuditLogger(auditPath)
+		for i := 0; i < 2; i++ {
+			if err := l.Emit(SecurityAuditInput{
+				Event:     AuditEventProposalCreated,
+				Outcome:   AuditOutcomeSuccess,
+				Channel:   AuditChannelCLI,
+				TargetRef: fmt.Sprintf("proposal:t-%d", i),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Append a partial/torn JSON line without trailing newline.
+		f, err := os.OpenFile(auditPath, os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(`{"schema_version":1,"event_id":"sec-torn-crash","seq":3`); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		f.Close()
+
+		rec, err := l.EmitWithResult(SecurityAuditInput{
+			Event:     AuditEventProposalCreated,
+			Outcome:   AuditOutcomeSuccess,
+			Channel:   AuditChannelCLI,
+			TargetRef: "proposal:after-torn",
+		})
+		if err != nil {
+			t.Fatalf("M-3: emit failed on torn tail: %v", err)
+		}
+		// Seq 3 = audit.tail_recovered, Seq 4 = new event.
+		if rec.Seq != 4 {
+			t.Fatalf("M-3: expected seq=4 (2 intact + tail_recovered + new), got %d", rec.Seq)
+		}
+		raw, err := os.ReadFile(auditPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"event":"audit.tail_recovered"`) {
+			t.Fatalf("M-3: expected audit.tail_recovered record in log:\n%s", string(raw))
+		}
+		res, err := VerifySecurityAuditLog(auditPath)
+		if err != nil {
+			t.Fatalf("M-3: verifier failed after torn-tail recovery: %v", err)
+		}
+		if res.EventsVerified != 4 || res.LastSeq != 4 {
+			t.Fatalf("M-3: unexpected verify result: %+v", res)
+		}
+	})
+
+	t.Run("missing_trailing_newline_normalized", func(t *testing.T) {
+		tmp := t.TempDir()
+		auditPath := filepath.Join(tmp, "security_audit.jsonl")
+		l := NewSecurityAuditLogger(auditPath)
+		if err := l.Emit(SecurityAuditInput{
+			Event:     AuditEventProposalCreated,
+			Outcome:   AuditOutcomeSuccess,
+			Channel:   AuditChannelCLI,
+			TargetRef: "proposal:nl-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(auditPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trimmed := strings.TrimRight(string(raw), "\n")
+		if err := os.WriteFile(auditPath, []byte(trimmed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Emit(SecurityAuditInput{
+			Event:     AuditEventProposalCreated,
+			Outcome:   AuditOutcomeSuccess,
+			Channel:   AuditChannelCLI,
+			TargetRef: "proposal:nl-2",
+		}); err != nil {
+			t.Fatalf("M-3: emit failed on missing trailing newline: %v", err)
+		}
+		res, err := VerifySecurityAuditLog(auditPath)
+		if err != nil {
+			t.Fatalf("M-3: verifier failed after newline normalization: %v", err)
+		}
+		if res.EventsVerified != 2 || res.LastSeq != 2 {
+			t.Fatalf("M-3: expected 2 verified events, got %+v", res)
+		}
+	})
+
+	t.Run("forged_tail_refused_loudly", func(t *testing.T) {
+		tmp := t.TempDir()
+		// Case A: forged seq=2^64-1 (with matching hash or mismatched hash).
+		forgedPath := filepath.Join(tmp, "forged_seq.jsonl")
+		forgedRec := SecurityAuditRecord{
+			SchemaVersion:    SecurityAuditSchemaVersion,
+			EventID:          "sec-forged000001",
+			Seq:              ^uint64(0),
+			Timestamp:        time.Now().UTC().Format(time.RFC3339Nano),
+			Event:            AuditEventProposalCreated,
+			Severity:         AuditSeverityInfo,
+			Outcome:          AuditOutcomeSuccess,
+			SecurityRelevant: true,
+			AuditRequired:    true,
+			Channel:          AuditChannelCLI,
+			OSUser:           "tester",
+			PrevHash:         SecurityAuditGenesisPrevHash,
+		}
+		forgedLine, err := encodeAndHashRecord(&forgedRec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(forgedPath, forgedLine, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lForged := NewSecurityAuditLogger(forgedPath)
+		if err := lForged.Emit(SecurityAuditInput{
+			Event:   AuditEventProposalCreated,
+			Outcome: AuditOutcomeSuccess,
+			Channel: AuditChannelCLI,
+		}); err == nil {
+			t.Fatal("M-3: expected forged seq=MaxUint64 tail to be refused")
+		}
+		if _, err := VerifySecurityAuditLog(forgedPath); err == nil {
+			t.Fatal("M-3: expected verifier to reject forged seq=MaxUint64 record")
+		}
+
+		// Case B: tampered entry_hash WITHOUT trailing newline must still be refused (not truncated as torn).
+		tamperPath := filepath.Join(tmp, "tampered_nonl.jsonl")
+		lTamper := NewSecurityAuditLogger(tamperPath)
+		if err := lTamper.Emit(SecurityAuditInput{
+			Event:      AuditEventProposalCreated,
+			Outcome:    AuditOutcomeSuccess,
+			Channel:    AuditChannelCLI,
+			ReasonCode: "legit",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(tamperPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tampered := strings.TrimRight(strings.Replace(string(raw), `"legit"`, `"forge"`, 1), "\n")
+		if err := os.WriteFile(tamperPath, []byte(tampered), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := lTamper.Emit(SecurityAuditInput{
+			Event:   AuditEventProposalCreated,
+			Outcome: AuditOutcomeSuccess,
+			Channel: AuditChannelCLI,
+		}); err == nil || !strings.Contains(err.Error(), "entry_hash mismatch") {
+			t.Fatalf("M-3: expected tampered complete JSON without newline to fail with entry_hash mismatch, got: %v", err)
+		}
+	})
+}
+
+func TestAuditFix_M5_SingleSinkAcrossSplitConfigAndProposalsDirs(t *testing.T) {
+	xdgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	cfgDir := t.TempDir()
+	propDir := t.TempDir()
+
+	// Write a malformed config in cfgDir so AttachConfigStore emits config.write_paused.
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"version":2,"hosts":"bad"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgStore, err := NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := &AppState{}
+	state.AttachConfigStore(cfgStore)
+	if !state.ConfigLoadFailed {
+		t.Fatal("expected ConfigLoadFailed for malformed config")
+	}
+
+	// Create a proposal in propDir (a different directory from both cfgDir and xdgDir).
+	propPath := filepath.Join(propDir, "proposals.json")
+	propStore, err := NewProposalStore(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := propStore.Propose(ProposeInput{
+		Title:        "Split Dir Audit Test",
+		Command:      "/usr/bin/true",
+		ScheduleKind: ScheduleCron,
+		ScheduleExpr: "0 5 * * *",
+		Target:       ExportTargetSystemd,
+		Proposer:     "cli",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Neither cfgDir nor propDir may have a split audit file.
+	if _, err := os.Stat(filepath.Join(cfgDir, securityAuditFilename)); !os.IsNotExist(err) {
+		t.Fatalf("M-5: unexpected split audit file in cfgDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(propDir, securityAuditFilename)); !os.IsNotExist(err) {
+		t.Fatalf("M-5: unexpected split audit file in propDir: %v", err)
+	}
+
+	// Canonical XDG sink must hold BOTH events in a single verifiable chain.
+	canonicalPath, err := ResolveSecurityAuditPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := VerifySecurityAuditLog("")
+	if err != nil {
+		t.Fatalf("M-5: VerifySecurityAuditLog failed on canonical sink %s: %v", canonicalPath, err)
+	}
+	if res.EventsVerified != 2 {
+		t.Fatalf("M-5: expected 2 unified events in canonical sink, got %+v", res)
+	}
+	raw, err := os.ReadFile(canonicalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"event":"config.write_paused"`) || !strings.Contains(string(raw), `"event":"proposal.created"`) {
+		t.Fatalf("M-5: expected both config.write_paused and proposal.created in canonical sink:\n%s", string(raw))
 	}
 }

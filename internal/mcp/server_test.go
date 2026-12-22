@@ -1432,3 +1432,68 @@ func TestPhase5_MCPExplainJobAndListEventsRespectTitleModeAndReadAudit(t *testin
 		t.Fatalf("Wave 0: audit chain verification failed: %v", err)
 	}
 }
+
+func TestAuditFix_M5_MCPAndProposalsSplitDirsConvergeToSingleSink(t *testing.T) {
+	xdgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	cfgDir := t.TempDir()
+	propDir := t.TempDir()
+	jobsDir := t.TempDir()
+
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"version":2,"hosts":"bad"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	propPath := filepath.Join(propDir, "proposals.json")
+	jobsPath := filepath.Join(jobsDir, "jobs.json")
+
+	opts, err := NewFromConfigWithProposals("0.3.0-test", cfgPath, jobsPath, propPath)
+	if err != nil {
+		t.Fatalf("NewFromConfigWithProposals failed: %v", err)
+	}
+	opts.AuditReads = true
+	srv := NewServer(opts)
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	// Exercise MCP read + proposal creation across split --config / --proposals dirs.
+	_ = callToolJSON[ListSourcesOutput](t, sess, "list_sources", map[string]any{})
+	_ = callToolJSON[ProposeJobOutput](t, sess, "propose_job", map[string]any{
+		"title":    "Split Sink MCP Proposal",
+		"command":  "/usr/bin/true",
+		"schedule": "0 6 * * *",
+		"timezone": "UTC",
+		"target":   "systemd",
+	})
+
+	// Neither cfgDir nor propDir may have a split audit file.
+	if _, err := os.Stat(filepath.Join(cfgDir, "security_audit.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("M-5: unexpected split audit file in cfgDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(propDir, "security_audit.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("M-5: unexpected split audit file in propDir: %v", err)
+	}
+
+	// Single canonical XDG sink must contain config.write_paused + mcp.tool_called + proposal.created.
+	canonicalPath, err := core.ResolveSecurityAuditPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := core.VerifySecurityAuditLog("")
+	if err != nil {
+		t.Fatalf("M-5: VerifySecurityAuditLog failed on canonical sink: %v", err)
+	}
+	if res.EventsVerified < 3 {
+		t.Fatalf("M-5: expected >=3 unified events in canonical sink, got %+v", res)
+	}
+	raw, err := os.ReadFile(canonicalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{`"event":"config.write_paused"`, `"event":"mcp.tool_called"`, `"event":"proposal.created"`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("M-5: missing %s in canonical sink:\n%s", want, text)
+		}
+	}
+}

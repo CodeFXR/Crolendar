@@ -28,6 +28,33 @@ func checkSecurityAuditFileModeAndOwner(mode, uid, euid uint32, label string) er
 	return nil
 }
 
+// openAuditFileReadOnlyNonBlock opens path without blocking on FIFOs and
+// rejects symlinks and non-regular files before any read (M-4).
+func openAuditFileReadOnlyNonBlock(path string) (*os.File, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return nil, errors.New("refusing symlinked security audit file")
+		}
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return nil, errors.New("refusing non-regular security audit file")
+	}
+	f := os.NewFile(uintptr(fd), path)
+	if f == nil {
+		_ = unix.Close(fd)
+		return nil, errors.New("wrap security audit descriptor")
+	}
+	return f, nil
+}
+
 func openSecurityAuditDir(dir string) (int, error) {
 	dirFD, _, err := openPrivateConfigDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -44,7 +71,7 @@ func openSecurityAuditDir(dir string) (int, error) {
 
 func acquireSecurityAuditLock(dirFD int, base string, euid uint32) (func(), error) {
 	lockName := "." + base + ".lock"
-	fd, err := unix.Openat(dirFD, lockName, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	fd, err := unix.Openat(dirFD, lockName, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
 			return nil, errors.New("refusing symlinked security audit lock file")
@@ -83,29 +110,29 @@ func acquireSecurityAuditLock(dirFD int, base string, euid uint32) (func(), erro
 	}, nil
 }
 
-func readSecurityAuditTail(dirFD int, base string, euid uint32) (tail []byte, size int64, exists bool, err error) {
-	fd, err := unix.Openat(dirFD, base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+func readSecurityAuditTail(dirFD int, base string, euid uint32, label string) (tail []byte, size int64, exists bool, err error) {
+	fd, err := unix.Openat(dirFD, base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil, 0, false, nil
 		}
 		if errors.Is(err, unix.ELOOP) {
-			return nil, 0, false, errors.New("refusing symlinked security audit file")
+			return nil, 0, false, fmt.Errorf("refusing symlinked %s", label)
 		}
-		return nil, 0, false, fmt.Errorf("open security audit file: %w", err)
+		return nil, 0, false, fmt.Errorf("open %s: %w", label, err)
 	}
 	f := os.NewFile(uintptr(fd), base)
 	if f == nil {
 		_ = unix.Close(fd)
-		return nil, 0, false, errors.New("wrap security audit descriptor")
+		return nil, 0, false, fmt.Errorf("wrap %s descriptor", label)
 	}
 	defer f.Close()
 
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return nil, 0, false, fmt.Errorf("stat security audit file: %w", err)
+		return nil, 0, false, fmt.Errorf("stat %s: %w", label, err)
 	}
-	if err := checkSecurityAuditFileModeAndOwner(uint32(st.Mode), st.Uid, euid, "security audit file"); err != nil {
+	if err := checkSecurityAuditFileModeAndOwner(uint32(st.Mode), st.Uid, euid, label); err != nil {
 		return nil, 0, false, err
 	}
 	if st.Size == 0 {
@@ -116,108 +143,204 @@ func readSecurityAuditTail(dirFD int, base string, euid uint32) (tail []byte, si
 		start = st.Size - maxSecurityAuditTailBytes
 	}
 	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		return nil, 0, false, fmt.Errorf("seek security audit tail: %w", err)
+		return nil, 0, false, fmt.Errorf("seek %s tail: %w", label, err)
 	}
 	buf, err := io.ReadAll(io.LimitReader(f, maxSecurityAuditTailBytes))
 	if err != nil {
-		return nil, 0, false, fmt.Errorf("read security audit tail: %w", err)
+		return nil, 0, false, fmt.Errorf("read %s tail: %w", label, err)
 	}
 	return buf, st.Size, true, nil
 }
 
-func (l *SecurityAuditLogger) appendChained(path string, rec SecurityAuditRecord, maxBytes int64) error {
+func truncateSecurityAuditFile(dirFD int, base string, euid uint32, newSize int64) error {
+	fd, err := unix.Openat(dirFD, base, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open security audit file for torn-tail truncation: %w", err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("stat security audit file for truncation: %w", err)
+	}
+	if err := checkSecurityAuditFileModeAndOwner(uint32(st.Mode), st.Uid, euid, "security audit file"); err != nil {
+		return err
+	}
+	if err := unix.Ftruncate(fd, newSize); err != nil {
+		return fmt.Errorf("truncate torn security audit tail: %w", err)
+	}
+	return unix.Fsync(fd)
+}
+
+func (l *SecurityAuditLogger) appendChained(path string, rec SecurityAuditRecord, maxBytes int64) (SecurityAuditRecord, error) {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 	dirFD, err := openSecurityAuditDir(dir)
 	if err != nil {
-		return err
+		return SecurityAuditRecord{}, err
 	}
 	defer unix.Close(dirFD)
 
 	euid := uint32(os.Geteuid())
 	unlock, err := acquireSecurityAuditLock(dirFD, base, euid)
 	if err != nil {
-		return err
+		return SecurityAuditRecord{}, err
 	}
 	defer unlock()
 
 	// Verify .1 backup (if present) before mutating anything so a planted
-	// symlink or permissive backup fails closed.
+	// symlink, FIFO, or permissive backup fails closed (M-4).
 	backupName := base + ".1"
 	var backupSt unix.Stat_t
+	backupExists := false
 	if bErr := unix.Fstatat(dirFD, backupName, &backupSt, unix.AT_SYMLINK_NOFOLLOW); bErr == nil {
 		if err := checkSecurityAuditFileModeAndOwner(uint32(backupSt.Mode), backupSt.Uid, euid, "security audit backup"); err != nil {
-			return err
+			return SecurityAuditRecord{}, err
 		}
+		backupExists = true
 	} else if !errors.Is(bErr, unix.ENOENT) {
-		return fmt.Errorf("inspect security audit backup: %w", bErr)
+		return SecurityAuditRecord{}, fmt.Errorf("inspect security audit backup: %w", bErr)
 	}
 
-	tail, existingSize, exists, err := readSecurityAuditTail(dirFD, base, euid)
+	tail, existingSize, exists, err := readSecurityAuditTail(dirFD, base, euid, "security audit file")
 	if err != nil {
-		return err
+		return SecurityAuditRecord{}, err
 	}
-	lastSeq, lastHash, _, err := parseLastChainState(tail)
+	state, err := inspectSecurityAuditTail(tail, existingSize)
 	if err != nil {
-		return err
+		return SecurityAuditRecord{}, err
+	}
+
+	now := time.Now().UTC()
+	if l.nowFn != nil {
+		now = l.nowFn().UTC()
+	}
+
+	var prefixBytes []byte
+	lastSeq := state.lastSeq
+	lastHash := state.lastHash
+	recoveredTorn := false
+
+	// M-3: If final line was a torn partial write, truncate back to the last
+	// intact newline under lock and prepare an explicit audit.tail_recovered record.
+	if state.torn {
+		if err := truncateSecurityAuditFile(dirFD, base, euid, state.truncateToSize); err != nil {
+			return SecurityAuditRecord{}, err
+		}
+		existingSize = state.truncateToSize
+		state.needsLeadingNewline = false
+		recoveredTorn = true
+	}
+
+	// M-3: If active file is missing or empty (e.g. crash right after Renameat
+	// during rotation, or torn first line truncated to 0) and .1 exists, resume
+	// chain from .1 with an explicit audit.log_rotated tombstone so the chain
+	// never forks back to seq=1/genesis.
+	if (!exists || existingSize == 0) && backupExists && backupSt.Size > 0 {
+		bTail, bSize, _, bErr := readSecurityAuditTail(dirFD, backupName, euid, "security audit backup")
+		if bErr != nil {
+			return SecurityAuditRecord{}, bErr
+		}
+		bState, bErr := inspectSecurityAuditTail(bTail, bSize)
+		if bErr != nil {
+			return SecurityAuditRecord{}, fmt.Errorf("security audit backup tail is corrupt: %w", bErr)
+		}
+		if bState.torn {
+			return SecurityAuditRecord{}, errors.New("security audit backup tail is corrupt (incomplete trailing line)")
+		}
+		if bState.hasRecords {
+			tombRec, tombLine, tErr := buildSecurityAuditRotationTombstone(backupName, bSize, bState.lastSeq+1, bState.lastHash, now, rec.OSUser)
+			if tErr != nil {
+				return SecurityAuditRecord{}, tErr
+			}
+			prefixBytes = append(prefixBytes, tombLine...)
+			lastSeq = tombRec.Seq
+			lastHash = tombRec.EntryHash
+		}
+	}
+
+	if recoveredTorn {
+		recovRec, recovLine, rErr := buildSecurityAuditTailRecovery(lastSeq+1, lastHash, now, rec.OSUser)
+		if rErr != nil {
+			return SecurityAuditRecord{}, rErr
+		}
+		prefixBytes = append(prefixBytes, recovLine...)
+		lastSeq = recovRec.Seq
+		lastHash = recovRec.EntryHash
 	}
 
 	nextSeq := lastSeq + 1
-	_, candidateLine, err := finalizeSecurityAuditLine(rec, nextSeq, lastHash)
+	finalRec, candidateLine, err := finalizeSecurityAuditLine(rec, nextSeq, lastHash)
 	if err != nil {
-		return err
+		return SecurityAuditRecord{}, err
 	}
 
 	var toWrite []byte
-	if exists && existingSize+int64(len(candidateLine)) > maxBytes {
-		now := time.Now().UTC()
-		if l.nowFn != nil {
-			now = l.nowFn().UTC()
+	if exists && existingSize > 0 && existingSize+int64(len(prefixBytes))+int64(len(candidateLine)) > maxBytes {
+		// Need rotation: compute tombstone + final record after any recovery prefix.
+		// If prefixBytes (tail recovery) existed, flush it to the old file before renaming
+		// or carry the recovery record cleanly into the rotated file after the tombstone.
+		tombSeq := state.lastSeq + 1
+		tombPrev := state.lastHash
+		tombRec, tombLine, tErr := buildSecurityAuditRotationTombstone(backupName, existingSize, tombSeq, tombPrev, now, rec.OSUser)
+		if tErr != nil {
+			return SecurityAuditRecord{}, tErr
 		}
-		tombRec, tombLine, err := buildSecurityAuditRotationTombstone(backupName, existingSize, nextSeq, lastHash, now, rec.OSUser)
+		curSeq := tombRec.Seq
+		curHash := tombRec.EntryHash
+		toWrite = append(toWrite, tombLine...)
+		if recoveredTorn {
+			recovRec, recovLine, rErr := buildSecurityAuditTailRecovery(curSeq+1, curHash, now, rec.OSUser)
+			if rErr != nil {
+				return SecurityAuditRecord{}, rErr
+			}
+			toWrite = append(toWrite, recovLine...)
+			curSeq = recovRec.Seq
+			curHash = recovRec.EntryHash
+		}
+		finalRec, candidateLine, err = finalizeSecurityAuditLine(rec, curSeq+1, curHash)
 		if err != nil {
-			return err
+			return SecurityAuditRecord{}, err
 		}
-		_, chainedLine, err := finalizeSecurityAuditLine(rec, nextSeq+1, tombRec.EntryHash)
-		if err != nil {
-			return err
-		}
+		toWrite = append(toWrite, candidateLine...)
 		if err := unix.Renameat(dirFD, base, dirFD, backupName); err != nil {
-			return fmt.Errorf("rotate security audit file: %w", err)
+			return SecurityAuditRecord{}, fmt.Errorf("rotate security audit file: %w", err)
 		}
 		_ = unix.Fsync(dirFD)
-		toWrite = append(tombLine, chainedLine...)
 	} else {
-		toWrite = candidateLine
+		if state.needsLeadingNewline {
+			toWrite = append(toWrite, '\n')
+		}
+		toWrite = append(toWrite, prefixBytes...)
+		toWrite = append(toWrite, candidateLine...)
 	}
 
-	fd, err := unix.Openat(dirFD, base, unix.O_WRONLY|unix.O_CREAT|unix.O_APPEND|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	fd, err := unix.Openat(dirFD, base, unix.O_WRONLY|unix.O_CREAT|unix.O_APPEND|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
-			return errors.New("refusing symlinked security audit file")
+			return SecurityAuditRecord{}, errors.New("refusing symlinked security audit file")
 		}
-		return fmt.Errorf("open security audit file for append: %w", err)
+		return SecurityAuditRecord{}, fmt.Errorf("open security audit file for append: %w", err)
 	}
 	f := os.NewFile(uintptr(fd), path)
 	if f == nil {
 		_ = unix.Close(fd)
-		return errors.New("wrap security audit descriptor")
+		return SecurityAuditRecord{}, errors.New("wrap security audit descriptor")
 	}
 	defer f.Close()
 
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return fmt.Errorf("stat security audit file: %w", err)
+		return SecurityAuditRecord{}, fmt.Errorf("stat security audit file: %w", err)
 	}
 	if err := checkSecurityAuditFileModeAndOwner(uint32(st.Mode), st.Uid, euid, "security audit file"); err != nil {
-		return err
+		return SecurityAuditRecord{}, err
 	}
 	if _, err := f.Write(toWrite); err != nil {
-		return fmt.Errorf("write security audit entry: %w", err)
+		return SecurityAuditRecord{}, fmt.Errorf("write security audit entry: %w", err)
 	}
 	if err := unix.Fsync(fd); err != nil {
-		return fmt.Errorf("sync security audit file: %w", err)
+		return SecurityAuditRecord{}, fmt.Errorf("sync security audit file: %w", err)
 	}
 	_ = unix.Fsync(dirFD)
-	return nil
+	return finalRec, nil
 }
