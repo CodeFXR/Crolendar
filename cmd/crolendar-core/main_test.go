@@ -594,3 +594,46 @@ func TestAuditFix_CoreZeroWriteReachability(t *testing.T) {
 		t.Fatalf("crolendar-core zero-write violation: unexpected files in proposals dir: %v", propEntries)
 	}
 }
+
+func TestAuditFix_R1_IsolatedXDGInCoreTests(t *testing.T) {
+	xdg := os.Getenv("XDG_CONFIG_HOME")
+	if xdg == "" || !strings.Contains(filepath.Base(xdg), "crolendar-cmd-core-test-xdg-") {
+		t.Fatalf("R-1: expected TestMain to unconditionally isolate XDG_CONFIG_HOME, got %q", xdg)
+	}
+	// Exercise propose+approve+export WITHOUT calling t.Setenv (the exact pattern
+	// in TestPreV030_DumpCustomProposalsPathNoSplitBrain that polluted real XDG at 7812c13).
+	tmp := t.TempDir()
+	store, err := core.NewProposalStore(filepath.Join(tmp, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	approver, err := core.NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := store.Propose(core.ProposeInput{
+		Title:         "R1 Core Isolation",
+		Command:       "/usr/bin/true",
+		ScheduleKind:  core.ScheduleCron,
+		ScheduleExpr:  "0 4 * * *",
+		Target:        core.ExportTargetK8sYAML,
+		K8sOutputPath: filepath.Join(tmp, "out.yaml"),
+		Proposer:      "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveAndExport(context.Background(), approver, p.ID, p.ContentHash, core.ExportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	auditPath, err := core.ResolveSecurityAuditPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(filepath.Clean(auditPath), filepath.Clean(xdg)+string(filepath.Separator)) {
+		t.Fatalf("R-1: audit path %q escaped isolated XDG dir %q", auditPath, xdg)
+	}
+	if _, err := os.Stat(auditPath); err != nil {
+		t.Fatalf("R-1: expected audit log inside isolated temp XDG %s: %v", auditPath, err)
+	}
+}

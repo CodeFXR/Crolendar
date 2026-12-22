@@ -1765,3 +1765,36 @@ func TestTrimReaper_MinimalSchemeStatusErrorAndStrictDecode(t *testing.T) {
 		}
 	})
 }
+
+func TestAuditFix_R1_IsolatedXDGInK8sTests(t *testing.T) {
+	xdg := os.Getenv("XDG_CONFIG_HOME")
+	if xdg == "" || !strings.Contains(filepath.Base(xdg), "crolendar-k8s-test-xdg-") {
+		t.Fatalf("R-1: expected TestMain to unconditionally isolate XDG_CONFIG_HOME, got %q", xdg)
+	}
+	// Exercise malformed config.write_paused WITHOUT calling t.Setenv (the path
+	// in internal/k8s that previously wrote into the developer's real audit sink).
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "bad_config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"version":2,"kube_context":123}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := core.NewAppState(nil, nil)
+	app.AttachConfigStore(store)
+	if !app.ConfigLoadFailed {
+		t.Fatal("expected ConfigLoadFailed for malformed kube_context")
+	}
+	auditPath, err := core.ResolveSecurityAuditPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(filepath.Clean(auditPath), filepath.Clean(xdg)+string(filepath.Separator)) {
+		t.Fatalf("R-1: audit path %q escaped isolated XDG dir %q", auditPath, xdg)
+	}
+	if _, err := os.Stat(auditPath); err != nil {
+		t.Fatalf("R-1: expected config.write_paused inside isolated temp XDG %s: %v", auditPath, err)
+	}
+}
