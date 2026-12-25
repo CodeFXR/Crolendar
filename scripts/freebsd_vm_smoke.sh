@@ -148,13 +148,23 @@ PermitRootLogin prohibit-password
 PidFile ${SSH_DIR}/sshd.pid
 Subsystem sftp /usr/libexec/sftp-server
 EOF
-/usr/sbin/sshd -f "${SSH_DIR}/sshd_config"
-SSHD_PID="$(cat "${SSH_DIR}/sshd.pid")"
+/usr/sbin/sshd -D -e -f "${SSH_DIR}/sshd_config" >"${SSH_DIR}/sshd.log" 2>&1 &
+SSHD_PID=$!
 cleanup_all() {
   kill "${SSHD_PID}" 2>/dev/null || true
   restore_etc
 }
 trap cleanup_all EXIT
+
+# Wait briefly for loopback sshd to bind 127.0.0.1:22222.
+i=0
+while [ "${i}" -lt 25 ]; do
+  if nc -z 127.0.0.1 22222 2>/dev/null; then
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.2
+done
 
 cat > "${SSH_DIR}/ssh_config" <<EOF
 Host fbsd-loopback
@@ -168,7 +178,11 @@ Host fbsd-loopback
 EOF
 
 SSH_DUMP="${TMP_WORK}/ssh_dump.json"
-ssh -F "${SSH_DIR}/ssh_config" -o BatchMode=yes -T -n fbsd-loopback crolendar-core --dump > "${SSH_DUMP}"
+if ! ssh -F "${SSH_DIR}/ssh_config" -o BatchMode=yes -T -n fbsd-loopback crolendar-core --dump > "${SSH_DUMP}"; then
+  echo "=== loopback sshd.log ===" >&2
+  cat "${SSH_DIR}/sshd.log" >&2 || true
+  exit 1
+fi
 grep -q '"source":"cron"' "${SSH_DUMP}"
 grep -q '"source":"periodic"' "${SSH_DUMP}"
 
