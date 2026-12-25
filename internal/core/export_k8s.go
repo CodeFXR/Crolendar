@@ -7,17 +7,50 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
 
 const (
-	defaultK8sExportNamespace = "default"
-	defaultK8sExportImage     = "busybox:stable"
-	k8sYAMLMarkerPrefix       = "# Managed by Crolendar (proposal:"
-	maxK8sYAMLBytes           = 256 * 1024
+	defaultK8sExportNamespace         = "default"
+	defaultK8sExportImage             = "busybox:stable"
+	defaultK8sStartingDeadlineSeconds = 300
+	defaultK8sSuccessfulJobsHistLimit = 3
+	defaultK8sFailedJobsHistLimit     = 1
+	defaultK8sBackoffLimit            = 3
+	k8sYAMLMarkerPrefix               = "# Managed by Crolendar (proposal:"
+	maxK8sYAMLBytes                   = 256 * 1024
 )
+
+// FormatK8sNamespaceDisplay returns the effective Kubernetes namespace with an
+// explicit marker when Crolendar defaulted it instead of the proposer.
+func FormatK8sNamespaceDisplay(raw string) string {
+	ns := strings.TrimSpace(raw)
+	if ns == "" {
+		return defaultK8sExportNamespace + " (defaulted by Crolendar — not specified by proposer)"
+	}
+	return SanitizeText(ns)
+}
+
+// FormatK8sImageDisplay returns the effective Kubernetes container image with
+// an explicit marker when Crolendar defaulted it to the mutable unpinned tag.
+func FormatK8sImageDisplay(raw string) string {
+	img := strings.TrimSpace(raw)
+	if img == "" {
+		return defaultK8sExportImage + " (defaulted by Crolendar — mutable unpinned tag)"
+	}
+	return SanitizeText(img)
+}
+
+// K8sManifestDefaultsSummary describes the explicit bounded manifest defaults
+// written by RenderK8sCronJobYAML instead of silently inheriting cluster defaults.
+func K8sManifestDefaultsSummary() string {
+	return fmt.Sprintf("concurrencyPolicy=Forbid, startingDeadlineSeconds=%d, successfulJobsHistoryLimit=%d, failedJobsHistoryLimit=%d, backoffLimit=%d, restartPolicy=OnFailure",
+		defaultK8sStartingDeadlineSeconds, defaultK8sSuccessfulJobsHistLimit, defaultK8sFailedJobsHistLimit, defaultK8sBackoffLimit)
+}
 
 func k8sYAMLMarker(proposalID string) string {
 	return fmt.Sprintf("%s%s)", k8sYAMLMarkerPrefix, proposalID)
@@ -112,8 +145,12 @@ func RenderK8sCronJobYAML(p Proposal, now time.Time) (yamlContent string, artifa
 		b.WriteString("  timeZone: " + yamlQuote(explicitTZ) + "\n")
 	}
 	b.WriteString("  concurrencyPolicy: \"Forbid\"\n")
+	fmt.Fprintf(&b, "  startingDeadlineSeconds: %d\n", defaultK8sStartingDeadlineSeconds)
+	fmt.Fprintf(&b, "  successfulJobsHistoryLimit: %d\n", defaultK8sSuccessfulJobsHistLimit)
+	fmt.Fprintf(&b, "  failedJobsHistoryLimit: %d\n", defaultK8sFailedJobsHistLimit)
 	b.WriteString("  jobTemplate:\n")
 	b.WriteString("    spec:\n")
+	fmt.Fprintf(&b, "      backoffLimit: %d\n", defaultK8sBackoffLimit)
 	b.WriteString("      template:\n")
 	b.WriteString("        spec:\n")
 	b.WriteString("          restartPolicy: \"OnFailure\"\n")
@@ -191,6 +228,156 @@ func checkK8sYAMLDrift(ctx context.Context, p Proposal) (DriftState, string) {
 	return DriftClean, ""
 }
 
+var refusedK8sFilenames = map[string]string{
+	".bashrc":         "shell startup/rc file",
+	".bash_profile":   "shell startup/rc file",
+	".bash_login":     "shell startup/rc file",
+	".bash_logout":    "shell startup/rc file",
+	".profile":        "shell startup/rc file",
+	".zshrc":          "shell startup/rc file",
+	".zprofile":       "shell startup/rc file",
+	".zshenv":         "shell startup/rc file",
+	".zlogin":         "shell startup/rc file",
+	".zlogout":        "shell startup/rc file",
+	".cshrc":          "shell startup/rc file",
+	".tcshrc":         "shell startup/rc file",
+	".kshrc":          "shell startup/rc file",
+	"authorized_keys": "SSH authorized_keys file",
+	"known_hosts":     "SSH known_hosts file",
+	"id_rsa":          "SSH key file",
+	"id_ed25519":      "SSH key file",
+	"id_ecdsa":        "SSH key file",
+	"crontab":         "crontab file",
+}
+
+func resolveK8sPathParentSymlinks(cleanPath string) (string, error) {
+	// Refuse direct symlink target if it already exists.
+	if info, err := os.Lstat(cleanPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("invalid Kubernetes YAML output path: refusing symlink target")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", errors.New("invalid Kubernetes YAML output path: cannot inspect target path")
+	}
+
+	// Walk up until the deepest existing ancestor, resolve symlinks there, and
+	// re-append the non-existent tail so symlinked parent dirs cannot launder a
+	// refused location.
+	cur := cleanPath
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			out := resolved
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return filepath.Clean(out), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", errors.New("invalid Kubernetes YAML output path: cannot resolve parent directory symlinks")
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleanPath, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func pathWithinSensitiveDir(candidate, dir string) bool {
+	if candidate == "" || dir == "" {
+		return false
+	}
+	c := filepath.Clean(candidate)
+	d := filepath.Clean(dir)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		c = strings.ToLower(c)
+		d = strings.ToLower(d)
+	}
+	if c == d {
+		return true
+	}
+	rel, err := filepath.Rel(d, c)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+type sensitiveK8sDirRule struct {
+	dir   string
+	label string
+}
+
+func collectSensitiveK8sDirRules() []sensitiveK8sDirRule {
+	var rules []sensitiveK8sDirRule
+	add := func(dir, label string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = filepath.Clean(abs)
+		}
+		rules = append(rules, sensitiveK8sDirRule{dir: dir, label: label})
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil && resolved != dir {
+			rules = append(rules, sensitiveK8sDirRule{dir: filepath.Clean(resolved), label: label})
+		}
+	}
+
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		add(filepath.Join(home, ".ssh"), "SSH directory (~/.ssh)")
+		add(filepath.Join(home, ".kube"), "Kubernetes config directory (~/.kube)")
+		add(filepath.Join(home, ".gnupg"), "GnuPG directory (~/.gnupg)")
+		add(filepath.Join(home, ".config", "systemd"), "systemd user unit directory")
+		add(filepath.Join(home, ".config", "crolendar"), "Crolendar config directory")
+		add(filepath.Join(home, ".local", "share", "crolendar"), "Crolendar data directory")
+		add(filepath.Join(home, ".local", "state", "crolendar"), "Crolendar state directory")
+		add(filepath.Join(home, "Library", "LaunchAgents"), "LaunchAgents directory")
+		add(filepath.Join(home, "Library", "Application Support", "crolendar"), "Crolendar config directory")
+	}
+	if cfgPath, err := ResolveConfigPath(""); err == nil && cfgPath != "" {
+		add(filepath.Dir(cfgPath), "Crolendar config directory")
+	}
+	if xdgCfg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdgCfg != "" {
+		add(filepath.Join(xdgCfg, "crolendar"), "Crolendar config directory")
+		add(filepath.Join(xdgCfg, "systemd"), "systemd user unit directory")
+	}
+	if xdgData := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdgData != "" {
+		add(filepath.Join(xdgData, "crolendar"), "Crolendar data directory")
+	}
+	if xdgState := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdgState != "" {
+		add(filepath.Join(xdgState, "crolendar"), "Crolendar state directory")
+	}
+	if runtime.GOOS != "windows" {
+		for _, sys := range []sensitiveK8sDirRule{
+			{"/etc", "system configuration directory (/etc)"},
+			{"/usr", "system directory (/usr)"},
+			{"/bin", "system directory (/bin)"},
+			{"/sbin", "system directory (/sbin)"},
+			{"/lib", "system directory (/lib)"},
+			{"/lib64", "system directory (/lib64)"},
+			{"/boot", "system directory (/boot)"},
+			{"/dev", "system device directory (/dev)"},
+			{"/proc", "system proc directory (/proc)"},
+			{"/sys", "system sysfs directory (/sys)"},
+			{"/run", "system runtime directory (/run)"},
+			{"/var/spool/cron", "cron spool directory"},
+			{"/var/spool/anacron", "anacron spool directory"},
+			{"/var/spool/at", "at spool directory"},
+			{"/var/spool/atjobs", "at spool directory"},
+			{"/Library/LaunchDaemons", "LaunchDaemons directory"},
+			{"/Library/LaunchAgents", "LaunchAgents directory"},
+			{"/System/Library", "system Library directory"},
+		} {
+			add(sys.dir, sys.label)
+		}
+	}
+	return rules
+}
+
 func normalizeK8sOutputPath(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -201,14 +388,38 @@ func normalizeK8sOutputPath(raw string) (string, error) {
 	}
 	cleanPath, err := validateConfigPath(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("invalid Kubernetes YAML output path: %w", err)
+		return "", errors.New("invalid Kubernetes YAML output path")
 	}
 	if !filepath.IsAbs(cleanPath) {
 		abs, absErr := filepath.Abs(cleanPath)
 		if absErr != nil {
-			return "", absErr
+			return "", errors.New("invalid Kubernetes YAML output path: cannot resolve absolute path")
 		}
-		cleanPath = abs
+		cleanPath = filepath.Clean(abs)
+	}
+
+	baseLower := strings.ToLower(filepath.Base(cleanPath))
+	if label, blocked := refusedK8sFilenames[baseLower]; blocked {
+		return "", fmt.Errorf("invalid Kubernetes YAML output path: refusing sensitive target (%s)", label)
+	}
+	ext := strings.ToLower(filepath.Ext(baseLower))
+	if (ext != ".yaml" && ext != ".yml") || len(baseLower) <= len(ext) {
+		return "", errors.New("invalid Kubernetes YAML output path: file extension must be .yaml or .yml")
+	}
+
+	resolvedPath, err := resolveK8sPathParentSymlinks(cleanPath)
+	if err != nil {
+		return "", err
+	}
+	resolvedBaseLower := strings.ToLower(filepath.Base(resolvedPath))
+	if label, blocked := refusedK8sFilenames[resolvedBaseLower]; blocked {
+		return "", fmt.Errorf("invalid Kubernetes YAML output path: refusing sensitive target (%s)", label)
+	}
+
+	for _, rule := range collectSensitiveK8sDirRules() {
+		if pathWithinSensitiveDir(cleanPath, rule.dir) || pathWithinSensitiveDir(resolvedPath, rule.dir) {
+			return "", fmt.Errorf("invalid Kubernetes YAML output path: refusing sensitive location (%s)", rule.label)
+		}
 	}
 	return cleanPath, nil
 }

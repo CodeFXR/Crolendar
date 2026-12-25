@@ -861,15 +861,9 @@ func inboxConfirmDriftLayout(m Model, width, height int) (headerLines []string, 
 		appendWrappedPlain(&bodyLines, fmt.Sprintf("Proposer:    %s", core.SanitizeText(p.Proposer)), innerW)
 		appendWrappedPlain(&bodyLines, fmt.Sprintf("Destination: %s", core.SanitizeText(prev.ArtifactTitle)), innerW)
 		if p.Target == core.ExportTargetK8sYAML {
-			ns := strings.TrimSpace(p.K8sNamespace)
-			if ns == "" {
-				ns = "default"
-			}
-			img := strings.TrimSpace(p.K8sImage)
-			if img == "" {
-				img = "busybox:stable"
-			}
-			appendWrappedPlain(&bodyLines, fmt.Sprintf("K8s Target:  namespace=%s   image=%s", core.SanitizeText(ns), core.SanitizeText(img)), innerW)
+			appendWrappedPlain(&bodyLines, fmt.Sprintf("K8s NS:      %s", core.FormatK8sNamespaceDisplay(p.K8sNamespace)), innerW)
+			appendWrappedPlain(&bodyLines, fmt.Sprintf("K8s Image:   %s", core.FormatK8sImageDisplay(p.K8sImage)), innerW)
+			appendWrappedPlain(&bodyLines, fmt.Sprintf("K8s Defaults: %s", core.K8sManifestDefaultsSummary()), innerW)
 		}
 		appendWrappedPlain(&bodyLines, fmt.Sprintf("Command:     %s", core.SanitizeText(p.Command)), innerW)
 		appendWrappedPlain(&bodyLines, fmt.Sprintf("Schedule:    %s", core.SanitizeText(prev.HumanSchedule)), innerW)
@@ -1091,6 +1085,11 @@ func renderInboxView(m Model, width, height int) string {
 			destDisp = "<unset — press [o] to set and bind output path>"
 		}
 		appendWrappedPlain(&detailLines, fmt.Sprintf("Destination: %s", destDisp), innerW)
+		if p.Target == core.ExportTargetK8sYAML {
+			appendWrappedPlain(&detailLines, fmt.Sprintf("K8s NS:      %s", core.FormatK8sNamespaceDisplay(p.K8sNamespace)), innerW)
+			appendWrappedPlain(&detailLines, fmt.Sprintf("K8s Image:   %s", core.FormatK8sImageDisplay(p.K8sImage)), innerW)
+			appendWrappedPlain(&detailLines, fmt.Sprintf("K8s Defaults: %s", core.K8sManifestDefaultsSummary()), innerW)
+		}
 		if p.Reason != "" {
 			appendWrappedPlain(&detailLines, fmt.Sprintf("Reason:      %s", core.SanitizeText(p.Reason)), innerW)
 		}

@@ -1200,3 +1200,48 @@ func TestPhase5_Item4_TUIKubePreUseConfirmOverlay(t *testing.T) {
 		t.Fatalf("expected exactly 1 fetch after explicit confirmation, got %d", kp.fetched)
 	}
 }
+
+func TestPhase5_Item4_K8sDefaultsFlaggedInTUIReviewAndConfirmDrift(t *testing.T) {
+	dir := t.TempDir()
+	store, err := core.NewProposalStore(filepath.Join(dir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	k8sOut := filepath.Join(dir, "defaulted.yaml")
+	prop, err := store.Propose(core.ProposeInput{
+		Title:         "TUI Defaulted K8s",
+		Command:       "/usr/bin/true",
+		ScheduleKind:  core.ScheduleCron,
+		ScheduleExpr:  "0 5 * * *",
+		Target:        core.ExportTargetK8sYAML,
+		K8sOutputPath: k8sOut,
+		Proposer:      "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := core.NewAppState(nil, nil)
+	app.ProposalStore = store
+	m := NewModel(context.Background(), app)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 40})
+	m = next.(Model)
+	m.view.state = viewInbox
+	m.view.proposals = []core.Proposal{prop}
+	m.openProposalReview(0)
+
+	reviewView := renderInboxView(m, 110, 40)
+	for _, want := range []string{"defaulted by Crolendar", "mutable", "unpinned"} {
+		if !strings.Contains(strings.ToLower(reviewView), strings.ToLower(want)) {
+			t.Fatalf("TUI inbox review must flag defaulted k8s fields (%q missing):\n%s", want, reviewView)
+		}
+	}
+
+	m.view.inboxState = inboxModeConfirmDrift
+	m.view.inboxDriftAction = "export"
+	driftView := renderInboxView(m, 110, 40)
+	for _, want := range []string{"defaulted by Crolendar", "mutable", "unpinned"} {
+		if !strings.Contains(strings.ToLower(driftView), strings.ToLower(want)) {
+			t.Fatalf("TUI ConfirmDrift must flag defaulted k8s fields (%q missing):\n%s", want, driftView)
+		}
+	}
+}

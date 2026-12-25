@@ -3014,3 +3014,170 @@ func TestR3_CancelableStoreLocksAcrossRemoveExportAndMutators(t *testing.T) {
 		t.Fatalf("R3: RejectContext did not honor ctx under held OS file lock: %v", err)
 	}
 }
+
+func TestPhase5_Item4_K8sYAMLExportPathAllowlistSymlinkAndManifestDefaults(t *testing.T) {
+	homeDir := t.TempDir()
+	xdgDir := filepath.Join(homeDir, ".config")
+	safeDir := t.TempDir()
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(homeDir, 0o700)
+		_ = os.Chmod(safeDir, 0o700)
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	for _, sub := range []string{
+		".ssh",
+		".kube",
+		".gnupg",
+		filepath.Join(".config", "crolendar"),
+		filepath.Join(".config", "systemd", "user"),
+	} {
+		if err := os.MkdirAll(filepath.Join(homeDir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	storeDir := t.TempDir()
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(storeDir, 0o700)
+	}
+	store, err := NewProposalStore(filepath.Join(storeDir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	approver, err := NewHumanApprover("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Accepted extensions (.yaml/.yml case-insensitive) in a normal directory.
+	for _, name := range []string{"job.yaml", "job.yml", "JOB.YAML", filepath.Join("nested", "cron.YML")} {
+		p := filepath.Join(safeDir, name)
+		got, err := normalizeK8sOutputPath(p)
+		if err != nil {
+			t.Fatalf("expected %q to be accepted, got err: %v", p, err)
+		}
+		if !filepath.IsAbs(got) {
+			t.Fatalf("expected absolute path for %q, got %q", p, got)
+		}
+	}
+
+	// 2. Refused path matrix (extension violations, rc files, sensitive dirs, symlink parent laundering).
+	refused := []struct {
+		name string
+		path string
+	}{
+		{"no_ext", filepath.Join(safeDir, "ghp_NoExtCanary111")},
+		{"json_ext", filepath.Join(safeDir, "com.example.sk-JsonCanary222.json")},
+		{"sh_ext", filepath.Join(safeDir, "run ghp_ShCanary333.sh")},
+		{"bashrc", filepath.Join(homeDir, ".bashrc")},
+		{"zshrc", filepath.Join(homeDir, ".zshrc")},
+		{"profile", filepath.Join(homeDir, ".profile")},
+		{"dot_yaml_only", filepath.Join(safeDir, ".yaml")},
+		{"ssh_dir", filepath.Join(homeDir, ".ssh", "key=ghp_SSHCanary444.yaml")},
+		{"kube_dir", filepath.Join(homeDir, ".kube", "com.example.ghp_KubeCanary555.yml")},
+		{"gnupg_dir", filepath.Join(homeDir, ".gnupg", "export.yaml")},
+		{"crolendar_cfg_dir", filepath.Join(xdgDir, "crolendar", "export.yaml")},
+		{"systemd_user_dir", filepath.Join(homeDir, ".config", "systemd", "user", "unit.yaml")},
+	}
+	if runtime.GOOS != "windows" {
+		refused = append(refused, struct {
+			name string
+			path string
+		}{"etc_dir", "/etc/cron.d/export.yaml"})
+		sshLink := filepath.Join(safeDir, "link-to-ssh")
+		if err := os.Symlink(filepath.Join(homeDir, ".ssh"), sshLink); err != nil {
+			t.Fatal(err)
+		}
+		kubeLink := filepath.Join(safeDir, "link-to-kube")
+		if err := os.Symlink(filepath.Join(homeDir, ".kube"), kubeLink); err != nil {
+			t.Fatal(err)
+		}
+		refused = append(refused,
+			struct{ name, path string }{"symlink_parent_ssh", filepath.Join(sshLink, "ghp_SymSSHCanary666.yaml")},
+			struct{ name, path string }{"symlink_parent_kube_nested", filepath.Join(kubeLink, "sub", "com.example.sk-SymKubeCanary777.yml")},
+		)
+	}
+	canaries := []string{
+		"NoExtCanary111", "JsonCanary222", "ShCanary333",
+		"SSHCanary444", "KubeCanary555", "SymSSHCanary666", "SymKubeCanary777",
+	}
+	for _, tc := range refused {
+		_, nErr := normalizeK8sOutputPath(tc.path)
+		if nErr == nil {
+			t.Fatalf("expected %s (%q) to be refused by k8s_yaml path allowlist", tc.name, tc.path)
+		}
+		for _, c := range canaries {
+			if strings.Contains(nErr.Error(), c) {
+				t.Fatalf("path allowlist error for %s leaked canary %q: %v", tc.name, c, nErr)
+			}
+		}
+		// Also verify ProposeContext refuses it fail-closed.
+		if _, pErr := store.ProposeContext(context.Background(), ProposeInput{
+			Title:         "Bad K8s Path",
+			Command:       "/usr/bin/true",
+			ScheduleKind:  ScheduleCron,
+			ScheduleExpr:  "0 2 * * *",
+			Target:        ExportTargetK8sYAML,
+			K8sOutputPath: tc.path,
+			Proposer:      "user",
+		}); pErr == nil {
+			t.Fatalf("expected ProposeContext to refuse %s (%q)", tc.name, tc.path)
+		}
+	}
+
+	// 3. Manifest defaults golden test + sibling 5-shape canaries (command canary only in artifact, never in audit).
+	outPath := filepath.Join(safeDir, "defaults-job.yaml")
+	cmdCanary := "echo ghp_CmdPref111 com.example.sk-CmdEmb222 tok ghp_CmdSpc333 key=ghp_CmdKV444"
+	prop, err := store.ProposeContext(context.Background(), ProposeInput{
+		Title:         "Daily Check",
+		Command:       cmdCanary,
+		ScheduleKind:  ScheduleCron,
+		ScheduleExpr:  "30 1 * * *",
+		Target:        ExportTargetK8sYAML,
+		K8sOutputPath: outPath,
+		Proposer:      "user",
+	})
+	if err != nil {
+		t.Fatalf("ProposeContext(valid defaults) failed: %v", err)
+	}
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	yamlContent, _, err := RenderK8sCronJobYAML(prop, now)
+	if err != nil {
+		t.Fatalf("RenderK8sCronJobYAML failed: %v", err)
+	}
+	expectedLines := []string{
+		`  namespace: "default"`,
+		`  concurrencyPolicy: "Forbid"`,
+		`  startingDeadlineSeconds: 300`,
+		`  successfulJobsHistoryLimit: 3`,
+		`  failedJobsHistoryLimit: 1`,
+		`      backoffLimit: 3`,
+		`          restartPolicy: "OnFailure"`,
+		`              image: "busybox:stable"`,
+	}
+	for _, want := range expectedLines {
+		if !strings.Contains(yamlContent, want) {
+			t.Fatalf("RenderK8sCronJobYAML missing explicit default %q:\n%s", want, yamlContent)
+		}
+	}
+	if !strings.Contains(yamlContent, cmdCanary) {
+		t.Fatalf("expected approved YAML artifact to carry command")
+	}
+	if _, err := store.ApproveAndExport(context.Background(), approver, prop.ID, prop.ContentHash, ExportOptions{K8sOutputPath: outPath}); err != nil {
+		t.Fatalf("ApproveAndExport failed: %v", err)
+	}
+	auditPath, err := ResolveSecurityAuditPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditRaw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit log failed: %v", err)
+	}
+	for _, c := range []string{"CmdPref111", "CmdEmb222", "CmdSpc333", "CmdKV444", "NoExtCanary111", "SSHCanary444", "SymSSHCanary666"} {
+		if strings.Contains(string(auditRaw), c) {
+			t.Fatalf("security audit log leaked canary %q:\n%s", c, string(auditRaw))
+		}
+	}
+}

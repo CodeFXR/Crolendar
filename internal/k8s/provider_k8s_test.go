@@ -1076,6 +1076,18 @@ func TestStep7ExportedK8sCronJobYAMLStrictBatchV1Validity(t *testing.T) {
 	if cj.Spec.TimeZone == nil || *cj.Spec.TimeZone != "America/New_York" {
 		t.Fatalf("unexpected CronJob timeZone: %v", cj.Spec.TimeZone)
 	}
+	if cj.Spec.StartingDeadlineSeconds == nil || *cj.Spec.StartingDeadlineSeconds != 300 {
+		t.Fatalf("unexpected CronJob startingDeadlineSeconds: %v", cj.Spec.StartingDeadlineSeconds)
+	}
+	if cj.Spec.SuccessfulJobsHistoryLimit == nil || *cj.Spec.SuccessfulJobsHistoryLimit != 3 {
+		t.Fatalf("unexpected CronJob successfulJobsHistoryLimit: %v", cj.Spec.SuccessfulJobsHistoryLimit)
+	}
+	if cj.Spec.FailedJobsHistoryLimit == nil || *cj.Spec.FailedJobsHistoryLimit != 1 {
+		t.Fatalf("unexpected CronJob failedJobsHistoryLimit: %v", cj.Spec.FailedJobsHistoryLimit)
+	}
+	if cj.Spec.JobTemplate.Spec.BackoffLimit == nil || *cj.Spec.JobTemplate.Spec.BackoffLimit != 3 {
+		t.Fatalf("unexpected CronJob backoffLimit: %v", cj.Spec.JobTemplate.Spec.BackoffLimit)
+	}
 	containers := cj.Spec.JobTemplate.Spec.Template.Spec.Containers
 	if len(containers) != 1 || containers[0].Image != "alpine:3.21" {
 		t.Fatalf("unexpected containers: %+v", containers)

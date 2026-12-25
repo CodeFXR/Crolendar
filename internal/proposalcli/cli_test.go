@@ -552,3 +552,91 @@ func TestAuditFix_R2_AuditStatusReflectsCustomSinkAndNoFakeZeroCounters(t *testi
 		t.Fatalf("R-2: audit status --audit-log must reflect custom sink without fake process counters:\n%s", got)
 	}
 }
+
+func TestPhase5_Item4_K8sDefaultsFlaggedInCLIReviewAndApprovePrompt(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	propDir := t.TempDir()
+	propPath := filepath.Join(propDir, "proposals.json")
+	k8sOut := filepath.Join(propDir, "job.yaml")
+
+	var out, errBuf bytes.Buffer
+	rc := RunSubcommandWithOptions(context.Background(), "crolendar", "propose", []string{
+		"--proposals", propPath,
+		"--title", "Defaulted K8s Job",
+		"--command", "/usr/bin/true",
+		"--schedule", "0 3 * * *",
+		"--target", "k8s_yaml",
+		"--k8s-output", k8sOut,
+	}, IOOptions{Stdout: &out, Stderr: &errBuf})
+	if rc != 0 {
+		t.Fatalf("propose failed: rc=%d stderr=%s", rc, errBuf.String())
+	}
+	var propID, hash string
+	for _, f := range strings.Fields(out.String()) {
+		if strings.HasPrefix(f, "p-") && propID == "" {
+			propID = f
+		}
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if rc := RunSubcommandWithOptions(context.Background(), "crolendar", "show-proposal", []string{"--proposals", propPath, propID}, IOOptions{Stdout: &out, Stderr: &errBuf}); rc != 0 {
+		t.Fatalf("show-proposal failed: rc=%d stderr=%s", rc, errBuf.String())
+	}
+	showText := out.String()
+	for _, want := range []string{"defaulted by Crolendar", "mutable", "unpinned", "startingDeadlineSeconds", "backoffLimit"} {
+		if !strings.Contains(strings.ToLower(showText), strings.ToLower(want)) {
+			t.Fatalf("show-proposal must flag defaulted k8s fields (%q missing):\n%s", want, showText)
+		}
+	}
+	for _, line := range strings.Split(showText, "\n") {
+		if strings.HasPrefix(line, "Hash:") {
+			hash = strings.TrimSpace(strings.TrimPrefix(line, "Hash:"))
+		}
+	}
+
+	// Approve confirm prompt must also flag defaulted namespace & mutable unpinned image.
+	out.Reset()
+	errBuf.Reset()
+	_ = RunSubcommandWithOptions(context.Background(), "crolendar", "approve", []string{
+		"--proposals", propPath, "--hash", hash, "--k8s-output", k8sOut, propID,
+	}, IOOptions{Stdin: strings.NewReader("no\n"), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return true }})
+	promptText := errBuf.String()
+	for _, want := range []string{"defaulted by Crolendar", "mutable", "unpinned"} {
+		if !strings.Contains(strings.ToLower(promptText), strings.ToLower(want)) {
+			t.Fatalf("approve prompt must flag defaulted k8s fields (%q missing):\n%s", want, promptText)
+		}
+	}
+
+	// Honest-path regression: explicit namespace and pinned image are NOT flagged as defaulted.
+	out.Reset()
+	errBuf.Reset()
+	rc2 := RunSubcommandWithOptions(context.Background(), "crolendar", "propose", []string{
+		"--proposals", propPath,
+		"--title", "Explicit K8s Job",
+		"--command", "/usr/bin/true",
+		"--schedule", "0 4 * * *",
+		"--target", "k8s_yaml",
+		"--k8s-namespace", "batch-ops",
+		"--k8s-image", "alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"--k8s-output", filepath.Join(propDir, "explicit.yaml"),
+	}, IOOptions{Stdout: &out, Stderr: &errBuf})
+	if rc2 != 0 {
+		t.Fatalf("propose explicit failed: rc=%d stderr=%s", rc2, errBuf.String())
+	}
+	var propID2 string
+	for _, f := range strings.Fields(out.String()) {
+		if strings.HasPrefix(f, "p-") && propID2 == "" {
+			propID2 = f
+		}
+	}
+	out.Reset()
+	errBuf.Reset()
+	if rcShow2 := RunSubcommandWithOptions(context.Background(), "crolendar", "show-proposal", []string{"--proposals", propPath, propID2}, IOOptions{Stdout: &out, Stderr: &errBuf}); rcShow2 != 0 {
+		t.Fatalf("show-proposal explicit failed: rc=%d stderr=%s", rcShow2, errBuf.String())
+	}
+	if strings.Contains(strings.ToLower(out.String()), "defaulted by crolendar") {
+		t.Fatalf("explicit namespace/image must NOT be flagged as defaulted:\n%s", out.String())
+	}
+}

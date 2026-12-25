@@ -291,16 +291,9 @@ func formatApproveConfirmPrompt(prop core.Proposal, prev *core.ProposalPreview, 
 	fmt.Fprintf(&b, "  Target:      %s\n", core.SanitizeText(string(prop.Target)))
 	fmt.Fprintf(&b, "  Destination: %s\n", proposalDestinationDisplay(prop, prev, k8sOutFlag))
 	if prop.Target == core.ExportTargetK8sYAML {
-		ns := strings.TrimSpace(prop.K8sNamespace)
-		if ns == "" {
-			ns = "default"
-		}
-		img := strings.TrimSpace(prop.K8sImage)
-		if img == "" {
-			img = "busybox:stable"
-		}
-		fmt.Fprintf(&b, "  K8s NS:      %s\n", core.SanitizeText(ns))
-		fmt.Fprintf(&b, "  K8s Image:   %s\n", core.SanitizeText(img))
+		fmt.Fprintf(&b, "  K8s NS:       %s\n", core.FormatK8sNamespaceDisplay(prop.K8sNamespace))
+		fmt.Fprintf(&b, "  K8s Image:    %s\n", core.FormatK8sImageDisplay(prop.K8sImage))
+		fmt.Fprintf(&b, "  K8s Defaults: %s\n", core.K8sManifestDefaultsSummary())
 	}
 	fmt.Fprintf(&b, "  Command:     %s\n", core.SanitizeText(prop.Command))
 	fmt.Fprintf(&b, "  Schedule:    %s\n", core.SanitizeText(schedule))
@@ -334,16 +327,9 @@ func formatRemoveExportConfirmPrompt(prop core.Proposal, drift core.DriftState, 
 	fmt.Fprintf(&b, "  Target:      %s\n", core.SanitizeText(string(prop.Target)))
 	fmt.Fprintf(&b, "  Destination: %s\n", proposalDestinationDisplay(prop, nil, ""))
 	if prop.Target == core.ExportTargetK8sYAML {
-		ns := strings.TrimSpace(prop.K8sNamespace)
-		if ns == "" {
-			ns = "default"
-		}
-		img := strings.TrimSpace(prop.K8sImage)
-		if img == "" {
-			img = "busybox:stable"
-		}
-		fmt.Fprintf(&b, "  K8s NS:      %s\n", core.SanitizeText(ns))
-		fmt.Fprintf(&b, "  K8s Image:   %s\n", core.SanitizeText(img))
+		fmt.Fprintf(&b, "  K8s NS:       %s\n", core.FormatK8sNamespaceDisplay(prop.K8sNamespace))
+		fmt.Fprintf(&b, "  K8s Image:    %s\n", core.FormatK8sImageDisplay(prop.K8sImage))
+		fmt.Fprintf(&b, "  K8s Defaults: %s\n", core.K8sManifestDefaultsSummary())
 	}
 	fmt.Fprintf(&b, "  Command:     %s\n", core.SanitizeText(prop.Command))
 	fmt.Fprintf(&b, "  Schedule:    %s\n", core.SanitizeText(core.HumanScheduleSummary(prop.Job)))
@@ -359,21 +345,14 @@ func formatSetK8sOutputConfirmPrompt(prop core.Proposal, newOutPath string) stri
 	if curOut == "" {
 		curOut = "<unset>"
 	}
-	ns := strings.TrimSpace(prop.K8sNamespace)
-	if ns == "" {
-		ns = "default"
-	}
-	img := strings.TrimSpace(prop.K8sImage)
-	if img == "" {
-		img = "busybox:stable"
-	}
 	var b strings.Builder
 	b.WriteString("Review and confirm set-k8s-output:\n")
 	fmt.Fprintf(&b, "  ID:          %s\n", core.SanitizeText(prop.ID))
 	fmt.Fprintf(&b, "  Title:       %s\n", core.SanitizeText(prop.Job.Title))
 	fmt.Fprintf(&b, "  Target:      %s\n", core.SanitizeText(string(prop.Target)))
-	fmt.Fprintf(&b, "  K8s NS:      %s\n", core.SanitizeText(ns))
-	fmt.Fprintf(&b, "  K8s Image:   %s\n", core.SanitizeText(img))
+	fmt.Fprintf(&b, "  K8s NS:       %s\n", core.FormatK8sNamespaceDisplay(prop.K8sNamespace))
+	fmt.Fprintf(&b, "  K8s Image:    %s\n", core.FormatK8sImageDisplay(prop.K8sImage))
+	fmt.Fprintf(&b, "  K8s Defaults: %s\n", core.K8sManifestDefaultsSummary())
 	fmt.Fprintf(&b, "  Command:     %s\n", core.SanitizeText(prop.Command))
 	fmt.Fprintf(&b, "  Schedule:    %s\n", core.SanitizeText(core.HumanScheduleSummary(prop.Job)))
 	fmt.Fprintf(&b, "  Current Out: %s\n", core.SanitizeText(curOut))
@@ -552,6 +531,9 @@ func runShowProposalCLI(ctx context.Context, prog string, args []string, stdout,
 			outDisp = fmt.Sprintf("<unset -- run `%s set-k8s-output <id> <path>` before approving>", prog)
 		}
 		fmt.Fprintf(stdout, "K8sOut:   %s\n", outDisp)
+		fmt.Fprintf(stdout, "K8sNS:    %s\n", core.FormatK8sNamespaceDisplay(prop.K8sNamespace))
+		fmt.Fprintf(stdout, "K8sImage: %s\n", core.FormatK8sImageDisplay(prop.K8sImage))
+		fmt.Fprintf(stdout, "Defaults: %s\n", core.K8sManifestDefaultsSummary())
 	}
 	fmt.Fprintf(stdout, "Proposer: %s\n", core.SanitizeText(prop.Proposer))
 	if prop.Reason != "" {
