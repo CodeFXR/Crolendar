@@ -311,9 +311,15 @@ func TestFreeBSD_PeriodicStaticReadOnlyNoExecInProvider(t *testing.T) {
 
 func TestFreeBSD_PeriodicUnavailableWhenAbsent(t *testing.T) {
 	tmp := t.TempDir()
+	// Explicitly clear local_periodic so this unit test stays isolated even when
+	// executed natively on a real FreeBSD host where /usr/local/etc/periodic exists.
+	confPath := filepath.Join(tmp, "periodic.conf")
+	if err := os.WriteFile(confPath, []byte("local_periodic=\"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	p := NewPeriodicProvider(nil)
 	p.baseDir = filepath.Join(tmp, "no-etc-periodic")
-	p.confFiles = []string{filepath.Join(tmp, "no-periodic.conf")}
+	p.confFiles = []string{confPath}
 	p.crontabFiles = []string{filepath.Join(tmp, "no-crontab")}
 
 	res, err := p.ListJobs(context.Background())

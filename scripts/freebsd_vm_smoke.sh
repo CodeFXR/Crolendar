@@ -19,9 +19,9 @@ freebsd-version || true
 "${CORE_BIN}" --version
 "${INBOX_BIN}" --version
 
-# 2. Run native FreeBSD Go unit tests for core FreeBSD providers and sshinit.
-"${CORE_TEST}" -test.v -test.run 'TestFreeBSD_|TestParseCron|TestPhase5_3A_At'
-"${SSHINIT_TEST}" -test.v -test.run 'TestFormatCoreInstallInfo'
+# 2. Run native FreeBSD Go unit tests from their package directories.
+(cd internal/core && ../../.freebsd-ci/core.test -test.v -test.run 'TestFreeBSD_|TestParseCron|TestPhase5_3A_At')
+(cd internal/sshinit && ../../.freebsd-ci/sshinit.test -test.v -test.run 'TestFormatCoreInstallInfo')
 
 # 3. Stock FreeBSD install dump via crolendar-core --dump.
 TMP_WORK="$(mktemp -d)"
