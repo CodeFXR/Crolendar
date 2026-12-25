@@ -534,38 +534,127 @@ func scrubURLQueryParams(u string) string {
 	return base + strings.Join(parts, "&") + frag
 }
 
+// secretTokenPrefixes lists the 22 well-known credential/token prefixes scanned
+// by looksLikeSecretToken at the start of a token or immediately after any
+// declared segment separator ('.', '-', '_', '@', ':', '/').
+var secretTokenPrefixes = []string{
+	"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+	"sk-", "sk_live_", "sk_test_", "rk_live_", "rk_test_",
+	"xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+	"glpat-", "npm_", "pypi-", "AIza", "hf_", "SG.",
+}
+
+const minSecretTokenPayloadBytes = 6
+
+func isSecretSegmentSep(c byte) bool {
+	switch c {
+	case '.', '-', '_', '@', ':', '/':
+		return true
+	default:
+		return false
+	}
+}
+
+func isSecretPayloadChar(c byte, allowDot bool) bool {
+	if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+		return true
+	}
+	return allowDot && c == '.'
+}
+
+func isBase64URLChar(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+// looksLikeSecretToken performs a segment-boundary secret scan across v:
+// it checks every boundary index i where i == 0 or v[i-1] is in the declared
+// separator set {'.', '-', '_', '@', ':', '/'} for:
+//   - any of the 22 enumerated prefixes in secretTokenPrefixes followed by at
+//     least 6 contiguous payload characters ([A-Za-z0-9_-]+, plus '.' for SG.)
+//   - AWS access key IDs: AKIA/ASIA + 16 uppercase [A-Z0-9] ending at EOF or separator
+//   - JWTs: 3 dot-separated base64url segments starting with "eyJ" totaling >=24 bytes
+//     and ending at EOF or separator.
+//
+// Because matching is anchored at segment boundaries (not arbitrary interior
+// substrings), honest labels like "com.desk-manager.app_01" do not trigger "sk-".
 func looksLikeSecretToken(v string) bool {
 	s := strings.TrimSpace(v)
 	if len(s) < 8 {
 		return false
 	}
-	for _, prefix := range []string{
-		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
-		"sk-", "sk_live_", "sk_test_", "rk_live_", "rk_test_",
-		"xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
-		"glpat-", "npm_", "pypi-", "AIza", "hf_", "SG.",
-	} {
-		if strings.HasPrefix(s, prefix) && len(s) >= len(prefix)+8 {
-			return true
+	for i := 0; i < len(s); i++ {
+		if i > 0 && !isSecretSegmentSep(s[i-1]) {
+			continue
 		}
-	}
-	// AWS access key IDs: AKIA/ASIA + 16 uppercase alphanumeric chars.
-	if len(s) == 20 && (strings.HasPrefix(s, "AKIA") || strings.HasPrefix(s, "ASIA")) {
-		allAlnum := true
-		for i := 4; i < 20; i++ {
-			c := s[i]
-			if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-				allAlnum = false
-				break
+		tail := s[i:]
+		if len(tail) < 8 {
+			continue
+		}
+		for _, prefix := range secretTokenPrefixes {
+			if strings.HasPrefix(tail, prefix) {
+				allowDot := prefix == "SG."
+				rest := tail[len(prefix):]
+				n := 0
+				for n < len(rest) && isSecretPayloadChar(rest[n], allowDot) {
+					n++
+				}
+				if n >= minSecretTokenPayloadBytes {
+					return true
+				}
 			}
 		}
-		if allAlnum {
-			return true
+		// AWS access key IDs: AKIA/ASIA + 16 uppercase alphanumeric chars, ending at EOF or separator.
+		if len(tail) >= 20 && (strings.HasPrefix(tail, "AKIA") || strings.HasPrefix(tail, "ASIA")) {
+			if len(tail) == 20 || isSecretSegmentSep(tail[20]) {
+				allAlnum := true
+				for j := 4; j < 20; j++ {
+					c := tail[j]
+					if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+						allAlnum = false
+						break
+					}
+				}
+				if allAlnum {
+					return true
+				}
+			}
 		}
-	}
-	// JWT: 3 dot-separated segments starting with eyJ.
-	if strings.HasPrefix(s, "eyJ") && strings.Count(s, ".") == 2 && len(s) >= 24 {
-		return true
+		// JWT: 3 dot-separated base64url segments starting with eyJ, totaling >=24 bytes.
+		if len(tail) >= 24 && strings.HasPrefix(tail, "eyJ") {
+			p := 0
+			dots := 0
+			segLen := 0
+			valid := true
+			for p < len(tail) {
+				c := tail[p]
+				if c == '.' {
+					if segLen == 0 {
+						valid = false
+						break
+					}
+					if dots == 2 {
+						break
+					}
+					dots++
+					segLen = 0
+					p++
+					continue
+				}
+				if isBase64URLChar(c) {
+					segLen++
+					p++
+					continue
+				}
+				if dots == 2 && isSecretSegmentSep(c) {
+					break
+				}
+				valid = false
+				break
+			}
+			if valid && dots == 2 && segLen > 0 && p >= 24 {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -711,6 +800,11 @@ func ApplyTitleModeForMCP(j JobSpec, mode string) JobSpec {
 	case SourceKindLocal:
 		if j.Source == cronProviderSource || j.Source == anacronProviderSource {
 			governTitle = true
+			governSides = true
+		} else if j.Source == launchdProviderSource && norm != MCPCronTitleFull {
+			if looksLikeSecretToken(j.Title) {
+				governTitle = true
+			}
 			governSides = true
 		}
 	}

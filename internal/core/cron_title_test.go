@@ -123,3 +123,49 @@ func TestRC4_THR02_ConfigMCPCronTitleModePersistenceAndMalformedGuard(t *testing
 			app.ConfigLoadFailed, app.MCPCronTitleMode, app.ConfigErr)
 	}
 }
+
+func TestPhase5_3B_M2R_SegmentAwareLooksLikeSecretToken(t *testing.T) {
+	positives := []string{
+		// Whole-token prefix forms
+		"ghp_1234567890abcdef",
+		"github_pat_1234567890",
+		"sk-1234567890abcdef",
+		"xoxb-1234567890-abcdef",
+		"AKIAIOSFODNN7EXAMPLE",
+		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signature123",
+		// Embedded across all declared separators ('.', '-', '_', '@', ':', '/')
+		"com.example.ghp_Canary1234",
+		"com-example-sk-Canary1234",
+		"com_example_github_pat_Canary1234",
+		"svc@xoxb-Canary1234",
+		"scope:glpat-Canary1234",
+		"/etc/cron.d/com.example.SG.Canary1234.part2",
+		"com.example.AKIAIOSFODNN7EXAMPLE",
+		"com.example.eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signature123",
+		"com.example.AIzaSyCanary1234",
+	}
+	for _, tok := range positives {
+		if !looksLikeSecretToken(tok) {
+			t.Errorf("M-2-R: expected looksLikeSecretToken(%q) = true", tok)
+		}
+	}
+
+	negatives := []string{
+		"com.example.backup",
+		"org.mozilla.firefox",
+		"com.apple.mdworker.shared.01",
+		"com.example.my-app_v2-2026",
+		"com.desk-manager.app_01",  // interior "sk-" not at segment boundary
+		"com.task-runner.daily",    // interior "sk-" not at segment boundary
+		"com.disk-cleanup.service", // interior "sk-" not at segment boundary
+		"com.example.sk-v2.backup", // short 2-char suffix before dot (<6 payload chars)
+		"com.example.hf_01.sync",   // short 2-char suffix before dot (<6 payload chars)
+		"com.example.AKIA12345",    // too short for 20-char AWS key
+		"com.example.eyJshort.a.b", // too short for JWT
+	}
+	for _, tok := range negatives {
+		if looksLikeSecretToken(tok) {
+			t.Errorf("M-2-R honest regression: expected looksLikeSecretToken(%q) = false", tok)
+		}
+	}
+}

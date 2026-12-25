@@ -411,3 +411,83 @@ func TestPhase5_3B_M5_EventsCLILaunchdFlagsAndSpaceSeparatedRedaction(t *testing
 		}
 	}
 }
+
+func TestPhase5_3B_M2R_EventsCLIEmbeddedSecretScan(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell ssh stub is unix-specific")
+	}
+	workDir := t.TempDir()
+	plistDir := filepath.Join(workDir, "plists")
+	if err := os.MkdirAll(plistDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plistDir, "com.example.ghp_EvEmbWarnCanary111.plist"), []byte("<plist><dict>bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plistDir, "com.example.sk-EvEmbWarnSk222.plist"), []byte("<plist><dict>bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	recentRun := core.RunRecord{Start: now.Add(-10 * time.Minute), Outcome: core.RunOutcomeFailure}
+	onceSched := core.Schedule{Kind: core.ScheduleOnce, Instants: []time.Time{now.Add(time.Hour)}}
+	remoteDump := core.DumpEnvelope{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		HostTimeZone:  "UTC",
+		Statuses:      []core.DumpProviderStatus{{Name: "systemd", Count: 1}},
+		Jobs: []core.JobSpec{
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "user:m2r-ev.timer",
+				Source:        "systemd",
+				Owner:         "user",
+				Title:         "com.example.sk-EvEmbSysCanary444.timer",
+				TargetUnit:    "com.example.ghp_EvEmbUnitCanary555.service",
+				Schedule:      onceSched,
+				LastRun:       &recentRun,
+				RecentRuns:    []core.RunRecord{recentRun},
+			},
+		},
+	}
+	dumpBytes, err := json.Marshal(remoteDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dumpFile := filepath.Join(workDir, "m2r_events_dump.json")
+	if err := os.WriteFile(dumpFile, dumpBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(fmt.Sprintf("#!/bin/sh\ncat %q\n", dumpFile)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfgPath := filepath.Join(workDir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{
+		MCPCronTitleMode: core.MCPCronTitleProgram,
+		Hosts:            []core.HostConfig{{Target: "m2r-ev-host"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	rc := runEventsSubcommandIO(context.Background(), []string{
+		"--json", "--config", cfgPath,
+		"--proposals", filepath.Join(workDir, "proposals.json"),
+		"--jobs", filepath.Join(workDir, "jobs.json"),
+		"--launchd-dir", plistDir,
+	}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("events --json --launchd-dir failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	outStr := stdout.String()
+	for _, secret := range []string{"EvEmbWarnCanary111", "EvEmbWarnSk222", "EvEmbSysCanary444", "EvEmbUnitCanary555"} {
+		if strings.Contains(outStr, secret) {
+			t.Fatalf("M-2-R CLI events leaked embedded secret %q:\n%s", secret, outStr)
+		}
+	}
+}

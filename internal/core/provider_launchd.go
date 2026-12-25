@@ -53,10 +53,15 @@ type LaunchdDir struct {
 //     macOS directories; any custom --launchd-dir receives scope "custom"
 //     regardless of path substrings.
 //
-// Declared M-2 warning scheme:
+// Declared M-2 / M-2-R warning and derivation scheme:
 //   - Plist filenames passing isSafeLaunchdFilename and !looksLikeSecretToken
-//     appear as-is in warnings; any other filename is replaced with a
-//     non-reversible "plist#<8hex>" SHA-256 prefix.
+//     (segment-aware across {'.', '-', '_', '@', ':', '/'}) appear as-is in
+//     warnings and RawSourceRef; any other filename is replaced in warnings
+//     with a non-reversible 64-bit "plist#<16hex>" SHA-256 prefix and omitted
+//     from RawSourceRef (scope only).
+//   - Plist Labels matching looksLikeSecretToken are replaced with a
+//     non-reversible 64-bit "label#<16hex>" SHA-256 prefix during Title, ID,
+//     and warning derivation so secret-bearing Labels never leak.
 //   - Explicit --launchd-dir errors never echo the filesystem path (indexed as
 //     "launchd explicit directory #N" with path-stripped OS reasons).
 type LaunchdProvider struct {
@@ -476,13 +481,13 @@ func formatLaunchdPathSafeError(err error) string {
 
 func shortLaunchdHash(s string) string {
 	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:4])
+	return hex.EncodeToString(sum[:8])
 }
 
-// safeLaunchdWarningFileID applies the declared M-2 warning filename scheme:
-// ordinary grammar-safe single-token filenames that do not look like secret
-// tokens appear as-is; all other filenames are replaced by a non-reversible
-// "plist#<8hex>" SHA-256 prefix.
+// safeLaunchdWarningFileID applies the declared M-2/M-2-R warning filename scheme:
+// ordinary grammar-safe single-token filenames that pass the segment-aware
+// !looksLikeSecretToken scan appear as-is; all other filenames are replaced by
+// a non-reversible 64-bit "plist#<16hex>" SHA-256 prefix.
 func safeLaunchdWarningFileID(name string) string {
 	base := filepath.Base(name)
 	if isSafeLaunchdFilename(base) && !looksLikeSecretToken(strings.TrimSuffix(base, ".plist")) {
@@ -542,7 +547,8 @@ func parseLaunchdPlist(data []byte, scope, filename string, now time.Time) (JobS
 		scope = "custom"
 	}
 
-	warnLabel := safeLaunchdWarningLabel(label)
+	safeLabel := safeLaunchdWarningLabel(label)
+	warnLabel := safeLabel
 	var warnings []string
 	disabled := false
 	if disVal, exists := root.dictVal["Disabled"]; exists {
@@ -653,8 +659,8 @@ func parseLaunchdPlist(data []byte, scope, filename string, now time.Time) (JobS
 
 	job := JobSpec{
 		SchemaVersion:     CurrentJobSpecSchemaVersion,
-		ID:                launchdJobID(scope, label),
-		Title:             truncateUTF8Bytes(label, maxJobSpecTitleBytes),
+		ID:                launchdJobID(scope, safeLabel),
+		Title:             truncateUTF8Bytes(safeLabel, maxJobSpecTitleBytes),
 		Source:            launchdProviderSource,
 		Owner:             scope,
 		RawSchedule:       truncateUTF8Bytes(rawSched, maxJobSpecRawScheduleBytes),

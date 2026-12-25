@@ -2493,3 +2493,225 @@ func TestPhase5_3B_M5_SideFieldGrammarBlocksSpaceSeparatedFragmentsAndPreservesH
 		t.Fatalf("M-5 honest regression: launchd job over-redacted: %+v", hLaunchd)
 	}
 }
+
+func TestPhase5_3B_M2R_EmbeddedSecretSegmentScanAcrossWarningsLocalAndRemote(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell ssh stub is unix-specific")
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleProgram}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Real local LaunchdProvider directory scan with embedded-secret filenames & Labels
+	//    plus honest reverse-DNS / hyphen / underscore / interior-"sk-" labels.
+	plistDir := filepath.Join(dir, "plists")
+	if err := os.MkdirAll(plistDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writePlist := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(plistDir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Invalid plists -> land in warnings channel.
+	writePlist("com.example.ghp_EmbWarnCanary111.plist", "<plist><dict>broken")
+	writePlist("com.example.sk-EmbWarnSkCanary222.plist", "<plist><dict>broken")
+	writePlist("com.example.broken-honest_02.plist", "<plist><dict>broken")
+	// Valid local plists with embedded-secret Labels.
+	writePlist("com.example.ghp_EmbLocalCanary333.plist", `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.ghp_EmbLocalCanary333</string><key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>0</integer></dict></dict></plist>`)
+	writePlist("benign-sk.plist", `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com-example-sk-EmbLocalSkCanary444</string><key>StartInterval</key><integer>120</integer></dict></plist>`)
+	// Honest valid local plists (must pass unhashed/unredacted).
+	writePlist("com.example.backup.plist", `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.backup</string><key>StartInterval</key><integer>300</integer></dict></plist>`)
+	writePlist("org.mozilla.firefox.plist", `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>org.mozilla.firefox</string><key>StartInterval</key><integer>600</integer></dict></plist>`)
+	writePlist("com.desk-manager.app_01.plist", `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.desk-manager.app_01</string><key>StartInterval</key><integer>900</integer></dict></plist>`)
+
+	// 2. Real SSHProvider DumpEnvelope (double-prefix sshJobID shape) with embedded-secret remote launchd jobs
+	//    plus honest remote launchd job.
+	now := time.Date(2026, time.June, 14, 10, 0, 0, 0, time.UTC)
+	calSched, _, err := core.NewCalendarSchedule([]string{"*-*-* 03:00:00 UTC"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteDump := core.DumpEnvelope{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		HostTimeZone:  "UTC",
+		Statuses:      []core.DumpProviderStatus{{Name: "launchd", Count: 4}},
+		Jobs: []core.JobSpec{
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "user-agent:rem-ghp-1",
+				Source:            "launchd",
+				Owner:             "user-agent",
+				Title:             "com.example.ghp_EmbRemoteCanary555",
+				RawSchedule:       "*-*-* 03:00:00 UTC",
+				ScheduleLabel:     "user-agent · *-*-* 03:00:00 UTC",
+				RawSourceRef:      "user-agent:com.example.ghp_EmbRemoteRef666.plist",
+				Schedule:          calSched,
+				HistoryNotCovered: true,
+			},
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "user-agent:rem-sk-2",
+				Source:            "launchd",
+				Owner:             "user-agent",
+				Title:             "com_example_sk-EmbRemoteSkCanary777",
+				RawSchedule:       "StartInterval=60s",
+				ScheduleLabel:     "user-agent · interval 60s",
+				RawSourceRef:      "user-agent:com-example-sk-EmbRemoteSkRef888.plist",
+				Schedule:          core.NewNoneSchedule(),
+				HistoryNotCovered: true,
+			},
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "user-agent:rem-aws-3",
+				Source:            "launchd",
+				Owner:             "user-agent",
+				Title:             "com.example.AKIAIOSFODNN7EXAMPLE",
+				RawSchedule:       "StartInterval=60s",
+				ScheduleLabel:     "user-agent · interval 60s",
+				RawSourceRef:      "user-agent:com.example.AKIAIOSFODNN7EXAMPLE.plist",
+				Schedule:          core.NewNoneSchedule(),
+				HistoryNotCovered: true,
+			},
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "user-agent:com.example.my-app_v2",
+				Source:            "launchd",
+				Owner:             "user-agent",
+				Title:             "com.example.my-app_v2",
+				RawSchedule:       "*-*-* 03:00:00 UTC",
+				ScheduleLabel:     "user-agent · *-*-* 03:00:00 UTC",
+				RawSourceRef:      "user-agent:com.example.my-app_v2.plist",
+				Schedule:          calSched,
+				HistoryNotCovered: true,
+			},
+		},
+	}
+	envBytes, err := json.Marshal(remoteDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dumpFile := filepath.Join(dir, "m2r_dump.json")
+	if err := os.WriteFile(dumpFile, envBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(fmt.Sprintf("#!/bin/sh\ncat %q\n", dumpFile)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	sp, err := core.NewSSHProvider("m2r-mac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lp := core.NewLaunchdProvider([]string{plistDir})
+	loader := core.NewProviderLoaderWithHistory(
+		[]core.JobProvider{lp, sp},
+		phase5StubHistory{summary: core.HistorySummary{Availability: core.HistoryUnavailable}},
+	)
+	srv := NewServer(Options{
+		Version:    "0.3.0-test",
+		Loader:     loader,
+		ConfigPath: cfgPath,
+		NowFn:      func() time.Time { return now },
+	})
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	// Verify program mode across ALL read surfaces (list_jobs, list_sources, next_runs, explain_job, list_events).
+	listOut := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{})
+	srcOut := callToolJSON[ListSourcesOutput](t, sess, "list_sources", map[string]any{})
+	nextOut := callToolJSON[NextRunsOutput](t, sess, "next_runs", map[string]any{})
+	evOut := callToolJSON[ListEventsOutput](t, sess, "list_events", map[string]any{})
+	explRemGhp := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "ssh:m2r-mac", "id": "launchd:user-agent:rem-ghp-1"})
+	explRemSk := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "ssh:m2r-mac", "id": "launchd:user-agent:rem-sk-2"})
+
+	allOutputs := map[string]any{
+		"list": listOut, "sources": srcOut, "next": nextOut, "events": evOut,
+		"explRemGhp": explRemGhp, "explRemSk": explRemSk,
+	}
+	// Also explain every local launchd job to guarantee local Title/ID/RawSourceRef are checked in explain_job.
+	for idx, j := range listOut.Jobs {
+		if j.Source == "launchd" {
+			allOutputs[fmt.Sprintf("explLocal_%d", idx)] = callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": j.Source, "id": j.ID})
+		}
+	}
+	rawAll, _ := json.Marshal(allOutputs)
+
+	canaries := []string{
+		"EmbWarnCanary111", "EmbWarnSkCanary222",
+		"EmbLocalCanary333", "EmbLocalSkCanary444",
+		"EmbRemoteCanary555", "EmbRemoteRef666",
+		"EmbRemoteSkCanary777", "EmbRemoteSkRef888",
+		"AKIAIOSFODNN7EXAMPLE",
+	}
+	for _, c := range canaries {
+		if strings.Contains(string(rawAll), c) {
+			t.Fatalf("M-2-R: embedded secret canary %q leaked into MCP program-mode output:\n%s", c, string(rawAll))
+		}
+		oracle := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{"text": c})
+		if oracle.TotalMatched != 0 {
+			t.Fatalf("M-2-R: list_jobs text oracle matched embedded canary %q", c)
+		}
+	}
+
+	// Honest warnings surface with plist# hash for embedded-secret invalid plists and verbatim for honest invalid plist.
+	joinedWarns := strings.Join(listOut.Warnings, "\n")
+	if !strings.Contains(joinedWarns, "plist#") || !strings.Contains(joinedWarns, "com.example.broken-honest_02.plist") {
+		t.Fatalf("M-2-R: expected hashed plist# and honest broken filename in warnings, got: %v", listOut.Warnings)
+	}
+
+	// Honest-path regressions: ordinary local and remote reverse-DNS labels/filenames pass unhashed/unredacted.
+	byKey := make(map[string]core.JobSpec, len(listOut.Jobs))
+	for _, j := range listOut.Jobs {
+		byKey[j.Source+"|"+j.ID] = j
+	}
+	for _, want := range []struct {
+		key   string
+		title string
+		ref   string
+	}{
+		{"launchd|custom:com.example.backup", "com.example.backup", "custom:com.example.backup.plist"},
+		{"launchd|custom:org.mozilla.firefox", "org.mozilla.firefox", "custom:org.mozilla.firefox.plist"},
+		{"launchd|custom:com.desk-manager.app_01", "com.desk-manager.app_01", "custom:com.desk-manager.app_01.plist"},
+		{"ssh:m2r-mac|launchd:user-agent:com.example.my-app_v2", "com.example.my-app_v2", "m2r-mac:user-agent:com.example.my-app_v2.plist"},
+	} {
+		got, ok := byKey[want.key]
+		if !ok || got.Title != want.title || got.RawSourceRef != want.ref {
+			t.Fatalf("M-2-R honest regression for %s: got ok=%v title=%q ref=%q, want title=%q ref=%q",
+				want.key, ok, got.Title, got.RawSourceRef, want.title, want.ref)
+		}
+	}
+
+	// Verify scrubbed and full modes behave as declared on remote jobs (live config reload).
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleScrubbed}); err != nil {
+		t.Fatal(err)
+	}
+	listScrub := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{"source": "ssh:m2r-mac"})
+	rawScrub, _ := json.Marshal(listScrub)
+	for _, c := range []string{"EmbRemoteCanary555", "EmbRemoteSkCanary777", "AKIAIOSFODNN7EXAMPLE"} {
+		if strings.Contains(string(rawScrub), c) {
+			t.Fatalf("M-2-R scrubbed mode leaked embedded secret %q: %s", c, string(rawScrub))
+		}
+	}
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleFull}); err != nil {
+		t.Fatal(err)
+	}
+	listFull := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{"source": "ssh:m2r-mac"})
+	foundFull := false
+	for _, j := range listFull.Jobs {
+		if j.ID == "launchd:user-agent:rem-ghp-1" && j.Title == "com.example.ghp_EmbRemoteCanary555" {
+			foundFull = true
+		}
+	}
+	if !foundFull {
+		t.Fatalf("M-2-R full mode should expose sanitized remote title as declared, got: %+v", listFull.Jobs)
+	}
+}

@@ -388,6 +388,8 @@ func FuzzParseLaunchdPlist(f *testing.F) {
 	f.Add([]byte(`<plist version="1.0"><dict><key>Label</key><string>com.a</string><key>Label</key><string>com.b</string><key>StartInterval</key><integer>60</integer></dict></plist>`))
 	f.Add([]byte(`<plist version="1.0"><dict><key>Label</key><string>com.a</string><key>StartInterval</key><integer>60</integer></dict></plist>trailing`))
 	f.Add([]byte(`<plist version="1.0"><dict><key>Label</key><string>-flag</string><key>StartInterval</key><integer>010</integer></dict></plist>`))
+	f.Add([]byte(`<plist version="1.0"><dict><key>Label</key><string>com.example.ghp_FuzzSecretCanary1234</string><key>StartInterval</key><integer>60</integer></dict></plist>`))
+	f.Add([]byte(`<plist version="1.0"><dict><key>Label</key><string>com-example-sk-FuzzSecretCanary5678</string><key>StartInterval</key><integer>60</integer></dict></plist>`))
 	now := time.Date(2026, time.June, 14, 12, 0, 0, 0, time.UTC)
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > maxPlistBytes+64 {
