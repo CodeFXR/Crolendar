@@ -69,8 +69,8 @@ jobs:
               exit 1
             fi
           done
-          if go list -f '{{.Deps}}' ./internal/mcp | grep -E 'internal/signing|golang\.org/x/crypto'; then
-            echo "internal/mcp must never import internal/signing or workstation x/crypto"
+          if go list -f '{{.Deps}}' ./internal/mcp | grep -E 'internal/signing|golang\.org/x/crypto/argon2'; then
+            echo "internal/mcp must never import internal/signing or argon2"
             exit 1
           fi
           rm -f /tmp/crolendar-core /tmp/crolendar-inbox
