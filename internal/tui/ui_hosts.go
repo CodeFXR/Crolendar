@@ -421,19 +421,46 @@ func renderHostsView(m Model, availWidth, bodyHeight int) string {
 						}
 					case core.SSHTestAuthFailed:
 						if lk := m.view.hostsLocalKeys; lk != nil {
-							if lk.HasAnyKey() {
-								keyDesc := "all ssh-agent keys"
-								if !lk.HasAgentKeys && lk.PubKeyPath != "" {
-									keyDesc = lk.PubKeyPath
-								}
+							candidates := lk.Candidates()
+							if len(candidates) > 0 {
 								formLines = append(formLines,
 									warnTextStyle.Render(truncateWidth("SSH key not yet authorized on remote host.", innerW)),
-									mutedTextStyle.Render(truncateWidth("Key: "+keyDesc+" (hands off to OpenSSH ssh-copy-id; zero password transit).", innerW)),
+									mutedTextStyle.Render(truncateWidth("Select one key (-i, IdentitiesOnly=yes; OpenSSH ssh-copy-id):", innerW)),
 								)
-								actionHint = "[c] Copy key (OpenSSH)  [t] Retry  [Enter] Save  [Esc] Cancel"
+								cursor := core.ClampInt(m.view.hostsKeyCursor, 0, len(candidates)-1)
+								maxShow := 6
+								if compact {
+									maxShow = 3
+								}
+								startIdx := 0
+								if cursor >= maxShow {
+									startIdx = cursor - maxShow + 1
+								}
+								endIdx := startIdx + maxShow
+								if endIdx > len(candidates) {
+									endIdx = len(candidates)
+								}
+								for i := startIdx; i < endIdx; i++ {
+									prefix := "  "
+									st := mutedTextStyle
+									if i == cursor {
+										prefix = "> "
+										st = lipgloss.NewStyle().Foreground(white).Bold(true)
+									}
+									line := fmt.Sprintf("%s%d) %s", prefix, i+1, candidates[i].DisplayLine())
+									formLines = append(formLines, st.Render(truncateWidth(line, innerW)))
+								}
+								if len(candidates) > maxShow {
+									formLines = append(formLines, mutedTextStyle.Render(truncateWidth(fmt.Sprintf("  (%d/%d keys — j/k to scroll)", cursor+1, len(candidates)), innerW)))
+								}
+								if len(candidates) > 1 {
+									actionHint = "[j/k] Select  [c] Copy key (OpenSSH)  [t] Retry  [Enter] Save  [Esc] Cancel"
+								} else {
+									actionHint = "[c] Copy key (OpenSSH)  [t] Retry  [Enter] Save  [Esc] Cancel"
+								}
 							} else {
 								formLines = append(formLines,
-									warnTextStyle.Render(truncateWidth("No local SSH key found in ssh-agent or ~/.ssh/.", innerW)),
+									warnTextStyle.Render(truncateWidth("No selectable local SSH public key found in ssh-agent or ~/.ssh/.", innerW)),
 									mutedTextStyle.Render(truncateWidth("Generate an ed25519 key via OpenSSH ssh-keygen first.", innerW)),
 								)
 								actionHint = "[k] Generate key (OpenSSH)  [t] Retry  [Enter] Save  [Esc] Cancel"

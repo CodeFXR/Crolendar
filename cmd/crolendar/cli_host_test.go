@@ -22,8 +22,8 @@ func TestRunHostInitFullWorkflowAndSave(t *testing.T) {
 	var out, errBuf bytes.Buffer
 
 	deps := hostInitDeps{
-		// Responses: 'y' trust host key, 'y' retry after crolendar-core install
-		stdin:   strings.NewReader("y\ny\n"),
+		// Responses: 'y' trust host key, '1' select single SSH key, 'y' retry after crolendar-core install
+		stdin:   strings.NewReader("y\n1\ny\n"),
 		stdout:  &out,
 		stderr:  &errBuf,
 		isTTY:   func() bool { return true },
@@ -58,15 +58,25 @@ func TestRunHostInitFullWorkflowAndSave(t *testing.T) {
 			return nil
 		},
 		localKeyInspector: func(ctx context.Context, target string) sshinit.LocalKeyInfo {
-			return sshinit.LocalKeyInfo{HasAgentKeys: true}
+			return sshinit.LocalKeyInfo{
+				HasAgentKeys: true,
+				Keys: []sshinit.LocalKeyCandidate{{
+					Source:        "ssh-agent",
+					KeyType:       "ssh-ed25519",
+					Fingerprint:   "SHA256:AgentKeyOne12345678901234567890123456789012",
+					Comment:       "ops@workstation",
+					PublicKeyLine: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\n",
+				}},
+			}
 		},
 		remoteArchDetector: func(ctx context.Context, target, ver string) sshinit.RemoteArchInfo {
 			return sshinit.FormatCoreInstallInfo("Linux aarch64", ver)
 		},
 		runInteractive: func(cmd *exec.Cmd) error {
 			copyRan = true
-			if !strings.Contains(strings.Join(cmd.Args, " "), "-o StrictHostKeyChecking=yes") {
-				t.Fatalf("expected strict host key checking in ssh-copy-id, got %v", cmd.Args)
+			joined := strings.Join(cmd.Args, " ")
+			if !strings.Contains(joined, "-o StrictHostKeyChecking=yes") || !strings.Contains(joined, "-o IdentitiesOnly=yes") || !strings.Contains(joined, " -i ") {
+				t.Fatalf("expected strict single-key ssh-copy-id flags, got %v", cmd.Args)
 			}
 			return nil
 		},
@@ -249,5 +259,62 @@ func TestRC3_Item5_HostInitProxyRequiresTTYAndRecordsHandoffAudit(t *testing.T) 
 	}
 	if !ranInteractive {
 		t.Fatal("RC Item 5: expected runInteractive to be called after confirmation and audit write")
+	}
+}
+
+func TestPhase5_Item4_HostInitCLIRestrictsSSHCopyIDToSingleKeyAndFailClosedNonTTY(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	var out, errBuf bytes.Buffer
+	ranInteractive := false
+	deps := hostInitDeps{
+		stdin:   strings.NewReader("1\n"),
+		stdout:  &out,
+		stderr:  &errBuf,
+		isTTY:   func() bool { return false },
+		version: "0.2.0",
+		hostTester: func(ctx context.Context, target string) core.SSHTestResult {
+			return core.SSHTestResult{Target: target, Kind: core.SSHTestAuthFailed, Summary: "auth-failed"}
+		},
+		localKeyInspector: func(ctx context.Context, target string) sshinit.LocalKeyInfo {
+			return sshinit.LocalKeyInfo{HasAgentKeys: true, PubKeyPath: "/home/jvm/.ssh/id_ed25519.pub"}
+		},
+		runInteractive: func(cmd *exec.Cmd) error {
+			ranInteractive = true
+			return nil
+		},
+	}
+	if code := runHostSubcommandWithDeps(context.Background(), []string{"init", "--config", cfgPath, "ops@10.0.0.9"}, deps); code != 1 {
+		t.Fatalf("expected exit 1 when non-TTY cannot interactively select a single SSH key, got %d; stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	if ranInteractive {
+		t.Fatal("must not invoke ssh-copy-id without interactive TTY key selection")
+	}
+	if strings.Contains(out.String(), "all ssh-agent keys") {
+		t.Fatalf("CLI must never offer all ssh-agent keys: %q", out.String())
+	}
+
+	// Dismissing picker ('q') or invalid selection on TTY fails closed without invoking ssh-copy-id.
+	out.Reset()
+	errBuf.Reset()
+	depsCancel := deps
+	depsCancel.isTTY = func() bool { return true }
+	depsCancel.stdin = strings.NewReader("q\n")
+	depsCancel.localKeyInspector = func(ctx context.Context, target string) sshinit.LocalKeyInfo {
+		return sshinit.LocalKeyInfo{
+			HasAgentKeys: true,
+			Keys: []sshinit.LocalKeyCandidate{
+				{Source: "ssh-agent", KeyType: "ssh-ed25519", Fingerprint: "SHA256:KeyOneFP", Comment: "ops@host", PublicKeyLine: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\n"},
+				{Source: "ssh-agent", KeyType: "ssh-ed25519", Fingerprint: "SHA256:KeyTwoFP", Comment: sshinit.SanitizeSSHKeyComment("ghp_CLICanary999"), PublicKeyLine: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC\n"},
+			},
+		}
+	}
+	if code := runHostSubcommandWithDeps(context.Background(), []string{"init", "--config", cfgPath, "ops@10.0.0.9"}, depsCancel); code != 1 {
+		t.Fatalf("expected exit 1 on picker cancel, got %d", code)
+	}
+	if ranInteractive {
+		t.Fatal("must not invoke ssh-copy-id when user cancels picker")
+	}
+	if strings.Contains(out.String()+errBuf.String(), "CLICanary999") {
+		t.Fatalf("CLI key picker leaked canary comment: %q", out.String())
 	}
 }

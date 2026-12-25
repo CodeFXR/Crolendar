@@ -3,6 +3,7 @@ package sshinit
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -204,8 +205,11 @@ func TestBuildCopyIDCmdStrictAndOptionSafe(t *testing.T) {
 		t.Fatalf("BuildCopyIDCmd failed: %v", err)
 	}
 	joined := strings.Join(cmd.Args, " ")
-	if !strings.Contains(joined, "-o StrictHostKeyChecking=yes") {
-		t.Fatalf("expected StrictHostKeyChecking=yes in args, got %q", joined)
+	if !strings.Contains(joined, "-o StrictHostKeyChecking=yes") || !strings.Contains(joined, "-o IdentitiesOnly=yes") {
+		t.Fatalf("expected StrictHostKeyChecking=yes and IdentitiesOnly=yes in args, got %q", joined)
+	}
+	if _, err := BuildCopyIDCmd("ops@192.168.1.50", ""); err == nil {
+		t.Fatal("expected BuildCopyIDCmd to refuse empty pubKeyPath")
 	}
 	if !strings.Contains(joined, "-o UpdateHostKeys=no") || !strings.Contains(joined, "-o ForwardAgent=no") || !strings.Contains(joined, "-o ClearAllForwardings=yes") {
 		t.Fatalf("expected UpdateHostKeys=no, ForwardAgent=no, ClearAllForwardings=yes in args, got %q", joined)
@@ -365,13 +369,14 @@ func TestAuditR2_F2_DetectRemoteArchEnforcesUpdateHostKeysNo(t *testing.T) {
 	if info.OS != "linux" || info.Arch != "amd64" {
 		t.Fatalf("expected linux/amd64 arch info, got %+v", info)
 	}
-	// Also assert PermitLocalCommand=no on interactive onboarding builders.
-	copyCmd, err := BuildCopyIDCmd("ops@192.168.1.50", "")
+	// Also assert PermitLocalCommand=no and IdentitiesOnly=yes on interactive onboarding builders.
+	copyCmd, err := BuildCopyIDCmd("ops@192.168.1.50", "/home/jvm/.ssh/id_ed25519.pub")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(strings.Join(copyCmd.Args, " "), "PermitLocalCommand=no") {
-		t.Fatalf("expected PermitLocalCommand=no in BuildCopyIDCmd: %v", copyCmd.Args)
+	if !strings.Contains(strings.Join(copyCmd.Args, " "), "PermitLocalCommand=no") ||
+		!strings.Contains(strings.Join(copyCmd.Args, " "), "IdentitiesOnly=yes") {
+		t.Fatalf("expected PermitLocalCommand=no and IdentitiesOnly=yes in BuildCopyIDCmd: %v", copyCmd.Args)
 	}
 	interCmd, err := BuildInteractiveHostKeyCmd("ops@192.168.1.50")
 	if err != nil {
@@ -379,5 +384,154 @@ func TestAuditR2_F2_DetectRemoteArchEnforcesUpdateHostKeysNo(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(interCmd.Args, " "), "PermitLocalCommand=no") {
 		t.Fatalf("expected PermitLocalCommand=no in BuildInteractiveHostKeyCmd: %v", interCmd.Args)
+	}
+}
+
+func TestPhase5_Item4_BuildCopyIDCmdRefusesEmptyKeyAndEnforcesIdentitiesOnly(t *testing.T) {
+	if _, err := BuildCopyIDCmd("ops@192.168.1.50", ""); err == nil {
+		t.Fatal("expected BuildCopyIDCmd to refuse empty pubKeyPath (offer-all disabled)")
+	}
+	cmd, err := BuildCopyIDCmd("ops@192.168.1.50", "/home/jvm/.ssh/id_ed25519.pub")
+	if err != nil {
+		t.Fatalf("BuildCopyIDCmd(explicit key) failed: %v", err)
+	}
+	joined := strings.Join(cmd.Args, " ")
+	if !strings.Contains(joined, "-o IdentitiesOnly=yes") {
+		t.Fatalf("expected -o IdentitiesOnly=yes in BuildCopyIDCmd args, got %v", cmd.Args)
+	}
+	iCount := 0
+	for _, a := range cmd.Args {
+		if a == "-i" {
+			iCount++
+		}
+	}
+	if iCount != 1 {
+		t.Fatalf("expected exactly one -i flag in BuildCopyIDCmd args, got %d (%v)", iCount, cmd.Args)
+	}
+}
+
+func TestPhase5_Item4_InspectLocalKeysMultiIdentityCanariesAndPrepareCopyID(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Real-shape base64 SSH public key blobs (51 bytes -> 68 base64 chars each).
+	makeBlob := func(tag byte) string {
+		raw := make([]byte, 51)
+		copy(raw, []byte{0, 0, 0, 11})
+		copy(raw[4:], []byte("ssh-ed25519"))
+		copy(raw[15:], []byte{0, 0, 0, 32})
+		for i := 19; i < 51; i++ {
+			raw[i] = tag
+		}
+		return base64.StdEncoding.EncodeToString(raw)
+	}
+	blob1 := makeBlob(1)
+	blob2 := makeBlob(2)
+	blob3 := makeBlob(3)
+	blob4 := makeBlob(4)
+	blob5 := makeBlob(5)
+	blobFile := makeBlob(6)
+
+	// Put blob1 on disk as ~/.ssh/id_ed25519.pub (dedupes with agent key 1) and blobFile as ~/.ssh/id_ecdsa.pub.
+	edPub := filepath.Join(sshDir, "id_ed25519.pub")
+	if err := os.WriteFile(edPub, []byte("ssh-ed25519 "+blob1+" ops@workstation\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fileOnlyPub := filepath.Join(sshDir, "id_ecdsa.pub")
+	if err := os.WriteFile(fileOnlyPub, []byte("ssh-ed25519 "+blobFile+" alice.smith@corp-mbp\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Real-shape ssh-add -L output with honest key + 5-shape canary comments.
+	agentOutput := strings.Join([]string{
+		"ssh-ed25519 " + blob1 + " ops@workstation",
+		"ssh-ed25519 " + blob2 + " ghp_AgentPrefCanary111",
+		"ssh-ed25519 " + blob3 + " com.example.sk-AgentEmbCanary222@host",
+		"ssh-ed25519 " + blob4 + " deploy token AgentSpcCanary333",
+		"ssh-ed25519 " + blob5 + " api_key=ghp_AgentKVCanary444",
+	}, "\n") + "\n"
+
+	var keygenSawCanary bool
+	runner := func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, []byte, int, error) {
+		switch name {
+		case "ssh-add":
+			return []byte(agentOutput), nil, 0, nil
+		case "ssh-keygen":
+			// Verify comment was stripped before calling ssh-keygen -lf -.
+			for _, c := range []string{"AgentPrefCanary111", "AgentEmbCanary222", "AgentSpcCanary333", "AgentKVCanary444"} {
+				if strings.Contains(string(stdin), c) {
+					keygenSawCanary = true
+				}
+			}
+			return []byte("256 SHA256:FakeKeygenFP1234567890123456789012345678901 no comment (ED25519)\n"), nil, 0, nil
+		case "ssh":
+			return []byte("hostname 192.168.1.50\nport 22\n"), nil, 0, nil
+		default:
+			return nil, nil, 1, errors.New("unexpected binary " + name)
+		}
+	}
+
+	info := inspectLocalKeysWithRunner(context.Background(), "ops@192.168.1.50", runner)
+	if keygenSawCanary {
+		t.Fatal("ssh-keygen -lf - must never receive untrusted key comments")
+	}
+	if !info.HasAgentKeys || len(info.Keys) != 6 {
+		t.Fatalf("expected 6 deduplicated keys (5 agent + 1 file-only), got hasAgent=%v len=%d", info.HasAgentKeys, len(info.Keys))
+	}
+	if info.Keys[0].Source != "file+ssh-agent" || info.Keys[0].PubKeyPath != edPub || info.Keys[0].Comment != "ops@workstation" {
+		t.Fatalf("expected first key merged as file+ssh-agent with honest comment, got %+v", info.Keys[0])
+	}
+	if info.Keys[5].Source != "file" || info.Keys[5].Comment != "alice.smith@corp-mbp" {
+		t.Fatalf("expected file-only honest comment preserved, got %+v", info.Keys[5])
+	}
+	// Verify all canary comments were redacted on DisplayLine() and struct fields.
+	for _, k := range info.Keys {
+		disp := k.DisplayLine()
+		for _, c := range []string{"AgentPrefCanary111", "AgentEmbCanary222", "AgentSpcCanary333", "AgentKVCanary444"} {
+			if strings.Contains(disp, c) || strings.Contains(k.Comment, c) || strings.Contains(k.PublicKeyLine, c) {
+				t.Fatalf("SSH key candidate leaked canary %q in %+v / %q", c, k, disp)
+			}
+		}
+	}
+
+	// Agent-only key -> PrepareCopyIDCmd writes single public blob to temp 0600 file (comment stripped),
+	// passes exactly one -i and -o IdentitiesOnly=yes, and cleanup removes it.
+	cmd, cleanup, err := PrepareCopyIDCmd("ops@192.168.1.50", info.Keys[1])
+	if err != nil {
+		t.Fatalf("PrepareCopyIDCmd(agent-only) failed: %v", err)
+	}
+	var tmpPub string
+	iCount := 0
+	for idx, a := range cmd.Args {
+		if a == "-i" && idx+1 < len(cmd.Args) {
+			iCount++
+			tmpPub = cmd.Args[idx+1]
+		}
+	}
+	if iCount != 1 || tmpPub == "" || !strings.Contains(strings.Join(cmd.Args, " "), "-o IdentitiesOnly=yes") {
+		t.Fatalf("PrepareCopyIDCmd(agent-only) missing single -i or IdentitiesOnly=yes: %v", cmd.Args)
+	}
+	rawTmp, err := os.ReadFile(tmpPub)
+	if err != nil {
+		t.Fatalf("expected temp pub key file to exist before cleanup: %v", err)
+	}
+	if strings.Contains(string(rawTmp), "AgentPrefCanary111") || !strings.Contains(string(rawTmp), blob2) {
+		t.Fatalf("unexpected temp pub key content: %q", string(rawTmp))
+	}
+	cleanup()
+	if _, err := os.Stat(tmpPub); !os.IsNotExist(err) {
+		t.Fatalf("expected cleanup to remove temp pub key file %q", tmpPub)
+	}
+
+	// Zero-keys fail closed.
+	emptyInfo := LocalKeyInfo{HasAgentKeys: true} // no enumerated Keys and no PubKeyPath
+	if emptyInfo.HasAnyKey() {
+		t.Fatal("HasAnyKey must return false when no selectable candidate was enumerated")
+	}
+	if _, _, err := PrepareCopyIDCmd("ops@192.168.1.50", LocalKeyCandidate{}); err == nil {
+		t.Fatal("PrepareCopyIDCmd must fail closed on empty LocalKeyCandidate")
 	}
 }

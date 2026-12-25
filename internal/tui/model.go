@@ -161,6 +161,7 @@ type ViewState struct {
 	hostsInitExisting    bool
 	hostsKeyInsp         *sshinit.HostKeyInspection
 	hostsLocalKeys       *sshinit.LocalKeyInfo
+	hostsKeyCursor       int
 	hostsRemoteArch      *sshinit.RemoteArchInfo
 	hostsInitNotice      string
 	hostsInitErr         string
@@ -468,6 +469,7 @@ func (m *Model) resetHostsInitState() {
 	m.view.hostsInitBusy = false
 	m.view.hostsKeyInsp = nil
 	m.view.hostsLocalKeys = nil
+	m.view.hostsKeyCursor = 0
 	m.view.hostsRemoteArch = nil
 	m.view.hostsInitNotice = ""
 	m.view.hostsInitErr = ""
@@ -862,6 +864,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.view.hostsInitBusy = false
 		keysCopy := msg.keys
 		m.view.hostsLocalKeys = &keysCopy
+		m.view.hostsKeyCursor = 0
 		return m, nil
 
 	case hostRemoteArchMsg:
@@ -1486,14 +1489,34 @@ func (m Model) handleHostsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				})
 			}
 			return m, nil
+		case "up":
+			if m.view.hostsTestResult != nil && m.view.hostsTestResult.Kind == core.SSHTestAuthFailed &&
+				m.view.hostsLocalKeys != nil && !m.view.hostsInitBusy {
+				cands := m.view.hostsLocalKeys.Candidates()
+				if len(cands) > 1 {
+					m.view.hostsKeyCursor = (m.view.hostsKeyCursor - 1 + len(cands)) % len(cands)
+				}
+			}
+			return m, nil
+		case "down", "j":
+			if m.view.hostsTestResult != nil && m.view.hostsTestResult.Kind == core.SSHTestAuthFailed &&
+				m.view.hostsLocalKeys != nil && !m.view.hostsInitBusy {
+				cands := m.view.hostsLocalKeys.Candidates()
+				if len(cands) > 1 {
+					m.view.hostsKeyCursor = (m.view.hostsKeyCursor + 1) % len(cands)
+				}
+			}
+			return m, nil
 		case "c":
 			if m.view.hostsTestResult != nil && m.view.hostsTestResult.Kind == core.SSHTestAuthFailed &&
-				m.view.hostsLocalKeys != nil && m.view.hostsLocalKeys.HasAnyKey() && !m.view.hostsInitBusy {
-				pubPath := ""
-				if !m.view.hostsLocalKeys.HasAgentKeys {
-					pubPath = m.view.hostsLocalKeys.PubKeyPath
+				m.view.hostsLocalKeys != nil && !m.view.hostsInitBusy {
+				cands := m.view.hostsLocalKeys.Candidates()
+				if len(cands) == 0 {
+					m.view.hostsInitErr = "No selectable single SSH public key available."
+					return m, nil
 				}
-				cmd, err := sshinit.BuildCopyIDCmd(m.view.hostsDraftTarget, pubPath)
+				idx := core.ClampInt(m.view.hostsKeyCursor, 0, len(cands)-1)
+				cmd, cleanup, err := sshinit.PrepareCopyIDCmd(m.view.hostsDraftTarget, cands[idx])
 				if err != nil {
 					m.view.hostsInitErr = core.SanitizeText(err.Error())
 					return m, nil
@@ -1503,25 +1526,33 @@ func (m Model) handleHostsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.view.hostsInitBusy = true
 				m.view.hostsInitErr = ""
 				return m, execFn(cmd, func(err error) tea.Msg {
+					cleanup()
 					return hostExecDoneMsg{gen: gen, target: target, action: "copy-id", err: err}
 				})
 			}
 			return m, nil
 		case "k":
 			if m.view.hostsTestResult != nil && m.view.hostsTestResult.Kind == core.SSHTestAuthFailed &&
-				m.view.hostsLocalKeys != nil && !m.view.hostsLocalKeys.HasAnyKey() && !m.view.hostsInitBusy {
-				cmd, err := sshinit.BuildKeygenCmd(m.view.hostsLocalKeys.DefaultPath)
-				if err != nil {
-					m.view.hostsInitErr = core.SanitizeText(err.Error())
+				m.view.hostsLocalKeys != nil && !m.view.hostsInitBusy {
+				cands := m.view.hostsLocalKeys.Candidates()
+				if len(cands) > 1 {
+					m.view.hostsKeyCursor = (m.view.hostsKeyCursor - 1 + len(cands)) % len(cands)
 					return m, nil
 				}
-				gen := m.view.hostTestGen
-				target := m.view.hostsDraftTarget
-				m.view.hostsInitBusy = true
-				m.view.hostsInitErr = ""
-				return m, execFn(cmd, func(err error) tea.Msg {
-					return hostExecDoneMsg{gen: gen, target: target, action: "keygen", err: err}
-				})
+				if len(cands) == 0 {
+					cmd, err := sshinit.BuildKeygenCmd(m.view.hostsLocalKeys.DefaultPath)
+					if err != nil {
+						m.view.hostsInitErr = core.SanitizeText(err.Error())
+						return m, nil
+					}
+					gen := m.view.hostTestGen
+					target := m.view.hostsDraftTarget
+					m.view.hostsInitBusy = true
+					m.view.hostsInitErr = ""
+					return m, execFn(cmd, func(err error) tea.Msg {
+						return hostExecDoneMsg{gen: gen, target: target, action: "keygen", err: err}
+					})
+				}
 			}
 			return m, nil
 		case "enter":
@@ -1966,7 +1997,10 @@ func (m Model) renderFooter() string {
 			} else if m.view.hostsKeyInsp != nil && m.view.hostsKeyInsp.State == sshinit.HostKeyViaProxy {
 				hints = append(hints, footerHint{label: "verify ssh", key: "o"})
 			} else if m.view.hostsTestResult != nil && m.view.hostsTestResult.Kind == core.SSHTestAuthFailed && m.view.hostsLocalKeys != nil {
-				if m.view.hostsLocalKeys.HasAnyKey() {
+				if cands := m.view.hostsLocalKeys.Candidates(); len(cands) > 0 {
+					if len(cands) > 1 {
+						hints = append(hints, footerHint{label: "select", key: "j/k"})
+					}
 					hints = append(hints, footerHint{label: "copy key", key: "c"})
 				} else {
 					hints = append(hints, footerHint{label: "gen key", key: "k"})

@@ -353,3 +353,76 @@ func TestAuditR2_F1_SmallTerminalBlocksTrustAndLongFingerprintsWrapUntruncated(t
 		t.Fatal("F1: expected hostKeyTruster to run after terminal enlarged")
 	}
 }
+
+func TestPhase5_Item4_TUISSHCopyIDSingleKeyNoOfferAll(t *testing.T) {
+	app := core.NewAppState(nil, nil)
+	m := NewModel(context.Background(), app)
+	m.view.width = 120
+	m.view.height = 40
+	m.view.ready = true
+	m.view.state = viewHosts
+	m.view.hostsState = 3
+	m.view.hostsDraftTarget = "ops@192.168.1.50"
+	m.view.hostsTestResult = &core.SSHTestResult{Target: "ops@192.168.1.50", Kind: core.SSHTestAuthFailed, Summary: "auth-failed"}
+	m.view.hostsLocalKeys = &sshinit.LocalKeyInfo{
+		HasAgentKeys: true,
+		PubKeyPath:   "/home/jvm/.ssh/id_ed25519.pub",
+	}
+	var gotArgs []string
+	m.execProcessFn = func(cmd *exec.Cmd, fn tea.ExecCallback) tea.Cmd {
+		gotArgs = append([]string(nil), cmd.Args...)
+		return func() tea.Msg { return fn(nil) }
+	}
+
+	rendered := renderHostsView(m, 110, 34)
+	if strings.Contains(rendered, "all ssh-agent keys") {
+		t.Fatalf("TUI must never offer all ssh-agent keys:\n%s", rendered)
+	}
+	m2, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	_ = m2.(Model)
+	if cmd == nil {
+		t.Fatal("expected 'c' with explicit file key candidate to launch ssh-copy-id")
+	}
+	joined := strings.Join(gotArgs, " ")
+	if !strings.Contains(joined, "-i /home/jvm/.ssh/id_ed25519.pub") || !strings.Contains(joined, "-o IdentitiesOnly=yes") {
+		t.Fatalf("TUI ssh-copy-id must pass explicit -i and -o IdentitiesOnly=yes, got: %v", gotArgs)
+	}
+
+	// Multi-key picker: pressing 'j' selects second key, 'c' passes ONLY that key, and 'Esc' dismisses fail-closed.
+	m.view.hostsInitBusy = false
+	m.view.hostsLocalKeys = &sshinit.LocalKeyInfo{
+		HasAgentKeys: true,
+		Keys: []sshinit.LocalKeyCandidate{
+			{Source: "file", KeyType: "ssh-ed25519", Fingerprint: "SHA256:TUIOneFP", Comment: "ops@host", PubKeyPath: "/home/jvm/.ssh/id_one.pub"},
+			{Source: "file", KeyType: "ssh-ed25519", Fingerprint: "SHA256:TUITwoFP", Comment: sshinit.SanitizeSSHKeyComment("com.example.ghp_TUICanary888"), PubKeyPath: "/home/jvm/.ssh/id_two.pub"},
+		},
+	}
+	m.view.hostsKeyCursor = 0
+	multiView := renderHostsView(m, 110, 34)
+	if strings.Contains(multiView, "TUICanary888") {
+		t.Fatalf("TUI key picker leaked canary comment:\n%s", multiView)
+	}
+	m3, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	m = m3.(Model)
+	if m.view.hostsKeyCursor != 1 {
+		t.Fatalf("expected 'j' to move key picker cursor to 1, got %d", m.view.hostsKeyCursor)
+	}
+	gotArgs = nil
+	m3, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m = m3.(Model)
+	if cmd == nil {
+		t.Fatal("expected 'c' to build single-key ssh-copy-id for selected second key")
+	}
+	joined2 := strings.Join(gotArgs, " ")
+	if !strings.Contains(joined2, "-i /home/jvm/.ssh/id_two.pub") || !strings.Contains(joined2, "-o IdentitiesOnly=yes") {
+		t.Fatalf("expected second selected key in ssh-copy-id args, got %v", gotArgs)
+	}
+	// Esc dismisses without invoking ssh-copy-id.
+	m.view.hostsInitBusy = false
+	gotArgs = nil
+	m3, escCmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = m3.(Model)
+	if m.view.hostsState != 0 || escCmd != nil || len(gotArgs) != 0 {
+		t.Fatalf("expected Esc to dismiss host wizard fail-closed without running ssh-copy-id")
+	}
+}

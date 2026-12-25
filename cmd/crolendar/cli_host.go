@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
@@ -182,7 +183,12 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 	}
 
 	// Step 3: SSH key auth handover to OpenSSH (zero password transit through Crolendar).
+	// Single-key selection only (-i + IdentitiesOnly=yes); never falls back to offer-all.
 	if res.Kind == core.SSHTestAuthFailed {
+		if !isTTY() {
+			fmt.Fprintln(deps.stderr, "crolendar host init error: interactive terminal (TTY) required to select a single SSH key for ssh-copy-id (non-interactive stdin refused)")
+			return 1
+		}
 		lk := deps.localKeyInspector(ctx, target)
 		if !lk.HasAnyKey() {
 			fmt.Fprintln(deps.stdout, "No local SSH key found in ssh-agent or ~/.ssh/.")
@@ -201,22 +207,34 @@ func runHostInit(ctx context.Context, args []string, deps hostInitDeps) int {
 			}
 			lk = deps.localKeyInspector(ctx, target)
 		}
-		pubPath := ""
-		if !lk.HasAgentKeys {
-			pubPath = lk.PubKeyPath
+		candidates := lk.Candidates()
+		if len(candidates) == 0 {
+			fmt.Fprintln(deps.stderr, "crolendar host init error: no selectable SSH public key found (cannot run ssh-copy-id without an explicit single key)")
+			return 1
 		}
-		if pubPath == "" && lk.HasAgentKeys {
-			fmt.Fprintf(deps.stdout, "Handing off to OpenSSH ssh-copy-id for %s (will offer all ssh-agent keys)...\n", target)
-		} else {
-			fmt.Fprintf(deps.stdout, "Handing off to OpenSSH ssh-copy-id for %s...\n", target)
+		for _, w := range lk.Warnings {
+			fmt.Fprintf(deps.stderr, "warning: %s\n", core.SanitizeText(w))
 		}
-		copyCmd, err := sshinit.BuildCopyIDCmd(target, pubPath)
+		fmt.Fprintf(deps.stdout, "Available SSH public keys for %s (single-key handoff only; IdentitiesOnly=yes):\n", target)
+		for i, cand := range candidates {
+			fmt.Fprintf(deps.stdout, "  %d) %s\n", i+1, cand.DisplayLine())
+		}
+		chosen, ok := promptSingleKeyChoice(reader, deps.stdout, len(candidates))
+		if !ok {
+			fmt.Fprintln(deps.stderr, "Aborted: no SSH key selected.")
+			return 1
+		}
+		selectedKey := candidates[chosen]
+		fmt.Fprintf(deps.stdout, "Handing off to OpenSSH ssh-copy-id for %s with selected key (%s)...\n", target, selectedKey.DisplayLine())
+		copyCmd, cleanupCopy, err := sshinit.PrepareCopyIDCmd(target, selectedKey)
 		if err != nil {
 			fmt.Fprintf(deps.stderr, "crolendar host init error: %s\n", core.FormatSafeError(err))
 			return 1
 		}
-		if err := deps.runInteractive(copyCmd); err != nil {
-			fmt.Fprintf(deps.stderr, "crolendar host init error: ssh-copy-id failed: %s\n", core.FormatSafeError(err))
+		runErr := deps.runInteractive(copyCmd)
+		cleanupCopy()
+		if runErr != nil {
+			fmt.Fprintf(deps.stderr, "crolendar host init error: ssh-copy-id failed: %s\n", core.FormatSafeError(runErr))
 			return 1
 		}
 		fmt.Fprintln(deps.stdout, "Re-probing with strict BatchMode=yes...")
@@ -265,6 +283,26 @@ func promptYesNo(r *bufio.Reader, w io.Writer, prompt string) bool {
 	}
 	ans := strings.ToLower(strings.TrimSpace(line))
 	return ans == "y" || ans == "yes"
+}
+
+func promptSingleKeyChoice(r *bufio.Reader, w io.Writer, count int) (int, bool) {
+	if count <= 0 {
+		return -1, false
+	}
+	fmt.Fprintf(w, "Select one SSH key [1-%d, or q to cancel]: ", count)
+	line, err := r.ReadString('\n')
+	if err != nil && strings.TrimSpace(line) == "" {
+		return -1, false
+	}
+	ans := strings.TrimSpace(line)
+	if ans == "" || strings.EqualFold(ans, "q") || strings.EqualFold(ans, "cancel") {
+		return -1, false
+	}
+	n, convErr := strconv.Atoi(ans)
+	if convErr != nil || n < 1 || n > count {
+		return -1, false
+	}
+	return n - 1, true
 }
 
 func saveInitializedHost(configPath, target, label string) error {

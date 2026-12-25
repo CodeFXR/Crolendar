@@ -3,9 +3,11 @@ package sshinit
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/CodeFXR/Crolendar/internal/core"
 )
@@ -704,19 +707,226 @@ func TrustHostKeysWithActorResult(inspection HostKeyInspection, actor string) (s
 	return "", nil
 }
 
-// LocalKeyInfo reports whether the user has at least one SSH public key ready for ssh-copy-id.
+const (
+	maxSSHAgentOutputBytes = 256 * 1024
+	maxPubKeyFileBytes     = 64 * 1024
+	maxLocalKeyCandidates  = 32
+	maxKeyCommentBytes     = 64
+)
+
+// LocalKeyCandidate describes one single SSH public key available from ssh-agent
+// or a local .pub file. Only public material is held; comments are sanitized and
+// bounded before display.
+type LocalKeyCandidate struct {
+	Source        string // "ssh-agent", "file", or "file+ssh-agent"
+	KeyType       string // e.g. "ssh-ed25519"
+	Fingerprint   string // e.g. "SHA256:..."
+	Comment       string // sanitized, bounded, secret-checked
+	PubKeyPath    string // non-empty when backed by a local .pub file
+	PublicKeyLine string // normalized "<KeyType> <base64>\n" (comment stripped)
+}
+
+// DisplayLine returns a concise, sanitized single-line representation for CLI/TUI pickers.
+func (k LocalKeyCandidate) DisplayLine() string {
+	var parts []string
+	if k.KeyType != "" {
+		parts = append(parts, core.SanitizeText(k.KeyType))
+	}
+	if k.Fingerprint != "" {
+		parts = append(parts, core.SanitizeText(k.Fingerprint))
+	}
+	if len(parts) == 0 && k.PubKeyPath != "" {
+		parts = append(parts, core.SanitizeText(k.PubKeyPath))
+	}
+	src := core.SanitizeText(k.Source)
+	if src == "" {
+		src = "file"
+	}
+	if k.PubKeyPath != "" && len(parts) > 0 && parts[0] != core.SanitizeText(k.PubKeyPath) {
+		parts = append(parts, fmt.Sprintf("[%s: %s]", src, core.SanitizeText(filepath.Base(k.PubKeyPath))))
+	} else {
+		parts = append(parts, "["+src+"]")
+	}
+	if c := SanitizeSSHKeyComment(k.Comment); c != "" {
+		parts = append(parts, c)
+	}
+	return strings.Join(parts, " ")
+}
+
+// LocalKeyInfo reports enumerated single SSH public keys ready for explicit selection.
 type LocalKeyInfo struct {
 	HasAgentKeys bool
-	PubKeyPath   string // First existing local .pub key (preferred ed25519)
-	DefaultPath  string // Recommended private key path if generating a new key (~/.ssh/id_ed25519)
+	PubKeyPath   string              // First existing local .pub key (preferred ed25519)
+	DefaultPath  string              // Recommended private key path if generating a new key (~/.ssh/id_ed25519)
+	Keys         []LocalKeyCandidate // Bounded enumerated single-key candidates (agent + local .pub)
+	Warnings     []string            // Bounded truncation/parse notices
 }
 
-// HasAnyKey reports whether either ssh-agent or a local .pub file is available.
+// Candidates returns the list of selectable single-key candidates. If Keys is
+// empty and a legacy caller populated PubKeyPath directly, returns that single
+// file-backed key; never synthesizes an offer-all agent entry.
+func (l LocalKeyInfo) Candidates() []LocalKeyCandidate {
+	if len(l.Keys) > 0 {
+		out := make([]LocalKeyCandidate, len(l.Keys))
+		copy(out, l.Keys)
+		return out
+	}
+	if clean := strings.TrimSpace(l.PubKeyPath); clean != "" {
+		return []LocalKeyCandidate{{
+			Source:     "file",
+			PubKeyPath: clean,
+		}}
+	}
+	return nil
+}
+
+// HasAnyKey reports whether at least one selectable single SSH public key is available.
 func (l LocalKeyInfo) HasAnyKey() bool {
-	return l.HasAgentKeys || l.PubKeyPath != ""
+	return len(l.Candidates()) > 0
 }
 
-// InspectLocalKeys checks ssh-agent (`ssh-add -L`) and configured/default `~/.ssh/*.pub` files.
+var sshKeyCommentSecretKeywords = map[string]struct{}{
+	"token":         {},
+	"secret":        {},
+	"password":      {},
+	"passwd":        {},
+	"apikey":        {},
+	"api_key":       {},
+	"api-key":       {},
+	"bearer":        {},
+	"credential":    {},
+	"credentials":   {},
+	"private_key":   {},
+	"private-key":   {},
+	"auth":          {},
+	"authorization": {},
+}
+
+// SanitizeSSHKeyComment bounds and governs attacker-controllable SSH key comments
+// from ssh-agent or .pub files before display. Control/spoof runes, overlong
+// comments, key=value pairs, secret-shaped tokens (prefix or embedded after
+// separators), and multi-token secret-keyword fragments fail closed to a fixed
+// redaction placeholder.
+func SanitizeSSHKeyComment(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if core.StripUnsafeInput(raw) != raw || strings.ContainsAny(raw, "\r\n\t\u200C\u200D") {
+		return "[comment redacted]"
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) > maxKeyCommentBytes {
+		return "[comment redacted]"
+	}
+	for _, r := range trimmed {
+		if !unicode.IsPrint(r) {
+			return "[comment redacted]"
+		}
+	}
+	fields := strings.Fields(trimmed)
+	for _, tok := range fields {
+		if strings.Contains(tok, "=") {
+			return "[comment redacted]"
+		}
+		if core.LooksLikeSecretToken(tok) {
+			return "[comment redacted]"
+		}
+		if len(fields) > 1 {
+			lower := strings.ToLower(strings.Trim(tok, ":;,()[]{}<>\"'"))
+			if _, isSecKW := sshKeyCommentSecretKeywords[lower]; isSecKW {
+				return "[comment redacted]"
+			}
+		}
+		// Catch colon-delimited secret keywords like "token:value" or "secret:abc".
+		if lhs, rhs, hasColon := strings.Cut(tok, ":"); hasColon && rhs != "" {
+			if _, isSecKW := sshKeyCommentSecretKeywords[strings.ToLower(lhs)]; isSecKW {
+				return "[comment redacted]"
+			}
+		}
+	}
+	return core.SanitizeText(trimmed)
+}
+
+func isValidSSHPublicKeyType(t string) bool {
+	if len(t) == 0 || len(t) > 64 {
+		return false
+	}
+	if !strings.HasPrefix(t, "ssh-") &&
+		!strings.HasPrefix(t, "ecdsa-sha2-") &&
+		!strings.HasPrefix(t, "sk-ssh-") &&
+		!strings.HasPrefix(t, "sk-ecdsa-") {
+		return false
+	}
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '-' && c != '_' && c != '.' && c != '@' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseSSHPublicKeyLine(rawLine string) (keyType, blobB64, rawComment string, blobBytes []byte, ok bool) {
+	line := strings.TrimSpace(rawLine)
+	if line == "" || strings.HasPrefix(line, "#") {
+		return "", "", "", nil, false
+	}
+	// Format: <key-type> <base64-blob> [optional comment...]
+	sp1 := strings.IndexAny(line, " \t")
+	if sp1 <= 0 {
+		return "", "", "", nil, false
+	}
+	keyType = line[:sp1]
+	if !isValidSSHPublicKeyType(keyType) {
+		return "", "", "", nil, false
+	}
+	rest := strings.TrimLeft(line[sp1:], " \t")
+	if rest == "" {
+		return "", "", "", nil, false
+	}
+	sp2 := strings.IndexAny(rest, " \t")
+	if sp2 < 0 {
+		blobB64 = rest
+	} else {
+		blobB64 = rest[:sp2]
+		rawComment = strings.TrimSpace(rest[sp2:])
+	}
+	if len(blobB64) < 16 || len(blobB64) > 24*1024 {
+		return "", "", "", nil, false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(blobB64)
+	if err != nil || len(decoded) < 16 || len(decoded) > 16*1024 {
+		return "", "", "", nil, false
+	}
+	return keyType, blobB64, rawComment, decoded, true
+}
+
+func fingerprintSSHPublicKey(ctx context.Context, run CommandRunner, keyType, blobB64 string, blobBytes []byte) string {
+	// Pass ONLY "<keyType> <blobB64>\n" (public material only, comment stripped) to ssh-keygen -lf -.
+	if run != nil {
+		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		stdout, _, exitCode, err := run(cctx, []byte(keyType+" "+blobB64+"\n"), "ssh-keygen", "-lf", "-")
+		cancel()
+		if err == nil && exitCode == 0 {
+			for _, f := range strings.Fields(string(stdout)) {
+				if strings.HasPrefix(f, "SHA256:") && len(f) <= 96 {
+					return core.SanitizeText(f)
+				}
+			}
+		}
+	}
+	sum := sha256.Sum256(blobBytes)
+	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
+}
+
+// InspectLocalKeys enumerates ssh-agent identities (`ssh-add -L`) and local
+// `~/.ssh/*.pub` files with bounded parsing and public-key fingerprints so the
+// user can select a single explicit key for ssh-copy-id.
 func InspectLocalKeys(ctx context.Context, target string) LocalKeyInfo {
 	return inspectLocalKeysWithRunner(ctx, target, defaultRunner)
 }
@@ -731,14 +941,58 @@ func inspectLocalKeysWithRunner(ctx context.Context, target string, run CommandR
 		info.DefaultPath = filepath.Join(home, ".ssh", "id_ed25519")
 	}
 
+	idxByBlob := make(map[string]int)
+	truncated := false
+
+	addCandidate := func(cand LocalKeyCandidate) {
+		blobKey := cand.KeyType + " " + strings.TrimSpace(cand.PublicKeyLine)
+		if existingIdx, dup := idxByBlob[blobKey]; dup {
+			if info.Keys[existingIdx].PubKeyPath == "" && cand.PubKeyPath != "" {
+				info.Keys[existingIdx].PubKeyPath = cand.PubKeyPath
+				if info.Keys[existingIdx].Source == "ssh-agent" {
+					info.Keys[existingIdx].Source = "file+ssh-agent"
+				}
+			}
+			if info.Keys[existingIdx].Comment == "" && cand.Comment != "" {
+				info.Keys[existingIdx].Comment = cand.Comment
+			}
+			return
+		}
+		if len(info.Keys) >= maxLocalKeyCandidates {
+			truncated = true
+			return
+		}
+		idxByBlob[blobKey] = len(info.Keys)
+		info.Keys = append(info.Keys, cand)
+	}
+
+	// 1. Enumerate ssh-agent identities via `ssh-add -L` (bounded).
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	stdout, _, exitCode, err := run(cctx, nil, "ssh-add", "-L")
 	cancel()
-	if err == nil && exitCode == 0 && strings.TrimSpace(string(stdout)) != "" {
-		info.HasAgentKeys = true
+	if err == nil && exitCode == 0 && len(stdout) > 0 {
+		if len(stdout) > maxSSHAgentOutputBytes {
+			stdout = stdout[:maxSSHAgentOutputBytes]
+			truncated = true
+		}
+		for _, rawLine := range strings.Split(string(stdout), "\n") {
+			keyType, blobB64, rawComment, blobBytes, ok := parseSSHPublicKeyLine(rawLine)
+			if !ok {
+				continue
+			}
+			info.HasAgentKeys = true
+			fp := fingerprintSSHPublicKey(ctx, run, keyType, blobB64, blobBytes)
+			addCandidate(LocalKeyCandidate{
+				Source:        "ssh-agent",
+				KeyType:       keyType,
+				Fingerprint:   fp,
+				Comment:       SanitizeSSHKeyComment(rawComment),
+				PublicKeyLine: keyType + " " + blobB64 + "\n",
+			})
+		}
 	}
 
-	// Build prioritized list of candidate .pub files: ed25519 first, then ssh -G identityfiles.
+	// 2. Enumerate local .pub files: ed25519 -> ecdsa -> rsa, then ssh -G identityfiles.
 	candidates := []string{}
 	if home != "" {
 		candidates = append(candidates,
@@ -758,41 +1012,120 @@ func inspectLocalKeysWithRunner(ctx context.Context, target string, run CommandR
 			}
 		}
 	}
+	seenPaths := make(map[string]struct{})
 	for _, p := range candidates {
-		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
-			info.PubKeyPath = p
+		cleanP := filepath.Clean(p)
+		if _, seen := seenPaths[cleanP]; seen {
+			continue
+		}
+		seenPaths[cleanP] = struct{}{}
+		if err := validateSafeIdentityPath("public key path", cleanP); err != nil {
+			continue
+		}
+		st, err := os.Lstat(cleanP)
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		f, err := os.Open(cleanP)
+		if err != nil {
+			continue
+		}
+		rawBytes, readErr := io.ReadAll(io.LimitReader(f, maxPubKeyFileBytes+1))
+		_ = f.Close()
+		if readErr != nil || len(rawBytes) == 0 || len(rawBytes) > maxPubKeyFileBytes {
+			continue
+		}
+		for _, rawLine := range strings.Split(string(rawBytes), "\n") {
+			keyType, blobB64, rawComment, blobBytes, ok := parseSSHPublicKeyLine(rawLine)
+			if !ok {
+				continue
+			}
+			if info.PubKeyPath == "" {
+				info.PubKeyPath = cleanP
+			}
+			fp := fingerprintSSHPublicKey(ctx, run, keyType, blobB64, blobBytes)
+			addCandidate(LocalKeyCandidate{
+				Source:        "file",
+				KeyType:       keyType,
+				Fingerprint:   fp,
+				Comment:       SanitizeSSHKeyComment(rawComment),
+				PubKeyPath:    cleanP,
+				PublicKeyLine: keyType + " " + blobB64 + "\n",
+			})
 			break
 		}
+	}
+	if truncated {
+		info.Warnings = append(info.Warnings, fmt.Sprintf("SSH key list truncated to %d identities", maxLocalKeyCandidates))
 	}
 	return info
 }
 
 // BuildCopyIDCmd constructs an *exec.Cmd for handing off directly to OpenSSH `ssh-copy-id`
 // on the user's real terminal (zero password transit through Crolendar).
-// Enforces StrictHostKeyChecking=yes, UpdateHostKeys=no, and forwarding disabled (TR-1).
+// Requires an explicit single public key path (no offer-all fallback) and enforces
+// IdentitiesOnly=yes, StrictHostKeyChecking=yes, UpdateHostKeys=no, and forwarding disabled (TR-1).
 func BuildCopyIDCmd(target string, pubKeyPath string) (*exec.Cmd, error) {
 	cleanTarget := strings.TrimSpace(target)
 	if err := core.ValidateSSHHost(cleanTarget); err != nil {
 		return nil, err
 	}
+	cleanKey := strings.TrimSpace(pubKeyPath)
+	if cleanKey == "" {
+		return nil, errors.New("ssh-copy-id requires an explicit single public key path (offer-all is disabled)")
+	}
+	if err := validateSafeIdentityPath("identity file path", cleanKey); err != nil {
+		return nil, err
+	}
 	args := []string{
+		"-i", cleanKey,
+		"-o", "IdentitiesOnly=yes",
 		"-o", "StrictHostKeyChecking=yes",
 		"-o", "UpdateHostKeys=no",
 		"-o", "PermitLocalCommand=no",
 		"-o", "ClearAllForwardings=yes",
 		"-o", "ForwardAgent=no",
 		"-o", "ForwardX11=no",
+		"--",
+		cleanTarget,
 	}
-	if cleanKey := strings.TrimSpace(pubKeyPath); cleanKey != "" {
-		if err := validateSafeIdentityPath("identity file path", cleanKey); err != nil {
-			return nil, err
-		}
-		args = append(args, "-i", cleanKey)
-	}
-	args = append(args, "--", cleanTarget)
 	cmd := exec.Command("ssh-copy-id", args...)
 	cmd.Env = interactiveSSHEnv()
 	return cmd, nil
+}
+
+// PrepareCopyIDCmd builds a single-key `ssh-copy-id` command for one user-selected
+// LocalKeyCandidate. When the selected identity lives only in ssh-agent (no local
+// .pub file on disk), it writes ONLY that single public key blob (comment stripped,
+// mode 0600 inside a 0700 temp directory) to pass via `-i` with `IdentitiesOnly=yes`,
+// and returns a cleanup function that must be called after the command finishes.
+func PrepareCopyIDCmd(target string, key LocalKeyCandidate) (*exec.Cmd, func(), error) {
+	noop := func() {}
+	if cleanPath := strings.TrimSpace(key.PubKeyPath); cleanPath != "" {
+		cmd, err := BuildCopyIDCmd(target, cleanPath)
+		return cmd, noop, err
+	}
+	keyType, blobB64, _, _, ok := parseSSHPublicKeyLine(key.PublicKeyLine)
+	if !ok {
+		return nil, noop, errors.New("no valid single SSH public key selected")
+	}
+	tmpDir, err := os.MkdirTemp("", "crolendar-sshkey-*")
+	if err != nil {
+		return nil, noop, fmt.Errorf("cannot prepare temporary public key directory: %w", err)
+	}
+	_ = os.Chmod(tmpDir, 0o700)
+	pubPath := filepath.Join(tmpDir, "selected.pub")
+	if err := os.WriteFile(pubPath, []byte(keyType+" "+blobB64+"\n"), 0o600); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, noop, fmt.Errorf("cannot write temporary public key file: %w", err)
+	}
+	cmd, err := BuildCopyIDCmd(target, pubPath)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, noop, err
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+	return cmd, cleanup, nil
 }
 
 // BuildKeygenCmd constructs an *exec.Cmd for generating a new ed25519 SSH key directly in
