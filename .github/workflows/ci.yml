@@ -39,23 +39,27 @@ jobs:
           go vet ./...
           GOOS=windows go vet ./...
           GOOS=darwin go vet ./...
+          GOOS=freebsd go vet ./...
 
       - name: Run race-enabled test suite
         run: go test -count=1 -race -v ./...
 
-      - name: Cross-compile Linux binaries and verify core/inbox import boundaries
+      - name: Cross-compile Linux and FreeBSD binaries and verify core/inbox import boundaries
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/crolendar
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/crolendar-core ./cmd/crolendar-core
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-core
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/crolendar-inbox ./cmd/crolendar-inbox
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-inbox
-          for bin in /tmp/crolendar-core /tmp/crolendar-inbox; do
-            if go version -m "$bin" | grep -iE 'charmbracelet|bubbletea|lipgloss|bubbles|modelcontextprotocol|k8s\.io|golang\.org/x/crypto'; then
-              echo "$bin binary must not depend on TUI, MCP, Kubernetes, or workstation x/crypto modules"
-              exit 1
-            fi
+          for target_os in linux freebsd; do
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/crolendar
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH=amd64 go build -trimpath -o "/tmp/crolendar-core-$target_os" ./cmd/crolendar-core
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-core
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH=amd64 go build -trimpath -o "/tmp/crolendar-inbox-$target_os" ./cmd/crolendar-inbox
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-inbox
+            for bin in "/tmp/crolendar-core-$target_os" "/tmp/crolendar-inbox-$target_os"; do
+              if go version -m "$bin" | grep -iE 'charmbracelet|bubbletea|lipgloss|bubbles|modelcontextprotocol|k8s\.io|golang\.org/x/crypto'; then
+                echo "$bin binary must not depend on TUI, MCP, Kubernetes, or workstation x/crypto modules"
+                exit 1
+              fi
+            done
+            rm -f "/tmp/crolendar-core-$target_os" "/tmp/crolendar-inbox-$target_os"
           done
           for pkg in ./cmd/crolendar-core ./cmd/crolendar-inbox; do
             if go list -f '{{.Deps}}' "$pkg" | grep -E 'internal/(sshinit|tui|mcp|k8s|signing)'; then
@@ -67,7 +71,6 @@ jobs:
             echo "internal/mcp must never import internal/signing or argon2"
             exit 1
           fi
-          rm -f /tmp/crolendar-core /tmp/crolendar-inbox
 
       - name: Check zero-emoji policy
         run: |
@@ -199,5 +202,38 @@ jobs:
           go test -fuzz=^FuzzParseAtqOutput$ -fuzztime=20s ./internal/core
           go test -fuzz=^FuzzParsePlist$ -fuzztime=20s ./internal/core
           go test -fuzz=^FuzzParseLaunchdPlist$ -fuzztime=20s ./internal/core
+          go test -fuzz=^FuzzParsePeriodicConf$ -fuzztime=20s ./internal/core
           go test -fuzz=^FuzzParseSystemdOnCalendar$ -fuzztime=20s ./internal/core
           go test -fuzz=^FuzzDecodeDumpEnvelope$ -fuzztime=20s ./internal/core
+
+  freebsd-vm:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+
+      - name: Cross-compile FreeBSD amd64 binaries and test suites
+        run: |
+          mkdir -p .freebsd-ci
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go build -trimpath -o .freebsd-ci/crolendar ./cmd/crolendar
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go build -trimpath -o .freebsd-ci/crolendar-core ./cmd/crolendar-core
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go build -trimpath -o .freebsd-ci/crolendar-inbox ./cmd/crolendar-inbox
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go test -c -o .freebsd-ci/core.test ./internal/core
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go test -c -o .freebsd-ci/sshinit.test ./internal/sshinit
+
+      - name: Run real-install verification inside FreeBSD 14 VM
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.0
+        with:
+          release: "14"
+          copyback: false
+          run: sh scripts/freebsd_vm_smoke.sh

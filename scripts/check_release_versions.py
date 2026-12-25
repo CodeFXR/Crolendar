@@ -30,15 +30,30 @@ SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 EXPECTED_BINARIES = ("crolendar", "crolendar-core", "crolendar-inbox")
 EXPECTED_ARCHES = ("amd64", "arm64")
 EXPECTED_FORMATS = ("tar.gz", "deb", "rpm", "pkg.tar.zst", "apk")
+FREEBSD_MIN_VERSION = (0, 4, 0)
+
+
+def parse_semver(ver: str) -> tuple[int, int, int]:
+    m = SEMVER_RE.match(ver)
+    if not m:
+        raise ValueError(f"invalid semver {ver!r}")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
 def expected_package_assets(ver: str) -> set[str]:
-    return {
+    assets = {
         f"{binary}_{ver}_linux_{arch}.{ext}"
         for binary in EXPECTED_BINARIES
         for arch in EXPECTED_ARCHES
         for ext in EXPECTED_FORMATS
     }
+    if parse_semver(ver) >= FREEBSD_MIN_VERSION:
+        assets.update(
+            f"{binary}_{ver}_freebsd_{arch}.tar.gz"
+            for binary in EXPECTED_BINARIES
+            for arch in EXPECTED_ARCHES
+        )
+    return assets
 
 
 def read_default_release_version(root: pathlib.Path = ROOT) -> str:
@@ -88,7 +103,7 @@ def check_download_page(ver: str, errors: list[str], root: pathlib.Path = ROOT) 
             sigstore_count += 1
         else:
             found_pkgs.append(asset)
-            asset_m = re.search(r"_(\d+\.\d+\.\d+)_linux_", asset)
+            asset_m = re.search(r"_(\d+\.\d+\.\d+)_(?:linux|freebsd)_", asset)
             if not asset_m:
                 errors.append(
                     f"site/download/index.html: unexpected package asset filename {asset}"
@@ -147,7 +162,7 @@ def check_install_surface(rel_path: str, ver: str, errors: list[str], root: path
 
     patterns = [
         ("release download URL", re.compile(r"releases/download/v(\d+\.\d+\.\d+)/", re.IGNORECASE)),
-        ("package filename", re.compile(r"crolendar(?:-(?:core|inbox))?_(\d+\.\d+\.\d+)_linux_", re.IGNORECASE)),
+        ("package filename", re.compile(r"crolendar(?:-(?:core|inbox))?_(\d+\.\d+\.\d+)_(?:linux|freebsd)_", re.IGNORECASE)),
         ("VERSION assignment", re.compile(r"(?<![A-Z0-9_])VERSION=(\d+\.\d+\.\d+)\b")),
         ("go install pin", re.compile(r"cmd/crolendar@v(\d+\.\d+\.\d+)\b")),
         ("version badge", re.compile(r"Version-v(\d+\.\d+\.\d+)-")),
@@ -228,9 +243,10 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
+    pkg_count = len(expected_package_assets(ver))
     print(
         f"OK: release version v{ver} is consistent across sshinit.go, "
-        "site/download/index.html (30 unique packages + checksums + Cosign), "
+        f"site/download/index.html ({pkg_count} unique packages + checksums + Cosign), "
         "README.md, docs/REFERENCE.md, site/docs/index.html, and docs/SECURITY.md."
     )
     return 0

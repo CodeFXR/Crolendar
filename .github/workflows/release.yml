@@ -45,23 +45,27 @@ jobs:
           go vet ./...
           GOOS=windows go vet ./...
           GOOS=darwin go vet ./...
+          GOOS=freebsd go vet ./...
 
       - name: Run race-enabled test suite
         run: go test -count=1 -race ./...
 
-      - name: Cross-compile Linux binaries and verify core/inbox import boundaries
+      - name: Cross-compile Linux and FreeBSD binaries and verify core/inbox import boundaries
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/crolendar
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/crolendar-core ./cmd/crolendar-core
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-core
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/crolendar-inbox ./cmd/crolendar-inbox
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-inbox
-          for bin in /tmp/crolendar-core /tmp/crolendar-inbox; do
-            if go version -m "$bin" | grep -iE 'charmbracelet|bubbletea|lipgloss|bubbles|modelcontextprotocol|k8s\.io|golang\.org/x/crypto'; then
-              echo "$bin binary must not depend on TUI, MCP, Kubernetes, or workstation x/crypto modules"
-              exit 1
-            fi
+          for target_os in linux freebsd; do
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/crolendar
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH=amd64 go build -trimpath -o "/tmp/crolendar-core-$target_os" ./cmd/crolendar-core
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-core
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH=amd64 go build -trimpath -o "/tmp/crolendar-inbox-$target_os" ./cmd/crolendar-inbox
+            CGO_ENABLED=0 GOOS="$target_os" GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-inbox
+            for bin in "/tmp/crolendar-core-$target_os" "/tmp/crolendar-inbox-$target_os"; do
+              if go version -m "$bin" | grep -iE 'charmbracelet|bubbletea|lipgloss|bubbles|modelcontextprotocol|k8s\.io|golang\.org/x/crypto'; then
+                echo "$bin binary must not depend on TUI, MCP, Kubernetes, or workstation x/crypto modules"
+                exit 1
+              fi
+            done
+            rm -f "/tmp/crolendar-core-$target_os" "/tmp/crolendar-inbox-$target_os"
           done
           for pkg in ./cmd/crolendar-core ./cmd/crolendar-inbox; do
             if go list -f '{{.Deps}}' "$pkg" | grep -E 'internal/(sshinit|tui|mcp|k8s|signing)'; then
@@ -73,7 +77,6 @@ jobs:
             echo "internal/mcp must never import internal/signing or argon2"
             exit 1
           fi
-          rm -f /tmp/crolendar-core /tmp/crolendar-inbox
 
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
@@ -179,6 +182,7 @@ jobs:
           go test -fuzz=^FuzzParseAtqOutput$ -fuzztime=20s ./internal/core
           go test -fuzz=^FuzzParsePlist$ -fuzztime=20s ./internal/core
           go test -fuzz=^FuzzParseLaunchdPlist$ -fuzztime=20s ./internal/core
+          go test -fuzz=^FuzzParsePeriodicConf$ -fuzztime=20s ./internal/core
           go test -fuzz=^FuzzParseSystemdOnCalendar$ -fuzztime=20s ./internal/core
           go test -fuzz=^FuzzDecodeDumpEnvelope$ -fuzztime=20s ./internal/core
 

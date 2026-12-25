@@ -144,6 +144,28 @@ class TestCheckReleaseVersions(unittest.TestCase):
             )
             self.assertTrue(any("does not match defaultReleaseVersion" in e for e in errors), errors)
 
+    def test_v040_requires_six_freebsd_tarballs(self) -> None:
+        self.assertEqual(len(crv.expected_package_assets("0.3.0")), 30)
+        self.assertEqual(len(crv.expected_package_assets("0.4.0")), 36)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_valid_fixture(root, "0.4.0")
+            ver, errors = crv.run_checks(root, env={})
+            self.assertEqual(ver, "0.4.0")
+            self.assertEqual(errors, [])
+
+            # Dropping one FreeBSD tarball must fail cleanly.
+            dl = root / "site/download/index.html"
+            lines = [
+                ln for ln in dl.read_text(encoding="utf-8").splitlines()
+                if "crolendar-core_0.4.0_freebsd_arm64.tar.gz" not in ln
+            ]
+            dl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            _, errors = crv.run_checks(root, env={})
+            joined = "\n".join(errors)
+            self.assertIn("crolendar-core_0.4.0_freebsd_arm64.tar.gz", joined)
+            self.assertIn("missing expected package", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

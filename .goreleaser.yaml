@@ -19,6 +19,7 @@ builds:
     mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
       - linux
+      - freebsd
     goarch:
       - amd64
       - arm64
@@ -35,6 +36,7 @@ builds:
     mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
       - linux
+      - freebsd
     goarch:
       - amd64
       - arm64
@@ -51,6 +53,7 @@ builds:
     mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
       - linux
+      - freebsd
     goarch:
       - amd64
       - arm64
