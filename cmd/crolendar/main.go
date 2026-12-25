@@ -35,9 +35,12 @@ func runMCP(args []string) int {
 	proposalsPath := fs.String("proposals", "", "Path to proposals JSON file (default: $XDG_CONFIG_HOME/crolendar/proposals.json)")
 	anacronMode := fs.String("anacron", "", "Local anacron scheduler mode: auto or off (default: auto)")
 	atMode := fs.String("at", "", "Local at(1) queue mode via atq: auto or off (default: auto)")
-	launchdMode := fs.String("launchd", "", "Local macOS launchd plist mode: auto or off (default: auto on macOS, off on Linux)")
+	launchdMode := fs.String("launchd", "", "Local macOS launchd plist mode: auto or off (default: auto on macOS, off on Linux/FreeBSD)")
 	var launchdDirs stringSliceFlag
 	fs.Var(&launchdDirs, "launchd-dir", "Read-only macOS launchd plist directory path (repeatable)")
+	periodicMode := fs.String("periodic", "", "Local FreeBSD periodic(8) mode: auto or off (default: auto on FreeBSD, off on Linux/macOS)")
+	var periodicDirs stringSliceFlag
+	fs.Var(&periodicDirs, "periodic-dir", "Read-only FreeBSD periodic(8) directory path (repeatable)")
 	auditReads := fs.Bool("audit-reads", false, "Opt-in: record MCP read-tool invocations (tool name only, never queries or payloads) in security_audit.jsonl")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -68,13 +71,25 @@ func runMCP(args []string) int {
 		fmt.Fprintf(os.Stderr, "crolendar mcp error: --launchd off cannot be combined with --launchd-dir\n")
 		return 2
 	}
+	disablePeriodic, explicitPeriodic, err := core.ParseAutoOffFlag("--periodic", *periodicMode)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))
+		return 2
+	}
+	if disablePeriodic && len(periodicDirs) > 0 {
+		fmt.Fprintf(os.Stderr, "crolendar mcp error: --periodic off cannot be combined with --periodic-dir\n")
+		return 2
+	}
 
 	opts, err := mcpserver.NewFromConfigWithOptions(core.ResolveVersion(version), *cfgPath, *jobsPath, *proposalsPath, mcpserver.SchedulerOptions{
-		DisableAnacron:  disableAnacron,
-		DisableAt:       disableAt,
-		DisableLaunchd:  disableLaunchd,
-		ExplicitLaunchd: explicitLaunchd,
-		LaunchdDirs:     []string(launchdDirs),
+		DisableAnacron:   disableAnacron,
+		DisableAt:        disableAt,
+		DisableLaunchd:   disableLaunchd,
+		ExplicitLaunchd:  explicitLaunchd,
+		LaunchdDirs:      []string(launchdDirs),
+		DisablePeriodic:  disablePeriodic,
+		ExplicitPeriodic: explicitPeriodic,
+		PeriodicDirs:     []string(periodicDirs),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crolendar mcp error: %s\n", core.FormatSafeError(err))
@@ -119,9 +134,12 @@ func run() (exitCode int) {
 	anacronMode := flag.String("anacron", "", "anacron scheduler mode: auto or off (default: auto when --crontab is unset)")
 	anacrontabPath := flag.String("anacrontab", "", "Read anacrontab(5) file path (read-only; default: auto-discover /etc/anacrontab)")
 	atMode := flag.String("at", "", "at(1) queue mode via atq: auto or off (default: auto when --crontab is unset)")
-	launchdMode := flag.String("launchd", "", "macOS launchd plist mode: auto or off (default: auto on macOS when --crontab is unset, off on Linux)")
+	launchdMode := flag.String("launchd", "", "macOS launchd plist mode: auto or off (default: auto on macOS when --crontab is unset, off on Linux/FreeBSD)")
 	var launchdDirs stringSliceFlag
 	flag.Var(&launchdDirs, "launchd-dir", "Read launchd .plist files from directory (read-only; repeatable)")
+	periodicMode := flag.String("periodic", "", "FreeBSD periodic(8) mode: auto or off (default: auto on FreeBSD when --crontab is unset, off on Linux/macOS)")
+	var periodicDirs stringSliceFlag
+	flag.Var(&periodicDirs, "periodic-dir", "Read FreeBSD periodic(8) scripts from directory (read-only; repeatable)")
 	var sshHosts stringSliceFlag
 	flag.Var(&sshHosts, "ssh", "Remote SSH host alias or user@host to query via read-only `crolendar-core --dump` (fallback: `crolendar --dump`; repeatable or comma-separated)")
 	kubeContext := flag.String("kube-context", "", "Kubernetes kubeconfig context name, 'auto', or 'off' (read-only CronJobs & Jobs)")
@@ -158,6 +176,11 @@ func run() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
 		return 1
 	}
+	disablePeriodic, explicitPeriodic, err := core.ParseAutoOffFlag("--periodic", *periodicMode)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
+		return 1
+	}
 
 	normalizedHosts, err := core.NormalizeSSHHosts(sshHosts)
 	if err != nil {
@@ -186,21 +209,24 @@ func run() (exitCode int) {
 				k8sFactory = k8sprovider.NewProvider
 			}
 			providers, err = core.BuildProvidersWithOptions(core.ProviderBuildOptions{
-				CrontabPath:     *crontabPath,
-				SystemdScope:    *systemdScope,
-				AnacrontabPath:  strings.TrimSpace(*anacrontabPath),
-				DisableAnacron:  disableAnacron,
-				ExplicitAnacron: explicitAnacron,
-				DisableAt:       disableAt,
-				ExplicitAt:      explicitAt,
-				LaunchdDirs:     launchdDirs,
-				DisableLaunchd:  disableLaunchd,
-				ExplicitLaunchd: explicitLaunchd,
-				KubeConfigPath:  *kubeConfigPath,
-				KubeContext:     trimmedKubeCtx,
-				K8sFactory:      k8sFactory,
-				JobsPath:        strings.TrimSpace(*jobsPath),
-				ProposalsPath:   strings.TrimSpace(*proposalsPath),
+				CrontabPath:      *crontabPath,
+				SystemdScope:     *systemdScope,
+				AnacrontabPath:   strings.TrimSpace(*anacrontabPath),
+				DisableAnacron:   disableAnacron,
+				ExplicitAnacron:  explicitAnacron,
+				DisableAt:        disableAt,
+				ExplicitAt:       explicitAt,
+				LaunchdDirs:      launchdDirs,
+				DisableLaunchd:   disableLaunchd,
+				ExplicitLaunchd:  explicitLaunchd,
+				PeriodicDirs:     periodicDirs,
+				DisablePeriodic:  disablePeriodic,
+				ExplicitPeriodic: explicitPeriodic,
+				KubeConfigPath:   *kubeConfigPath,
+				KubeContext:      trimmedKubeCtx,
+				K8sFactory:       k8sFactory,
+				JobsPath:         strings.TrimSpace(*jobsPath),
+				ProposalsPath:    strings.TrimSpace(*proposalsPath),
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
@@ -238,6 +264,9 @@ func run() (exitCode int) {
 		app.LocalLaunchdDirs = launchdDirs
 		app.DisableLaunchd = disableLaunchd
 		app.ExplicitLaunchd = explicitLaunchd
+		app.LocalPeriodicDirs = periodicDirs
+		app.DisablePeriodic = disablePeriodic
+		app.ExplicitPeriodic = explicitPeriodic
 		app.EphemeralSSHHosts = normalizedHosts
 		app.EphemeralKubeContext = trimmedKubeCtx
 		app.KubeConfigPath = strings.TrimSpace(*kubeConfigPath)

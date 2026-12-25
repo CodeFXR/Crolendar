@@ -16,6 +16,9 @@ func FuzzParseCronExpression(f *testing.F) {
 		"@weekly",
 		"@monthly",
 		"@yearly",
+		"@every_minute",
+		"@every_second",
+		"@300",
 		"@reboot",
 		"0 0 29 2 *",
 		"0 0 31 2 *",
@@ -44,6 +47,8 @@ func FuzzParseCrontab(f *testing.F) {
 		"# comment\nCRON_TZ=UTC\n15 2 * * * /usr/bin/backup\n",
 		"TZ=America/New_York\nCRON_TZ=Europe/Berlin\n0 9 * * 1-5 /bin/cmd % stdin\\%escaped\n",
 		"@reboot /usr/local/bin/boot\n@daily /usr/local/bin/daily\n",
+		"@every_minute -q /usr/local/bin/tick\n@every_second -n /usr/local/bin/sec\n@300 -n -q /usr/local/bin/sync\n",
+		"1 3 * * * root:wheel/daemon -n periodic daily\n",
 		"bad line\n* * * * *\n99 99 99 99 99 /bin/false\n",
 		"CRON_TZ=Mars/Olympus\n0 1 * * * /bin/x\n",
 	}
@@ -55,6 +60,7 @@ func FuzzParseCrontab(f *testing.F) {
 			return
 		}
 		_, _, _ = parseCrontabFull(raw, "fuzz-crontab")
+		_, _, _ = parseCrontabFullWithOptions(raw, "/etc/crontab", cronParseOptions{systemFormat: true})
 	})
 }
 

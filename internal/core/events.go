@@ -200,7 +200,7 @@ func BuildEventStream(jobs []JobSpec, statuses []ProviderStatus, proposals []Pro
 
 	// 1. Observed job run events (already title-mode governed when called from MCP/CLI).
 	for _, j := range jobs {
-		if sk := JobSchedulerKind(j); sk == atProviderSource || sk == launchdProviderSource {
+		if sk := JobSchedulerKind(j); sk == atProviderSource || sk == launchdProviderSource || sk == periodicProviderSource {
 			continue
 		}
 		cleanSrc := SanitizeText(j.Source)

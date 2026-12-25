@@ -168,10 +168,10 @@ func (p *JournalHistoryProvider) EnrichJobs(ctx context.Context, jobs []JobSpec)
 	var localAnacronIdxs []int
 
 	for i, j := range outJobs {
-		if strings.HasPrefix(j.Source, sshSourcePrefix) || strings.HasPrefix(j.Source, k8sSourcePrefix) || j.Source == OwnJobsSource || j.Source == atProviderSource || j.Source == launchdProviderSource {
+		if strings.HasPrefix(j.Source, sshSourcePrefix) || strings.HasPrefix(j.Source, k8sSourcePrefix) || j.Source == OwnJobsSource || j.Source == atProviderSource || j.Source == launchdProviderSource || j.Source == periodicProviderSource {
 			// Remote SSH jobs bring history via --dump; Kubernetes CronJobs bring history from
-			// batch/v1 Jobs; Crolendar own jobs have no executor; `at` and `launchd` keep no
-			// built-in per-job run history database.
+			// batch/v1 Jobs; Crolendar own jobs have no executor; `at`, `launchd`, and `periodic`
+			// keep no built-in structured per-job run history database.
 			continue
 		}
 		outJobs[i].HistoryNotCovered = false

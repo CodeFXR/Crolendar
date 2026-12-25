@@ -710,20 +710,34 @@ func IsPositivelySystemdShapedRemoteJob(j JobSpec) bool {
 }
 
 // IsPositivelyAtShapedRemoteJob reports whether an ssh:-sourced JobSpec matches
-// the exact synthesized AtProvider metadata shape ("at job #<digits> (queue <letter>)"
-// or "at job #<digits> (running)") with empty Alias/TargetUnit and ScheduleOnce,
-// which cannot carry arbitrary command or argument strings.
+// the exact synthesized AtProvider metadata shape ("at job #<digits> (queue <letter>)",
+// "at job #<digits> (running)", or FreeBSD "at job #<digits> (done)") with empty
+// Alias/TargetUnit, which cannot carry arbitrary command or argument strings.
 func IsPositivelyAtShapedRemoteJob(j JobSpec) bool {
 	if ClassifySourceKind(j.Source) != SourceKindHost {
-		return false
-	}
-	if j.Schedule.Kind != ScheduleOnce {
 		return false
 	}
 	if strings.TrimSpace(SanitizeText(j.TargetUnit)) != "" || strings.TrimSpace(SanitizeText(j.Alias)) != "" {
 		return false
 	}
-	return isSynthesizedAtTitle(strings.TrimSpace(SanitizeText(j.Title)))
+	title := strings.TrimSpace(SanitizeText(j.Title))
+	if j.Schedule.Kind == ScheduleNone {
+		return isSynthesizedAtDoneTitle(title)
+	}
+	if j.Schedule.Kind != ScheduleOnce {
+		return false
+	}
+	return isSynthesizedAtTitle(title)
+}
+
+func isSynthesizedAtDoneTitle(title string) bool {
+	const prefix = "at job #"
+	const suffix = " (done)"
+	if !strings.HasPrefix(title, prefix) || !strings.HasSuffix(title, suffix) {
+		return false
+	}
+	id := title[len(prefix) : len(title)-len(suffix)]
+	return isValidAtJobID(id)
 }
 
 func isSynthesizedAtTitle(title string) bool {
@@ -782,14 +796,76 @@ func IsPositivelyLaunchdShapedRemoteJob(j JobSpec) bool {
 	return false
 }
 
+func isPeriodicHashedScriptName(name string) bool {
+	if !strings.HasPrefix(name, "script#") || len(name) != len("script#")+16 {
+		return false
+	}
+	hexPart := name[len("script#"):]
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafePeriodicDisplayScriptName(name string) bool {
+	if isPeriodicHashedScriptName(name) {
+		return true
+	}
+	return isSafePeriodicScriptName(name) && !looksLikeSecretToken(name)
+}
+
+// IsPositivelyPeriodicShapedRemoteJob reports whether an ssh:-sourced JobSpec
+// satisfies strict workstation-verifiable FreeBSD periodic(8) invariants
+// (day-one M-2 Branch A governance):
+//  1. Source is SourceKindHost (ssh:<host>)
+//  2. Title is "periodic/<cat>/<script>" with cat in {daily,weekly,monthly,security}
+//     and script passing isSafePeriodicScriptName + !looksLikeSecretToken (or script#<16hex>)
+//  3. TargetUnit and Alias are empty
+//  4. Schedule.Kind is ScheduleCron or ScheduleNone
+//  5. Owner is "periodic/<cat>" matching Title's category.
+func IsPositivelyPeriodicShapedRemoteJob(j JobSpec) bool {
+	if ClassifySourceKind(j.Source) != SourceKindHost {
+		return false
+	}
+	if strings.TrimSpace(SanitizeText(j.TargetUnit)) != "" || strings.TrimSpace(SanitizeText(j.Alias)) != "" {
+		return false
+	}
+	switch j.Schedule.Kind {
+	case ScheduleCron, ScheduleNone:
+	default:
+		return false
+	}
+	title := strings.TrimSpace(SanitizeText(j.Title))
+	const prefix = "periodic/"
+	if !strings.HasPrefix(title, prefix) {
+		return false
+	}
+	rest := title[len(prefix):]
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || slash+1 >= len(rest) {
+		return false
+	}
+	cat := rest[:slash]
+	scriptName := rest[slash+1:]
+	if !isValidPeriodicCategory(cat) || strings.ContainsRune(scriptName, '/') || !isSafePeriodicDisplayScriptName(scriptName) {
+		return false
+	}
+	owner := strings.TrimSpace(SanitizeText(j.Owner))
+	return owner == periodicProviderSource+"/"+cat
+}
+
 // ApplyTitleModeForMCP enforces THR-02 (M-2 Branch A) across Title AND the five
 // side fields (Alias, TargetUnit, RawSchedule, ScheduleLabel, RawSourceRef) for
 // MCP tools and CLI `crolendar events`:
-//   - Local sources (workstation-derived classification): governs cron and anacron.
+//   - Local sources (workstation-derived classification): governs cron and anacron,
+//     plus defense-in-depth secret checks on local launchd and periodic.
 //   - Remote ssh: sources (fail-closed): governs Title unless the job passes
-//     IsPositivelySystemdShapedRemoteJob, IsPositivelyAtShapedRemoteJob, or
-//     IsPositivelyLaunchdShapedRemoteJob, and ALWAYS governs all five side
-//     fields on every ssh: job when mode != "full".
+//     IsPositivelySystemdShapedRemoteJob, IsPositivelyAtShapedRemoteJob,
+//     IsPositivelyLaunchdShapedRemoteJob, or IsPositivelyPeriodicShapedRemoteJob,
+//     and ALWAYS governs all five side fields on every ssh: job when mode != "full".
 //   - Unrecognized modes fail closed to MCPCronTitleProgram ("program").
 func ApplyTitleModeForMCP(j JobSpec, mode string) JobSpec {
 	norm, _ := NormalizeMCPCronTitleMode(mode)
@@ -800,14 +876,17 @@ func ApplyTitleModeForMCP(j JobSpec, mode string) JobSpec {
 	switch kind {
 	case SourceKindHost:
 		governSides = true
-		if !IsPositivelySystemdShapedRemoteJob(j) && !IsPositivelyAtShapedRemoteJob(j) && !IsPositivelyLaunchdShapedRemoteJob(j) {
+		if !IsPositivelySystemdShapedRemoteJob(j) &&
+			!IsPositivelyAtShapedRemoteJob(j) &&
+			!IsPositivelyLaunchdShapedRemoteJob(j) &&
+			!IsPositivelyPeriodicShapedRemoteJob(j) {
 			governTitle = true
 		}
 	case SourceKindLocal:
 		if j.Source == cronProviderSource || j.Source == anacronProviderSource {
 			governTitle = true
 			governSides = true
-		} else if j.Source == launchdProviderSource && norm != MCPCronTitleFull {
+		} else if (j.Source == launchdProviderSource || j.Source == periodicProviderSource) && norm != MCPCronTitleFull {
 			if looksLikeSecretToken(j.Title) {
 				governTitle = true
 			}
@@ -913,6 +992,9 @@ func isSafeRawSchedule(s string) bool {
 		return false
 	}
 	if strings.EqualFold(s, "@reboot") {
+		return true
+	}
+	if _, ok := ParseFreeBSDIntervalMacro(s); ok {
 		return true
 	}
 	if _, err := NewCronSchedule(s, ""); err == nil {
@@ -1111,6 +1193,30 @@ func isSafeScheduleLabel(s string) bool {
 	if idx := strings.Index(s, " · "); idx > 0 && isValidLaunchdScope(s[:idx]) {
 		return isSafeLaunchdScheduleLabelBody(strings.TrimSpace(s[idx+len(" · "):]))
 	}
+	// 5. FreeBSD periodic label: "periodic · <cat> ..."
+	if strings.HasPrefix(s, "periodic · ") {
+		return isSafePeriodicScheduleLabelBody(strings.TrimPrefix(s, "periodic · "))
+	}
+	return false
+}
+
+func isSafePeriodicScheduleLabelBody(body string) bool {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return false
+	}
+	for _, cat := range periodicCategories {
+		switch body {
+		case cat + " (disabled)", cat + " (not scheduled)", cat + " (enable state unknown)":
+			return true
+		}
+		prefix := cat + " · "
+		if strings.HasPrefix(body, prefix) {
+			rest := strings.TrimSpace(strings.TrimPrefix(body, prefix))
+			rest = strings.TrimSuffix(rest, " (enable state unknown)")
+			return isSafeCronScheduleLabel(strings.TrimSpace(rest))
+		}
+	}
 	return false
 }
 
@@ -1154,6 +1260,11 @@ func isSafeLaunchdScheduleLabelBody(body string) bool {
 func isSafeCronScheduleLabel(s string) bool {
 	if strings.EqualFold(s, "@reboot") {
 		return true
+	}
+	if strings.HasSuffix(s, " (after completion)") {
+		if _, ok := ParseFreeBSDIntervalMacro(strings.TrimSuffix(s, " (after completion)")); ok {
+			return true
+		}
 	}
 	if _, err := NewCronSchedule(s, ""); err == nil {
 		return true
@@ -1286,6 +1397,8 @@ func isSafeAtScheduleLabelBody(body string) bool {
 		rest = strings.TrimPrefix(body, "once ")
 	case strings.HasPrefix(body, "running "):
 		rest = strings.TrimPrefix(body, "running ")
+	case strings.HasPrefix(body, "done "):
+		rest = strings.TrimPrefix(body, "done ")
 	default:
 		return false
 	}
@@ -1307,11 +1420,21 @@ func isSafeAtScheduleLabelBody(body string) bool {
 
 func isSafeSourceRef(ref string) bool {
 	switch ref {
-	case "crontab -l", "atq", "cron", "systemd", "anacron", "at", launchdProviderSource, OwnJobsSource, "remote":
+	case "crontab -l", "atq", "cron", "systemd", "anacron", "at", launchdProviderSource, periodicProviderSource, OwnJobsSource, "remote":
 		return true
 	}
 	if isValidLaunchdScope(ref) {
 		return true
+	}
+	if strings.HasPrefix(ref, "periodic:") {
+		parts := strings.Split(strings.TrimPrefix(ref, "periodic:"), ":")
+		if len(parts) == 1 && isValidPeriodicCategory(parts[0]) {
+			return true
+		}
+		if len(parts) == 2 && isValidPeriodicCategory(parts[0]) && isSafePeriodicDisplayScriptName(parts[1]) {
+			return true
+		}
+		return false
 	}
 	if colon := strings.IndexByte(ref, ':'); colon > 0 {
 		prefix := ref[:colon]
@@ -1350,7 +1473,10 @@ func isSafeSourceRef(ref string) bool {
 			return true
 		}
 	}
-	for _, pref := range []string{"/etc/cron", "/var/spool/cron/", "/etc/anacron", "/var/spool/anacron/", "/Library/Launch", "/System/Library/Launch"} {
+	for _, pref := range []string{
+		"/etc/cron", "/usr/local/etc/cron.d/", "/var/spool/cron/", "/var/cron/tabs/",
+		"/etc/anacron", "/var/spool/anacron/", "/Library/Launch", "/System/Library/Launch",
+	} {
 		if strings.HasPrefix(ref, pref) {
 			return true
 		}

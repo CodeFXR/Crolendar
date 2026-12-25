@@ -343,6 +343,20 @@ func TestFormatCoreInstallInfo(t *testing.T) {
 		t.Fatalf("expected arm64 fallback version 0.3.0, got %+v", arm)
 	}
 
+	fbsdAmd := FormatCoreInstallInfo("FreeBSD amd64\n", "0.4.0")
+	if fbsdAmd.OS != "freebsd" || fbsdAmd.Arch != "amd64" {
+		t.Fatalf("expected freebsd/amd64, got %+v", fbsdAmd)
+	}
+	if !strings.Contains(fbsdAmd.InstallCmd, "fetch -o crolendar-core_0.4.0_freebsd_amd64.tar.gz") ||
+		!strings.Contains(fbsdAmd.InstallCmd, "sha256sum -c -") ||
+		!strings.Contains(fbsdAmd.InboxInstallCmd, "fetch -o crolendar-inbox_0.4.0_freebsd_amd64.tar.gz") {
+		t.Fatalf("unexpected FreeBSD install cmd: core=%q inbox=%q", fbsdAmd.InstallCmd, fbsdAmd.InboxInstallCmd)
+	}
+	fbsdArm := FormatCoreInstallInfo("FreeBSD arm64", "0.4.0")
+	if fbsdArm.OS != "freebsd" || fbsdArm.Arch != "arm64" || !strings.Contains(fbsdArm.InstallCmd, "crolendar-core_0.4.0_freebsd_arm64.tar.gz") {
+		t.Fatalf("unexpected FreeBSD arm64 install info: %+v", fbsdArm)
+	}
+
 	mac := FormatCoreInstallInfo("Darwin arm64", "0.1.0")
 	if mac.InstallCmd != "" || !strings.Contains(mac.Note, "go install") {
 		t.Fatalf("expected unsupported note for Darwin, got %+v", mac)

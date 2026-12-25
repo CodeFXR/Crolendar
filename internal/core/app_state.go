@@ -44,6 +44,9 @@ type AppState struct {
 	LocalLaunchdDirs         []string
 	DisableLaunchd           bool
 	ExplicitLaunchd          bool
+	LocalPeriodicDirs        []string
+	DisablePeriodic          bool
+	ExplicitPeriodic         bool
 	LocalJobsPath            string
 	ProposalsPath            string
 	ProposalStore            *ProposalStore
@@ -281,24 +284,27 @@ func (s *AppState) RebuildProviders() error {
 		auditLogger = s.ProposalStore.AuditLogger()
 	}
 	providers, err := BuildProvidersWithOptions(ProviderBuildOptions{
-		CrontabPath:     s.LocalCrontabPath,
-		SystemdScope:    s.LocalSystemdScope,
-		AnacrontabPath:  s.LocalAnacrontabPath,
-		AnacronSpoolDir: s.LocalAnacronSpoolDir,
-		DisableAnacron:  s.DisableAnacron,
-		ExplicitAnacron: s.ExplicitAnacron,
-		DisableAt:       s.DisableAt,
-		ExplicitAt:      s.ExplicitAt,
-		LaunchdDirs:     cloneStrings(s.LocalLaunchdDirs),
-		DisableLaunchd:  s.DisableLaunchd,
-		ExplicitLaunchd: s.ExplicitLaunchd,
-		SSHHosts:        s.MergedSSHHosts(),
-		KubeConfigPath:  s.KubeConfigPath,
-		KubeContext:     s.EffectiveKubeContext(),
-		K8sFactory:      s.K8sFactory,
-		JobsPath:        s.LocalJobsPath,
-		ProposalsPath:   s.ProposalsPath,
-		AuditLogger:     auditLogger,
+		CrontabPath:      s.LocalCrontabPath,
+		SystemdScope:     s.LocalSystemdScope,
+		AnacrontabPath:   s.LocalAnacrontabPath,
+		AnacronSpoolDir:  s.LocalAnacronSpoolDir,
+		DisableAnacron:   s.DisableAnacron,
+		ExplicitAnacron:  s.ExplicitAnacron,
+		DisableAt:        s.DisableAt,
+		ExplicitAt:       s.ExplicitAt,
+		LaunchdDirs:      cloneStrings(s.LocalLaunchdDirs),
+		DisableLaunchd:   s.DisableLaunchd,
+		ExplicitLaunchd:  s.ExplicitLaunchd,
+		PeriodicDirs:     cloneStrings(s.LocalPeriodicDirs),
+		DisablePeriodic:  s.DisablePeriodic,
+		ExplicitPeriodic: s.ExplicitPeriodic,
+		SSHHosts:         s.MergedSSHHosts(),
+		KubeConfigPath:   s.KubeConfigPath,
+		KubeContext:      s.EffectiveKubeContext(),
+		K8sFactory:       s.K8sFactory,
+		JobsPath:         s.LocalJobsPath,
+		ProposalsPath:    s.ProposalsPath,
+		AuditLogger:      auditLogger,
 	})
 	if err != nil {
 		return err
@@ -308,6 +314,7 @@ func (s *AppState) RebuildProviders() error {
 	var prevAnacron *AnacronProvider
 	var prevAt *AtProvider
 	var prevLaunchd *LaunchdProvider
+	var prevPeriodic *PeriodicProvider
 	prevConfirmed := make(map[string]bool)
 	for _, pp := range prevProviders {
 		if cp, ok := pp.(PreUseConfirmableProvider); ok && !cp.NeedsPreUseConfirm() {
@@ -324,6 +331,8 @@ func (s *AppState) RebuildProviders() error {
 			prevAt = p
 		case *LaunchdProvider:
 			prevLaunchd = p
+		case *PeriodicProvider:
+			prevPeriodic = p
 		}
 	}
 	for _, np := range providers {
@@ -347,6 +356,8 @@ func (s *AppState) RebuildProviders() error {
 			p.CarryOverStateFrom(prevAt)
 		case *LaunchdProvider:
 			p.CarryOverStateFrom(prevLaunchd)
+		case *PeriodicProvider:
+			p.CarryOverStateFrom(prevPeriodic)
 		}
 	}
 	if s.historyEnricher == nil {
@@ -361,8 +372,8 @@ func (s *AppState) RebuildProviders() error {
 // given job's Source (ProviderStatus.History for ssh:<host>, k8s:<context>,
 // and crolendar own jobs; or AppState.LocalHistory for local cron/systemd).
 func (s AppState) HistorySummaryForSource(source string) HistorySummary {
-	if source == OwnJobsSource || source == atProviderSource || source == launchdProviderSource {
-		// Own jobs have no executor; `at` and `launchd` keep no built-in per-job run history database.
+	if source == OwnJobsSource || source == atProviderSource || source == launchdProviderSource || source == periodicProviderSource {
+		// Own jobs have no executor; `at`, `launchd`, and `periodic` keep no built-in per-job run history database.
 		return HistorySummary{Availability: HistoryUnavailable}
 	}
 	kind := ClassifySourceKind(source)
@@ -560,25 +571,28 @@ func (s AppState) HasDuplicateKey(key JobKey) bool {
 
 // ProviderBuildOptions configures the read-only local, own-jobs, SSH, and optional Kubernetes providers.
 type ProviderBuildOptions struct {
-	CrontabPath     string
-	SystemdScope    string
-	AnacrontabPath  string
-	AnacronSpoolDir string
-	DisableAnacron  bool
-	ExplicitAnacron bool
-	DisableAt       bool
-	ExplicitAt      bool
-	LaunchdDirs     []string
-	DisableLaunchd  bool
-	ExplicitLaunchd bool
-	SSHHosts        []string
-	KubeConfigPath  string
-	KubeContext     string
-	K8sFactory      KubeProviderFactory
-	JobsPath        string
-	ProposalsPath   string
-	DisableOwnJobs  bool
-	AuditLogger     *SecurityAuditLogger
+	CrontabPath      string
+	SystemdScope     string
+	AnacrontabPath   string
+	AnacronSpoolDir  string
+	DisableAnacron   bool
+	ExplicitAnacron  bool
+	DisableAt        bool
+	ExplicitAt       bool
+	LaunchdDirs      []string
+	DisableLaunchd   bool
+	ExplicitLaunchd  bool
+	PeriodicDirs     []string
+	DisablePeriodic  bool
+	ExplicitPeriodic bool
+	SSHHosts         []string
+	KubeConfigPath   string
+	KubeContext      string
+	K8sFactory       KubeProviderFactory
+	JobsPath         string
+	ProposalsPath    string
+	DisableOwnJobs   bool
+	AuditLogger      *SecurityAuditLogger
 }
 
 // ParseAutoOffFlag validates a scheduler mode flag accepting "", "auto", or "off",
@@ -603,13 +617,14 @@ func ParseAutoOffFlag(flagName, raw string) (disabled, explicit bool, err error)
 // at, and own jobs disabled.
 func BuildProviders(crontabPath, systemdRaw string) ([]JobProvider, error) {
 	return BuildProvidersWithOptions(ProviderBuildOptions{
-		CrontabPath:    crontabPath,
-		SystemdScope:   systemdRaw,
-		KubeContext:    "off",
-		DisableAnacron: true,
-		DisableAt:      true,
-		DisableLaunchd: true,
-		DisableOwnJobs: true,
+		CrontabPath:     crontabPath,
+		SystemdScope:    systemdRaw,
+		KubeContext:     "off",
+		DisableAnacron:  true,
+		DisableAt:       true,
+		DisableLaunchd:  true,
+		DisablePeriodic: true,
+		DisableOwnJobs:  true,
 	})
 }
 
@@ -617,14 +632,15 @@ func BuildProviders(crontabPath, systemdRaw string) ([]JobProvider, error) {
 // plus one concurrent SSHProvider per validated remote host target.
 func BuildProvidersWithSSH(crontabPath, systemdRaw string, sshHosts []string) ([]JobProvider, error) {
 	return BuildProvidersWithOptions(ProviderBuildOptions{
-		CrontabPath:    crontabPath,
-		SystemdScope:   systemdRaw,
-		SSHHosts:       sshHosts,
-		KubeContext:    "off",
-		DisableAnacron: true,
-		DisableAt:      true,
-		DisableLaunchd: true,
-		DisableOwnJobs: true,
+		CrontabPath:     crontabPath,
+		SystemdScope:    systemdRaw,
+		SSHHosts:        sshHosts,
+		KubeContext:     "off",
+		DisableAnacron:  true,
+		DisableAt:       true,
+		DisableLaunchd:  true,
+		DisablePeriodic: true,
+		DisableOwnJobs:  true,
 	})
 }
 
@@ -701,6 +717,21 @@ func BuildProvidersWithOptions(opts ProviderBuildOptions) ([]JobProvider, error)
 	}
 	if launchdEnabled {
 		providers = append(providers, NewLaunchdProvider(opts.LaunchdDirs))
+	}
+
+	if opts.DisablePeriodic && len(opts.PeriodicDirs) > 0 {
+		return nil, errors.New("cannot combine --periodic off with --periodic-dir")
+	}
+	periodicEnabled := false
+	if !opts.DisablePeriodic {
+		if len(opts.PeriodicDirs) > 0 || opts.ExplicitPeriodic {
+			periodicEnabled = true
+		} else if runtime.GOOS == "freebsd" && strings.TrimSpace(opts.CrontabPath) == "" {
+			periodicEnabled = true
+		}
+	}
+	if periodicEnabled {
+		providers = append(providers, NewPeriodicProvider(opts.PeriodicDirs))
 	}
 
 	ownEnabled := !opts.DisableOwnJobs

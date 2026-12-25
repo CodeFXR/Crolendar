@@ -73,9 +73,12 @@ func runEventsSubcommandWithOptions(ctx context.Context, args []string, ioOpts e
 	proposalsPath := fs.String("proposals", "", "Path to proposals JSON file")
 	anacronMode := fs.String("anacron", "", "Local anacron scheduler mode: auto or off (default: auto)")
 	atMode := fs.String("at", "", "Local at(1) queue mode via atq: auto or off (default: auto)")
-	launchdMode := fs.String("launchd", "", "Local macOS launchd plist mode: auto or off (default: auto on macOS, off on Linux)")
+	launchdMode := fs.String("launchd", "", "Local macOS launchd plist mode: auto or off (default: auto on macOS, off on Linux/FreeBSD)")
 	var launchdDirs stringSliceFlag
 	fs.Var(&launchdDirs, "launchd-dir", "Read-only macOS launchd plist directory path (repeatable)")
+	periodicMode := fs.String("periodic", "", "Local FreeBSD periodic(8) mode: auto or off (default: auto on FreeBSD, off on Linux/macOS)")
+	var periodicDirs stringSliceFlag
+	fs.Var(&periodicDirs, "periodic-dir", "Read-only FreeBSD periodic(8) directory path (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -103,6 +106,15 @@ func runEventsSubcommandWithOptions(ctx context.Context, args []string, ioOpts e
 	}
 	if disableLaunchd && len(launchdDirs) > 0 {
 		fmt.Fprintf(stderr, "crolendar events error: --launchd off cannot be combined with --launchd-dir\n")
+		return 2
+	}
+	disablePeriodic, explicitPeriodic, flagErr := core.ParseAutoOffFlag("--periodic", *periodicMode)
+	if flagErr != nil {
+		fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(flagErr))
+		return 2
+	}
+	if disablePeriodic && len(periodicDirs) > 0 {
+		fmt.Fprintf(stderr, "crolendar events error: --periodic off cannot be combined with --periodic-dir\n")
 		return 2
 	}
 
@@ -167,17 +179,20 @@ func runEventsSubcommandWithOptions(ctx context.Context, args []string, ioOpts e
 		sshHosts = append(sshHosts, h.Target)
 	}
 	providers, err := core.BuildProvidersWithOptions(core.ProviderBuildOptions{
-		SSHHosts:        sshHosts,
-		KubeContext:     cfgData.KubeContext,
-		K8sFactory:      k8sprovider.NewProvider,
-		JobsPath:        strings.TrimSpace(*jobsPath),
-		ProposalsPath:   strings.TrimSpace(*proposalsPath),
-		DisableAnacron:  disableAnacron,
-		DisableAt:       disableAt,
-		DisableLaunchd:  disableLaunchd,
-		ExplicitLaunchd: explicitLaunchd,
-		LaunchdDirs:     []string(launchdDirs),
-		AuditLogger:     core.DefaultSecurityAuditLogger(),
+		SSHHosts:         sshHosts,
+		KubeContext:      cfgData.KubeContext,
+		K8sFactory:       k8sprovider.NewProvider,
+		JobsPath:         strings.TrimSpace(*jobsPath),
+		ProposalsPath:    strings.TrimSpace(*proposalsPath),
+		DisableAnacron:   disableAnacron,
+		DisableAt:        disableAt,
+		DisableLaunchd:   disableLaunchd,
+		ExplicitLaunchd:  explicitLaunchd,
+		LaunchdDirs:      []string(launchdDirs),
+		DisablePeriodic:  disablePeriodic,
+		ExplicitPeriodic: explicitPeriodic,
+		PeriodicDirs:     []string(periodicDirs),
+		AuditLogger:      core.DefaultSecurityAuditLogger(),
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(err))

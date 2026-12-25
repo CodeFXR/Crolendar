@@ -1245,7 +1245,7 @@ func normalizeReleaseVersion(v string) string {
 }
 
 // FormatCoreInstallInfo parses `uname -sm` output and builds the exact SHA-256 verified
-// `/usr/local/bin/crolendar-core` install command for linux/amd64 and linux/arm64.
+// `/usr/local/bin/crolendar-core` install command for Linux and FreeBSD (amd64/arm64).
 func FormatCoreInstallInfo(unameOutput, appVersion string) RemoteArchInfo {
 	clean := core.SanitizeText(strings.TrimSpace(unameOutput))
 	fields := strings.Fields(clean)
@@ -1274,15 +1274,27 @@ func FormatCoreInstallInfo(unameOutput, appVersion string) RemoteArchInfo {
 		Raw:  clean,
 	}
 
-	if rawOS != "linux" || (normArch != "amd64" && normArch != "arm64") {
-		info.Note = fmt.Sprintf("Detected %s/%s: prebuilt crolendar-core binaries target Linux amd64/arm64. Build with Go: go install github.com/CodeFXR/Crolendar/cmd/crolendar-core@latest", rawOS, normArch)
+	if (rawOS != "linux" && rawOS != "freebsd") || (normArch != "amd64" && normArch != "arm64") {
+		info.Note = fmt.Sprintf("Detected %s/%s: prebuilt crolendar-core binaries target Linux and FreeBSD (amd64/arm64). Build with Go: go install github.com/CodeFXR/Crolendar/cmd/crolendar-core@latest", rawOS, normArch)
 		return info
 	}
 
 	ver := normalizeReleaseVersion(appVersion)
-	tarball := fmt.Sprintf("crolendar-core_%s_linux_%s.tar.gz", ver, normArch)
-	inboxTarball := fmt.Sprintf("crolendar-inbox_%s_linux_%s.tar.gz", ver, normArch)
+	tarball := fmt.Sprintf("crolendar-core_%s_%s_%s.tar.gz", ver, rawOS, normArch)
+	inboxTarball := fmt.Sprintf("crolendar-inbox_%s_%s_%s.tar.gz", ver, rawOS, normArch)
 	baseURL := fmt.Sprintf("https://github.com/CodeFXR/Crolendar/releases/download/v%s", ver)
+	if rawOS == "freebsd" {
+		// FreeBSD base ships fetch(1) and sha256sum(1) (FreeBSD 13.2+/14+); curl is not in base.
+		info.InstallCmd = fmt.Sprintf(
+			`(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && fetch -o %s %s/%s && fetch -o checksums.txt %s/checksums.txt && grep -F %s checksums.txt | sha256sum -c - && tar -xzf %s crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)`,
+			tarball, baseURL, tarball, baseURL, tarball, tarball,
+		)
+		info.InboxInstallCmd = fmt.Sprintf(
+			`(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && fetch -o %s %s/%s && fetch -o checksums.txt %s/checksums.txt && grep -F %s checksums.txt | sha256sum -c - && tar -xzf %s crolendar-inbox && sudo install -m 0755 crolendar-inbox /usr/local/bin/crolendar-inbox)`,
+			inboxTarball, baseURL, inboxTarball, baseURL, inboxTarball, inboxTarball,
+		)
+		return info
+	}
 	info.InstallCmd = fmt.Sprintf(
 		`(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && curl -fsSLO %s/%s && curl -fsSLO %s/checksums.txt && grep -F %s checksums.txt | sha256sum -c - && tar -xzf %s crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)`,
 		baseURL, tarball, baseURL, tarball, tarball,

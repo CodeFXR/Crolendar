@@ -87,6 +87,12 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 	rawLower := strings.ToLower(strings.TrimSpace(job.RawSchedule))
 	switch job.Schedule.Kind {
 	case ScheduleCron:
+		if JobSchedulerKind(job) == periodicProviderSource {
+			notes = append(notes, "FreeBSD periodic(8) script whose schedule is derived from the host's actual system crontab periodic entry (never hardcoded) and enabled via periodic.conf(5).")
+		}
+		if strings.EqualFold(strings.TrimSpace(job.Schedule.CronExpr), "@every_second") {
+			notes = append(notes, "FreeBSD cron @every_second macro fires once per second; Crolendar bounds projected occurrence queries.")
+		}
 		if cronScheduleUsesVixieOR(job.Schedule) {
 			notes = append(notes, "Crolendar's schedule engine applies 5-field Vixie cron OR semantics because both day-of-month and day-of-week are restricted (fires if either matches).")
 		}
@@ -114,7 +120,7 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 				warnings = append(warnings, "Anacron spool timestamp was unreadable or invalid; next due instant is projected for today.")
 			}
 		case schedKind == atProviderSource || strings.HasPrefix(labelLower, "at ·"):
-			notes = append(notes, "One-shot `at` job read from `atq` metadata only (Crolendar never runs `at -c`, so command body and captured shell environment are intentionally not read). The job is removed by `atd` once executed and keeps no built-in run history.")
+			notes = append(notes, "One-shot `at` job read from `atq` metadata only (Crolendar never runs `at -c`, so command body and captured shell environment are intentionally not read). On Linux `atd` executes near the scheduled minute; on FreeBSD `/usr/libexec/atrun` runs from cron (default every 5 minutes), quantizing actual execution to `atrun`'s cadence. The job is removed on execution and keeps no built-in run history.")
 		case strings.Contains(labelLower, "monotonic"):
 			notes = append(notes, "Monotonic systemd timer (relative to boot, activation, or last run). Crolendar can only project the single next elapse instant reported by systemd; subsequent runs depend on runtime trigger events and may repeat.")
 		case job.Source == "systemd" && strings.Contains(labelLower, "· next "):
@@ -127,6 +133,22 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 		case JobSchedulerKind(job) == launchdProviderSource:
 			notes = append(notes, "macOS launchd job configured with non-wall-clock trigger(s) (StartInterval, KeepAlive, or RunAtLoad) and no StartCalendarInterval; Crolendar computes no guessed wall-clock occurrences.")
 			warnings = append(warnings, "Job has no computed wall-clock occurrences.")
+		case JobSchedulerKind(job) == periodicProviderSource:
+			switch {
+			case strings.Contains(labelLower, "(disabled)"):
+				notes = append(notes, "FreeBSD periodic(8) script is disabled in periodic.conf(5); zero upcoming runs are projected.")
+			case strings.Contains(labelLower, "(not scheduled)"):
+				notes = append(notes, "FreeBSD periodic(8) script has no matching `periodic` entry in system crontabs; Crolendar never hardcodes periodic schedules, so zero upcoming runs are projected.")
+				warnings = append(warnings, "Periodic category is not scheduled in system crontab.")
+			default:
+				notes = append(notes, "FreeBSD periodic(8) script enable state could not be determined statically from periodic.conf(5) (e.g. conditional shell block or script without a matching *_enable toggle); Crolendar leaves it unarmed and computes no guessed occurrences.")
+				warnings = append(warnings, "Periodic script enable state is unknown.")
+			}
+		case JobSchedulerKind(job) == atProviderSource && strings.Contains(labelLower, "at · done "):
+			notes = append(notes, "FreeBSD `atq` reports this one-shot `at` job as `(done)`; zero upcoming runs are projected.")
+		case func() bool { _, ok := ParseFreeBSDIntervalMacro(rawLower); return ok }():
+			notes = append(notes, "FreeBSD cron @<seconds> post-completion non-overlapping interval (fires N seconds after previous run completion rather than on a fixed wall-clock schedule); Crolendar computes no guessed wall-clock occurrences.")
+			warnings = append(warnings, "Job uses a post-completion interval with no fixed wall-clock occurrences.")
 		case isInactiveScheduleLabel(labelLower):
 			if strings.Contains(labelLower, "monotonic") {
 				notes = append(notes, "Monotonic systemd timer is inactive (disabled/stopped); Crolendar computes no upcoming runs until the timer is started or enabled.")
@@ -154,6 +176,8 @@ func ExplainJob(job JobSpec, histSummary HistorySummary, now time.Time, horizonD
 	if job.Suspended {
 		if JobSchedulerKind(job) == launchdProviderSource {
 			notes = append(notes, "Launchd plist has Disabled=true; zero upcoming runs are projected (note: reflects the plist file and may not reflect runtime launchctl override databases).")
+		} else if JobSchedulerKind(job) == periodicProviderSource {
+			notes = append(notes, "FreeBSD periodic(8) script is disabled via periodic.conf(5); zero upcoming runs will fire until enabled.")
 		} else {
 			notes = append(notes, "Job is suspended; zero upcoming runs will fire until resumed.")
 		}
@@ -246,7 +270,7 @@ func explainRunHistory(job JobSpec, histSummary HistorySummary) (RunHistoryExpla
 
 	schedKind := JobSchedulerKind(job)
 	var runs []RunRecord
-	if schedKind != atProviderSource && schedKind != launchdProviderSource {
+	if schedKind != atProviderSource && schedKind != launchdProviderSource && schedKind != periodicProviderSource {
 		runs = job.RecentRuns
 		if len(runs) == 0 && job.LastRun != nil {
 			runs = []RunRecord{*job.LastRun}
@@ -281,7 +305,7 @@ func explainRunHistory(job JobSpec, histSummary HistorySummary) (RunHistoryExpla
 		sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
 		mid := durations[len(durations)/2]
 		expl.TypicalDuration = mid.Round(time.Second).String()
-	} else if job.Duration > 0 && schedKind != atProviderSource && schedKind != launchdProviderSource {
+	} else if job.Duration > 0 && schedKind != atProviderSource && schedKind != launchdProviderSource && schedKind != periodicProviderSource {
 		expl.TypicalDuration = job.Duration.Round(time.Second).String()
 	}
 
@@ -291,6 +315,8 @@ func explainRunHistory(job JobSpec, histSummary HistorySummary) (RunHistoryExpla
 		expl.HealthSummary = "Run history is not available for `at` jobs (one-shot queue entries are deleted on execution)."
 	case JobSchedulerKind(job) == launchdProviderSource:
 		expl.HealthSummary = "Run history is not available for launchd jobs (macOS launchd plists keep no per-job run history database)."
+	case JobSchedulerKind(job) == periodicProviderSource:
+		expl.HealthSummary = "Run history is not available for periodic(8) scripts (periodic mails or logs text output without a structured per-script exit database)."
 	case JobSchedulerKind(job) == anacronProviderSource && len(runs) > 0 && (job.HistoryNotCovered || avail == string(HistoryUnavailable)):
 		expl.HealthSummary = "Last spool date recorded with unknown outcome (journald history unavailable)."
 	case job.HistoryNotCovered || avail == string(HistoryUnavailable):

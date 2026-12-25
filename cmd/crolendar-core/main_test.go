@@ -790,3 +790,65 @@ func TestPhase5_3B_CoreDumpAndFlagsWithLaunchd(t *testing.T) {
 		t.Fatalf("crolendar-core zero-write violation with launchd: created %v in XDG", xdgEntries)
 	}
 }
+
+func TestFreeBSD_CoreDumpAndFlagsWithPeriodic(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX executable bits")
+	}
+	tmp := t.TempDir()
+	dailyDir := filepath.Join(tmp, "periodic", "daily")
+	if err := os.MkdirAll(dailyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dailyDir, "400.status-disks"), []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid --periodic flag and conflicting --periodic off + --periodic-dir fail cleanly.
+	for _, badArgs := range [][]string{
+		{"--dump", "--periodic", "bogus"},
+		{"--dump", "--periodic", "off", "--periodic-dir", filepath.Join(tmp, "periodic")},
+	} {
+		var out, errBuf bytes.Buffer
+		if rc := run(badArgs, &out, &errBuf); rc != 1 || out.Len() != 0 {
+			t.Fatalf("args %v expected exit=1 empty stdout, got rc=%d stdout=%q stderr=%q", badArgs, rc, out.String(), errBuf.String())
+		}
+	}
+
+	// Host-local --dump with --periodic-dir emits periodic job with ZERO writes to XDG.
+	xdgDir := filepath.Join(tmp, "xdg")
+	if err := os.MkdirAll(xdgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	emptyCron := filepath.Join(tmp, "empty.crontab")
+	if err := os.WriteFile(emptyCron, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	rc := run([]string{"--dump", "--crontab", emptyCron, "--systemd", "off", "--anacron", "off", "--at", "off", "--launchd", "off", "--periodic-dir", filepath.Join(tmp, "periodic")}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("crolendar-core --dump --periodic-dir failed rc=%d stderr=%q", rc, stderr.String())
+	}
+	env, err := core.DecodeDumpEnvelope(stdout.Bytes())
+	if err != nil {
+		t.Fatalf("DecodeDumpEnvelope failed: %v", err)
+	}
+	var sawPeriodic bool
+	for _, j := range env.Jobs {
+		if j.Source == "periodic" && j.Title == "periodic/daily/400.status-disks" && j.HistoryNotCovered {
+			sawPeriodic = true
+		}
+	}
+	if !sawPeriodic {
+		t.Fatalf("expected periodic job in crolendar-core --dump envelope, got jobs=%+v", env.Jobs)
+	}
+	xdgEntries, err := os.ReadDir(xdgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(xdgEntries) != 0 {
+		t.Fatalf("crolendar-core zero-write violation with periodic: created %v in XDG", xdgEntries)
+	}
+}
