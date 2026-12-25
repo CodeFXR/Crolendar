@@ -2184,18 +2184,23 @@ func TestPhase5_3B_M2_WarningChannelNoFilenameOrPathLeakAndSuppressFabricatedRun
 	//    across get_run_history, explain_job, and list_events.
 	now := time.Date(2026, time.June, 14, 10, 0, 0, 0, time.UTC)
 	fabRun := core.RunRecord{Start: now.Add(-10 * time.Minute), Outcome: core.RunOutcomeFailure}
+	fabSchedTime := now.Add(-15 * time.Minute)
+	fabSuccTime := now.Add(-30 * time.Minute)
 	fabJob := core.JobSpec{
-		SchemaVersion:     core.CurrentJobSpecSchemaVersion,
-		ID:                "launchd:user-agent:com.example.fab",
-		Source:            "ssh:mac-fab",
-		Owner:             "launchd/user-agent",
-		Title:             "com.example.fab",
-		RawSchedule:       "StartInterval=60s",
-		ScheduleLabel:     "user-agent · interval 60s",
-		Schedule:          core.NewNoneSchedule(),
-		HistoryNotCovered: true,
-		LastRun:           &fabRun,
-		RecentRuns:        []core.RunRecord{fabRun},
+		SchemaVersion:      core.CurrentJobSpecSchemaVersion,
+		ID:                 "launchd:user-agent:com.example.fab",
+		Source:             "ssh:mac-fab",
+		Owner:              "launchd/user-agent",
+		Title:              "com.example.fab",
+		RawSchedule:        "StartInterval=60s",
+		ScheduleLabel:      "user-agent · interval 60s",
+		Schedule:           core.NewNoneSchedule(),
+		Duration:           3 * time.Minute,
+		HistoryNotCovered:  true,
+		LastRun:            &fabRun,
+		RecentRuns:         []core.RunRecord{fabRun},
+		LastScheduleTime:   &fabSchedTime,
+		LastSuccessfulTime: &fabSuccTime,
 	}
 
 	loader := core.NewProviderLoaderWithHistory(
@@ -2233,12 +2238,12 @@ func TestPhase5_3B_M2_WarningChannelNoFilenameOrPathLeakAndSuppressFabricatedRun
 	if !strings.Contains(strings.Join(listOut.Warnings, "\n"), "plist#") || !strings.Contains(strings.Join(listOut.Warnings, "\n"), "com.example.broken-ok.plist") {
 		t.Fatalf("M-2: expected both hashed placeholder and ordinary safe filename in warnings: %v", listOut.Warnings)
 	}
-	// Fabricated remote launchd runs MUST be suppressed across history, explain, and events!
-	if len(histOut.Entries) != 1 || len(histOut.Entries[0].Runs) != 0 || histOut.Entries[0].LastRun != nil {
-		t.Fatalf("fabricated remote launchd runs must be suppressed in get_run_history: %+v", histOut.Entries)
+	// Fabricated remote launchd runs, LastScheduleTime, LastSuccessfulTime, and TypicalDuration MUST be suppressed across history, explain, and events!
+	if len(histOut.Entries) != 1 || len(histOut.Entries[0].Runs) != 0 || histOut.Entries[0].LastRun != nil || histOut.Entries[0].LastScheduleTime != nil || histOut.Entries[0].LastSuccessfulTime != nil {
+		t.Fatalf("fabricated remote launchd runs/timestamps must be suppressed in get_run_history: %+v", histOut.Entries)
 	}
-	if explOut.RunHistory.TotalRecentRuns != 0 || explOut.RunHistory.LastRun != nil {
-		t.Fatalf("fabricated remote launchd runs must be suppressed in explain_job: %+v", explOut.RunHistory)
+	if explOut.RunHistory.TotalRecentRuns != 0 || explOut.RunHistory.LastRun != nil || explOut.RunHistory.TypicalDuration != "" {
+		t.Fatalf("fabricated remote launchd runs/duration must be suppressed in explain_job: %+v", explOut.RunHistory)
 	}
 	for _, ev := range evOut.Events {
 		if ev.EntityID == "launchd:user-agent:com.example.fab" && ev.Category == "run" {

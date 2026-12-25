@@ -279,6 +279,55 @@ func TestPhase5_3B_M3_M4_PlistStrictTruncationDuplicatesTrailingAndLows(t *testi
 	if _, err := parsePlist(withGap); err == nil {
 		t.Fatal("M-4/Low: bplist00 gap between offset table and trailer must be rejected")
 	}
+
+	// Low parser tails: prologue PI/directive strictness, Unicode whitespace rejection,
+	// arbitrary element attributes rejection, bplist00 0x5 non-ASCII and 0x6 unpaired surrogate rejection.
+	lowXMLRejects := []struct {
+		name string
+		xml  string
+	}{
+		{"arbitrary_prologue_pi", `<?evil target?><plist version="1.0"><dict><key>Label</key><string>com.example.a</string></dict></plist>`},
+		{"duplicate_xml_decl", `<?xml version="1.0"?><?xml version="1.0"?><plist version="1.0"><dict/></plist>`},
+		{"entity_directive", `<!ENTITY foo "bar"><plist version="1.0"><dict/></plist>`},
+		{"internal_dtd_subset", `<!DOCTYPE plist [<!ENTITY x "y">]><plist version="1.0"><dict/></plist>`},
+		{"unicode_nbsp_in_dict", `<plist version="1.0"><dict>` + "\u00A0" + `<key>Label</key><string>com.example.a</string></dict></plist>`},
+		{"unicode_nbsp_in_int", `<plist version="1.0"><dict><key>StartInterval</key><integer>` + "\u00A060" + `</integer></dict></plist>`},
+		{"extra_plist_attr", `<plist version="1.0" extra="1"><dict/></plist>`},
+		{"attr_on_string", `<plist version="1.0"><dict><key>Label</key><string foo="bar">com.example.a</string></dict></plist>`},
+		{"attr_on_dict", `<plist version="1.0"><dict id="1"/></plist>`},
+	}
+	for _, tc := range lowXMLRejects {
+		if _, err := parsePlist([]byte(tc.xml)); err == nil {
+			t.Fatalf("Low parser/%s: expected rejection, but parsed cleanly", tc.name)
+		}
+	}
+	// bplist00 0x5 non-ASCII UTF-8 byte rejected.
+	bpNonASCII := encodeTestBplist00(t, [][]byte{
+		{0xD1, 1, 2},
+		bplistASCII("Label"),
+		{0x53, 'a', 0xC3, 0xA9}, // UTF-8 "aé" inside ASCII marker 0x5
+	}, 0)
+	if _, err := parsePlist(bpNonASCII); err == nil {
+		t.Fatal("Low parser: bplist00 0x5 marker with non-ASCII byte must be rejected")
+	}
+	// bplist00 0x6 unpaired UTF-16 high surrogate rejected.
+	bpUnpairedSurr := encodeTestBplist00(t, [][]byte{
+		{0xD1, 1, 2},
+		bplistASCII("Label"),
+		{0x61, 0xD8, 0x00}, // single unpaired high surrogate U+D800
+	}, 0)
+	if _, err := parsePlist(bpUnpairedSurr); err == nil {
+		t.Fatal("Low parser: bplist00 0x6 marker with unpaired UTF-16 surrogate must be rejected")
+	}
+	// Honest valid bplist00 0x6 UTF-16BE string (including non-ASCII BMP char) still parses cleanly.
+	bpValidUTF16 := encodeTestBplist00(t, [][]byte{
+		{0xD1, 1, 2},
+		bplistASCII("Label"),
+		{0x62, 0x00, 'a', 0x00, 0xE9}, // "aé"
+	}, 0)
+	if v, err := parsePlist(bpValidUTF16); err != nil || v.dictVal["Label"].strVal != "aé" {
+		t.Fatalf("Low parser honest UTF-16BE failed: v=%+v err=%v", v, err)
+	}
 }
 
 func FuzzParsePlist(f *testing.F) {

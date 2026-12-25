@@ -274,7 +274,7 @@ func (p *LaunchdProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 				skippedCount += len(probe)
 				if !cappedEntries {
 					cappedEntries = true
-					addWarning(fmt.Sprintf("truncated directory scan at %d launchd entries", maxLaunchdDirEntries))
+					addWarning(fmt.Sprintf("truncated directory scan at %d launchd entries (skipped_count is a lower bound)", maxLaunchdDirEntries))
 				}
 			} else if probeErr != nil && !errors.Is(probeErr, io.EOF) {
 				addWarning(fmt.Sprintf("launchd %s: %s", dirSpec.Scope, formatLaunchdPathSafeError(probeErr)))
@@ -299,7 +299,7 @@ func (p *LaunchdProvider) ListJobs(ctx context.Context) (ProviderResult, error) 
 			skippedCount++
 			if !cappedEntries {
 				cappedEntries = true
-				addWarning(fmt.Sprintf("truncated directory scan at %d launchd entries", maxLaunchdDirEntries))
+				addWarning(fmt.Sprintf("truncated directory scan at %d launchd entries (skipped_count is a lower bound)", maxLaunchdDirEntries))
 			}
 		}
 

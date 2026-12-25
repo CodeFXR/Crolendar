@@ -281,7 +281,7 @@ func explainRunHistory(job JobSpec, histSummary HistorySummary) (RunHistoryExpla
 		sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
 		mid := durations[len(durations)/2]
 		expl.TypicalDuration = mid.Round(time.Second).String()
-	} else if job.Duration > 0 {
+	} else if job.Duration > 0 && schedKind != atProviderSource && schedKind != launchdProviderSource {
 		expl.TypicalDuration = job.Duration.Round(time.Second).String()
 	}
 

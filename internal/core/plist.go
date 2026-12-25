@@ -20,7 +20,7 @@ const (
 	maxPlistDepth        = 16         // recursion depth ceiling
 	maxPlistNodes        = 4096       // total decoded objects/elements ceiling
 	maxPlistStringBytes  = 4096       // strict single string/key UTF-8 byte ceiling (no silent truncation)
-	maxPlistDecodedBytes = 512 * 1024 // 512 KiB total retained/decoded bytes ceiling (bounds bplist DAG amplification)
+	maxPlistDecodedBytes = 512 * 1024 // 512 KiB DAG byte-budget ceiling (counts plistNodeOverhead per visited node + decoded string/key UTF-8 bytes; skipped <data>/<date>/UID payloads count per-node overhead only)
 	plistNodeOverhead    = 64         // per-node accounting overhead toward maxPlistDecodedBytes
 )
 
@@ -91,7 +91,32 @@ func (s *xmlPlistState) accountNode(extraBytes int) error {
 	return nil
 }
 
-func rejectXMLNamespace(name xml.Name, attrs []xml.Attr) error {
+func isXMLASCIIWhitespaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+func isXMLASCIIWhitespaceOnly(b []byte) bool {
+	for _, c := range b {
+		if !isXMLASCIIWhitespaceByte(c) {
+			return false
+		}
+	}
+	return true
+}
+
+func trimXMLASCIIWhitespace(s string) string {
+	start := 0
+	for start < len(s) && isXMLASCIIWhitespaceByte(s[start]) {
+		start++
+	}
+	end := len(s)
+	for end > start && isXMLASCIIWhitespaceByte(s[end-1]) {
+		end--
+	}
+	return s[start:end]
+}
+
+func validateXMLElementAttrs(name xml.Name, attrs []xml.Attr, allowPlistVersion bool) error {
 	if name.Space != "" {
 		return errors.New("xml plist namespaces are not allowed")
 	}
@@ -99,8 +124,27 @@ func rejectXMLNamespace(name xml.Name, attrs []xml.Attr) error {
 		if attr.Name.Space == "xmlns" || attr.Name.Local == "xmlns" || attr.Name.Space != "" {
 			return errors.New("xml plist namespaces are not allowed")
 		}
+		if allowPlistVersion && attr.Name.Local == "version" {
+			continue
+		}
+		return errors.New("unexpected xml plist element attribute")
 	}
 	return nil
+}
+
+func isAllowedXMLDoctypeDirective(d xml.Directive) bool {
+	s := trimXMLASCIIWhitespace(string(d))
+	if !strings.HasPrefix(s, "DOCTYPE") {
+		return false
+	}
+	if len(s) <= len("DOCTYPE") || !isXMLASCIIWhitespaceByte(s[len("DOCTYPE")]) {
+		return false
+	}
+	// Reject internal DTD subsets (`<!DOCTYPE plist [ ... ]>`).
+	if strings.ContainsRune(s, '[') {
+		return false
+	}
+	return true
 }
 
 func parseXMLPlist(data []byte) (plistValue, error) {
@@ -113,8 +157,11 @@ func parseXMLPlist(data []byte) (plistValue, error) {
 
 	var st xmlPlistState
 
-	// 1. Prologue: allow only <?xml ...?>, <!DOCTYPE ...>, comments, and whitespace
-	// before the single <plist> root element.
+	// 1. Prologue: allow only a single <?xml ...?> declaration, a single
+	// <!DOCTYPE ...> without internal DTD subset, comments, and ASCII XML 1.0
+	// whitespace before the single <plist> root element.
+	seenXMLDecl := false
+	seenDoctype := false
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -125,7 +172,7 @@ func parseXMLPlist(data []byte) (plistValue, error) {
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			if err := rejectXMLNamespace(t.Name, t.Attr); err != nil {
+			if err := validateXMLElementAttrs(t.Name, t.Attr, true); err != nil {
 				return plistValue{}, err
 			}
 			if t.Name.Local != "plist" {
@@ -133,11 +180,21 @@ func parseXMLPlist(data []byte) (plistValue, error) {
 			}
 			goto foundRoot
 		case xml.CharData:
-			if len(bytes.TrimSpace(t)) > 0 {
+			if !isXMLASCIIWhitespaceOnly(t) {
 				return plistValue{}, errors.New("unexpected character data in xml plist prologue")
 			}
-		case xml.ProcInst, xml.Directive, xml.Comment:
-			// Allowed standard XML prologue tokens (<?xml ...?>, <!DOCTYPE ...>, comments).
+		case xml.ProcInst:
+			if t.Target != "xml" || seenXMLDecl || seenDoctype {
+				return plistValue{}, errors.New("unexpected xml processing instruction in plist prologue")
+			}
+			seenXMLDecl = true
+		case xml.Directive:
+			if seenDoctype || !isAllowedXMLDoctypeDirective(t) {
+				return plistValue{}, errors.New("unexpected xml directive in plist prologue")
+			}
+			seenDoctype = true
+		case xml.Comment:
+			// Comments in XML prologue are permitted.
 		case xml.EndElement:
 			return plistValue{}, errors.New("unexpected closing element in xml plist prologue")
 		}
@@ -157,7 +214,7 @@ foundRoot:
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			if err := rejectXMLNamespace(t.Name, t.Attr); err != nil {
+			if err := validateXMLElementAttrs(t.Name, t.Attr, false); err != nil {
 				return plistValue{}, err
 			}
 			if hasRootVal {
@@ -170,7 +227,7 @@ foundRoot:
 			rootVal = val
 			hasRootVal = true
 		case xml.EndElement:
-			if err := rejectXMLNamespace(t.Name, nil); err != nil {
+			if err := validateXMLElementAttrs(t.Name, nil, false); err != nil {
 				return plistValue{}, err
 			}
 			if t.Name.Local != "plist" {
@@ -181,7 +238,7 @@ foundRoot:
 			}
 			goto afterRootClose
 		case xml.CharData:
-			if len(bytes.TrimSpace(t)) > 0 {
+			if !isXMLASCIIWhitespaceOnly(t) {
 				return plistValue{}, errors.New("unexpected character data inside <plist>")
 			}
 		case xml.Comment:
@@ -192,7 +249,7 @@ foundRoot:
 	}
 
 afterRootClose:
-	// 3. Trailing content after </plist>: allow only whitespace and comments until EOF.
+	// 3. Trailing content after </plist>: allow only ASCII XML whitespace and comments until EOF.
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -203,7 +260,7 @@ afterRootClose:
 		}
 		switch t := tok.(type) {
 		case xml.CharData:
-			if len(bytes.TrimSpace(t)) > 0 {
+			if !isXMLASCIIWhitespaceOnly(t) {
 				return plistValue{}, errors.New("unexpected trailing character data after </plist>")
 			}
 		case xml.Comment:
@@ -248,7 +305,7 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, st *xmlPlist
 		if err != nil {
 			return plistValue{}, err
 		}
-		v, err := parseStrictDecimalInt64(strings.TrimSpace(s))
+		v, err := parseStrictDecimalInt64(trimXMLASCIIWhitespace(s))
 		if err != nil {
 			return plistValue{}, errors.New("invalid xml plist integer")
 		}
@@ -258,7 +315,7 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, st *xmlPlist
 		if err != nil {
 			return plistValue{}, err
 		}
-		trimmed := strings.TrimSpace(s)
+		trimmed := trimXMLASCIIWhitespace(s)
 		if trimmed == "" {
 			return plistValue{}, errors.New("invalid xml plist real")
 		}
@@ -272,7 +329,7 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, st *xmlPlist
 		if err != nil {
 			return plistValue{}, err
 		}
-		if _, err := time.Parse(time.RFC3339, strings.TrimSpace(s)); err != nil {
+		if _, err := time.Parse(time.RFC3339, trimXMLASCIIWhitespace(s)); err != nil {
 			return plistValue{}, errors.New("invalid xml plist date")
 		}
 		return plistValue{kind: plistSkipped}, nil
@@ -290,7 +347,7 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, st *xmlPlist
 			}
 			switch t := tok.(type) {
 			case xml.StartElement:
-				if err := rejectXMLNamespace(t.Name, t.Attr); err != nil {
+				if err := validateXMLElementAttrs(t.Name, t.Attr, false); err != nil {
 					return plistValue{}, err
 				}
 				v, err := decodeXMLPlistElement(dec, t.Name.Local, depth+1, st)
@@ -299,7 +356,7 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, st *xmlPlist
 				}
 				items = append(items, v)
 			case xml.EndElement:
-				if err := rejectXMLNamespace(t.Name, nil); err != nil {
+				if err := validateXMLElementAttrs(t.Name, nil, false); err != nil {
 					return plistValue{}, err
 				}
 				if t.Name.Local == "array" {
@@ -307,7 +364,7 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, st *xmlPlist
 				}
 				return plistValue{}, errors.New("mismatched closing tag inside <array>")
 			case xml.CharData:
-				if len(bytes.TrimSpace(t)) > 0 {
+				if !isXMLASCIIWhitespaceOnly(t) {
 					return plistValue{}, errors.New("unexpected character data inside <array>")
 				}
 			case xml.Comment:
@@ -326,7 +383,7 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, st *xmlPlist
 			}
 			switch t := tok.(type) {
 			case xml.StartElement:
-				if err := rejectXMLNamespace(t.Name, t.Attr); err != nil {
+				if err := validateXMLElementAttrs(t.Name, t.Attr, false); err != nil {
 					return plistValue{}, err
 				}
 				if !hasKey {
@@ -362,7 +419,7 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, st *xmlPlist
 					hasKey = false
 				}
 			case xml.EndElement:
-				if err := rejectXMLNamespace(t.Name, nil); err != nil {
+				if err := validateXMLElementAttrs(t.Name, nil, false); err != nil {
 					return plistValue{}, err
 				}
 				if t.Name.Local == "dict" {
@@ -373,7 +430,7 @@ func decodeXMLPlistElement(dec *xml.Decoder, tag string, depth int, st *xmlPlist
 				}
 				return plistValue{}, errors.New("mismatched closing tag inside <dict>")
 			case xml.CharData:
-				if len(bytes.TrimSpace(t)) > 0 {
+				if !isXMLASCIIWhitespaceOnly(t) {
 					return plistValue{}, errors.New("unexpected character data inside <dict>")
 				}
 			case xml.Comment:
@@ -424,7 +481,7 @@ func readXMLTextStrict(dec *xml.Decoder, tag string, limit int) (string, error) 
 			}
 			b.Write(t)
 		case xml.EndElement:
-			if err := rejectXMLNamespace(t.Name, nil); err != nil {
+			if err := validateXMLElementAttrs(t.Name, nil, false); err != nil {
 				return "", err
 			}
 			if t.Name.Local == tag {
@@ -448,7 +505,7 @@ func requireEmptyXMLElementBody(dec *xml.Decoder, tag string) error {
 		}
 		switch t := tok.(type) {
 		case xml.EndElement:
-			if err := rejectXMLNamespace(t.Name, nil); err != nil {
+			if err := validateXMLElementAttrs(t.Name, nil, false); err != nil {
 				return err
 			}
 			if t.Name.Local == tag {
@@ -456,7 +513,7 @@ func requireEmptyXMLElementBody(dec *xml.Decoder, tag string) error {
 			}
 			return fmt.Errorf("mismatched closing tag for <%s>", tag)
 		case xml.CharData:
-			if len(bytes.TrimSpace(t)) > 0 {
+			if !isXMLASCIIWhitespaceOnly(t) {
 				return fmt.Errorf("unexpected text inside <%s>", tag)
 			}
 		case xml.Comment:
@@ -482,7 +539,7 @@ func validateXMLBase64Body(dec *xml.Decoder, tag string) error {
 				}
 			}
 		case xml.EndElement:
-			if err := rejectXMLNamespace(t.Name, nil); err != nil {
+			if err := validateXMLElementAttrs(t.Name, nil, false); err != nil {
 				return err
 			}
 			if t.Name.Local == tag {
@@ -726,7 +783,7 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 			return plistValue{}, errors.New("binary plist data out of bounds")
 		}
 		return plistValue{kind: plistSkipped}, nil
-	case 0x5: // ASCII string (strict length cap, never silently truncated)
+	case 0x5: // ASCII string (strict 7-bit ASCII and strict length cap, never silently truncated)
 		n, start, err := p.readCount(pos, lo)
 		if err != nil {
 			return plistValue{}, err
@@ -738,14 +795,16 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 			return plistValue{}, fmt.Errorf("binary plist string exceeds %d-byte limit", maxPlistStringBytes)
 		}
 		raw := p.data[start : start+n]
-		if !utf8.Valid(raw) {
-			return plistValue{}, errors.New("binary plist ascii string contains invalid UTF-8")
+		for _, c := range raw {
+			if c >= 0x80 {
+				return plistValue{}, errors.New("binary plist ascii string contains non-ASCII byte")
+			}
 		}
 		if err := p.accountDecodedBytes(int(n)); err != nil {
 			return plistValue{}, err
 		}
 		return plistValue{kind: plistString, strVal: string(raw)}, nil
-	case 0x6: // UTF-16BE string (strict length cap, never silently truncated)
+	case 0x6: // UTF-16BE string (strict surrogate pairing and strict length cap, never silently truncated)
 		n, start, err := p.readCount(pos, lo)
 		if err != nil {
 			return plistValue{}, err
@@ -760,6 +819,17 @@ func (p *bplistParser) decodeObject(ref uint64, depth int) (plistValue, error) {
 		u16 := make([]uint16, n)
 		for i := uint64(0); i < n; i++ {
 			u16[i] = binary.BigEndian.Uint16(p.data[start+i*2 : start+i*2+2])
+		}
+		for i := 0; i < len(u16); i++ {
+			c := u16[i]
+			if c >= 0xD800 && c <= 0xDBFF {
+				if i+1 >= len(u16) || u16[i+1] < 0xDC00 || u16[i+1] > 0xDFFF {
+					return plistValue{}, errors.New("binary plist utf16 string contains unpaired surrogate")
+				}
+				i++
+			} else if c >= 0xDC00 && c <= 0xDFFF {
+				return plistValue{}, errors.New("binary plist utf16 string contains unpaired surrogate")
+			}
 		}
 		s := string(utf16.Decode(u16))
 		if len(s) > maxPlistStringBytes {

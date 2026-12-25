@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRC4_THR02_FormatCronTitleForMCPModes(t *testing.T) {
@@ -167,5 +168,39 @@ func TestPhase5_3B_M2R_SegmentAwareLooksLikeSecretToken(t *testing.T) {
 		if looksLikeSecretToken(tok) {
 			t.Errorf("M-2-R honest regression: expected looksLikeSecretToken(%q) = false", tok)
 		}
+	}
+}
+
+func TestPhase5_3B_Low_RunningAtScheduleLabelAndTypicalDurationSuppression(t *testing.T) {
+	// Low: running `at` ScheduleLabel with `(queue =)` must pass unredacted in program mode.
+	now := time.Date(2026, time.June, 14, 12, 0, 0, 0, time.UTC)
+	runningAt := JobSpec{
+		SchemaVersion:     CurrentJobSpecSchemaVersion,
+		ID:                "at:at:77",
+		Source:            "ssh:at-host",
+		Owner:             "at/alice",
+		Title:             "at job #77 (running)",
+		RawSchedule:       "2026-06-14 12:00:00",
+		ScheduleLabel:     "at · running 2026-06-14 12:00 (queue =)",
+		RawSourceRef:      "at-host:atq",
+		Duration:          5 * time.Minute,
+		HistoryNotCovered: true,
+		Schedule:          Schedule{Kind: ScheduleOnce, Instants: []time.Time{now}},
+	}
+	got := ApplyTitleModeForMCP(runningAt, MCPCronTitleProgram)
+	if got.ScheduleLabel != "at · running 2026-06-14 12:00 (queue =)" {
+		t.Fatalf("running at label over-redacted: got %q", got.ScheduleLabel)
+	}
+	// Hostile `=` smuggling under `at · ` must still fail closed.
+	hostileAt := runningAt
+	hostileAt.ScheduleLabel = "at · running 2026-06-14 12:00 (queue =) TOKEN=secret"
+	gotBad := ApplyTitleModeForMCP(hostileAt, MCPCronTitleProgram)
+	if gotBad.ScheduleLabel != "[redacted]" {
+		t.Fatalf("hostile at label with '=' must fail closed, got %q", gotBad.ScheduleLabel)
+	}
+	// Low: fabricated Duration must not surface as TypicalDuration for at/launchd in ExplainJob.
+	expl := ExplainJob(got, HistorySummary{Availability: HistoryAvailable}, now, 7)
+	if expl.RunHistory.TypicalDuration != "" {
+		t.Fatalf("expected TypicalDuration suppressed for at job, got %q", expl.RunHistory.TypicalDuration)
 	}
 }

@@ -1080,6 +1080,11 @@ func isSafeScheduleLabel(s string) bool {
 	if s == "" || len(s) > 256 {
 		return false
 	}
+	// Check exact-format running/queued `at` labels before the blanket '=' guard
+	// because running `atq` entries legitimately use "(queue =)" inside an exact-length grammar.
+	if strings.HasPrefix(s, "at · ") {
+		return isSafeAtScheduleLabelBody(strings.TrimPrefix(s, "at · "))
+	}
 	if strings.ContainsAny(s, "\"'`|$&<>\\=") || strings.Contains(s, "--") || strings.Contains(s, "://") {
 		return false
 	}
@@ -1096,11 +1101,7 @@ func isSafeScheduleLabel(s string) bool {
 	if strings.HasPrefix(s, "anacron · ") {
 		return isSafeAnacronScheduleLabelBody(strings.TrimPrefix(s, "anacron · "))
 	}
-	// 4. At label: "at · once|running YYYY-MM-DD HH:MM (queue X|=)"
-	if strings.HasPrefix(s, "at · ") {
-		return isSafeAtScheduleLabelBody(strings.TrimPrefix(s, "at · "))
-	}
-	// 5. Launchd label: "<scope> · <calendar/interval/KeepAlive/RunAtLoad>[ (disabled)]"
+	// 4. Launchd label: "<scope> · <calendar/interval/KeepAlive/RunAtLoad>[ (disabled)]"
 	if idx := strings.Index(s, " · "); idx > 0 && isValidLaunchdScope(s[:idx]) {
 		return isSafeLaunchdScheduleLabelBody(strings.TrimSpace(s[idx+len(" · "):]))
 	}

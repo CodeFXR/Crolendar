@@ -999,8 +999,11 @@ func (s *Server) handleGetRunHistory(ctx context.Context, req *mcp.CallToolReque
 
 		runs := make([]core.RunRecord, 0, len(j.RecentRuns))
 		var lastRun *core.RunRecord
+		var lastSchedTime, lastSuccTime *time.Time
 		if !suppressRuns {
 			lastRun = j.LastRun
+			lastSchedTime = j.LastScheduleTime
+			lastSuccTime = j.LastSuccessfulTime
 			if len(j.RecentRuns) > 0 {
 				runs = append(runs, j.RecentRuns...)
 			} else if j.LastRun != nil {
@@ -1018,8 +1021,8 @@ func (s *Server) handleGetRunHistory(ctx context.Context, req *mcp.CallToolReque
 			HistoryState:       state,
 			LastRun:            lastRun,
 			Runs:               runs,
-			LastScheduleTime:   j.LastScheduleTime,
-			LastSuccessfulTime: j.LastSuccessfulTime,
+			LastScheduleTime:   lastSchedTime,
+			LastSuccessfulTime: lastSuccTime,
 		})
 	}
 
