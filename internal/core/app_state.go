@@ -30,6 +30,7 @@ type AppState struct {
 	EphemeralKubeContext     string
 	HideSystemDefaults       bool
 	MCPCronTitleMode         string
+	CentralApproval          CentralApprovalConfig
 	KubeConfigPath           string
 	K8sFactory               KubeProviderFactory
 	LocalCrontabPath         string
@@ -134,6 +135,7 @@ func (s *AppState) AttachConfigStoreWithChannel(store *ConfigStore, channel stri
 	s.HideSystemDefaults = data.HideSystemDefaults
 	normTitleMode, _ := NormalizeMCPCronTitleMode(data.MCPCronTitleMode)
 	s.MCPCronTitleMode = normTitleMode
+	s.CentralApproval = data.CentralApproval
 	if data.HostsRejected {
 		// Keep valid hosts & overrides loaded in memory, but pause disk writes
 		// so rejected entries in the user's config file are never silently clobbered.
@@ -171,6 +173,11 @@ func (s *AppState) AttachConfigStoreWithChannel(store *ConfigStore, channel stri
 		s.ConfigErr = "config dismissed_alerts field is malformed; fix config file before saving"
 		return
 	}
+	if data.CentralApprovalCorrupt {
+		s.ConfigLoadFailed = true
+		s.ConfigErr = "config central_approval field is malformed or incomplete; fix config file before saving"
+		return
+	}
 	s.ConfigLoadFailed = false
 	s.ConfigErr = ""
 }
@@ -187,6 +194,7 @@ func (s AppState) ConfigSnapshot() ConfigData {
 		KubeContext:        s.ConfigKubeContext,
 		HideSystemDefaults: s.HideSystemDefaults,
 		MCPCronTitleMode:   s.MCPCronTitleMode,
+		CentralApproval:    s.CentralApproval,
 	}
 }
 

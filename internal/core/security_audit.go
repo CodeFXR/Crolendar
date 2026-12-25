@@ -86,6 +86,13 @@ const (
 	AuditEventConfigWritePaused       = "config.write_paused"
 	AuditEventSSHPollFailed           = "ssh.poll_failed"
 	AuditEventMCPToolCalled           = "mcp.tool_called"
+	AuditEventSigningKeyCreated       = "signing.key_created"
+	AuditEventSigningKeyRotated       = "signing.key_rotated"
+	AuditEventSigningUnlockFailed     = "signing.unlock_failed"
+	AuditEventSigningLockedOut        = "signing.locked_out"
+	AuditEventSigningApprovalSigned   = "signing.approval_signed"
+	AuditEventCentralApprovalConfig   = "central_approval.config_updated"
+	AuditEventSignedApprovalDenied    = "proposal.signed_denied"
 )
 
 type auditEventPolicy struct {
@@ -111,56 +118,67 @@ var securityAuditCatalog = map[string]auditEventPolicy{
 	AuditEventConfigWritePaused:       {AuditRequired: true, DefaultSeverity: AuditSeverityWarn},
 	AuditEventSSHPollFailed:           {AuditRequired: true, DefaultSeverity: AuditSeverityWarn},
 	AuditEventMCPToolCalled:           {AuditRequired: false, DefaultSeverity: AuditSeverityInfo},
+	AuditEventSigningKeyCreated:       {AuditRequired: false, DefaultSeverity: AuditSeverityInfo},
+	AuditEventSigningKeyRotated:       {AuditRequired: false, DefaultSeverity: AuditSeverityWarn},
+	AuditEventSigningUnlockFailed:     {AuditRequired: false, DefaultSeverity: AuditSeverityWarn},
+	AuditEventSigningLockedOut:        {AuditRequired: false, DefaultSeverity: AuditSeverityError},
+	AuditEventSigningApprovalSigned:   {AuditRequired: false, DefaultSeverity: AuditSeverityInfo},
+	AuditEventCentralApprovalConfig:   {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
+	AuditEventSignedApprovalDenied:    {AuditRequired: false, DefaultSeverity: AuditSeverityWarn},
 }
 
 // SecurityAuditRecord is the strictly allowlisted, versioned Wave 0 security
 // audit JSONL envelope. There is intentionally no arbitrary metadata map, and
 // raw commands, secrets, tokens, or subprocess stderr are never accepted.
 type SecurityAuditRecord struct {
-	SchemaVersion         int    `json:"schema_version"`
-	EventID               string `json:"event_id"`
-	Seq                   uint64 `json:"seq"`
-	Timestamp             string `json:"timestamp"`
-	Event                 string `json:"event"`
-	Severity              string `json:"severity"`
-	Outcome               string `json:"outcome"`
-	SecurityRelevant      bool   `json:"security_relevant"`
-	AuditRequired         bool   `json:"audit_required"`
-	Channel               string `json:"channel"`
-	OSUser                string `json:"os_user"`
-	ClientLabel           string `json:"client_label,omitempty"`
-	ClientLabelUnverified bool   `json:"client_label_unverified,omitempty"`
-	TargetRef             string `json:"target_ref,omitempty"`
-	ReasonCode            string `json:"reason_code,omitempty"`
-	ForceDrift            bool   `json:"force_drift,omitempty"`
-	ContentHashPrefix     string `json:"content_hash_prefix,omitempty"`
-	ProposalHash          string `json:"proposal_hash,omitempty"`
-	IntentSeq             uint64 `json:"intent_seq,omitempty"`
-	IntentHash            string `json:"intent_hash,omitempty"`
-	ContextStatus         string `json:"context_status,omitempty"`
-	RotatedTo             string `json:"rotated_to,omitempty"`
-	PreviousBytes         int64  `json:"previous_bytes,omitempty"`
-	PrevHash              string `json:"prev_hash"`
-	EntryHash             string `json:"entry_hash"`
+	SchemaVersion          int    `json:"schema_version"`
+	EventID                string `json:"event_id"`
+	Seq                    uint64 `json:"seq"`
+	Timestamp              string `json:"timestamp"`
+	Event                  string `json:"event"`
+	Severity               string `json:"severity"`
+	Outcome                string `json:"outcome"`
+	SecurityRelevant       bool   `json:"security_relevant"`
+	AuditRequired          bool   `json:"audit_required"`
+	Channel                string `json:"channel"`
+	OSUser                 string `json:"os_user"`
+	ClientLabel            string `json:"client_label,omitempty"`
+	ClientLabelUnverified  bool   `json:"client_label_unverified,omitempty"`
+	TargetRef              string `json:"target_ref,omitempty"`
+	ReasonCode             string `json:"reason_code,omitempty"`
+	ForceDrift             bool   `json:"force_drift,omitempty"`
+	ContentHashPrefix      string `json:"content_hash_prefix,omitempty"`
+	ProposalHash           string `json:"proposal_hash,omitempty"`
+	ApproverKeyFingerprint string `json:"approver_key_fingerprint,omitempty"`
+	ApprovalExpiresAt      string `json:"approval_expires_at,omitempty"`
+	IntentSeq              uint64 `json:"intent_seq,omitempty"`
+	IntentHash             string `json:"intent_hash,omitempty"`
+	ContextStatus          string `json:"context_status,omitempty"`
+	RotatedTo              string `json:"rotated_to,omitempty"`
+	PreviousBytes          int64  `json:"previous_bytes,omitempty"`
+	PrevHash               string `json:"prev_hash"`
+	EntryHash              string `json:"entry_hash"`
 }
 
 // SecurityAuditInput supplies allowlisted fields for one security audit event.
 // Verified fields (OSUser, AuditRequired, EventID, Seq, PrevHash, EntryHash,
 // Timestamp) are populated exclusively by the logger.
 type SecurityAuditInput struct {
-	Event             string
-	Severity          string // optional override within controlled enum
-	Outcome           string
-	Channel           string // verified transport channel
-	ClientLabel       string // optional self-asserted MCP client name (always flagged unverified)
-	TargetRef         string // opaque non-secret identifier (e.g. proposal:<id>, host:<alias>, tool:<name>)
-	ReasonCode        string // fixed snake_case reason code
-	ForceDrift        bool
-	ContentHashPrefix string // non-secret proposal content hash prefix (12 hex chars max)
-	ProposalHash      string // full 64-char SHA-256 proposal content hash for intent/completion binding
-	IntentSeq         uint64 // sequence number of correlated proposal.action_intent record
-	IntentHash        string // entry_hash of correlated proposal.action_intent record
-	OptionalInvalid   bool   // true when caller rejected malformed optional context
+	Event                  string
+	Severity               string // optional override within controlled enum
+	Outcome                string
+	Channel                string // verified transport channel
+	ClientLabel            string // optional self-asserted MCP client name (always flagged unverified)
+	TargetRef              string // opaque non-secret identifier (e.g. proposal:<id>, host:<alias>, tool:<name>)
+	ReasonCode             string // fixed snake_case reason code
+	ForceDrift             bool
+	ContentHashPrefix      string // non-secret proposal content hash prefix (12 hex chars max)
+	ProposalHash           string // full 64-char SHA-256 proposal content hash for intent/completion binding
+	ApproverKeyFingerprint string // optional canonical SHA256:<b64> signing key fingerprint (never private key or PIN)
+	ApprovalExpiresAt      string // optional UTC RFC3339 signed approval expiry timestamp
+	IntentSeq              uint64 // sequence number of correlated proposal.action_intent record
+	IntentHash             string // entry_hash of correlated proposal.action_intent record
+	OptionalInvalid        bool   // true when caller rejected malformed optional context
 }
 
 // SecurityAuditHealthSnapshot exposes independent, non-recursive counters for
@@ -388,28 +406,42 @@ func (l *SecurityAuditLogger) prepareRecord(in SecurityAuditInput) (SecurityAudi
 	if intentHash != "" && !isValidSHA256Hex(intentHash) {
 		return SecurityAuditRecord{}, errors.New("invalid intent_hash format (expected 64-char SHA-256 hex)")
 	}
+	approverKeyFP := strings.TrimSpace(in.ApproverKeyFingerprint)
+	if approverKeyFP != "" && !IsValidKeyFingerprint(approverKeyFP) {
+		approverKeyFP = ""
+		contextStatus = AuditContextInvalid
+	}
+	approvalExpiresAt := strings.TrimSpace(in.ApprovalExpiresAt)
+	if approvalExpiresAt != "" {
+		if _, err := parseStrictUTCApprovalTime(approvalExpiresAt); err != nil {
+			approvalExpiresAt = ""
+			contextStatus = AuditContextInvalid
+		}
+	}
 
 	rec := SecurityAuditRecord{
-		SchemaVersion:         SecurityAuditSchemaVersion,
-		EventID:               newSecurityAuditEventID(),
-		Timestamp:             now.Format(time.RFC3339Nano),
-		Event:                 in.Event,
-		Severity:              severity,
-		Outcome:               outcome,
-		SecurityRelevant:      true,
-		AuditRequired:         policy.AuditRequired,
-		Channel:               channel,
-		OSUser:                osUser,
-		ClientLabel:           clientLabel,
-		ClientLabelUnverified: clientLabel != "",
-		TargetRef:             targetRef,
-		ReasonCode:            reasonCode,
-		ForceDrift:            in.ForceDrift,
-		ContentHashPrefix:     hashPrefix,
-		ProposalHash:          proposalHash,
-		IntentSeq:             in.IntentSeq,
-		IntentHash:            intentHash,
-		ContextStatus:         contextStatus,
+		SchemaVersion:          SecurityAuditSchemaVersion,
+		EventID:                newSecurityAuditEventID(),
+		Timestamp:              now.Format(time.RFC3339Nano),
+		Event:                  in.Event,
+		Severity:               severity,
+		Outcome:                outcome,
+		SecurityRelevant:       true,
+		AuditRequired:          policy.AuditRequired,
+		Channel:                channel,
+		OSUser:                 osUser,
+		ClientLabel:            clientLabel,
+		ClientLabelUnverified:  clientLabel != "",
+		TargetRef:              targetRef,
+		ReasonCode:             reasonCode,
+		ForceDrift:             in.ForceDrift,
+		ContentHashPrefix:      hashPrefix,
+		ProposalHash:           proposalHash,
+		ApproverKeyFingerprint: approverKeyFP,
+		ApprovalExpiresAt:      approvalExpiresAt,
+		IntentSeq:              in.IntentSeq,
+		IntentHash:             intentHash,
+		ContextStatus:          contextStatus,
 	}
 	return rec, nil
 }
@@ -929,6 +961,14 @@ func validateSecurityAuditRecordSemantics(rec SecurityAuditRecord) error {
 	}
 	if rec.ProposalHash != "" && !isValidSHA256Hex(rec.ProposalHash) {
 		return errors.New("invalid proposal_hash format")
+	}
+	if rec.ApproverKeyFingerprint != "" && !IsValidKeyFingerprint(rec.ApproverKeyFingerprint) {
+		return errors.New("invalid approver_key_fingerprint format")
+	}
+	if rec.ApprovalExpiresAt != "" {
+		if _, err := parseStrictUTCApprovalTime(rec.ApprovalExpiresAt); err != nil {
+			return errors.New("invalid approval_expires_at format")
+		}
 	}
 	if (rec.IntentSeq != 0) != (rec.IntentHash != "") {
 		return errors.New("intent_seq and intent_hash must both be set or both omitted")

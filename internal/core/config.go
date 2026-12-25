@@ -34,14 +34,16 @@ const (
 )
 
 // HostConfig stores a single persisted SSH host entry in Crolendar's v2 config file.
-// Only the SSH alias/user@host target and an optional display label are persisted —
-// never credentials, key paths, ports, or jump-host parameters (~/.ssh/config owns those).
+// Only the SSH alias/user@host target, optional display label, and optional
+// non-secret subject_host_id (for central signed approval host binding) are
+// persisted — never credentials, key paths, ports, or jump-host parameters.
 type HostConfig struct {
-	Target string `json:"target"`
-	Label  string `json:"label,omitempty"`
+	Target        string `json:"target"`
+	Label         string `json:"label,omitempty"`
+	SubjectHostID string `json:"subject_host_id,omitempty"`
 }
 
-// ConfigData represents the full persisted Crolendar configuration (overrides + group colors + SSH hosts + optional K8s context + UI preferences + dismissed alerts).
+// ConfigData represents the full persisted Crolendar configuration (overrides + group colors + SSH hosts + optional K8s context + UI preferences + dismissed alerts + optional central approval settings).
 type ConfigData struct {
 	Overrides                 map[JobKey]JobOverride
 	GroupOverrides            map[string]string
@@ -50,6 +52,7 @@ type ConfigData struct {
 	KubeContext               string
 	HideSystemDefaults        bool
 	MCPCronTitleMode          string
+	CentralApproval           CentralApprovalConfig
 	HostsCorrupt              bool // true when a malformed hosts field was encountered (empty hosts + pause disk writes: HM-2)
 	HostsRejected             bool // true when any host entry failed ValidateSSHHost (rejected safely + pause disk writes so file is never clobbered)
 	KubeContextCorrupt        bool // true when a malformed/duplicate kube_context field was encountered
@@ -58,17 +61,19 @@ type ConfigData struct {
 	MCPCronTitleModeCorrupt   bool // true when a malformed/duplicate/unknown mcp_cron_title_mode field was encountered
 	GroupOverridesCorrupt     bool // true when a malformed/duplicate group_overrides field was encountered
 	DismissedAlertsCorrupt    bool // true when a malformed/duplicate dismissed_alerts field was encountered
+	CentralApprovalCorrupt    bool // true when central_approval is malformed, duplicate, or enabled without pinned key/host ID (HM-2)
 }
 
 type configFileData struct {
-	Version            int                   `json:"version"`
-	Overrides          []configOverrideEntry `json:"overrides"`
-	GroupOverrides     map[string]string     `json:"group_overrides,omitempty"`
-	DismissedAlerts    []string              `json:"dismissed_alerts,omitempty"`
-	Hosts              []HostConfig          `json:"hosts,omitempty"`
-	KubeContext        string                `json:"kube_context,omitempty"`
-	HideSystemDefaults bool                  `json:"hide_system_defaults,omitempty"`
-	MCPCronTitleMode   string                `json:"mcp_cron_title_mode,omitempty"`
+	Version            int                    `json:"version"`
+	Overrides          []configOverrideEntry  `json:"overrides"`
+	GroupOverrides     map[string]string      `json:"group_overrides,omitempty"`
+	DismissedAlerts    []string               `json:"dismissed_alerts,omitempty"`
+	Hosts              []HostConfig           `json:"hosts,omitempty"`
+	KubeContext        string                 `json:"kube_context,omitempty"`
+	HideSystemDefaults bool                   `json:"hide_system_defaults,omitempty"`
+	MCPCronTitleMode   string                 `json:"mcp_cron_title_mode,omitempty"`
+	CentralApproval    *CentralApprovalConfig `json:"central_approval,omitempty"`
 }
 
 type configOverrideEntry struct {
@@ -471,6 +476,9 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	var dismissedAlerts []string
 	hasDismissedAlerts := false
 	dismissedAlertsCorrupt := false
+	var centralApproval CentralApprovalConfig
+	hasCentralApproval := false
+	centralApprovalCorrupt := false
 	seenHosts := make(map[string]struct{})
 	processed := 0
 	capWarned := false
@@ -636,7 +644,15 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 				}
 				seenHosts[target] = struct{}{}
 				label := trimToRunes(sanitizeText(hc.Label), maxHostLabelRunes)
-				hosts = append(hosts, HostConfig{Target: target, Label: label})
+				subHostID := strings.TrimSpace(hc.SubjectHostID)
+				if subHostID != "" {
+					if err := ValidateSubjectHostID(subHostID); err != nil {
+						hostsRejected = true
+						addWarn(fmt.Sprintf("config host entry %d (%s): rejected invalid subject_host_id", i+1, target))
+						continue
+					}
+				}
+				hosts = append(hosts, HostConfig{Target: target, Label: label, SubjectHostID: subHostID})
 			}
 
 		case "kube_context":
@@ -822,6 +838,48 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 				dismissedAlerts = append(dismissedAlerts, fp)
 			}
 
+		case "central_approval":
+			if hasCentralApproval {
+				centralApprovalCorrupt = true
+				centralApproval = CentralApprovalConfig{}
+				addWarn("config contains duplicate central_approval field; central approval disabled and disk writes paused until fixed")
+				if err := skipJSONValue(dec); err != nil {
+					return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
+				}
+				continue
+			}
+			hasCentralApproval = true
+			var rawCA json.RawMessage
+			if err := dec.Decode(&rawCA); err != nil {
+				return ConfigData{}, nil, fmt.Errorf("invalid config central_approval JSON syntax: %w", err)
+			}
+			trimmedCA := bytes.TrimSpace(rawCA)
+			if bytes.Equal(trimmedCA, []byte("null")) {
+				continue
+			}
+			if err := rejectDuplicateJSONKeys(trimmedCA, 8); err != nil {
+				centralApprovalCorrupt = true
+				centralApproval = CentralApprovalConfig{}
+				addWarn("config central_approval contains duplicate keys; central approval disabled and disk writes paused until fixed")
+				continue
+			}
+			var ca CentralApprovalConfig
+			caDec := json.NewDecoder(bytes.NewReader(trimmedCA))
+			caDec.DisallowUnknownFields()
+			if err := caDec.Decode(&ca); err != nil {
+				centralApprovalCorrupt = true
+				centralApproval = CentralApprovalConfig{}
+				addWarn("config central_approval field is malformed; central approval disabled and disk writes paused until fixed")
+				continue
+			}
+			if _, _, err := ValidateCentralApprovalConfig(ca); err != nil {
+				centralApprovalCorrupt = true
+				centralApproval = CentralApprovalConfig{}
+				addWarn(fmt.Sprintf("config central_approval is invalid (%s); central approval disabled and disk writes paused until fixed", err.Error()))
+				continue
+			}
+			centralApproval = ca
+
 		default:
 			if err := skipJSONValue(dec); err != nil {
 				return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
@@ -860,6 +918,9 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	if mcpCronTitleModeCorrupt {
 		mcpCronTitleMode = MCPCronTitleProgram
 	}
+	if centralApprovalCorrupt {
+		centralApproval = CentralApprovalConfig{}
+	}
 	if suppressed > 0 {
 		warnings = append(warnings, formatSuppressedWarnings(suppressed))
 	}
@@ -871,6 +932,7 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 		KubeContext:               kubeContext,
 		HideSystemDefaults:        hideSystemDefaults,
 		MCPCronTitleMode:          mcpCronTitleMode,
+		CentralApproval:           centralApproval,
 		HostsCorrupt:              hostsCorrupt,
 		HostsRejected:             hostsRejected,
 		KubeContextCorrupt:        kubeContextCorrupt,
@@ -879,6 +941,7 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 		MCPCronTitleModeCorrupt:   mcpCronTitleModeCorrupt,
 		GroupOverridesCorrupt:     groupOverridesCorrupt,
 		DismissedAlertsCorrupt:    dismissedAlertsCorrupt,
+		CentralApprovalCorrupt:    centralApprovalCorrupt,
 	}, warnings, nil
 }
 
@@ -982,9 +1045,16 @@ func SaveConfigFull(path string, data ConfigData) error {
 			continue
 		}
 		seenHosts[target] = struct{}{}
+		subHostID := strings.TrimSpace(h.SubjectHostID)
+		if subHostID != "" {
+			if err := ValidateSubjectHostID(subHostID); err != nil {
+				return errors.New("cannot persist host with invalid subject_host_id")
+			}
+		}
 		cleanHosts = append(cleanHosts, HostConfig{
-			Target: target,
-			Label:  trimToRunes(sanitizeText(h.Label), maxHostLabelRunes),
+			Target:        target,
+			Label:         trimToRunes(sanitizeText(h.Label), maxHostLabelRunes),
+			SubjectHostID: subHostID,
 		})
 	}
 
@@ -1036,6 +1106,14 @@ func SaveConfigFull(path string, data ConfigData) error {
 	if cleanTitleMode == MCPCronTitleProgram {
 		cleanTitleMode = ""
 	}
+	var cleanCA *CentralApprovalConfig
+	if !data.CentralApproval.IsZero() {
+		if _, _, err := ValidateCentralApprovalConfig(data.CentralApproval); err != nil {
+			return fmt.Errorf("cannot persist invalid central_approval config: %w", err)
+		}
+		caCopy := data.CentralApproval
+		cleanCA = &caCopy
+	}
 	payload := configFileData{
 		Version:            currentConfigVersion,
 		Overrides:          entries,
@@ -1045,6 +1123,7 @@ func SaveConfigFull(path string, data ConfigData) error {
 		KubeContext:        cleanKubeCtx,
 		HideSystemDefaults: data.HideSystemDefaults,
 		MCPCronTitleMode:   cleanTitleMode,
+		CentralApproval:    cleanCA,
 	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {

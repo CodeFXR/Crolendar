@@ -124,10 +124,12 @@ const (
 // guaranteeing internal/mcp never references HumanApprover or store mutators,
 // paired with the CLI interactive TTY confirmation friction guard.
 type HumanApprover struct {
-	actor   string
-	client  string
-	channel string
-	sealed  bool
+	actor                  string
+	client                 string
+	channel                string
+	approverKeyFingerprint string
+	approvalExpiresAt      string
+	sealed                 bool
 }
 
 // NewHumanApprover constructs a HumanApprover capability for operator clients
@@ -144,6 +146,27 @@ func NewHumanApprover(clientKind string) (HumanApprover, error) {
 	default:
 		return HumanApprover{}, fmt.Errorf("approval requires an operator client (tui, cli, or inbox), got %q (EB-1)", SanitizeText(clientKind))
 	}
+}
+
+func newSignedApprover(keyFingerprint, expiresAt string) (HumanApprover, error) {
+	if !IsValidKeyFingerprint(keyFingerprint) {
+		return HumanApprover{}, errors.New("invalid signed approver key fingerprint")
+	}
+	if _, err := parseStrictUTCApprovalTime(expiresAt); err != nil {
+		return HumanApprover{}, errors.New("invalid signed approver expiry timestamp")
+	}
+	shortFP := strings.TrimPrefix(keyFingerprint, keyFingerprintPrefix)
+	if len(shortFP) > 12 {
+		shortFP = shortFP[:12]
+	}
+	return HumanApprover{
+		actor:                  "signed:ed25519:" + shortFP,
+		client:                 "inbox",
+		channel:                AuditChannelInbox,
+		approverKeyFingerprint: keyFingerprint,
+		approvalExpiresAt:      expiresAt,
+		sealed:                 true,
+	}, nil
 }
 
 // Actor returns the canonical audit actor label for this approver.
@@ -230,6 +253,7 @@ type ExportOptions struct {
 	CrontabIO      CrontabExportIO     // optional test seam for crontab -l / crontab <file>
 	K8sOutputPath  string              // user-confirmed file path for k8s_yaml export
 	ForceDrift     bool                // explicit user confirmation to overwrite/remove drifted artifact (EB-9)
+	NonceStorePath string              // optional override path for subject-host signed approval nonce ledger
 }
 
 // ProposalPreview holds the exact operator review payload displayed before confirming approval.
@@ -1038,14 +1062,16 @@ func (s *ProposalStore) emitRequiredActionIntent(approver HumanApprover, action,
 		return SecurityAuditRecord{}, fmt.Errorf("refusing %s for proposal %s: security audit logger is unavailable", action, propID)
 	}
 	rec, err := l.EmitWithResult(SecurityAuditInput{
-		Event:             AuditEventProposalActionIntent,
-		Outcome:           AuditOutcomeAttempted,
-		Channel:           approver.Channel(),
-		TargetRef:         "proposal:" + propID,
-		ReasonCode:        action,
-		ForceDrift:        forceDrift,
-		ContentHashPrefix: boundHash,
-		ProposalHash:      boundHash,
+		Event:                  AuditEventProposalActionIntent,
+		Outcome:                AuditOutcomeAttempted,
+		Channel:                approver.Channel(),
+		TargetRef:              "proposal:" + propID,
+		ReasonCode:             action,
+		ForceDrift:             forceDrift,
+		ContentHashPrefix:      boundHash,
+		ProposalHash:           boundHash,
+		ApproverKeyFingerprint: approver.approverKeyFingerprint,
+		ApprovalExpiresAt:      approver.approvalExpiresAt,
 	})
 	if err != nil {
 		sinkPath, _ := l.Path()
@@ -1063,16 +1089,18 @@ func (s *ProposalStore) emitRequiredActionCompletion(approver HumanApprover, eve
 		return
 	}
 	if _, err := l.EmitWithResult(SecurityAuditInput{
-		Event:             event,
-		Outcome:           outcome,
-		Channel:           approver.Channel(),
-		TargetRef:         "proposal:" + propID,
-		ReasonCode:        reasonCode,
-		ForceDrift:        forceDrift,
-		ContentHashPrefix: boundHash,
-		ProposalHash:      boundHash,
-		IntentSeq:         intent.Seq,
-		IntentHash:        intent.EntryHash,
+		Event:                  event,
+		Outcome:                outcome,
+		Channel:                approver.Channel(),
+		TargetRef:              "proposal:" + propID,
+		ReasonCode:             reasonCode,
+		ForceDrift:             forceDrift,
+		ContentHashPrefix:      boundHash,
+		ProposalHash:           boundHash,
+		ApproverKeyFingerprint: approver.approverKeyFingerprint,
+		ApprovalExpiresAt:      approver.approvalExpiresAt,
+		IntentSeq:              intent.Seq,
+		IntentHash:             intent.EntryHash,
 	}); err != nil {
 		sinkPath, _ := l.Path()
 		if sinkPath == "" {
@@ -2388,6 +2416,112 @@ func (s *ProposalStore) ApproveAndExport(ctx context.Context, approver HumanAppr
 			}
 		}
 		var err error
+		updated, err = s.exportLocked(ctx, ps, idx, approver, opts)
+		return err
+	})
+	return updated, err
+}
+
+// ApproveAndExportSigned verifies a workstation-signed approval artifact
+// against the subject host's CentralApprovalConfig (toggle on + pinned Ed25519
+// public key + subject_host_id + TTL/skew + Ed25519 signature), enforces
+// persistent single-use nonce replay protection, re-verifies the local
+// proposals.json content hash, records Branch A intent-first audit entries
+// (with approver_key_fingerprint and approval_expires_at), and exports.
+func (s *ProposalStore) ApproveAndExportSigned(ctx context.Context, cfg CentralApprovalConfig, cfgCorrupt bool, sa SignedApproval, opts ExportOptions) (Proposal, error) {
+	now := s.now().UTC()
+	emitDenied := func(reasonCode, propID, fp, exp string) {
+		targetRef := ""
+		if validateProposalID(propID) == nil {
+			targetRef = "proposal:" + propID
+		}
+		_ = s.emitAuditNonRequired(SecurityAuditInput{
+			Event:                  AuditEventSignedApprovalDenied,
+			Outcome:                AuditOutcomeDenied,
+			Channel:                AuditChannelInbox,
+			TargetRef:              targetRef,
+			ReasonCode:             reasonCode,
+			ForceDrift:             sa.ForceDrift,
+			ApproverKeyFingerprint: fp,
+			ApprovalExpiresAt:      exp,
+		})
+	}
+
+	if cfgCorrupt {
+		emitDenied("central_approval_corrupt", sa.ProposalID, "", "")
+		return Proposal{}, errors.New("central signed approval config is corrupt; refusing signed approval")
+	}
+	_, expiresAt, pinnedFP, reasonCode, vErr := VerifySignedApproval(sa, cfg, now)
+	if vErr != nil {
+		emitDenied(reasonCode, sa.ProposalID, pinnedFP, "")
+		return Proposal{}, vErr
+	}
+	expStr := expiresAt.UTC().Format(time.RFC3339)
+	approver, err := newSignedApprover(pinnedFP, expStr)
+	if err != nil {
+		emitDenied("invalid_approver", sa.ProposalID, pinnedFP, expStr)
+		return Proposal{}, err
+	}
+	nonceStore, err := NewSignedNonceStore(opts.NonceStorePath)
+	if err != nil {
+		emitDenied("nonce_store_unavailable", sa.ProposalID, pinnedFP, expStr)
+		return Proposal{}, fmt.Errorf("signed approval nonce store unavailable: %w", err)
+	}
+
+	// Strictly bind ForceDrift to the signed payload; caller flags cannot escalate it.
+	opts.ForceDrift = sa.ForceDrift
+
+	var updated Proposal
+	err = s.withLockContext(ctx, func() error {
+		ps, _, _, loadErr := s.loadLockedContext(ctx, false)
+		if loadErr != nil {
+			return loadErr
+		}
+		idx := -1
+		for i := range ps {
+			if ps[i].ID == sa.ProposalID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			emitDenied("proposal_not_found", sa.ProposalID, pinnedFP, expStr)
+			return errors.New("signed approval references unknown proposal")
+		}
+		p := &ps[idx]
+		computed, err := ComputeProposalContentHash(*p)
+		if err != nil {
+			return err
+		}
+		if computed != sa.ContentHash {
+			emitDenied("hash_mismatch", p.ID, pinnedFP, expStr)
+			return errors.New("signed approval content_hash does not match local proposal content")
+		}
+		// Check replay BEFORE mutating proposal state or exporting.
+		if err := nonceStore.CheckUnseen(ctx, sa.Nonce, now); err != nil {
+			emitDenied("nonce_replayed", p.ID, pinnedFP, expStr)
+			return err
+		}
+
+		allowReexport := false
+		if p.State == ProposalExported {
+			allowReexport = opts.ForceDrift
+			if !allowReexport {
+				drift, _ := CheckDrift(ctx, *p, opts)
+				allowReexport = drift == DriftMissing
+			}
+		}
+		if !allowReexport {
+			if err := s.approveLocked(ps, idx, approver, sa.ContentHash); err != nil {
+				return err
+			}
+		}
+		// Durably record consumed nonce BEFORE executing export so even a
+		// partial/failed export can never be replayed with the same signature.
+		if err := nonceStore.RecordConsumed(ctx, sa.Nonce, expiresAt, now); err != nil {
+			emitDenied("nonce_record_failed", p.ID, pinnedFP, expStr)
+			return err
+		}
 		updated, err = s.exportLocked(ctx, ps, idx, approver, opts)
 		return err
 	})
