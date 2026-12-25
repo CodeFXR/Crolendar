@@ -146,6 +146,12 @@ func TestMCPTrapM1_StaticNoWritePathsInPackage(t *testing.T) {
 		"Approve":                 true,
 		"ApproveContext":          true,
 		"ApproveAndExport":        true,
+		"ApproveAndExportSigned":  true,
+		"NewSignedNonceStore":     true,
+		"NewEncryptedKeyStore":    true,
+		"SignApproval":            true,
+		"ReadPINFromTTY":          true,
+		"InitKey":                 true,
 		"Export":                  true,
 		"Reject":                  true,
 		"RejectContext":           true,
@@ -172,6 +178,11 @@ func TestMCPTrapM1_StaticNoWritePathsInPackage(t *testing.T) {
 		file, err := parser.ParseFile(fset, entry.Name(), nil, 0)
 		if err != nil {
 			t.Fatalf("parse %s: %v", entry.Name(), err)
+		}
+		for _, imp := range file.Imports {
+			if strings.Contains(imp.Path.Value, "/internal/signing") {
+				t.Fatalf("Item 5 forbidden import %s in %s", imp.Path.Value, entry.Name())
+			}
 		}
 		ast.Inspect(file, func(n ast.Node) bool {
 			// Check every call expression so reading struct field p.Export for
