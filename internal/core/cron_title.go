@@ -577,6 +577,12 @@ func isBase64URLChar(c byte) bool {
 //
 // Because matching is anchored at segment boundaries (not arbitrary interior
 // substrings), honest labels like "com.desk-manager.app_01" do not trigger "sk-".
+// LooksLikeSecretToken exports the segment-boundary secret token scanner for
+// shared defense-in-depth across core, k8s, sshinit, and mcp packages.
+func LooksLikeSecretToken(v string) bool {
+	return looksLikeSecretToken(v)
+}
+
 func looksLikeSecretToken(v string) bool {
 	s := strings.TrimSpace(v)
 	if len(s) < 8 {

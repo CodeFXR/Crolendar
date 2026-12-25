@@ -90,6 +90,31 @@ func NewProviderLoaderWithHistory(providers []JobProvider, enricher HistoryEnric
 	return &ProviderLoader{slots: slots, enricher: enricher}
 }
 
+// PreUseScopeWarnings returns bounded pre-use scope warnings from any
+// registered PreUseScopeWarner providers without invoking ListJobs or any
+// network/credential plugin code path.
+func (l *ProviderLoader) PreUseScopeWarnings() []string {
+	if l == nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	for _, slot := range l.slots {
+		if slot == nil || slot.provider == nil {
+			continue
+		}
+		if w, ok := slot.provider.(PreUseScopeWarner); ok {
+			if msg := strings.TrimSpace(SanitizeText(w.PreUseScopeWarning())); msg != "" {
+				if _, dup := seen[msg]; !dup {
+					seen[msg] = struct{}{}
+					out = append(out, msg)
+				}
+			}
+		}
+	}
+	return out
+}
+
 // Load executes all configured providers concurrently under ctx with a hard
 // per-provider deadline, panic recovery in Name() and ListJobs(), warning capping
 // and sanitization, strict Source namespacing, and (Source, ID) uniqueness.

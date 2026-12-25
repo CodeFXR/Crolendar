@@ -174,6 +174,7 @@ type ViewState struct {
 	mcpCronTitleMode     string // controls MCP cron title exposure: program (default), scrubbed, full (THR-02)
 	showHelp             bool
 	showInspector        bool
+	showKubeConfirm      bool
 	inspectorIdx         int
 	proposals            []core.Proposal
 	proposalDrifts       map[string]core.DriftState
@@ -253,7 +254,46 @@ func NewModel(ctx context.Context, app core.AppState) Model {
 		m.view.loading = true
 		m.view.loadGen = 1
 	}
+	if m.pendingKubeConfirmProvider() != nil {
+		m.view.showKubeConfirm = true
+	}
 	return m
+}
+
+func (m Model) pendingKubeConfirmProvider() core.PreUseConfirmableProvider {
+	for _, p := range m.app.Providers {
+		if cp, ok := p.(core.PreUseConfirmableProvider); ok && cp.NeedsPreUseConfirm() {
+			return cp
+		}
+	}
+	return nil
+}
+
+func renderKubeConfirmOverlay(m Model, availWidth, bodyHeight int) string {
+	innerW := availWidth - 4
+	if innerW < 24 {
+		innerW = 24
+	}
+	warnText := "Kubernetes context pending confirmation."
+	if kp := m.pendingKubeConfirmProvider(); kp != nil {
+		if w := strings.TrimSpace(core.SanitizeText(kp.PreUseScopeWarning())); w != "" {
+			warnText = w
+		}
+	}
+	var lines []string
+	appendWrappedStyled(&lines, "KUBERNETES PRE-USE SCOPE NOTICE", warnTextStyle.Bold(true), innerW)
+	lines = append(lines, "")
+	appendWrappedPlain(&lines, warnText, innerW)
+	lines = append(lines, "")
+	appendWrappedPlain(&lines, "Confirming here is a local TTY friction guard before Crolendar's first fetch for this context. It does not sandbox credential plugins or verify cluster identity.", innerW)
+	lines = append(lines, "")
+	appendWrappedStyled(&lines, "[y] Confirm read-only fetch   [n/Esc] Skip Kubernetes for now   [q] Quit", okTextStyle.Bold(true), innerW)
+	return lipgloss.NewStyle().
+		Width(availWidth).
+		Height(bodyHeight).
+		MaxHeight(bodyHeight).
+		Padding(1, 2).
+		Render(strings.Join(lines, "\n"))
 }
 
 // Run launches the interactive Bubble Tea alt-screen TUI client on top of app.
@@ -949,7 +989,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleInboxInput(msg)
 		}
 
-		// Handle modal overlays (Help / Job Inspector) before normal navigation.
+		// Handle modal overlays (Kube pre-use confirm / Help / Job Inspector) before normal navigation.
+		if m.view.showKubeConfirm {
+			switch msg.String() {
+			case "y", "Y", "enter":
+				if kp := m.pendingKubeConfirmProvider(); kp != nil {
+					kp.ConfirmPreUse()
+				}
+				m.view.showKubeConfirm = false
+				if m.app.ProviderLoader != nil && len(m.app.Providers) > 0 {
+					m.view.loadGen++
+					m.view.loading = true
+					m.view.loadingRemote = false
+					return m, loadProvidersCmd(m.appCtx, m.app.ProviderLoader, m.view.loadGen)
+				}
+			case "n", "N", "esc":
+				m.view.showKubeConfirm = false
+			case "q":
+				if m.appCancel != nil {
+					m.appCancel()
+				}
+				return m, tea.Quit
+			}
+			return m, nil
+		}
 		if m.view.showHelp {
 			switch msg.String() {
 			case "?", "esc", "enter", "q":
@@ -987,6 +1050,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case "?":
 			m.view.showHelp = true
+			return m, nil
+		case "K":
+			if m.pendingKubeConfirmProvider() != nil {
+				m.view.showKubeConfirm = true
+			}
 			return m, nil
 		case "i":
 			m.view.showInspector = true
@@ -1851,7 +1919,12 @@ func (m Model) renderFooter() string {
 	}
 
 	hints := calendarHints(false)
-	if m.view.showHelp {
+	if m.view.showKubeConfirm {
+		hints = []footerHint{
+			{label: "confirm k8s", key: "y"},
+			{label: "skip", key: "n/Esc"},
+		}
+	} else if m.view.showHelp {
 		hints = []footerHint{{label: "close", key: "?/Esc"}}
 	} else if m.view.showInspector {
 		hints = []footerHint{
@@ -2000,8 +2073,11 @@ func (m Model) renderFooter() string {
 	// Append compact Alerts hint when unread alerts exist (outside modal overlays and Alerts view)
 	// without ever hiding the control hints.
 	alertCount, alertSev := m.activeAlertSummary()
-	if alertCount > 0 && !m.view.showHelp && !m.view.showInspector && m.view.state != viewAlerts && m.view.settingsState == settingsModeTree && m.view.hostsState == 0 && m.view.inboxState == inboxModeList {
+	if alertCount > 0 && !m.view.showKubeConfirm && !m.view.showHelp && !m.view.showInspector && m.view.state != viewAlerts && m.view.settingsState == settingsModeTree && m.view.hostsState == 0 && m.view.inboxState == inboxModeList {
 		hints = append([]footerHint{{label: fmt.Sprintf("alerts(%d)", alertCount), key: "8"}}, hints...)
+	}
+	if m.pendingKubeConfirmProvider() != nil && !m.view.showKubeConfirm && !m.view.showHelp && !m.view.showInspector {
+		hints = append([]footerHint{{label: "confirm k8s", key: "K"}}, hints...)
 	}
 
 	statusNote := ""
@@ -2068,7 +2144,9 @@ func (m Model) View() string {
 	sidebar := renderSidebar(m, bodyHeight)
 
 	var content string
-	if m.view.showHelp {
+	if m.view.showKubeConfirm {
+		content = renderKubeConfirmOverlay(m, availWidth, bodyHeight)
+	} else if m.view.showHelp {
 		content = renderHelpOverlay(availWidth, bodyHeight)
 	} else if m.view.showInspector {
 		content = renderInspectorOverlay(m, availWidth, bodyHeight)

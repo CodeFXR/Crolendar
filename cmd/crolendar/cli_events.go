@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
@@ -14,11 +15,50 @@ import (
 	k8sprovider "github.com/CodeFXR/Crolendar/internal/k8s"
 )
 
+type eventsIOOptions struct {
+	stdin  io.Reader
+	stdout io.Writer
+	stderr io.Writer
+	isTTY  func() bool
+}
+
 func runEventsSubcommand(args []string) int {
-	return runEventsSubcommandIO(context.Background(), args, os.Stdout, os.Stderr)
+	return runEventsSubcommandWithOptions(context.Background(), args, eventsIOOptions{
+		stdin:  os.Stdin,
+		stdout: os.Stdout,
+		stderr: os.Stderr,
+		isTTY: func() bool {
+			return core.IsTerminalFile(os.Stdin)
+		},
+	})
 }
 
 func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return runEventsSubcommandWithOptions(ctx, args, eventsIOOptions{
+		stdin:  strings.NewReader(""),
+		stdout: stdout,
+		stderr: stderr,
+		isTTY:  func() bool { return false },
+	})
+}
+
+func runEventsSubcommandWithOptions(ctx context.Context, args []string, ioOpts eventsIOOptions) int {
+	stdout := ioOpts.stdout
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	stderr := ioOpts.stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	stdin := ioOpts.stdin
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
+	isTTY := ioOpts.isTTY
+	if isTTY == nil {
+		isTTY = func() bool { return false }
+	}
 	fs := flag.NewFlagSet("events", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	sinceRaw := fs.String("since", "", "Lookback duration (e.g. 6h, 24h) or RFC3339 timestamp (default: 24h, or 30d floor when --cursor is set; max 30d)")
@@ -142,6 +182,36 @@ func runEventsSubcommandIO(ctx context.Context, args []string, stdout, stderr io
 	if err != nil {
 		fmt.Fprintf(stderr, "crolendar events error: %s\n", core.FormatSafeError(err))
 		return 1
+	}
+
+	// Pre-use kubeconfig scope warning + interactive TTY confirmation gate (M3 friction guard).
+	var ttyReader *bufio.Reader
+	for _, p := range providers {
+		cp, ok := p.(core.PreUseConfirmableProvider)
+		if !ok {
+			continue
+		}
+		warn := strings.TrimSpace(core.SanitizeText(cp.PreUseScopeWarning()))
+		if warn == "" {
+			continue
+		}
+		fmt.Fprintf(stderr, "warning: %s\n", warn)
+		extraWarnings = append(extraWarnings, warn)
+		if !isTTY() {
+			cp.SetRequirePreUseConfirm(true)
+			continue
+		}
+		if ttyReader == nil {
+			ttyReader = bufio.NewReader(io.LimitReader(stdin, 4096))
+		}
+		fmt.Fprint(stderr, "Proceed with read-only Kubernetes fetch for this context? (TTY friction guard only; credential plugins execute as your OS user) [y/N]: ")
+		line, _ := ttyReader.ReadString('\n')
+		ans := strings.ToLower(strings.TrimSpace(line))
+		if ans == "y" || ans == "yes" {
+			cp.ConfirmPreUse()
+		} else {
+			cp.SetRequirePreUseConfirm(true)
+		}
 	}
 
 	callCtx, cancel := core.NotifyShutdownContext(ctx)

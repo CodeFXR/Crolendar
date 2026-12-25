@@ -12,42 +12,43 @@ import (
 // user display overrides). Any frontend (TUI, HTTP/GUI server, MCP server,
 // headless CLI) operates on AppState without depending on terminal or Bubble Tea types.
 type AppState struct {
-	Jobs                 []JobSpec
-	Providers            []JobProvider
-	ProviderLoader       *ProviderLoader
-	ProviderStatuses     []ProviderStatus
-	LocalHistory         HistorySummary
-	ConfigStore          *ConfigStore
-	ConfigLoadFailed     bool
-	ConfigErr            string
-	ConfigWarnings       []string
-	Overrides            map[JobKey]JobOverride
-	GroupOverrides       map[string]string
-	DismissedAlerts      []string
-	ConfigHosts          []HostConfig
-	EphemeralSSHHosts    []string
-	ConfigKubeContext    string
-	EphemeralKubeContext string
-	HideSystemDefaults   bool
-	MCPCronTitleMode     string
-	KubeConfigPath       string
-	K8sFactory           KubeProviderFactory
-	LocalCrontabPath     string
-	LocalSystemdScope    string
-	LocalAnacrontabPath  string
-	LocalAnacronSpoolDir string
-	DisableAnacron       bool
-	ExplicitAnacron      bool
-	DisableAt            bool
-	ExplicitAt           bool
-	LocalLaunchdDirs     []string
-	DisableLaunchd       bool
-	ExplicitLaunchd      bool
-	LocalJobsPath        string
-	ProposalsPath        string
-	ProposalStore        *ProposalStore
-	Version              string
-	historyEnricher      HistoryEnricher
+	Jobs                     []JobSpec
+	Providers                []JobProvider
+	ProviderLoader           *ProviderLoader
+	ProviderStatuses         []ProviderStatus
+	LocalHistory             HistorySummary
+	ConfigStore              *ConfigStore
+	ConfigLoadFailed         bool
+	ConfigErr                string
+	ConfigWarnings           []string
+	Overrides                map[JobKey]JobOverride
+	GroupOverrides           map[string]string
+	DismissedAlerts          []string
+	ConfigHosts              []HostConfig
+	EphemeralSSHHosts        []string
+	ConfigKubeContext        string
+	EphemeralKubeContext     string
+	HideSystemDefaults       bool
+	MCPCronTitleMode         string
+	KubeConfigPath           string
+	K8sFactory               KubeProviderFactory
+	LocalCrontabPath         string
+	LocalSystemdScope        string
+	LocalAnacrontabPath      string
+	LocalAnacronSpoolDir     string
+	DisableAnacron           bool
+	ExplicitAnacron          bool
+	DisableAt                bool
+	ExplicitAt               bool
+	LocalLaunchdDirs         []string
+	DisableLaunchd           bool
+	ExplicitLaunchd          bool
+	LocalJobsPath            string
+	ProposalsPath            string
+	ProposalStore            *ProposalStore
+	Version                  string
+	RequireKubePreUseConfirm bool
+	historyEnricher          HistoryEnricher
 }
 
 // NewAppState initializes a client-agnostic AppState for the given initial jobs and providers.
@@ -299,7 +300,11 @@ func (s *AppState) RebuildProviders() error {
 	var prevAnacron *AnacronProvider
 	var prevAt *AtProvider
 	var prevLaunchd *LaunchdProvider
+	prevConfirmed := make(map[string]bool)
 	for _, pp := range prevProviders {
+		if cp, ok := pp.(PreUseConfirmableProvider); ok && !cp.NeedsPreUseConfirm() {
+			prevConfirmed[pp.Name()] = true
+		}
 		switch p := pp.(type) {
 		case *CronProvider:
 			prevCron = p
@@ -314,6 +319,15 @@ func (s *AppState) RebuildProviders() error {
 		}
 	}
 	for _, np := range providers {
+		if s.RequireKubePreUseConfirm {
+			if cp, ok := np.(PreUseConfirmableProvider); ok {
+				if prevConfirmed[np.Name()] {
+					cp.ConfirmPreUse()
+				} else {
+					cp.SetRequirePreUseConfirm(true)
+				}
+			}
+		}
 		switch p := np.(type) {
 		case *CronProvider:
 			p.CarryOverStateFrom(prevCron)

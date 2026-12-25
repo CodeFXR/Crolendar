@@ -1131,3 +1131,72 @@ func TestAuditR4_QuarantineWarningsVisibleInInboxAndAlerts(t *testing.T) {
 		t.Fatalf("expected quarantined proposal warning surfaced in TUI Alerts view, got %+v", alerts)
 	}
 }
+
+type stubPreUseKubeProvider struct {
+	warn      string
+	require   bool
+	confirmed bool
+	fetched   int
+}
+
+func (s *stubPreUseKubeProvider) Name() string { return "k8s:prod-tui" }
+func (s *stubPreUseKubeProvider) ListJobs(ctx context.Context) (core.ProviderResult, error) {
+	if s.NeedsPreUseConfirm() {
+		return core.ProviderResult{Warnings: []string{s.warn, "k8s context prod-tui: fetch paused"}}, nil
+	}
+	s.fetched++
+	return core.ProviderResult{Warnings: []string{s.warn}}, nil
+}
+func (s *stubPreUseKubeProvider) PreUseScopeWarning() string     { return s.warn }
+func (s *stubPreUseKubeProvider) SetRequirePreUseConfirm(r bool) { s.require = r }
+func (s *stubPreUseKubeProvider) NeedsPreUseConfirm() bool       { return s.require && !s.confirmed }
+func (s *stubPreUseKubeProvider) ConfirmPreUse()                 { s.confirmed = true }
+
+func TestPhase5_Item4_TUIKubePreUseConfirmOverlay(t *testing.T) {
+	kp := &stubPreUseKubeProvider{
+		warn:    "k8s pre-use scope (context=prod-tui, server=https://127.0.0.1:6443, user=ops-tui, auth=exec plugin (cred.sh)): read-only",
+		require: true,
+	}
+	app := core.NewAppState(nil, []core.JobProvider{kp})
+	app.RequireKubePreUseConfirm = true
+	m := NewModel(context.Background(), app)
+	if !m.view.showKubeConfirm {
+		t.Fatal("expected NewModel to open Kube pre-use confirmation overlay when provider needs confirm")
+	}
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = next.(Model)
+	// Initial View shows pre-use scope notice before any fetch executes.
+	v := m.View()
+	for _, want := range []string{"KUBERNETES PRE-USE SCOPE NOTICE", "prod-tui", "ops-tui", "cred.sh", "TTY friction guard"} {
+		if !strings.Contains(v, want) {
+			t.Fatalf("expected TUI pre-use confirm overlay to contain %q, got:\n%s", want, v)
+		}
+	}
+	if kp.fetched != 0 {
+		t.Fatalf("expected 0 fetches before user confirms, got %d", kp.fetched)
+	}
+	// Pressing 'n' skips Kubernetes without confirming or fetching.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m = next.(Model)
+	if m.view.showKubeConfirm || !kp.NeedsPreUseConfirm() || kp.fetched != 0 {
+		t.Fatalf("pressing 'n' must dismiss overlay while keeping k8s unconfirmed")
+	}
+	// Pressing 'K' reopens overlay; pressing 'y' confirms and allows fetch.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'K'}})
+	m = next.(Model)
+	if !m.view.showKubeConfirm {
+		t.Fatal("expected 'K' to reopen Kube pre-use confirmation overlay")
+	}
+	nextModel, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = nextModel.(Model)
+	if m.view.showKubeConfirm || kp.NeedsPreUseConfirm() {
+		t.Fatal("expected 'y' to confirm k8s provider and close overlay")
+	}
+	if cmd == nil {
+		t.Fatal("expected 'y' confirmation to return reload command")
+	}
+	_ = cmd()
+	if kp.fetched != 1 {
+		t.Fatalf("expected exactly 1 fetch after explicit confirmation, got %d", kp.fetched)
+	}
+}

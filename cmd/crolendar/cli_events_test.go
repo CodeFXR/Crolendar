@@ -550,3 +550,130 @@ func TestPhase5_3B_M5R1_EventsCLIStructuredCalendarFakeTZ(t *testing.T) {
 		t.Fatalf("M-5-R1 CLI events: expected source_health error for rejected ssh:m5r1-ev-host, got %+v", res.SourceHealth)
 	}
 }
+
+func TestPhase5_Item4_K8sPreUseScopeWarningAndTTYGateInEventsCLI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell exec credential plugin stub is unix-specific")
+	}
+	workDir := t.TempDir()
+	markerFile := filepath.Join(workDir, "exec-plugin-ran.marker")
+	stubExec := filepath.Join(workDir, "k8s-cred-stub.sh")
+	stubBody := fmt.Sprintf(`#!/bin/sh
+echo "ran" >> %q
+printf '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"token":"stub-tok"}}\n'
+`, markerFile)
+	if err := os.WriteFile(stubExec, []byte(stubBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Real kubeconfig YAML with exec plugin + 5-shape canaries in sibling fields:
+	// prefix, embedded separator, space-separated fragment, key=value, and sibling user/auth-provider fields.
+	kcPath := filepath.Join(workDir, "exec.kubeconfig")
+	kcYAML := fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: prod-k8s
+clusters:
+- name: prod-cluster
+  cluster:
+    server: https://ghp_SrvUserCanary111:sk-SrvPassCanary222@127.0.0.1:6443/api?token=ghp_SrvQueryCanary333
+    insecure-skip-tls-verify: true
+contexts:
+- name: prod-k8s
+  context:
+    cluster: prod-cluster
+    user: ops-viewer
+    namespace: batch-ops
+users:
+- name: ops-viewer
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: %s
+      interactiveMode: Never
+      args:
+      - "ghp_ExecArgPrefixCanary444"
+      - "com.example.sk-ExecArgEmbedCanary555"
+      - "curl token ghp_ExecArgSpaceCanary666"
+      - "api_key=ghp_ExecArgKVCanary777"
+      env:
+      - name: SECRET_TOKEN
+        value: "ghp_ExecEnvCanary888"
+- name: sibling-user
+  user:
+    token: ghp_SiblingTokCanary999
+    auth-provider:
+      name: oidc
+      config:
+        id-token: sk-SiblingAuthProvCanary000
+`, stubExec)
+	if err := os.WriteFile(kcPath, []byte(kcYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", kcPath)
+
+	cfgPath := filepath.Join(workDir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{
+		KubeContext:      "prod-k8s",
+		MCPCronTitleMode: core.MCPCronTitleProgram,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	rc := runEventsSubcommandIO(context.Background(), []string{
+		"--json", "--config", cfgPath,
+		"--proposals", filepath.Join(workDir, "proposals.json"),
+		"--jobs", filepath.Join(workDir, "jobs.json"),
+		"--anacron", "off", "--at", "off", "--launchd", "off",
+	}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("events --json with unconfirmed k8s context failed rc=%d stderr=%s", rc, stderr.String())
+	}
+
+	// Non-TTY CLI events MUST NOT execute the kubeconfig exec plugin before TTY confirmation.
+	if _, statErr := os.Stat(markerFile); statErr == nil {
+		t.Fatalf("Item 4.1: exec credential plugin executed without TTY confirmation (marker %s exists)", markerFile)
+	}
+
+	combined := stdout.String() + "\n" + stderr.String()
+	// Pre-use scope warning MUST include context, server host, user, exec plugin basename, insecure-TLS, and read scope.
+	for _, want := range []string{"prod-k8s", "127.0.0.1:6443", "ops-viewer", "k8s-cred-stub.sh", "batch/v1", "namespace"} {
+		if !strings.Contains(combined, want) {
+			t.Fatalf("Item 4.1: expected pre-use scope fact %q in CLI events output/stderr, got:\n%s", want, combined)
+		}
+	}
+	// None of the 5-shape sibling canaries may leak anywhere.
+	for _, canary := range []string{
+		"SrvUserCanary111", "SrvPassCanary222", "SrvQueryCanary333",
+		"ExecArgPrefixCanary444", "ExecArgEmbedCanary555", "ExecArgSpaceCanary666",
+		"ExecArgKVCanary777", "ExecEnvCanary888", "SiblingTokCanary999", "SiblingAuthProvCanary000",
+	} {
+		if strings.Contains(combined, canary) {
+			t.Fatalf("Item 4.1: kubeconfig canary %q leaked into CLI events output/stderr:\n%s", canary, combined)
+		}
+	}
+
+	// Interactive TTY declining confirmation ('n') ALSO leaves the exec plugin unexecuted.
+	stdout.Reset()
+	stderr.Reset()
+	rcDecline := runEventsSubcommandWithOptions(context.Background(), []string{
+		"--json", "--config", cfgPath,
+		"--proposals", filepath.Join(workDir, "proposals.json"),
+		"--jobs", filepath.Join(workDir, "jobs.json"),
+		"--anacron", "off", "--at", "off", "--launchd", "off",
+	}, eventsIOOptions{
+		stdin:  strings.NewReader("n\n"),
+		stdout: &stdout,
+		stderr: &stderr,
+		isTTY:  func() bool { return true },
+	})
+	if rcDecline != 0 {
+		t.Fatalf("events --json TTY decline failed rc=%d stderr=%s", rcDecline, stderr.String())
+	}
+	if _, statErr := os.Stat(markerFile); statErr == nil {
+		t.Fatal("Item 4.1: exec plugin ran despite TTY user declining confirmation")
+	}
+	if !strings.Contains(stderr.String(), "TTY friction guard only") {
+		t.Fatalf("Item 4.1: expected honest TTY friction guard prompt on stderr, got:\n%s", stderr.String())
+	}
+}

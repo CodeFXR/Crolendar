@@ -135,6 +135,23 @@ type JobProvider interface {
 	ListJobs(ctx context.Context) (ProviderResult, error)
 }
 
+// PreUseScopeWarner is an optional interface implemented by providers (such as
+// K8sProvider) that expose a bounded pre-use scope warning derived before any
+// network call or credential plugin executes.
+type PreUseScopeWarner interface {
+	PreUseScopeWarning() string
+}
+
+// PreUseConfirmableProvider is an optional interface implemented by providers
+// that can pause their first fetch behind an interactive confirmation step
+// (a local TTY friction guard per M3, not sandboxing or prevention).
+type PreUseConfirmableProvider interface {
+	PreUseScopeWarner
+	SetRequirePreUseConfirm(require bool)
+	NeedsPreUseConfirm() bool
+	ConfirmPreUse()
+}
+
 // JobSpec is the canonical, JSON-serializable core representation of a scheduled job.
 // It contains ZERO function fields: all occurrence computation is performed by the
 // single core occurrence engine on JobSpec.Schedule.

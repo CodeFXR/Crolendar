@@ -202,6 +202,13 @@ func run() (exitCode int) {
 				fmt.Fprintf(os.Stderr, "crolendar error: %s\n", core.FormatSafeError(err))
 				return 1
 			}
+			for _, p := range providers {
+				if w, ok := p.(core.PreUseScopeWarner); ok {
+					if msg := strings.TrimSpace(core.SanitizeText(w.PreUseScopeWarning())); msg != "" {
+						fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
+					}
+				}
+			}
 		}
 		if err := core.RunDumpWithOptions(appCtx, providers, *demo, core.DumpOptions{
 			ProposalsPath: strings.TrimSpace(*proposalsPath),
@@ -231,6 +238,7 @@ func run() (exitCode int) {
 		app.EphemeralKubeContext = trimmedKubeCtx
 		app.KubeConfigPath = strings.TrimSpace(*kubeConfigPath)
 		app.K8sFactory = k8sprovider.NewProvider
+		app.RequireKubePreUseConfirm = true
 		app.LocalJobsPath = strings.TrimSpace(*jobsPath)
 		app.ProposalsPath = strings.TrimSpace(*proposalsPath)
 		if ps, psErr := core.NewProposalStore(app.ProposalsPath); psErr == nil {

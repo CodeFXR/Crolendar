@@ -2913,3 +2913,99 @@ cat %q/"$host".json
 		}
 	}
 }
+
+func TestPhase5_Item4_K8sPreUseScopeWarningInMCPSurfacesWithoutCanaryLeaks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell exec credential plugin stub is unix-specific")
+	}
+	dir := t.TempDir()
+	markerFile := filepath.Join(dir, "mcp-exec-ran.marker")
+	stubExec := filepath.Join(dir, "mcp-cred-stub.sh")
+	stubBody := fmt.Sprintf(`#!/bin/sh
+echo "ran" >> %q
+printf '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"token":"stub-tok"}}\n'
+`, markerFile)
+	if err := os.WriteFile(stubExec, []byte(stubBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	kcPath := filepath.Join(dir, "mcp.kubeconfig")
+	kcYAML := fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: mcp-k8s
+clusters:
+- name: mcp-cluster
+  cluster:
+    server: https://ghp_MCPSrvUser111:sk-MCPSrvPass222@127.0.0.1:1/secret?token=ghp_MCPSrvQ333
+    insecure-skip-tls-verify: true
+contexts:
+- name: mcp-k8s
+  context:
+    cluster: mcp-cluster
+    user: mcp-viewer
+    namespace: jobs-ns
+users:
+- name: mcp-viewer
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: %s
+      interactiveMode: Never
+      args:
+      - "ghp_MCPArgPref444"
+      - "com.example.sk-MCPArgEmb555"
+      - "curl token ghp_MCPArgSpc666"
+      - "token=ghp_MCPArgKV777"
+      env:
+      - name: TOKEN
+        value: "ghp_MCPEnv888"
+`, stubExec)
+	if err := os.WriteFile(kcPath, []byte(kcYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", kcPath)
+
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{
+		KubeContext:      "mcp-k8s",
+		MCPCronTitleMode: core.MCPCronTitleProgram,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := NewFromConfigWithOptions("0.3.0-test", cfgPath, filepath.Join(dir, "jobs.json"), filepath.Join(dir, "proposals.json"), SchedulerOptions{
+		DisableAnacron: true,
+		DisableAt:      true,
+		DisableLaunchd: true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromConfigWithOptions: %v", err)
+	}
+	srv := NewServer(opts)
+
+	// Constructing the MCP server MUST NOT execute the kubeconfig exec plugin.
+	if _, statErr := os.Stat(markerFile); statErr == nil {
+		t.Fatalf("Item 4.1: exec plugin ran during MCP server construction before any fetch")
+	}
+
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	srcOut := callToolJSON[ListSourcesOutput](t, sess, "list_sources", map[string]any{})
+	listOut := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{})
+	evOut := callToolJSON[ListEventsOutput](t, sess, "list_events", map[string]any{})
+
+	rawAll, _ := json.Marshal(map[string]any{"sources": srcOut, "list": listOut, "events": evOut})
+	for _, want := range []string{"mcp-k8s", "127.0.0.1:1", "mcp-viewer", "mcp-cred-stub.sh", "batch/v1", "namespace"} {
+		if !strings.Contains(string(rawAll), want) {
+			t.Fatalf("Item 4.1 MCP: expected pre-use scope fact %q in MCP warnings, got:\n%s", want, string(rawAll))
+		}
+	}
+	for _, canary := range []string{
+		"MCPSrvUser111", "MCPSrvPass222", "MCPSrvQ333",
+		"MCPArgPref444", "MCPArgEmb555", "MCPArgSpc666", "MCPArgKV777", "MCPEnv888",
+	} {
+		if strings.Contains(string(rawAll), canary) {
+			t.Fatalf("Item 4.1 MCP: kubeconfig canary %q leaked into MCP output:\n%s", canary, string(rawAll))
+		}
+	}
+}

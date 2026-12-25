@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1796,5 +1797,236 @@ func TestAuditFix_R1_IsolatedXDGInK8sTests(t *testing.T) {
 	}
 	if _, err := os.Stat(auditPath); err != nil {
 		t.Fatalf("R-1: expected config.write_paused inside isolated temp XDG %s: %v", auditPath, err)
+	}
+}
+
+func TestPhase5_Item4_K8sPreUseScopeInspectConfirmGateMultiFileAndCanaries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell exec credential plugin stub is unix-specific")
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		p := strings.TrimPrefix(r.URL.Path, "/subpath")
+		switch p {
+		case "/api/v1/namespaces":
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"NamespaceList","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"batch-ops"}}]}`))
+		case "/apis/batch/v1/namespaces/batch-ops/cronjobs":
+			_, _ = w.Write([]byte(`{"apiVersion":"batch/v1","kind":"CronJobList","items":[]}`))
+		case "/apis/batch/v1/namespaces/batch-ops/jobs":
+			_, _ = w.Write([]byte(`{"apiVersion":"batch/v1","kind":"JobList","items":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	markerFile := filepath.Join(dir, "preuse-exec.marker")
+	stubExec := filepath.Join(dir, "exec-probe.sh")
+	stubBody := fmt.Sprintf(`#!/bin/sh
+echo "ran" >> %q
+printf '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"token":"stub-tok"}}\n'
+`, markerFile)
+	if err := os.WriteFile(stubExec, []byte(stubBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a second kubeconfig with embedded server URL userinfo/query credentials
+	// to prove InspectKubeScope strips userinfo/path/query/fragment without ever dialing.
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credServerURL := fmt.Sprintf("https://ghp_SrvUserCanary111:sk-SrvPassCanary222@%s/subpath?token=ghp_SrvQCanary333", u.Host)
+	credKCPath := filepath.Join(dir, "userinfo.kubeconfig")
+	if err := os.WriteFile(credKCPath, []byte(fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: cred-ctx
+clusters:
+- name: c-cred
+  cluster:
+    server: %s
+contexts:
+- name: cred-ctx
+  context:
+    cluster: c-cred
+    user: u-cred
+users:
+- name: u-cred
+  user:
+    token: ghp_StaticTokCanary000
+`, credServerURL)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	credNotice, credAvail, credErr := InspectKubeScope(credKCPath, "cred-ctx")
+	if credErr != nil || !credAvail {
+		t.Fatalf("InspectKubeScope(userinfo) failed: avail=%v err=%v", credAvail, credErr)
+	}
+	credWarn := credNotice.WarningText()
+	if !strings.Contains(credWarn, "https://"+u.Host) {
+		t.Fatalf("expected stripped server host https://%s in warning, got: %s", u.Host, credWarn)
+	}
+	for _, canary := range []string{"SrvUserCanary111", "SrvPassCanary222", "SrvQCanary333", "StaticTokCanary000", "subpath"} {
+		if strings.Contains(credWarn, canary) {
+			t.Fatalf("PreUseScopeWarning(userinfo) leaked %q: %s", canary, credWarn)
+		}
+	}
+
+	kcPath := filepath.Join(dir, "exec.kubeconfig")
+	kcYAML := fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: prod-exec
+clusters:
+- name: c-prod
+  cluster:
+    server: %s
+    insecure-skip-tls-verify: true
+contexts:
+- name: prod-exec
+  context:
+    cluster: c-prod
+    user: ops-user
+    namespace: batch-ops
+users:
+- name: ops-user
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: %s
+      interactiveMode: Never
+      args:
+      - "ghp_ArgPrefCanary444"
+      - "com.example.sk-ArgEmbCanary555"
+      - "curl token ghp_ArgSpcCanary666"
+      - "password=ghp_ArgKVCanary777"
+      env:
+      - name: API_KEY
+        value: "ghp_EnvCanary888"
+`, srv.URL, stubExec)
+	if err := os.WriteFile(kcPath, []byte(kcYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. InspectKubeScope + NewK8sProvider + PreUseScopeWarning MUST NOT execute the exec plugin.
+	notice, avail, err := InspectKubeScope(kcPath, "prod-exec")
+	if err != nil || !avail {
+		t.Fatalf("InspectKubeScope failed: avail=%v err=%v", avail, err)
+	}
+	if _, statErr := os.Stat(markerFile); statErr == nil {
+		t.Fatal("InspectKubeScope executed exec credential plugin")
+	}
+	warnText := notice.WarningText()
+	for _, want := range []string{"prod-exec", u.Host, "ops-user", "exec plugin (exec-probe.sh)", "batch/v1", "namespace", "insecure-skip-tls-verify=true"} {
+		if !strings.Contains(warnText, want) {
+			t.Fatalf("PreUseScopeWarning missing %q: %s", want, warnText)
+		}
+	}
+	for _, canary := range []string{
+		"SrvUserCanary111", "SrvPassCanary222", "SrvQCanary333",
+		"ArgPrefCanary444", "ArgEmbCanary555", "ArgSpcCanary666", "ArgKVCanary777", "EnvCanary888",
+	} {
+		if strings.Contains(warnText, canary) {
+			t.Fatalf("PreUseScopeWarning leaked canary %q: %s", canary, warnText)
+		}
+	}
+
+	kp, err := NewK8sProvider(kcPath, "prod-exec")
+	if err != nil || kp == nil {
+		t.Fatalf("NewK8sProvider failed: kp=%v err=%v", kp, err)
+	}
+	kp.SetRequirePreUseConfirm(true)
+	if !kp.NeedsPreUseConfirm() {
+		t.Fatal("expected NeedsPreUseConfirm=true before ConfirmPreUse")
+	}
+	pausedRes, err := kp.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("unconfirmed ListJobs returned unexpected error: %v", err)
+	}
+	if _, statErr := os.Stat(markerFile); statErr == nil {
+		t.Fatal("unconfirmed ListJobs executed exec credential plugin")
+	}
+	if len(pausedRes.Warnings) < 2 || !strings.Contains(strings.Join(pausedRes.Warnings, "\n"), "exec-probe.sh") {
+		t.Fatalf("expected pre-use scope + paused warnings, got %v", pausedRes.Warnings)
+	}
+
+	// Only AFTER ConfirmPreUse + explicit ListJobs may the exec plugin marker appear.
+	kp.ConfirmPreUse()
+	if kp.NeedsPreUseConfirm() {
+		t.Fatal("expected NeedsPreUseConfirm=false after ConfirmPreUse")
+	}
+	fetchedRes, err := kp.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("confirmed ListJobs failed: %v", err)
+	}
+	if _, statErr := os.Stat(markerFile); statErr != nil {
+		t.Fatalf("expected exec plugin marker after explicit confirmed fetch: %v", statErr)
+	}
+	joinedFetched := strings.Join(fetchedRes.Warnings, "\n")
+	if !strings.Contains(joinedFetched, "k8s pre-use scope") || !strings.Contains(joinedFetched, "exec credential plugin") {
+		t.Fatalf("expected additive pre-use + existing plugin warnings after fetch, got %v", fetchedRes.Warnings)
+	}
+
+	// 2. Multi-file KUBECONFIG merge, auth-provider variant, off/auto/missing modes, and bounded file-list cap.
+	kc1 := filepath.Join(dir, "part1.kubeconfig")
+	kc2 := filepath.Join(dir, "part2.kubeconfig")
+	if err := os.WriteFile(kc1, []byte(`apiVersion: v1
+kind: Config
+current-context: oidc-ctx
+clusters:
+- name: c-oidc
+  cluster:
+    server: https://cluster.example.internal:6443
+contexts:
+- name: oidc-ctx
+  context:
+    cluster: c-oidc
+    user: oidc-user
+    namespace: analytics
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kc2, []byte(`apiVersion: v1
+kind: Config
+users:
+- name: oidc-user
+  user:
+    auth-provider:
+      name: oidc
+      config:
+        id-token: ghp_OIDCConfigCanary999
+        refresh-token: com.example.sk-OIDCRefreshCanary000
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", kc1+string(os.PathListSeparator)+kc2)
+
+	oidcNotice, avail, err := InspectKubeScope("", "auto")
+	if err != nil || !avail {
+		t.Fatalf("multi-file KUBECONFIG InspectKubeScope(auto) failed: avail=%v err=%v", avail, err)
+	}
+	oidcWarn := oidcNotice.WarningText()
+	for _, want := range []string{"oidc-ctx", "cluster.example.internal:6443", "oidc-user", "auth-provider (oidc)", "analytics"} {
+		if !strings.Contains(oidcWarn, want) {
+			t.Fatalf("multi-file auth-provider notice missing %q: %s", want, oidcWarn)
+		}
+	}
+	if strings.Contains(oidcWarn, "OIDCConfigCanary999") || strings.Contains(oidcWarn, "OIDCRefreshCanary000") {
+		t.Fatalf("auth-provider config canary leaked: %s", oidcWarn)
+	}
+	if _, availOff, err := InspectKubeScope("", "off"); err != nil || availOff {
+		t.Fatalf("InspectKubeScope(off) expected (false, nil), got (%v, %v)", availOff, err)
+	}
+	if _, _, err := InspectKubeScope("", "missing-ctx"); err == nil {
+		t.Fatal("expected error for missing kubeconfig context")
+	}
+
+	// Exceeding maxKubeconfigFiles (16) fails closed.
+	var many []string
+	for i := 0; i < maxKubeconfigFiles+2; i++ {
+		many = append(many, filepath.Join(dir, fmt.Sprintf("f%d.kubeconfig", i)))
+	}
+	t.Setenv("KUBECONFIG", strings.Join(many, string(os.PathListSeparator)))
+	if _, _, err := InspectKubeScope("", "auto"); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("expected KUBECONFIG file-count cap error, got %v", err)
 	}
 }

@@ -47,6 +47,8 @@ const (
 	maxK8sWarningsInline   = 64
 	maxK8sItemsPerPageMult = 4
 	k8sSoftDeadlineMargin  = 400 * time.Millisecond
+	maxKubeconfigFiles     = 16
+	maxKubeconfigFileBytes = 4 * 1024 * 1024 // 4 MiB hard per-kubeconfig-file cap
 )
 
 type k8sWarningCapper struct {
@@ -131,6 +133,169 @@ func ValidateKubeContext(name string) error {
 	return core.ValidateKubeContext(name)
 }
 
+// KubeScopeNotice holds bounded, secret-free pre-use scope metadata extracted
+// by parsing a kubeconfig without invoking any credential plugin, kubectl, or
+// cluster API call.
+type KubeScopeNotice struct {
+	Context             string
+	ServerHost          string
+	UserName            string
+	Namespace           string
+	AuthMechanism       string
+	HasCredentialPlugin bool
+	InsecureTLS         bool
+	ReadScope           string
+}
+
+// WarningText returns a single honest pre-use scope warning string naming the
+// context, server host (never userinfo/credentials), user identity name, auth
+// mechanism (never values/args/env), insecure-TLS state, and read-only scope.
+func (n KubeScopeNotice) WarningText() string {
+	if strings.TrimSpace(n.Context) == "" {
+		return ""
+	}
+	var parts []string
+	parts = append(parts, fmt.Sprintf("k8s pre-use scope (context=%s", n.Context))
+	if n.ServerHost != "" {
+		parts = append(parts, "server="+n.ServerHost)
+	}
+	if n.UserName != "" {
+		parts = append(parts, "user="+n.UserName)
+	}
+	if n.AuthMechanism != "" {
+		parts = append(parts, "auth="+n.AuthMechanism)
+	}
+	head := strings.Join(parts, ", ") + "): " + n.ReadScope
+	if n.HasCredentialPlugin {
+		head += "; credential plugin executes as your OS user on first fetch (notice only, not sandboxing)"
+	}
+	if n.InsecureTLS {
+		head += "; insecure-skip-tls-verify=true (TLS verification disabled)"
+	}
+	return core.TruncateUTF8Bytes(core.SanitizeText(head), 512)
+}
+
+func boundedKubeLoadingRules(kubeconfigPath string) (*clientcmd.ClientConfigLoadingRules, error) {
+	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+	explicitPath := strings.TrimSpace(kubeconfigPath)
+	if explicitPath != "" {
+		loadingRules.ExplicitPath = explicitPath
+	}
+	prec := loadingRules.GetLoadingPrecedence()
+	if len(prec) > maxKubeconfigFiles {
+		return nil, fmt.Errorf("KUBECONFIG path list exceeds %d-file limit", maxKubeconfigFiles)
+	}
+	for _, candidate := range prec {
+		if candidate == "" {
+			continue
+		}
+		info, statErr := os.Stat(candidate)
+		if statErr != nil {
+			continue
+		}
+		if info.IsDir() {
+			continue
+		}
+		if info.Size() > maxKubeconfigFileBytes {
+			return nil, fmt.Errorf("kubeconfig file exceeds %d-byte limit", maxKubeconfigFileBytes)
+		}
+	}
+	return loadingRules, nil
+}
+
+func safeKubeScopeIdent(raw string) string {
+	clean := core.TruncateUTF8Bytes(strings.TrimSpace(core.SanitizeText(raw)), 128)
+	if clean == "" {
+		return ""
+	}
+	if core.LooksLikeSecretToken(clean) || strings.ContainsAny(clean, " \t\r\n=") || strings.Contains(clean, "://") {
+		return "[redacted]"
+	}
+	return clean
+}
+
+func safeKubeServerHost(rawServer string) string {
+	trimmed := strings.TrimSpace(rawServer)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "[redacted]"
+	}
+	host := core.TruncateUTF8Bytes(core.SanitizeText(u.Host), 128)
+	if host == "" || core.LooksLikeSecretToken(host) {
+		return "[redacted]"
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme == "https" || scheme == "http" {
+		return scheme + "://" + host
+	}
+	return host
+}
+
+func buildKubeScopeNotice(contextName, defaultNS, userName string, restCfg *rest.Config) KubeScopeNotice {
+	ctxClean := core.TruncateUTF8Bytes(strings.TrimSpace(core.SanitizeText(contextName)), 128)
+	nsClean := safeKubeScopeIdent(defaultNS)
+	if nsClean == "" {
+		nsClean = "default"
+	}
+	userClean := safeKubeScopeIdent(userName)
+	serverHost := ""
+	authMech := "none"
+	hasPlugin := false
+	insecure := false
+	if restCfg != nil {
+		serverHost = safeKubeServerHost(restCfg.Host)
+		insecure = restCfg.TLSClientConfig.Insecure
+		switch {
+		case restCfg.ExecProvider != nil:
+			hasPlugin = true
+			cmdLabel := "unknown"
+			if cmd := strings.TrimSpace(restCfg.ExecProvider.Command); cmd != "" {
+				if base := safeKubeScopeIdent(filepath.Base(cmd)); base != "" {
+					cmdLabel = base
+				}
+			}
+			authMech = fmt.Sprintf("exec plugin (%s)", cmdLabel)
+		case restCfg.AuthProvider != nil:
+			hasPlugin = true
+			name := safeKubeScopeIdent(restCfg.AuthProvider.Name)
+			if name == "" {
+				name = "unknown"
+			}
+			authMech = fmt.Sprintf("auth-provider (%s)", name)
+		case len(restCfg.TLSClientConfig.CertData) > 0 || strings.TrimSpace(restCfg.TLSClientConfig.CertFile) != "":
+			authMech = "client-certificate"
+		case strings.TrimSpace(restCfg.BearerToken) != "" || strings.TrimSpace(restCfg.BearerTokenFile) != "":
+			authMech = "bearer-token"
+		case strings.TrimSpace(restCfg.Username) != "" || strings.TrimSpace(restCfg.Password) != "":
+			authMech = "basic-auth"
+		}
+	}
+	return KubeScopeNotice{
+		Context:             ctxClean,
+		ServerHost:          serverHost,
+		UserName:            userClean,
+		Namespace:           nsClean,
+		AuthMechanism:       authMech,
+		HasCredentialPlugin: hasPlugin,
+		InsecureTLS:         insecure,
+		ReadScope:           fmt.Sprintf("read-only: attempts cluster-wide namespace list (falls back to namespace %s on 403) + batch/v1 CronJobs/Jobs only", nsClean),
+	}
+}
+
+// InspectKubeScope parses kubeconfig files strictly within bounded file-count
+// and size limits to produce a pre-use scope notice without executing any exec
+// credential plugin, kubectl, or network request.
+func InspectKubeScope(kubeconfigPath, requestedContext string) (KubeScopeNotice, bool, error) {
+	restCfg, ctxName, defaultNS, userName, available, err := resolveKubeConfigWithUser(kubeconfigPath, requestedContext)
+	if err != nil || !available {
+		return KubeScopeNotice{}, available, err
+	}
+	return buildKubeScopeNotice(ctxName, defaultNS, userName, restCfg), true, nil
+}
+
 // ResolveKubeConfig resolves a read-only Kubernetes rest.Config from kubeconfigPath
 // (or standard $KUBECONFIG / ~/.kube/config rules) for requestedContext.
 //
@@ -141,21 +306,25 @@ func ValidateKubeContext(name string) error {
 //
 // Crolendar never prompts interactively or stores kubeconfig credentials.
 func ResolveKubeConfig(kubeconfigPath, requestedContext string) (restCfg *rest.Config, contextName string, defaultNS string, available bool, err error) {
+	restCfg, contextName, defaultNS, _, available, err = resolveKubeConfigWithUser(kubeconfigPath, requestedContext)
+	return restCfg, contextName, defaultNS, available, err
+}
+
+func resolveKubeConfigWithUser(kubeconfigPath, requestedContext string) (restCfg *rest.Config, contextName string, defaultNS string, userName string, available bool, err error) {
 	req := strings.TrimSpace(requestedContext)
 	if strings.EqualFold(req, "off") {
-		return nil, "", "", false, nil
+		return nil, "", "", "", false, nil
 	}
 	autoMode := req == "" || strings.EqualFold(req, "auto")
 	if !autoMode {
 		if err := ValidateKubeContext(req); err != nil {
-			return nil, "", "", false, err
+			return nil, "", "", "", false, err
 		}
 	}
 
-	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
-	explicitPath := strings.TrimSpace(kubeconfigPath)
-	if explicitPath != "" {
-		loadingRules.ExplicitPath = explicitPath
+	loadingRules, err := boundedKubeLoadingRules(kubeconfigPath)
+	if err != nil {
+		return nil, "", "", "", false, err
 	}
 
 	// In auto mode, avoid errors or network calls when no kubeconfig file exists on disk.
@@ -171,7 +340,7 @@ func ResolveKubeConfig(kubeconfigPath, requestedContext string) (restCfg *rest.C
 			}
 		}
 		if !hasFile {
-			return nil, "", "", false, nil
+			return nil, "", "", "", false, nil
 		}
 	}
 
@@ -183,24 +352,27 @@ func ResolveKubeConfig(kubeconfigPath, requestedContext string) (restCfg *rest.C
 	rawCfg, err := clientCfg.RawConfig()
 	if err != nil {
 		if autoMode && os.IsNotExist(err) {
-			return nil, "", "", false, nil
+			return nil, "", "", "", false, nil
 		}
-		return nil, "", "", false, fmt.Errorf("load kubeconfig: %w", err)
+		return nil, "", "", "", false, fmt.Errorf("load kubeconfig: %w", err)
 	}
 
 	if autoMode {
 		contextName = strings.TrimSpace(rawCfg.CurrentContext)
 		if contextName == "" {
-			return nil, "", "", false, nil
+			return nil, "", "", "", false, nil
 		}
 		if err := ValidateKubeContext(contextName); err != nil {
-			return nil, "", "", false, fmt.Errorf("kubeconfig current-context: %w", err)
+			return nil, "", "", "", false, fmt.Errorf("kubeconfig current-context: %w", err)
 		}
 	} else {
 		contextName = req
 		if _, ok := rawCfg.Contexts[contextName]; !ok {
-			return nil, "", "", false, fmt.Errorf("kubeconfig context %q not found", core.SanitizeText(contextName))
+			return nil, "", "", "", false, fmt.Errorf("kubeconfig context %q not found", core.SanitizeText(contextName))
 		}
+	}
+	if ctxObj := rawCfg.Contexts[contextName]; ctxObj != nil {
+		userName = strings.TrimSpace(ctxObj.AuthInfo)
 	}
 
 	ns, _, nsErr := clientCfg.Namespace()
@@ -211,7 +383,7 @@ func ResolveKubeConfig(kubeconfigPath, requestedContext string) (restCfg *rest.C
 
 	restCfg, err = clientCfg.ClientConfig()
 	if err != nil {
-		return nil, "", "", false, fmt.Errorf("build kubernetes client config for context %q: %w", core.SanitizeText(contextName), err)
+		return nil, "", "", "", false, fmt.Errorf("build kubernetes client config for context %q: %w", core.SanitizeText(contextName), err)
 	}
 	restCfg.Timeout = core.DefaultProviderTimeout
 	if restCfg.QPS == 0 {
@@ -224,7 +396,7 @@ func ResolveKubeConfig(kubeconfigPath, requestedContext string) (restCfg *rest.C
 	if restCfg.WarningHandler == nil {
 		restCfg.WarningHandler = rest.NoWarnings{}
 	}
-	return restCfg, contextName, defaultNS, true, nil
+	return restCfg, contextName, defaultNS, userName, true, nil
 }
 
 type k8sSanitizingWarningHandler struct {
@@ -287,10 +459,14 @@ type K8sProvider struct {
 	kubeconfigPath     string
 	restCfg            *rest.Config
 	initErr            error
+	scopeNotice        KubeScopeNotice
 	pluginWarning      string
 	insecureTLSWarning string
 	warningHandler     *k8sSanitizingWarningHandler
 	nowFn              func() time.Time
+
+	requireConfirm atomic.Bool
+	confirmed      atomic.Bool
 
 	// Overridable limits for deterministic testing (zero uses production defaults).
 	maxNamespaces    int
@@ -325,7 +501,7 @@ func NewK8sProvider(kubeconfigPath, requestedContext string) (*K8sProvider, erro
 	if strings.EqualFold(req, "off") {
 		return nil, nil
 	}
-	restCfg, ctxName, defaultNS, available, err := ResolveKubeConfig(kubeconfigPath, req)
+	restCfg, ctxName, defaultNS, userName, available, err := resolveKubeConfigWithUser(kubeconfigPath, req)
 	if err != nil {
 		// In explicit context mode, return a provider that surfaces the error cleanly
 		// inside ProviderLoader rather than crashing local/SSH startup.
@@ -353,7 +529,13 @@ func NewK8sProvider(kubeconfigPath, requestedContext string) (*K8sProvider, erro
 	if !available {
 		return nil, nil
 	}
-	return NewK8sProviderFromRESTConfig(ctxName, defaultNS, restCfg)
+	kp, err := NewK8sProviderFromRESTConfig(ctxName, defaultNS, restCfg)
+	if err != nil {
+		return nil, err
+	}
+	kp.kubeconfigPath = kubeconfigPath
+	kp.scopeNotice = buildKubeScopeNotice(ctxName, defaultNS, userName, kp.restCfg)
+	return kp, nil
 }
 
 // NewK8sProviderFromRESTConfig constructs a read-only K8sProvider from an explicit
@@ -387,11 +569,56 @@ func NewK8sProviderFromRESTConfig(contextName, defaultNS string, restCfg *rest.C
 		contextName:        ctxName,
 		defaultNS:          ns,
 		restCfg:            cfgCopy,
+		scopeNotice:        buildKubeScopeNotice(ctxName, ns, "", cfgCopy),
 		pluginWarning:      kubeCredentialPluginWarning(ctxName, cfgCopy),
 		insecureTLSWarning: kubeInsecureTLSWarning(ctxName, cfgCopy),
 		warningHandler:     warnHandler,
 		nowFn:              time.Now,
 	}, nil
+}
+
+// ScopeNotice returns the bounded, secret-free pre-use scope metadata parsed
+// from kubeconfig before any API call or credential plugin executes.
+func (p *K8sProvider) ScopeNotice() KubeScopeNotice {
+	if p == nil {
+		return KubeScopeNotice{}
+	}
+	return p.scopeNotice
+}
+
+// PreUseScopeWarning implements core.PreUseScopeWarner.
+func (p *K8sProvider) PreUseScopeWarning() string {
+	if p == nil || p.initErr != nil {
+		return ""
+	}
+	return p.scopeNotice.WarningText()
+}
+
+// SetRequirePreUseConfirm configures whether ListJobs pauses before the first
+// API call until ConfirmPreUse is called (local TTY friction guard per M3).
+func (p *K8sProvider) SetRequirePreUseConfirm(require bool) {
+	if p == nil {
+		return
+	}
+	p.requireConfirm.Store(require)
+}
+
+// NeedsPreUseConfirm reports whether this provider is awaiting interactive
+// confirmation before its first Kubernetes fetch.
+func (p *K8sProvider) NeedsPreUseConfirm() bool {
+	if p == nil || p.initErr != nil {
+		return false
+	}
+	return p.requireConfirm.Load() && !p.confirmed.Load()
+}
+
+// ConfirmPreUse records interactive confirmation for this context in-session so
+// subsequent ListJobs calls may execute.
+func (p *K8sProvider) ConfirmPreUse() {
+	if p == nil {
+		return
+	}
+	p.confirmed.Store(true)
 }
 
 func kubeInsecureTLSWarning(ctxName string, restCfg *rest.Config) string {
@@ -825,9 +1052,22 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if p.NeedsPreUseConfirm() {
+		var pausedWarns []string
+		if w := p.PreUseScopeWarning(); w != "" {
+			pausedWarns = append(pausedWarns, w)
+		}
+		pausedWarns = append(pausedWarns, fmt.Sprintf("k8s context %s: fetch paused pending interactive confirmation (local TTY friction guard; credential plugins have not executed)", core.SanitizeText(p.contextName)))
+		return core.ProviderResult{
+			Warnings: core.SanitizeAndCapWarnings(pausedWarns),
+		}, nil
+	}
 	coreClient, batchClient, err := p.ensureClients()
 	if err != nil {
 		var initWarns []string
+		if w := p.PreUseScopeWarning(); w != "" {
+			initWarns = append(initWarns, w)
+		}
 		if p.pluginWarning != "" {
 			initWarns = append(initWarns, p.pluginWarning)
 		}
@@ -862,6 +1102,9 @@ func (p *K8sProvider) ListJobs(ctx context.Context) (core.ProviderResult, error)
 	}
 
 	var topWarnings []string
+	if w := p.PreUseScopeWarning(); w != "" {
+		topWarnings = append(topWarnings, w)
+	}
 	if p.pluginWarning != "" {
 		topWarnings = append(topWarnings, p.pluginWarning)
 	}

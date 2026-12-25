@@ -40,6 +40,7 @@ type Options struct {
 	Overrides        map[core.JobKey]core.JobOverride
 	ConfigHosts      []core.HostConfig
 	ConfigWarnings   []string
+	PreUseWarnings   []string
 	ConfigErr        string
 	ConfigPath       string
 	MCPCronTitleMode string
@@ -149,13 +150,15 @@ func NewFromConfigWithOptions(version, configPath, jobsPath, proposalsPath strin
 		}
 	}
 
+	loader := core.NewProviderLoaderWithHistory(providers, core.NewJournalHistoryProvider())
 	return Options{
 		Version:          version,
-		Loader:           core.NewProviderLoaderWithHistory(providers, core.NewJournalHistoryProvider()),
+		Loader:           loader,
 		ProposalStore:    propStore,
 		Overrides:        cfgData.Overrides,
 		ConfigHosts:      cfgData.Hosts,
 		ConfigWarnings:   cfgWarnings,
+		PreUseWarnings:   loader.PreUseScopeWarnings(),
 		ConfigErr:        cfgErr,
 		ConfigPath:       resolvedCfg,
 		MCPCronTitleMode: cfgData.MCPCronTitleMode,
@@ -178,6 +181,7 @@ type Server struct {
 	overrides        map[core.JobKey]core.JobOverride
 	configHosts      []core.HostConfig
 	configWarnings   []string
+	preUseWarnings   []string
 	configErr        string
 	configPath       string
 	mcpCronTitleMode string
@@ -218,12 +222,28 @@ func NewServer(opts Options) *Server {
 			auditLogger = core.DefaultSecurityAuditLogger()
 		}
 	}
+	preUseWarns := append([]string(nil), opts.PreUseWarnings...)
+	if opts.Loader != nil {
+		for _, w := range opts.Loader.PreUseScopeWarnings() {
+			dup := false
+			for _, ex := range preUseWarns {
+				if ex == w {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				preUseWarns = append(preUseWarns, w)
+			}
+		}
+	}
 	s := &Server{
 		loader:           opts.Loader,
 		proposalStore:    opts.ProposalStore,
 		overrides:        opts.Overrides,
 		configHosts:      opts.ConfigHosts,
 		configWarnings:   opts.ConfigWarnings,
+		preUseWarnings:   preUseWarns,
 		configErr:        opts.ConfigErr,
 		configPath:       strings.TrimSpace(opts.ConfigPath),
 		mcpCronTitleMode: titleMode,
@@ -288,10 +308,24 @@ func (s *Server) MCPServer() *mcp.Server {
 	return s.mcpServer
 }
 
+// PreUseWarnings returns bounded pre-use scope warnings (such as Kubernetes
+// kubeconfig scope notices) derived before any fetch or credential plugin runs.
+func (s *Server) PreUseWarnings() []string {
+	if s == nil || len(s.preUseWarnings) == 0 {
+		return nil
+	}
+	out := make([]string, len(s.preUseWarnings))
+	copy(out, s.preUseWarnings)
+	return out
+}
+
 // RunStdio runs the Crolendar MCP server exclusively over stdin/stdout (M-8).
 // Standard library logging is directed to stderr so stdout carries only MCP protocol frames.
 func (s *Server) RunStdio(ctx context.Context) error {
 	log.SetOutput(os.Stderr)
+	for _, w := range s.preUseWarnings {
+		fmt.Fprintf(os.Stderr, "crolendar mcp notice: %s\n", core.SanitizeText(w))
+	}
 	return s.mcpServer.Run(ctx, &mcp.StdioTransport{})
 }
 
@@ -413,6 +447,9 @@ func (s *Server) executeLoad(loadCtx context.Context) loadedSnapshot {
 	titleMode, modeWarn := s.resolveMCPCronTitleMode()
 	var warnings []string
 	partial := false
+	for _, w := range s.preUseWarnings {
+		warnings = append(warnings, w)
+	}
 	if s.configErr != "" {
 		partial = true
 		warnings = append(warnings, "config: "+core.SanitizeText(s.configErr))
