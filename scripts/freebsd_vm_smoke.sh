@@ -139,6 +139,8 @@ Port 22222
 ListenAddress 127.0.0.1
 HostKey ${SSH_DIR}/host_ed25519
 AuthorizedKeysFile ${SSH_DIR}/authorized_keys
+PubkeyAuthentication yes
+StrictModes no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 UsePAM no
