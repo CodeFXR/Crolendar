@@ -52,17 +52,21 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/crolendar-inbox ./cmd/crolendar-inbox
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/crolendar-inbox
           for bin in /tmp/crolendar-core /tmp/crolendar-inbox; do
-            if go version -m "$bin" | grep -iE 'charmbracelet|bubbletea|lipgloss|bubbles|modelcontextprotocol|k8s\.io'; then
-              echo "$bin binary must not depend on TUI, MCP, or Kubernetes modules"
+            if go version -m "$bin" | grep -iE 'charmbracelet|bubbletea|lipgloss|bubbles|modelcontextprotocol|k8s\.io|golang\.org/x/crypto'; then
+              echo "$bin binary must not depend on TUI, MCP, Kubernetes, or workstation x/crypto modules"
               exit 1
             fi
           done
           for pkg in ./cmd/crolendar-core ./cmd/crolendar-inbox; do
-            if go list -f '{{.Deps}}' "$pkg" | grep -E 'internal/(sshinit|tui|mcp|k8s)'; then
-              echo "$pkg must not import sshinit, tui, mcp, or k8s packages"
+            if go list -f '{{.Deps}}' "$pkg" | grep -E 'internal/(sshinit|tui|mcp|k8s|signing)'; then
+              echo "$pkg must not import sshinit, tui, mcp, k8s, or signing packages"
               exit 1
             fi
           done
+          if go list -f '{{.Deps}}' ./internal/mcp | grep -E 'internal/signing|golang\.org/x/crypto'; then
+            echo "internal/mcp must never import internal/signing or workstation x/crypto"
+            exit 1
+          fi
           rm -f /tmp/crolendar-core /tmp/crolendar-inbox
 
       - name: Check zero-emoji policy

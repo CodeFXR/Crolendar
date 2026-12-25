@@ -83,6 +83,10 @@ func RunSubcommandWithOptions(ctx context.Context, prog, sub string, args []stri
 		return runProposeCLI(ctx, prog, args, opts.Stdout, opts.Stderr)
 	case "show-proposal":
 		return runShowProposalCLI(ctx, prog, args, opts.Stdout, opts.Stderr)
+	case "central-approval":
+		return runCentralApprovalCLI(ctx, prog, args, opts)
+	case "approve-signed":
+		return runApproveSignedCLI(ctx, prog, args, opts)
 	case "set-k8s-output":
 		return runSetK8sOutputCLI(ctx, prog, args, opts)
 	case "approve":
@@ -498,7 +502,9 @@ func runShowProposalCLI(ctx context.Context, prog string, args []string, stdout,
 	fs := flag.NewFlagSet("show-proposal", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	propPath := fs.String("proposals", "", "Path to proposals.json")
+	cfgPath := fs.String("config", "", "Path to config.json (used with --json for central approval metadata)")
 	k8sOut := fs.String("k8s-output", "", "Optional Kubernetes YAML output path preview")
+	jsonOut := fs.Bool("json", false, "Emit bounded JSON proposal preview for on-demand workstation signing review")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -506,7 +512,7 @@ func runShowProposalCLI(ctx context.Context, prog string, args []string, stdout,
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintf(stderr, "usage: %s show-proposal [--proposals path] <proposal-id>\n", prog)
+		fmt.Fprintf(stderr, "usage: %s show-proposal [--proposals path] [--json] <proposal-id>\n", prog)
 		return 2
 	}
 	store, err := core.NewProposalStore(*propPath)
@@ -524,6 +530,21 @@ func runShowProposalCLI(ctx context.Context, prog string, args []string, stdout,
 	if err != nil {
 		fmt.Fprintf(stderr, "%s show-proposal error: %s\n", prog, core.FormatSafeError(err))
 		return 1
+	}
+	if *jsonOut {
+		var cfgData core.ConfigData
+		if resolvedCfg, rErr := core.ResolveConfigPath(*cfgPath); rErr == nil {
+			if loaded, _, lErr := core.LoadConfigFull(resolvedCfg); lErr == nil {
+				cfgData = loaded
+			}
+		}
+		raw, jErr := formatShowProposalJSON(prop, prev, cfgData)
+		if jErr != nil {
+			fmt.Fprintf(stderr, "%s show-proposal error: %s\n", prog, core.FormatSafeError(jErr))
+			return 1
+		}
+		fmt.Fprintln(stdout, string(raw))
+		return 0
 	}
 	fmt.Fprintf(stdout, "ID:       %s\n", core.SanitizeText(prop.ID))
 	fmt.Fprintf(stdout, "Status:   %s\n", core.SanitizeText(core.UIStatusLabel(prop.State, prev.Drift)))

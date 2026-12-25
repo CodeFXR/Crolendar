@@ -576,7 +576,17 @@ func renderSettingsView(m Model, availWidth, bodyHeight int) string {
 				}
 			}
 			if r.key == "toggle:mcp_cron_title_mode" {
-				out = append(out, "", mutedTextStyle.PaddingLeft(2).Bold(true).Render("Appearance & Job Overrides"))
+				caLine := "Central signed approval: disabled (local TTY approval only; configure via `crolendar-inbox central-approval enable --pubkey ...`)"
+				if m.app.CentralApproval.Enabled {
+					caLine = fmt.Sprintf("Central signed approval: enabled (host=%s, pinned=%s)",
+						core.SanitizeText(m.app.CentralApproval.SubjectHostID),
+						core.SanitizeText(m.app.CentralApproval.PinnedApproverKeyFP))
+				}
+				out = append(out,
+					mutedTextStyle.PaddingLeft(2).Render(truncateWidth(caLine, maxLineWidth)),
+					"",
+					mutedTextStyle.PaddingLeft(2).Bold(true).Render("Appearance & Job Overrides"),
+				)
 			}
 			return out
 

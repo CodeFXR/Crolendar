@@ -1043,6 +1043,9 @@ func renderInboxView(m Model, width, height int) string {
 		appendWrappedStyled(&detailLines, "  crolendar-inbox show-proposal "+core.SanitizeText(it.ID), lipgloss.NewStyle().Foreground(softWhite).Bold(true), innerW)
 		appendWrappedStyled(&detailLines, "  crolendar-inbox approve --hash <hash-from-show-proposal> "+core.SanitizeText(it.ID), lipgloss.NewStyle().Foreground(softWhite).Bold(true), innerW)
 		detailLines = append(detailLines, "")
+		appendWrappedPlain(&detailLines, "Or, if signed central approval is enabled on this subject host (off by default):", innerW)
+		appendWrappedStyled(&detailLines, "  crolendar approve-remote --host "+host+" "+core.SanitizeText(it.ID), lipgloss.NewStyle().Foreground(softWhite).Bold(true), innerW)
+		detailLines = append(detailLines, "")
 		appendWrappedStyled(&detailLines, "Updated when you reload (press [r]); Crolendar runs no daemon.", mutedTextStyle, innerW)
 
 		availRows := height - len(lines) - 2

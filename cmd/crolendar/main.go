@@ -104,7 +104,11 @@ func run() (exitCode int) {
 			return runSkillSubcommand(os.Args[2:])
 		case "events":
 			return runEventsSubcommand(os.Args[2:])
-		case "proposals", "propose", "show-proposal", "set-k8s-output", "approve", "reject", "withdraw", "remove-export", "audit":
+		case "signing-key":
+			return runSigningKeySubcommand(os.Args[2:])
+		case "approve-remote":
+			return runApproveRemoteSubcommand(os.Args[2:])
+		case "proposals", "propose", "show-proposal", "set-k8s-output", "approve", "approve-signed", "central-approval", "reject", "withdraw", "remove-export", "audit":
 			return runProposalSubcommand(os.Args[1], os.Args[2:])
 		}
 	}

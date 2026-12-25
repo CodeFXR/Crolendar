@@ -20,9 +20,11 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  crolendar-inbox --version")
 	fmt.Fprintln(w, "  crolendar-inbox proposals [--proposals <path>]")
 	fmt.Fprintln(w, "  crolendar-inbox propose --title <t> --command <cmd> --schedule <expr> --target <systemd|crontab|k8s_yaml> [flags]")
-	fmt.Fprintln(w, "  crolendar-inbox show-proposal [--proposals <path>] <proposal-id>")
+	fmt.Fprintln(w, "  crolendar-inbox show-proposal [--proposals <path>] [--json] <proposal-id>")
 	fmt.Fprintln(w, "  crolendar-inbox set-k8s-output [--proposals <path>] <proposal-id> <output-file-path>")
 	fmt.Fprintln(w, "  crolendar-inbox approve --hash <sha256> [--k8s-output <path>] [--force-drift] <proposal-id>")
+	fmt.Fprintln(w, "  crolendar-inbox approve-signed [--proposals <path>] [--config <path>] [--file <path|->]")
+	fmt.Fprintln(w, "  crolendar-inbox central-approval status|enable|rotate|disable [--config <path>] [--pubkey <ed25519:...>]")
 	fmt.Fprintln(w, "  crolendar-inbox reject [--reason <text>] <proposal-id>")
 	fmt.Fprintln(w, "  crolendar-inbox withdraw <proposal-id>")
 	fmt.Fprintln(w, "  crolendar-inbox remove-export [--force-drift] <proposal-id>")
@@ -53,7 +55,7 @@ func runWithOptions(args []string, opts proposalcli.IOOptions) int {
 		}
 		fmt.Fprintf(opts.Stdout, "crolendar-inbox %s\n", core.ResolveVersion(version))
 		return 0
-	case "proposals", "propose", "show-proposal", "set-k8s-output", "approve", "reject", "withdraw", "remove-export", "audit":
+	case "proposals", "propose", "show-proposal", "set-k8s-output", "approve", "approve-signed", "central-approval", "reject", "withdraw", "remove-export", "audit":
 		ctx, stop := core.NotifyShutdownContext(context.Background())
 		defer stop()
 		return proposalcli.RunSubcommandWithOptions(ctx, "crolendar-inbox", args[0], args[1:], opts)
