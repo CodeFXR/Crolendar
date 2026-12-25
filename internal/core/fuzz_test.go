@@ -73,6 +73,8 @@ func FuzzParseSystemdOnCalendar(f *testing.F) {
 		"",
 		"invalid calendar expr",
 		"9999-99-99 99:99:99",
+		"*-*-* 03:00:00 ghp_FuzzFakeTZ1234",
+		"*-*-* 03:00:00 Mars/Olympus",
 	}
 	for _, s := range seeds {
 		f.Add(s)
@@ -92,6 +94,7 @@ func FuzzDecodeDumpEnvelope(f *testing.F) {
 	seeds := [][]byte{
 		[]byte(`{"schema_version":1,"host_timezone":"UTC","jobs":[]}`),
 		[]byte(`{"schema_version":1,"host_timezone":"UTC","jobs":[{"schema_version":1,"id":"j1","source":"cron","title":"t","schedule":{"kind":"cron","cron_expr":"0 1 * * *","timezone":"UTC"}}]}`),
+		[]byte(`{"schema_version":1,"host_timezone":"UTC","jobs":[{"schema_version":1,"id":"j2","source":"systemd","title":"a.timer","schedule":{"kind":"calendar","calendars":["*-*-* 03:00:00 ghp_FuzzFakeTZ1234"]}}]}`),
 		[]byte(`{"schema_version":1,"Schema_Version":2,"jobs":[]}`),
 		[]byte(`{"schema_version":2,"jobs":[]}`),
 		[]byte(`{"schema_version":1,"jobs":[],"extra":true}`),

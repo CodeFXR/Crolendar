@@ -611,3 +611,71 @@ func TestProviderLoaderDisambiguatesDuplicateNames(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase5_3B_M5R1_LocalScheduleValidateAndSystemdUnknownTZSkip(t *testing.T) {
+	// 1. Local Schedule.Validate rejects fake/unknown TZ in Calendars with zero canary echo.
+	bad := Schedule{
+		Kind:      ScheduleCalendar,
+		Calendars: []string{"*-*-* 03:00:00 ghp_LocalFakeTZCanary999"},
+	}
+	if _, err := bad.Validate(); err == nil {
+		t.Fatal("M-5-R1: expected Schedule.Validate to reject unloadable calendar TZ")
+	} else if strings.Contains(err.Error(), "LocalFakeTZCanary999") {
+		t.Fatalf("M-5-R1: Schedule.Validate error echoed canary: %v", err)
+	}
+
+	// 2. Local honest calendar specs across all declared valid TZ forms pass Validate cleanly.
+	honestSpecs := []string{
+		"*-*-* 03:00:00 America/New_York",
+		"*-*-* 04:00:00 UTC",
+		"*-*-* 05:00:00 Local",
+		"*-*-* 06:00:00 Etc/GMT+5",
+		"*-*-* 07:00:00 Etc/GMT-2",
+		"*-*-* 08:00:00",
+		"daily",
+		"weekly UTC",
+		"Mon *-*-* 09:30:00",
+	}
+	valid, err := (Schedule{Kind: ScheduleCalendar, Calendars: honestSpecs}).Validate()
+	if err != nil {
+		t.Fatalf("M-5-R1 honest local calendars rejected: %v", err)
+	}
+	if len(valid.Calendars) != len(honestSpecs) {
+		t.Fatalf("M-5-R1 honest local calendars count=%d want=%d", len(valid.Calendars), len(honestSpecs))
+	}
+
+	// 3. Local buildSystemdJobSpec skips an unknown-TZ OnCalendar rule with an honest warning
+	//    so crolendar-core --dump still serializes the JobSpec cleanly without failing MarshalJSON.
+	nextUSec := time.Date(2026, time.June, 15, 3, 0, 0, 0, time.UTC).UnixMicro()
+	job, warns := buildSystemdJobSpec(
+		"user",
+		systemdListTimerEntry{Unit: "typo-tz.timer", Next: &nextUSec},
+		systemdUnitProps{
+			ActiveState:    "active",
+			Unit:           "typo-tz.service",
+			TimersCalendar: []string{"*-*-* 03:00:00 ghp_LocalSysdTZCanary888"},
+		},
+		false,
+	)
+	if len(warns) == 0 || !strings.Contains(strings.Join(warns, "\n"), "unknown timezone") {
+		t.Fatalf("M-5-R1: expected honest unknown-timezone warning from buildSystemdJobSpec, got %v", warns)
+	}
+	if strings.Contains(strings.Join(warns, "\n"), "LocalSysdTZCanary888") {
+		t.Fatalf("M-5-R1: buildSystemdJobSpec warning echoed secret TZ token: %v", warns)
+	}
+	if len(job.Schedule.Calendars) != 0 {
+		t.Fatalf("M-5-R1: unknown-TZ rule must not remain in Schedule.Calendars: %+v", job.Schedule)
+	}
+	if _, err := json.Marshal(job); err != nil {
+		t.Fatalf("M-5-R1: degraded local systemd job must still MarshalJSON cleanly: %v", err)
+	}
+
+	// 4. Non-hex Color rejected at JobSpec decode with zero canary echo.
+	badColorJSON := `{"schema_version":1,"id":"j1","source":"systemd","title":"a.timer","color":"ghp_ColorCanary777","schedule":{"kind":"none"}}`
+	var parsed JobSpec
+	if err := json.Unmarshal([]byte(badColorJSON), &parsed); err == nil {
+		t.Fatal("M-5-R1/Low: expected JobSpec.UnmarshalJSON to reject non-hex Color")
+	} else if strings.Contains(err.Error(), "ColorCanary777") {
+		t.Fatalf("M-5-R1/Low: Color validation error echoed canary: %v", err)
+	}
+}

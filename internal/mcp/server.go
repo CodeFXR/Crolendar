@@ -1109,7 +1109,11 @@ func sanitizeJobSpecForMCP(j core.JobSpec, cronTitleMode string) (core.JobSpec, 
 	j.Namespace = truncateBytes(core.SanitizeText(j.Namespace), 256)
 	j.RawSchedule = truncateBytes(j.RawSchedule, 1024)
 	j.TimeZone = truncateBytes(core.SanitizeText(j.TimeZone), 128)
-	j.Color = truncateBytes(core.SanitizeText(j.Color), 32)
+	if hex, ok := core.NormalizeHexColor(j.Color); ok {
+		j.Color = hex
+	} else {
+		j.Color = ""
+	}
 	return j, true
 }
 

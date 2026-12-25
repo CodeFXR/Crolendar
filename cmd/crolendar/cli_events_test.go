@@ -491,3 +491,62 @@ func TestPhase5_3B_M2R_EventsCLIEmbeddedSecretScan(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase5_3B_M5R1_EventsCLIStructuredCalendarFakeTZ(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell ssh stub is unix-specific")
+	}
+	workDir := t.TempDir()
+	dumpPayload := `{"schema_version":1,"host_timezone":"UTC","statuses":[{"name":"systemd","count":1}],"jobs":[` +
+		`{"schema_version":1,"id":"user:ev-fake.timer","source":"systemd","owner":"user","title":"ev-fake.timer",` +
+		`"target_unit":"ev-fake.service","raw_schedule":"daily","schedule_label":"user · daily",` +
+		`"schedule":{"kind":"calendar","calendars":["*-*-* 03:00:00 ghp_M5R1EvCalCanary666"]}}]}`
+	dumpFile := filepath.Join(workDir, "m5r1_events_dump.json")
+	if err := os.WriteFile(dumpFile, []byte(dumpPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(fmt.Sprintf("#!/bin/sh\ncat %q\n", dumpFile)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfgPath := filepath.Join(workDir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{
+		MCPCronTitleMode: core.MCPCronTitleProgram,
+		Hosts:            []core.HostConfig{{Target: "m5r1-ev-host"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	rc := runEventsSubcommandIO(context.Background(), []string{
+		"--json", "--config", cfgPath,
+		"--proposals", filepath.Join(workDir, "proposals.json"),
+		"--jobs", filepath.Join(workDir, "jobs.json"),
+		"--launchd", "off",
+	}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("events --json failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	combined := stdout.String() + stderr.String()
+	if strings.Contains(combined, "M5R1EvCalCanary666") {
+		t.Fatalf("M-5-R1 CLI events leaked structured calendar canary:\n%s", combined)
+	}
+	var res core.EventStreamResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("parse events json: %v\n%s", err, stdout.String())
+	}
+	foundHostErr := false
+	for _, sh := range res.SourceHealth {
+		if sh.Source == "ssh:m5r1-ev-host" && sh.Status == "error" {
+			foundHostErr = true
+		}
+	}
+	if !foundHostErr {
+		t.Fatalf("M-5-R1 CLI events: expected source_health error for rejected ssh:m5r1-ev-host, got %+v", res.SourceHealth)
+	}
+}

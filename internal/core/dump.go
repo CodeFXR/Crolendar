@@ -413,7 +413,7 @@ func checkJSONValueUniqueKeys(dec *json.Decoder, depth, maxDepth int) error {
 			// case-folded uniqueness to block "schema_version" vs "Schema_Version" smuggling.
 			foldKey := strings.ToLower(key)
 			if _, dup := seen[foldKey]; dup {
-				return fmt.Errorf("duplicate JSON key %q", SanitizeText(key))
+				return errors.New("duplicate JSON key")
 			}
 			seen[foldKey] = struct{}{}
 			if err := checkJSONValueUniqueKeys(dec, depth+1, maxDepth); err != nil {

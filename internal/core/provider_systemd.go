@@ -791,11 +791,12 @@ func buildSystemdJobSpec(scope string, entry systemdListTimerEntry, pr systemdUn
 	var parsedLabels []string
 	for _, rawExpr := range pr.TimersCalendar {
 		rule, warn, err := parseSystemdCalendarRule(rawExpr)
-		if warn != "" {
-			warnings = append(warnings, fmt.Sprintf("%s:%s: %s", scope, sanitizeText(entry.Unit), warn))
-		}
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("%s:%s: unparseable OnCalendar %q (%v)", scope, sanitizeText(entry.Unit), sanitizeText(rawExpr), err))
+			warnings = append(warnings, fmt.Sprintf("%s:%s: unparseable OnCalendar (%v)", scope, sanitizeText(entry.Unit), err))
+			continue
+		}
+		if warn != "" {
+			warnings = append(warnings, fmt.Sprintf("%s:%s: skipped OnCalendar with %s", scope, sanitizeText(entry.Unit), warn))
 			continue
 		}
 		validExprs = append(validExprs, strings.TrimSpace(rawExpr))

@@ -2715,3 +2715,196 @@ func TestPhase5_3B_M2R_EmbeddedSecretSegmentScanAcrossWarningsLocalAndRemote(t *
 		t.Fatalf("M-2-R full mode should expose sanitized remote title as declared, got: %+v", listFull.Jobs)
 	}
 }
+
+func TestPhase5_3B_M5R1_StructuredCalendarsAndSiblingFieldsRejectFakeTZAndPreserveHonestForms(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell ssh stub is unix-specific")
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: core.MCPCronTitleProgram}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, time.June, 14, 10, 0, 0, 0, time.UTC)
+
+	// Four hostile remote wire dumps testing structured Schedule.Calendars fake-TZ
+	// AND sibling structured fields (Schedule.TimeZone, Schedule.CronExpr, JobSpec.Color).
+	hostilePayloads := map[string]struct {
+		payload string
+		canary  string
+	}{
+		"cal-tz-host": {
+			canary: "M5R1CalTZCanary111",
+			payload: `{"schema_version":1,"host_timezone":"UTC","statuses":[{"name":"systemd","count":1}],"jobs":[` +
+				`{"schema_version":1,"id":"user:fake-cal.timer","source":"systemd","owner":"user","title":"fake-cal.timer",` +
+				`"target_unit":"fake-cal.service","raw_schedule":"daily","schedule_label":"user · daily",` +
+				`"raw_source_ref":"user:fake-cal.timer","color":"#0F766E",` +
+				`"schedule":{"kind":"calendar","calendars":["*-*-* 03:00:00 ghp_M5R1CalTZCanary111"]}}]}`,
+		},
+		"sched-tz-host": {
+			canary: "M5R1SchedTZCanary222",
+			payload: `{"schema_version":1,"host_timezone":"UTC","statuses":[{"name":"systemd","count":1}],"jobs":[` +
+				`{"schema_version":1,"id":"user:fake-tz.timer","source":"systemd","owner":"user","title":"fake-tz.timer",` +
+				`"schedule":{"kind":"calendar","calendars":["*-*-* 03:00:00"],"timezone":"ghp_M5R1SchedTZCanary222"}}]}`,
+		},
+		"cron-expr-host": {
+			canary: "M5R1CronCanary333",
+			payload: `{"schema_version":1,"host_timezone":"UTC","statuses":[{"name":"cron","count":1}],"jobs":[` +
+				`{"schema_version":1,"id":"cron-1","source":"cron","owner":"cron","title":"/usr/bin/true",` +
+				`"schedule":{"kind":"cron","cron_expr":"ghp_M5R1CronCanary333 * * * *","timezone":"UTC"}}]}`,
+		},
+		"color-host": {
+			canary: "M5R1ColorCanary444",
+			payload: `{"schema_version":1,"host_timezone":"UTC","statuses":[{"name":"systemd","count":1}],"jobs":[` +
+				`{"schema_version":1,"id":"user:fake-color.timer","source":"systemd","owner":"user","title":"fake-color.timer",` +
+				`"target_unit":"fake-color.service","raw_schedule":"daily","schedule_label":"user · daily",` +
+				`"color":"ghp_M5R1ColorCanary444","schedule":{"kind":"calendar","calendars":["daily"]}}]}`,
+		},
+	}
+
+	// Honest remote wire dump with real provider-emitted calendar specs across all valid TZ forms + launchd.
+	honestDump := `{"schema_version":1,"host_timezone":"UTC","statuses":[{"name":"systemd","count":5},{"name":"launchd","count":1}],"jobs":[` +
+		`{"schema_version":1,"id":"user:iana.timer","source":"systemd","owner":"user","title":"iana.timer","target_unit":"iana.service","raw_schedule":"*-*-* 03:00:00 America/New_York","schedule_label":"user · *-*-* 03:00:00 America/New_York","raw_source_ref":"user:iana.timer","color":"#0F766E","schedule":{"kind":"calendar","calendars":["*-*-* 03:00:00 America/New_York"]}},` +
+		`{"schema_version":1,"id":"user:utc.timer","source":"systemd","owner":"user","title":"utc.timer","target_unit":"utc.service","raw_schedule":"*-*-* 04:00:00 UTC","schedule_label":"user · *-*-* 04:00:00 UTC","raw_source_ref":"user:utc.timer","color":"#0F766E","schedule":{"kind":"calendar","calendars":["*-*-* 04:00:00 UTC"]}},` +
+		`{"schema_version":1,"id":"user:local.timer","source":"systemd","owner":"user","title":"local.timer","target_unit":"local.service","raw_schedule":"*-*-* 05:00:00 Local","schedule_label":"user · *-*-* 05:00:00 Local","raw_source_ref":"user:local.timer","color":"#0F766E","schedule":{"kind":"calendar","calendars":["*-*-* 05:00:00 Local"]}},` +
+		`{"schema_version":1,"id":"user:offset.timer","source":"systemd","owner":"user","title":"offset.timer","target_unit":"offset.service","raw_schedule":"*-*-* 06:00:00 Etc/GMT+5; *-*-* 07:00:00 Etc/GMT-2","schedule_label":"user · *-*-* 06:00:00 Etc/GMT+5 (+1)","raw_source_ref":"user:offset.timer","color":"#0F766E","schedule":{"kind":"calendar","calendars":["*-*-* 06:00:00 Etc/GMT+5","*-*-* 07:00:00 Etc/GMT-2"]}},` +
+		`{"schema_version":1,"id":"user:shorthand.timer","source":"systemd","owner":"user","title":"shorthand.timer","target_unit":"shorthand.service","raw_schedule":"daily; weekly UTC","schedule_label":"user · daily (+1)","raw_source_ref":"user:shorthand.timer","color":"#0F766E","schedule":{"kind":"calendar","calendars":["daily","weekly UTC","*-*-* 08:00:00"]}},` +
+		`{"schema_version":1,"id":"user-agent:com.example.cal","source":"launchd","owner":"user-agent","title":"com.example.cal","raw_schedule":"Mon *-*-* 09:30:00","schedule_label":"user-agent · Mon *-*-* 09:30:00","raw_source_ref":"user-agent:com.example.cal.plist","color":"#0891B2","history_not_covered":true,"schedule":{"kind":"calendar","calendars":["Mon *-*-* 09:30:00"]}}` +
+		`]}`
+
+	dumpDir := filepath.Join(dir, "dumps")
+	if err := os.MkdirAll(dumpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for host, hp := range hostilePayloads {
+		if err := os.WriteFile(filepath.Join(dumpDir, host+".json"), []byte(hp.payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dumpDir, "honest-cal-host.json"), []byte(honestDump), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Stub ssh inspects the target host argument right after "--" and serves its matching dump file.
+	sshScript := fmt.Sprintf(`#!/bin/sh
+host=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift
+    host="$1"
+    break
+  fi
+  shift
+done
+cat %q/"$host".json
+`, dumpDir)
+	if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(sshScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	hosts := []string{"cal-tz-host", "sched-tz-host", "cron-expr-host", "color-host", "honest-cal-host"}
+	providers := make([]core.JobProvider, 0, len(hosts))
+	for _, h := range hosts {
+		sp, err := core.NewSSHProvider(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		providers = append(providers, sp)
+	}
+
+	loader := core.NewProviderLoaderWithHistory(
+		providers,
+		phase5StubHistory{summary: core.HistorySummary{Availability: core.HistoryUnavailable}},
+	)
+	srv := NewServer(Options{
+		Version:    "0.3.0-test",
+		Loader:     loader,
+		ConfigPath: cfgPath,
+		NowFn:      func() time.Time { return now },
+	})
+	sess, cleanup := connectInMemory(t, srv)
+	defer cleanup()
+
+	listOut := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{})
+	srcOut := callToolJSON[ListSourcesOutput](t, sess, "list_sources", map[string]any{})
+	nextOut := callToolJSON[NextRunsOutput](t, sess, "next_runs", map[string]any{})
+	evOut := callToolJSON[ListEventsOutput](t, sess, "list_events", map[string]any{})
+	histOut := callToolJSON[GetRunHistoryOutput](t, sess, "get_run_history", map[string]any{})
+
+	rawAll, _ := json.Marshal(map[string]any{
+		"list": listOut, "sources": srcOut, "next": nextOut, "events": evOut, "history": histOut,
+	})
+	for host, hp := range hostilePayloads {
+		if strings.Contains(string(rawAll), hp.canary) {
+			t.Fatalf("M-5-R1: structured canary %q from %s leaked into MCP program output:\n%s", hp.canary, host, string(rawAll))
+		}
+		oracle := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{"text": hp.canary})
+		if oracle.TotalMatched != 0 {
+			t.Fatalf("M-5-R1: list_jobs text oracle matched structured canary %q", hp.canary)
+		}
+	}
+	// Option A: every hostile dump fails validation at decode, surfaces honest error/warning with partial=true, and admits zero jobs.
+	if !listOut.Partial {
+		t.Fatalf("M-5-R1: expected partial=true when hostile remote dumps fail validation")
+	}
+	for _, j := range listOut.Jobs {
+		if j.Source != "ssh:honest-cal-host" {
+			t.Fatalf("M-5-R1: hostile remote job must be rejected at decode, got %+v", j)
+		}
+	}
+	errSources := make(map[string]string)
+	for _, s := range srcOut.Sources {
+		if s.Status == "error" {
+			errSources[s.Name] = s.Error
+		}
+	}
+	for host := range hostilePayloads {
+		if errSources["ssh:"+host] == "" {
+			t.Fatalf("M-5-R1: expected honest error status for rejected host ssh:%s, got sources=%+v", host, srcOut.Sources)
+		}
+	}
+
+	// Honest-path regressions in program mode AND scrubbed mode.
+	for _, mode := range []string{core.MCPCronTitleProgram, core.MCPCronTitleScrubbed} {
+		if err := core.SaveConfigFull(cfgPath, core.ConfigData{MCPCronTitleMode: mode}); err != nil {
+			t.Fatal(err)
+		}
+		honestList := callToolJSON[ListJobsOutput](t, sess, "list_jobs", map[string]any{"source": "ssh:honest-cal-host"})
+		if len(honestList.Jobs) != 6 {
+			t.Fatalf("M-5-R1 mode=%s honest regression: expected 6 honest remote calendar jobs, got %d", mode, len(honestList.Jobs))
+		}
+		byID := make(map[string]core.JobSpec, len(honestList.Jobs))
+		for _, j := range honestList.Jobs {
+			byID[j.ID] = j
+		}
+		wantCals := map[string][]string{
+			"systemd:user:iana.timer":            {"*-*-* 03:00:00 America/New_York"},
+			"systemd:user:utc.timer":             {"*-*-* 04:00:00 UTC"},
+			"systemd:user:local.timer":           {"*-*-* 05:00:00 Local"},
+			"systemd:user:offset.timer":          {"*-*-* 06:00:00 Etc/GMT+5", "*-*-* 07:00:00 Etc/GMT-2"},
+			"systemd:user:shorthand.timer":       {"daily", "weekly UTC", "*-*-* 08:00:00"},
+			"launchd:user-agent:com.example.cal": {"Mon *-*-* 09:30:00"},
+		}
+		for id, want := range wantCals {
+			got, ok := byID[id]
+			if !ok || len(got.Schedule.Calendars) != len(want) {
+				t.Fatalf("M-5-R1 mode=%s honest regression for %s: got ok=%v cals=%v want=%v", mode, id, ok, got.Schedule.Calendars, want)
+			}
+			for i := range want {
+				if got.Schedule.Calendars[i] != want[i] {
+					t.Fatalf("M-5-R1 mode=%s honest regression for %s[%d]: got %q want %q", mode, id, i, got.Schedule.Calendars[i], want[i])
+				}
+			}
+		}
+		expl := callToolJSON[ExplainJobOutput](t, sess, "explain_job", map[string]any{"source": "ssh:honest-cal-host", "id": "systemd:user:iana.timer"})
+		if expl.Schedule.RawExpression != "*-*-* 03:00:00 America/New_York" || len(expl.NextRuns) == 0 {
+			t.Fatalf("M-5-R1 mode=%s honest explain_job failed: %+v", mode, expl)
+		}
+	}
+}

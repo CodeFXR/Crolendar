@@ -229,6 +229,11 @@ func validateJobSpecFields(id, source, title, alias, owner, rawSched, rawRef, sc
 	if _, _, err := validateTimeZone(tz); err != nil {
 		return fmt.Errorf("invalid job_spec timezone: %w", err)
 	}
+	if color != "" {
+		if _, ok := normalizeHexColor(color); !ok {
+			return errors.New("invalid job_spec color (must be #RGB or #RRGGBB)")
+		}
+	}
 	return nil
 }
 
@@ -384,7 +389,7 @@ func validateJobSpecK8sFields(ns, policy string, deadline *int64, suspended bool
 	switch policy {
 	case "", "Allow", "Forbid", "Replace":
 	default:
-		return fmt.Errorf("invalid job_spec concurrency_policy %q", SanitizeText(policy))
+		return errors.New("invalid job_spec concurrency_policy")
 	}
 	if deadline != nil && *deadline < 0 {
 		return errors.New("job_spec starting_deadline_seconds must be non-negative")

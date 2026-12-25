@@ -238,7 +238,7 @@ func validateTimeZone(raw string) (string, *time.Location, error) {
 	}
 	tz := SanitizeText(raw)
 	if tz == "" || tz != strings.TrimSpace(raw) {
-		return "", nil, fmt.Errorf("invalid timezone %q", tz)
+		return "", nil, errors.New("invalid timezone")
 	}
 	if tz == "UTC" {
 		return "UTC", time.UTC, nil
@@ -248,7 +248,7 @@ func validateTimeZone(raw string) (string, *time.Location, error) {
 	}
 	loc, err := loadCachedLocation(tz)
 	if err != nil {
-		return "", nil, fmt.Errorf("unknown timezone %q", tz)
+		return "", nil, errors.New("unknown timezone")
 	}
 	return tz, loc, nil
 }
@@ -285,9 +285,12 @@ func (s Schedule) Validate() (Schedule, error) {
 		if s.CronExpr != "" {
 			return Schedule{}, errors.New("schedule kind 'calendar' must not include cron_expr")
 		}
-		compiled, _, err := NewCalendarSchedule(s.Calendars, s.Instants)
+		compiled, warns, err := NewCalendarSchedule(s.Calendars, s.Instants)
 		if err != nil {
 			return Schedule{}, fmt.Errorf("invalid calendar schedule: %w", err)
+		}
+		if len(warns) > 0 {
+			return Schedule{}, errors.New("invalid calendar schedule: unknown or unloadable timezone")
 		}
 		if tz != "" {
 			compiled.TimeZone = tz
@@ -308,7 +311,7 @@ func (s Schedule) Validate() (Schedule, error) {
 		}
 		return compiled, nil
 	default:
-		return Schedule{}, fmt.Errorf("unknown schedule kind %q", s.Kind)
+		return Schedule{}, errors.New("unknown schedule kind")
 	}
 }
 
@@ -410,7 +413,7 @@ func (s Schedule) resolvedRules() []calendarRule {
 			return []calendarRule{rule}
 		}
 	case ScheduleCalendar:
-		if compiled, _, err := NewCalendarSchedule(s.Calendars, s.Instants); err == nil {
+		if compiled, warns, err := NewCalendarSchedule(s.Calendars, s.Instants); err == nil && len(warns) == 0 {
 			return compiled.rules
 		}
 	}
@@ -1287,7 +1290,7 @@ func parseCronField(field string, minVal, maxVal int, names map[string]int, isDO
 		if hasStep {
 			slashParts := strings.Split(part, "/")
 			if len(slashParts) != 2 || slashParts[0] == "" || slashParts[1] == "" {
-				return 0, fmt.Errorf("invalid step %q", part)
+				return 0, errors.New("invalid step")
 			}
 			maxStep := maxVal - minVal + 1
 			if isDOW {
@@ -1295,7 +1298,7 @@ func parseCronField(field string, minVal, maxVal int, names map[string]int, isDO
 			}
 			s, err := strconv.Atoi(slashParts[1])
 			if err != nil || s <= 0 || s > maxStep {
-				return 0, fmt.Errorf("invalid step %q", part)
+				return 0, errors.New("invalid step")
 			}
 			step = s
 			rangePart = slashParts[0]
@@ -1311,7 +1314,7 @@ func parseCronField(field string, minVal, maxVal int, names map[string]int, isDO
 		} else if strings.Contains(rangePart, "-") {
 			bounds := strings.Split(rangePart, "-")
 			if len(bounds) != 2 || bounds[0] == "" || bounds[1] == "" {
-				return 0, fmt.Errorf("invalid range %q", rangePart)
+				return 0, errors.New("invalid range")
 			}
 			a, err := parseCronAtom(bounds[0], minVal, maxVal, names)
 			if err != nil {
@@ -1325,7 +1328,7 @@ func parseCronField(field string, minVal, maxVal int, names map[string]int, isDO
 				b = 7
 			}
 			if a > b {
-				return 0, fmt.Errorf("inverted range %q", rangePart)
+				return 0, errors.New("inverted range")
 			}
 			startVal = a
 			endVal = b
@@ -1370,7 +1373,7 @@ func parseCronAtom(raw string, minVal, maxVal int, names map[string]int) (int, e
 	}
 	v, err := strconv.Atoi(raw)
 	if err != nil || v < minVal || v > maxVal {
-		return 0, fmt.Errorf("value %q out of bounds [%d..%d]", raw, minVal, maxVal)
+		return 0, fmt.Errorf("value out of bounds [%d..%d]", minVal, maxVal)
 	}
 	return v, nil
 }
@@ -1408,7 +1411,7 @@ func parseSystemdCalendarRule(raw string) (calendarRule, string, error) {
 
 	if expanded, ok := systemdShorthands[strings.ToLower(fields[0])]; ok {
 		if len(fields) > 2 {
-			return calendarRule{}, "", fmt.Errorf("unexpected tokens after shorthand %q", fields[0])
+			return calendarRule{}, "", errors.New("unexpected tokens after calendar shorthand")
 		}
 		expFields := strings.Fields(expanded)
 		if len(fields) == 2 {
@@ -1481,15 +1484,15 @@ func parseSystemdCalendarRule(raw string) (calendarRule, string, error) {
 			rule.tzName = tzTok
 		} else {
 			if !isPlausibleTimezoneToken(tzTok) {
-				return calendarRule{}, "", fmt.Errorf("invalid timezone or trailing token %q", tzTok)
+				return calendarRule{}, "", errors.New("invalid timezone or trailing token")
 			}
-			warn = fmt.Sprintf("unknown timezone %q; falling back to local time", sanitizeText(tzTok))
+			warn = "unknown timezone; falling back to local time"
 			rule.loc = time.Local
 		}
 	}
 
 	if idx != len(fields) {
-		return calendarRule{}, "", fmt.Errorf("unexpected trailing token %q", fields[idx])
+		return calendarRule{}, "", errors.New("unexpected trailing token")
 	}
 
 	return rule, warn, nil
