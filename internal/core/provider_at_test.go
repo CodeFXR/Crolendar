@@ -288,10 +288,74 @@ func TestPhase5_3A_AtProviderRealSubprocessTruncationAndNeverInvokesAtC(t *testi
 	}
 }
 
+func TestFreeBSD_AtqHeaderUnixDateDoneQueueAndSecretOwner(t *testing.T) {
+	const ownerCanary = "ghp_FreeBSDAtOwner123456"
+	sample := strings.Join([]string{
+		"Date\t\t\t\tOwner\t\tQueue\tJob#",
+		"Fri Dec 25 16:00:00 UTC 2026\troot\t\tc\t1",
+		"Fri Dec 25 16:05:00 UTC 2026\toperator\tc(done)\t2",
+		"Fri Dec 25 16:10:00 UTC 2026\t???\t\ta\t3",
+		"19:00:00 2026-12-25\tdeploy\tE\t4",
+		"Fri Dec 25 16:15:00 UTC 2026\tcom.example." + ownerCanary + "\tc\t5",
+		// Mismatched weekday (2026-12-25 is Friday, not Monday) must be rejected:
+		"Mon Dec 25 16:20:00 UTC 2026\troot\t\tc\t6",
+	}, "\n")
+
+	p := NewAtProvider()
+	p.locFn = func() *time.Location { return time.UTC }
+	p.runCmd = func(ctx context.Context) (string, bool, error) {
+		return sample, false, nil
+	}
+	res, err := p.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("FreeBSD AtProvider.ListJobs failed: %v", err)
+	}
+	if len(res.Jobs) != 5 {
+		t.Fatalf("expected 5 parsed FreeBSD atq jobs, got %d (warns=%v, jobs=%+v)", len(res.Jobs), res.Warnings, res.Jobs)
+	}
+	if res.SkippedCount != 1 {
+		t.Fatalf("expected SkippedCount=1 (mismatched weekday only, header skipped cleanly), got %d (warns=%v)", res.SkippedCount, res.Warnings)
+	}
+
+	byID := make(map[string]JobSpec, len(res.Jobs))
+	for _, j := range res.Jobs {
+		byID[j.ID] = j
+	}
+	j1 := byID["at:1"]
+	if j1.Schedule.Kind != ScheduleOnce || j1.NextRun == nil || !j1.NextRun.Equal(time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)) {
+		t.Fatalf("at:1 unexpected schedule: %+v", j1)
+	}
+	if j1.Owner != "root" || j1.Title != "at job #1 (queue c)" {
+		t.Fatalf("at:1 unexpected metadata: %+v", j1)
+	}
+
+	// Done job must NOT be armed (ScheduleNone, NextRun == nil).
+	j2 := byID["at:2"]
+	if j2.Schedule.Kind != ScheduleNone || j2.NextRun != nil || j2.Title != "at job #2 (done)" || j2.ScheduleLabel != "at · done 2026-12-25 16:05 (queue c)" {
+		t.Fatalf("at:2 done job must not be armed: %+v", j2)
+	}
+
+	// Unknown UID ("???") mapped cleanly to "unknown".
+	if byID["at:3"].Owner != "unknown" {
+		t.Fatalf("at:3 expected Owner=unknown, got %q", byID["at:3"].Owner)
+	}
+	// Compact BSD format.
+	if byID["at:4"].NextRun == nil || !byID["at:4"].NextRun.Equal(time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC)) {
+		t.Fatalf("at:4 compact BSD format unexpected: %+v", byID["at:4"])
+	}
+	// Secret-shaped owner hashed.
+	j5 := byID["at:5"]
+	if strings.Contains(j5.Owner, ownerCanary) || !strings.HasPrefix(j5.Owner, "owner#") {
+		t.Fatalf("at:5 secret owner leaked or not hashed: %q", j5.Owner)
+	}
+}
+
 func FuzzParseAtqOutput(f *testing.F) {
 	f.Add("42\tTue Dec 22 09:15:00 2026 a jvm\n")
 	f.Add("7\tWed Dec  2 14:30:05 2026 = root\n")
 	f.Add("108\t2026-12-23 08:00 b ops\n")
+	f.Add("Date\t\t\t\tOwner\t\tQueue\tJob#\nFri Dec 25 16:00:00 UTC 2026\troot\t\tc\t1\nFri Dec 25 16:05:00 UTC 2026\toperator\tc(done)\t2\n")
+	f.Add("19:00:00 2026-12-25\troot\tc\t87\n")
 	f.Add("bad\tline\n")
 	f.Fuzz(func(t *testing.T, input string) {
 		if len(input) > 64*1024 {

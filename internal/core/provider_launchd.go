@@ -462,6 +462,12 @@ func readLaunchdPlistFileAt(dirFile *os.File, name string) ([]byte, error) {
 	return data, nil
 }
 
+// formatPathStrippedError formats OS/parser errors without echoing raw
+// filesystem paths from *os.PathError / *os.LinkError (M-2).
+func formatPathStrippedError(err error) string {
+	return formatLaunchdPathSafeError(err)
+}
+
 // formatLaunchdPathSafeError formats OS/parser errors without echoing raw
 // filesystem paths from *os.PathError / *os.LinkError (M-2).
 func formatLaunchdPathSafeError(err error) string {

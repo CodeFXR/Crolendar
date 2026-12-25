@@ -1200,13 +1200,42 @@ var cronDOWNames = map[string]int{
 }
 
 var cronMacros = map[string]string{
-	"@yearly":   "0 0 1 1 *",
-	"@annually": "0 0 1 1 *",
-	"@monthly":  "0 0 1 * *",
-	"@weekly":   "0 0 * * 0",
-	"@daily":    "0 0 * * *",
-	"@midnight": "0 0 * * *",
-	"@hourly":   "0 * * * *",
+	"@yearly":       "0 0 1 1 *",
+	"@annually":     "0 0 1 1 *",
+	"@monthly":      "0 0 1 * *",
+	"@weekly":       "0 0 * * 0",
+	"@daily":        "0 0 * * *",
+	"@midnight":     "0 0 * * *",
+	"@hourly":       "0 * * * *",
+	"@every_minute": "* * * * *",
+}
+
+const maxFreeBSDCronIntervalSeconds = 31536000 // 365 days
+
+// ParseFreeBSDIntervalMacro parses FreeBSD crontab(5) post-completion interval
+// macros of the form "@<seconds>" (positive decimal integer 1..31536000).
+// Unlike standard cron expressions, "@<seconds>" fires N seconds after completion
+// of the previous invocation (non-overlapping), so it has no fixed wall-clock
+// calendar schedule.
+func ParseFreeBSDIntervalMacro(macro string) (int64, bool) {
+	s := strings.TrimSpace(macro)
+	if len(s) < 2 || s[0] != '@' {
+		return 0, false
+	}
+	digits := s[1:]
+	if len(digits) > 10 || digits[0] == '0' {
+		return 0, false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || v < 1 || v > maxFreeBSDCronIntervalSeconds {
+		return 0, false
+	}
+	return v, true
 }
 
 func parseCronRule(expr, tz string) (calendarRule, error) {
@@ -1216,6 +1245,25 @@ func parseCronRule(expr, tz string) (calendarRule, error) {
 	}
 	if len(expr) > maxCalendarExprLen {
 		return calendarRule{}, fmt.Errorf("cron expression exceeds %d-byte limit", maxCalendarExprLen)
+	}
+	if strings.EqualFold(expr, "@every_second") {
+		tzName, loc, err := validateTimeZone(tz)
+		if err != nil {
+			return calendarRule{}, err
+		}
+		return calendarRule{
+			mode:    matchVixieOR,
+			domWild: true,
+			dowWild: true,
+			month:   0x1FFE,                // bits 1..12
+			dom:     0xFFFFFFFE,            // bits 1..31
+			dow:     0x7F,                  // bits 0..6
+			hour:    0x00FFFFFF,            // bits 0..23
+			minute:  (uint64(1) << 60) - 1, // bits 0..59
+			second:  (uint64(1) << 60) - 1, // bits 0..59
+			loc:     loc,
+			tzName:  tzName,
+		}, nil
 	}
 	if expanded, ok := cronMacros[strings.ToLower(expr)]; ok {
 		expr = expanded

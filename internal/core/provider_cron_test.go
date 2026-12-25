@@ -950,3 +950,171 @@ func TestRC2_Item4_RebuildProvidersPreservesEverSucceeded(t *testing.T) {
 		t.Fatalf("RC Item 4: everSucceeded reset across RebuildProviders; disappearance went silent (res=%+v)", res)
 	}
 }
+
+func TestFreeBSD_CronExtensionsWhoFieldFlagsAndAutoDiscovery(t *testing.T) {
+	// 1. FreeBSD crontab(5) extensions: @every_minute, @every_second, @<seconds>, -n/-q flags, @reboot.
+	userRaw := strings.Join([]string{
+		"@every_minute /usr/local/bin/poll-metrics",
+		"@every_second -q /usr/local/bin/fast-check",
+		"@300 -n /usr/local/bin/sync-repo",
+		"@60 -n -q /usr/local/bin/both-flags",
+		"@reboot -q /usr/local/bin/boot-hook",
+		"*/5 * * * * -q -n /usr/bin/ping -c 1 freebsd.org",
+		// Invalid forms must be skipped cleanly:
+		"@0 /bin/false",
+		"@007 /bin/false",
+		"@999999999 /bin/false",
+		"@every_minute -n -n /bin/false",
+		"@every_minute -q -q /bin/false",
+		"* * * * * -n",
+	}, "\n")
+
+	jobs, warns := ParseCrontabWithWarnings(userRaw)
+	if len(jobs) != 6 {
+		t.Fatalf("expected 6 valid FreeBSD user cron jobs, got %d (warns=%v, jobs=%+v)", len(jobs), warns, jobs)
+	}
+	if len(warns) != 6 {
+		t.Fatalf("expected 6 warnings for invalid FreeBSD cron entries, got %d (%v)", len(warns), warns)
+	}
+
+	// @every_minute fires every minute (:00 seconds).
+	start := time.Date(2026, time.December, 25, 12, 0, 0, 0, time.UTC)
+	minRuns, _ := jobs[0].Schedule.NextNOccurrences(start, start.Add(5*time.Minute), 10, time.UTC)
+	if len(minRuns) != 5 || !minRuns[0].Equal(start) || !minRuns[1].Equal(start.Add(time.Minute)) {
+		t.Fatalf("@every_minute unexpected runs: %v", minRuns)
+	}
+
+	// @every_second fires every second and strips -q cleanly.
+	if jobs[1].Title != "/usr/local/bin/fast-check" || jobs[1].RawSchedule != "@every_second" {
+		t.Fatalf("@every_second unexpected job: %+v", jobs[1])
+	}
+	secRuns, _ := jobs[1].Schedule.NextNOccurrences(start, start.Add(5*time.Second), 10, time.UTC)
+	if len(secRuns) != 5 || !secRuns[0].Equal(start) || !secRuns[1].Equal(start.Add(time.Second)) {
+		t.Fatalf("@every_second unexpected runs: %v", secRuns)
+	}
+
+	// @300 is a post-completion monotonic interval -> ScheduleNone, never faked wall-clock.
+	if jobs[2].Schedule.Kind != ScheduleNone || jobs[2].RawSchedule != "@300" || jobs[2].ScheduleLabel != "@300 (after completion)" {
+		t.Fatalf("@300 unexpected schedule: %+v", jobs[2])
+	}
+	if jobs[2].Title != "/usr/local/bin/sync-repo" {
+		t.Fatalf("@300 failed to strip -n flag: %q", jobs[2].Title)
+	}
+	if jobs[3].Title != "/usr/local/bin/both-flags" {
+		t.Fatalf("@60 failed to strip -n -q flags: %q", jobs[3].Title)
+	}
+	if jobs[4].Schedule.Kind != ScheduleNone || jobs[4].RawSchedule != "@reboot" || jobs[4].Title != "/usr/local/bin/boot-hook" {
+		t.Fatalf("@reboot -q unexpected job: %+v", jobs[4])
+	}
+	if jobs[5].Title != "/usr/bin/ping -c 1 freebsd.org" {
+		t.Fatalf("5-field -q -n failed to strip flags: %q", jobs[5].Title)
+	}
+
+	// 2. System crontab who-field variants (user, user:group, user/class, user:group/class) + secret who hashing.
+	const canary1 = "ghp_FreeBSDWhoCanary123456"
+	const canary2 = "sk-FreeBSDGrpCanary123456"
+	sysRaw := strings.Join([]string{
+		"SHELL=/bin/sh",
+		"*/11\t*\t*\t*\t*\toperator /usr/libexec/save-entropy",
+		"0\t*\t*\t*\t*\troot\tnewsyslog",
+		"1\t3\t*\t*\t*\troot:wheel/daemon\t-n periodic daily",
+		"15\t4\t*\t*\t6\twww:www\t/usr/local/bin/site-sync",
+		"30\t5\t1\t*\t*\troot/default\t-q periodic monthly",
+		"0\t6\t*\t*\t*\tcom.example." + canary1 + "\t/usr/bin/true",
+		"5\t6\t*\t*\t*\troot:" + canary2 + "/daemon\t/usr/bin/true",
+		// Invalid who fields must be rejected:
+		"0\t7\t*\t*\t*\t-baduser\t/usr/bin/true",
+		"0\t8\t*\t*\t*\troot/../escape\t/usr/bin/true",
+		"0\t9\t*\t*\t*\troot:",
+	}, "\n")
+	sysJobs, sysWarns := ParseSystemCrontabWithWarnings(sysRaw, "/etc/crontab")
+	if len(sysJobs) != 7 {
+		t.Fatalf("expected 7 valid system crontab jobs, got %d (warns=%v)", len(sysJobs), sysWarns)
+	}
+	if len(sysWarns) != 3 {
+		t.Fatalf("expected 3 warnings for invalid who fields, got %d (%v)", len(sysWarns), sysWarns)
+	}
+	if sysJobs[0].Owner != "operator" || sysJobs[2].Owner != "root:wheel/daemon" || sysJobs[3].Owner != "www:www" || sysJobs[4].Owner != "root/default" {
+		t.Fatalf("unexpected who-field owners: %q, %q, %q, %q", sysJobs[0].Owner, sysJobs[2].Owner, sysJobs[3].Owner, sysJobs[4].Owner)
+	}
+	if !strings.HasPrefix(sysJobs[5].Owner, "who#") || !strings.HasPrefix(sysJobs[6].Owner, "who#") {
+		t.Fatalf("expected secret-shaped who fields to be hashed, got %q and %q", sysJobs[5].Owner, sysJobs[6].Owner)
+	}
+	for _, j := range sysJobs {
+		if strings.Contains(j.Owner, canary1) || strings.Contains(j.Owner, canary2) {
+			t.Fatalf("secret canary leaked in system crontab Owner: %+v", j)
+		}
+	}
+
+	// 3. FreeBSD auto-discovery across user crontab -l, /etc/crontab, /etc/cron.d,
+	// /usr/local/etc/cron.d, and /var/cron/tabs with O_NOFOLLOW symlink refusal and
+	// secret-filename hashing in warnings/RawSourceRef.
+	tmp := t.TempDir()
+	etcCrontab := filepath.Join(tmp, "etc", "crontab")
+	etcCronD := filepath.Join(tmp, "etc", "cron.d")
+	localCronD := filepath.Join(tmp, "usr", "local", "etc", "cron.d")
+	userTabs := filepath.Join(tmp, "var", "cron", "tabs")
+	for _, d := range []string{filepath.Dir(etcCrontab), etcCronD, localCronD, userTabs} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(etcCrontab, []byte("1 3 * * * root periodic daily\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(etcCronD, "at"), []byte("*/5 * * * * root /usr/libexec/atrun\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const fileCanary = "ghp_FreeBSDFileCanary987654"
+	if err := os.WriteFile(filepath.Join(localCronD, "pkg."+fileCanary), []byte("bad line here\n0 2 * * * root /usr/local/bin/pkg-task\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink inside /etc/cron.d must be refused via O_NOFOLLOW.
+	outsideTarget := filepath.Join(tmp, "outside.cron")
+	if err := os.WriteFile(outsideTarget, []byte("0 1 * * * root /usr/bin/from-symlink\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink(outsideTarget, filepath.Join(etcCronD, "evil-link"))
+	// User tabs: current user "alice" already from crontab -l (must not duplicate),
+	// plus "bob" from /var/cron/tabs/bob.
+	if err := os.WriteFile(filepath.Join(userTabs, "alice"), []byte("10 * * * * /usr/local/bin/alice-job\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userTabs, "bob"), []byte("20 * * * * /usr/local/bin/bob-job\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	enableFBSD := true
+	p := NewCronProvider("")
+	p.freebsdAuto = &enableFBSD
+	p.sysCrontabPath = etcCrontab
+	p.sysCronDirs = []string{etcCronD, localCronD}
+	p.userTabsDir = userTabs
+	p.currentUserFn = func() string { return "alice" }
+	p.runCmd = func(ctx context.Context) (string, bool, error) {
+		return "10 * * * * /usr/local/bin/alice-job\n", false, nil
+	}
+
+	res, err := p.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("FreeBSD auto ListJobs failed: %v", err)
+	}
+	if len(res.Jobs) != 5 {
+		t.Fatalf("expected 5 jobs (alice once + /etc/crontab + /etc/cron.d/at + local cron.d + bob), got %d: %+v (warns=%v)", len(res.Jobs), res.Jobs, res.Warnings)
+	}
+	for _, j := range res.Jobs {
+		if strings.Contains(j.Title, "from-symlink") {
+			t.Fatalf("symlink inside /etc/cron.d was followed: %+v", j)
+		}
+		if strings.Contains(j.RawSourceRef, fileCanary) || strings.Contains(j.ID, fileCanary) {
+			t.Fatalf("secret filename canary leaked in JobSpec: %+v", j)
+		}
+	}
+	joinedWarns := strings.Join(res.Warnings, "\n")
+	if strings.Contains(joinedWarns, fileCanary) {
+		t.Fatalf("secret filename canary leaked in warnings: %s", joinedWarns)
+	}
+	if !strings.Contains(joinedWarns, "cron#") {
+		t.Fatalf("expected hashed cron# filename in warning for malformed secret-named file, got %v", res.Warnings)
+	}
+}

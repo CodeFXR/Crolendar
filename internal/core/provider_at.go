@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -197,6 +199,11 @@ func parseAtqOutputFull(ctx context.Context, content string, loc *time.Location)
 		if line == "" {
 			continue
 		}
+		// Skip the FreeBSD `atq(1)` column header ("Date\tOwner\tQueue\tJob#")
+		// emitted before job rows (FreeBSD usr.bin/at/at.c:list_jobs).
+		if len(jobs) == 0 && isFreeBSDAtqHeader(line) {
+			continue
+		}
 
 		// K2 cap-before-work: once maxAtJobs are collected, stop allocating JobSpecs
 		// while counting remaining non-empty entries accurately in SkippedCount.
@@ -209,11 +216,15 @@ func parseAtqOutputFull(ctx context.Context, content string, loc *time.Location)
 			continue
 		}
 
-		jobID, runAt, queue, user, ok := parseAtqLine(line, loc)
+		jobID, runAt, queue, user, done, ok := parseAtqLine(line, loc)
 		if !ok {
 			skippedCount++
 			addWarning(fmt.Sprintf("line %d: skipped malformed atq entry", lineNo))
 			continue
+		}
+		if looksLikeSecretToken(user) {
+			sum := sha256.Sum256([]byte(user))
+			user = "owner#" + hex.EncodeToString(sum[:8])
 		}
 
 		baseID := "at:" + jobID
@@ -226,16 +237,24 @@ func parseAtqOutputFull(ctx context.Context, content string, loc *time.Location)
 		}
 
 		var title, schedLabel string
-		if queue == "=" {
-			title = fmt.Sprintf("at job #%s (running)", jobID)
-			schedLabel = fmt.Sprintf("at · running %s (queue =)", runAt.Format("2006-01-02 15:04"))
+		var sched Schedule
+		var nextRun *time.Time
+		if done {
+			title = fmt.Sprintf("at job #%s (done)", jobID)
+			schedLabel = fmt.Sprintf("at · done %s (queue %s)", runAt.Format("2006-01-02 15:04"), queue)
+			sched = NewNoneSchedule()
 		} else {
-			title = fmt.Sprintf("at job #%s (queue %s)", jobID, queue)
-			schedLabel = fmt.Sprintf("at · once %s (queue %s)", runAt.Format("2006-01-02 15:04"), queue)
+			if queue == "=" {
+				title = fmt.Sprintf("at job #%s (running)", jobID)
+				schedLabel = fmt.Sprintf("at · running %s (queue =)", runAt.Format("2006-01-02 15:04"))
+			} else {
+				title = fmt.Sprintf("at job #%s (queue %s)", jobID, queue)
+				schedLabel = fmt.Sprintf("at · once %s (queue %s)", runAt.Format("2006-01-02 15:04"), queue)
+			}
+			sched, _ = NewOnceSchedule(runAt)
+			runCopy := runAt
+			nextRun = &runCopy
 		}
-
-		sched, _ := NewOnceSchedule(runAt)
-		runCopy := runAt
 
 		jobs = append(jobs, JobSpec{
 			SchemaVersion:     CurrentJobSpecSchemaVersion,
@@ -248,7 +267,7 @@ func parseAtqOutputFull(ctx context.Context, content string, loc *time.Location)
 			ScheduleLabel:     truncateUTF8Bytes(schedLabel, maxJobSpecScheduleLabelBytes),
 			Color:             atColor,
 			Schedule:          sched,
-			NextRun:           &runCopy,
+			NextRun:           nextRun,
 			HistoryNotCovered: true, // Decision A3: at deletes jobs on execution and keeps no built-in run history.
 		})
 	}
@@ -259,62 +278,159 @@ func parseAtqOutputFull(ctx context.Context, content string, loc *time.Location)
 	return jobs, warnings, skippedCount, nil
 }
 
-// parseAtqLine parses GNU/Linux and ISO/POSIX `atq` lines:
-//   - GNU/Linux: "42\tTue Dec 22 09:15:00 2026 a jvm"
-//   - ISO/POSIX: "42\t2026-12-22 09:15 a jvm" or "42\t2026-12-22 09:15:30 = root"
-func parseAtqLine(line string, loc *time.Location) (jobID string, runAt time.Time, queue, user string, ok bool) {
+func isFreeBSDAtqHeader(line string) bool {
 	fields := strings.Fields(line)
-	// Minimum tokens:
-	//   ISO: [id, YYYY-MM-DD, HH:MM(:SS), queue, user] => 5 fields
-	//   GNU: [id, Day, Mon, DD, HH:MM:SS, YYYY, queue, user] => 8 fields
-	if len(fields) != 5 && len(fields) != 8 {
-		return "", time.Time{}, "", "", false
-	}
+	return len(fields) == 4 &&
+		fields[0] == "Date" &&
+		fields[1] == "Owner" &&
+		fields[2] == "Queue" &&
+		fields[3] == "Job#"
+}
 
-	jobID = fields[0]
-	if !isValidAtJobID(jobID) {
-		return "", time.Time{}, "", "", false
-	}
-
-	queue = fields[len(fields)-2]
-	if !isValidAtQueue(queue) {
-		return "", time.Time{}, "", "", false
-	}
-
-	user = sanitizeText(fields[len(fields)-1])
-	if !isValidAtUsername(user) {
-		return "", time.Time{}, "", "", false
-	}
-
-	if len(fields) == 5 {
-		ts := fields[1] + " " + fields[2]
-		var err error
-		if len(fields[2]) == 8 {
-			runAt, err = time.ParseInLocation("2006-01-02 15:04:05", ts, loc)
-		} else {
-			runAt, err = time.ParseInLocation("2006-01-02 15:04", ts, loc)
+// parseAtqLine parses GNU/Linux, ISO/POSIX, and FreeBSD `atq(1)` lines:
+//   - GNU/Linux: "42\tTue Dec 22 09:15:00 2026 a jvm" (8 fields)
+//   - ISO/POSIX: "42\t2026-12-22 09:15 a jvm" or "42\t2026-12-22 09:15:30 = root" (5 fields)
+//   - FreeBSD (`usr.bin/at/at.c` strftime "%+"):
+//     "Thu Dec 25 16:00:00 UTC 2026\troot\t\tc\t1" (9 fields; queue may carry "(done)")
+//   - BSD ISO variant:
+//     "19:00:00 2026-12-25\troot\tc\t87" or "2026-12-25 19:00:00\troot\tc\t87" (5 fields)
+func parseAtqLine(line string, loc *time.Location) (jobID string, runAt time.Time, queue, user string, done, ok bool) {
+	fields := strings.Fields(line)
+	switch len(fields) {
+	case 5:
+		// Try GNU/ISO layout first: [id, YYYY-MM-DD, HH:MM(:SS), queue, user]
+		if isValidAtJobID(fields[0]) && isValidAtQueue(fields[3]) {
+			u := sanitizeText(fields[4])
+			if isValidAtUsername(u) {
+				if parsed, parsedOK := parseAtISODateTime(fields[1], fields[2], loc); parsedOK {
+					return fields[0], parsed, fields[3], u, false, true
+				}
+			}
 		}
-		if err != nil || runAt.IsZero() || runAt.Year() < 1970 || runAt.Year() > 9999 {
-			return "", time.Time{}, "", "", false
+		// Try BSD compact layout: [HH:MM(:SS), YYYY-MM-DD, Owner, QueueSpec, Job#]
+		// or [YYYY-MM-DD, HH:MM(:SS), Owner, QueueSpec, Job#]
+		if q, isDone, qOK := parseAtQueueSpec(fields[3]); qOK && isValidAtJobID(fields[4]) {
+			u := sanitizeText(fields[2])
+			if isValidAtUsername(u) {
+				if parsed, parsedOK := parseAtISODateTime(fields[0], fields[1], loc); parsedOK {
+					return fields[4], parsed, q, u, isDone, true
+				}
+				if parsed, parsedOK := parseAtISODateTime(fields[1], fields[0], loc); parsedOK {
+					return fields[4], parsed, q, u, isDone, true
+				}
+			}
 		}
-		return jobID, runAt, queue, user, true
-	}
+		return "", time.Time{}, "", "", false, false
 
-	// len(fields) == 8: GNU/Linux ANSIC format (normalize single-digit day for time.ANSIC).
-	day := fields[3]
-	if len(day) == 1 {
-		day = " " + day
+	case 8:
+		// GNU/Linux ANSIC format: [id, Day, Mon, DD, HH:MM:SS, YYYY, queue, user]
+		if !isValidAtJobID(fields[0]) || !isValidAtQueue(fields[6]) {
+			return "", time.Time{}, "", "", false, false
+		}
+		u := sanitizeText(fields[7])
+		if !isValidAtUsername(u) {
+			return "", time.Time{}, "", "", false, false
+		}
+		day := fields[3]
+		if len(day) == 1 {
+			day = " " + day
+		}
+		ts := fmt.Sprintf("%s %s %s %s %s", fields[1], fields[2], day, fields[4], fields[5])
+		parsed, err := time.ParseInLocation(time.ANSIC, ts, loc)
+		if err != nil || parsed.IsZero() || parsed.Year() < 1970 || parsed.Year() > 9999 {
+			return "", time.Time{}, "", "", false, false
+		}
+		if !strings.EqualFold(parsed.Weekday().String()[:3], fields[1]) {
+			return "", time.Time{}, "", "", false, false
+		}
+		return fields[0], parsed, fields[6], u, false, true
+
+	case 9:
+		// FreeBSD strftime("%+") format:
+		// [Day, Mon, DD, HH:MM:SS, TZ, YYYY, Owner, QueueSpec, Job#]
+		q, isDone, qOK := parseAtQueueSpec(fields[7])
+		if !qOK || !isValidAtJobID(fields[8]) {
+			return "", time.Time{}, "", "", false, false
+		}
+		u := sanitizeText(fields[6])
+		if u == "???" {
+			u = "unknown"
+		}
+		if !isValidAtUsername(u) {
+			return "", time.Time{}, "", "", false, false
+		}
+		tzTok := fields[4]
+		if !isValidAtTZAbbrev(tzTok) {
+			return "", time.Time{}, "", "", false, false
+		}
+		parseLoc := loc
+		if strings.EqualFold(tzTok, "UTC") || strings.EqualFold(tzTok, "GMT") {
+			parseLoc = time.UTC
+		}
+		day := fields[2]
+		if len(day) == 1 {
+			day = " " + day
+		}
+		ts := fmt.Sprintf("%s %s %s %s %s", fields[0], fields[1], day, fields[3], fields[5])
+		parsed, err := time.ParseInLocation(time.ANSIC, ts, parseLoc)
+		if err != nil || parsed.IsZero() || parsed.Year() < 1970 || parsed.Year() > 9999 {
+			return "", time.Time{}, "", "", false, false
+		}
+		if !strings.EqualFold(parsed.Weekday().String()[:3], fields[0]) {
+			return "", time.Time{}, "", "", false, false
+		}
+		return fields[8], parsed, q, u, isDone, true
+
+	default:
+		return "", time.Time{}, "", "", false, false
 	}
-	ts := fmt.Sprintf("%s %s %s %s %s", fields[1], fields[2], day, fields[4], fields[5])
-	parsed, err := time.ParseInLocation(time.ANSIC, ts, loc)
+}
+
+func parseAtISODateTime(datePart, timePart string, loc *time.Location) (time.Time, bool) {
+	if len(datePart) != len("2006-01-02") {
+		return time.Time{}, false
+	}
+	var layout string
+	switch len(timePart) {
+	case len("15:04:05"):
+		layout = "2006-01-02 15:04:05"
+	case len("15:04"):
+		layout = "2006-01-02 15:04"
+	default:
+		return time.Time{}, false
+	}
+	parsed, err := time.ParseInLocation(layout, datePart+" "+timePart, loc)
 	if err != nil || parsed.IsZero() || parsed.Year() < 1970 || parsed.Year() > 9999 {
-		return "", time.Time{}, "", "", false
+		return time.Time{}, false
 	}
-	// Reject fake/inconsistent weekday names (Go's time.Parse ignores weekday mismatch).
-	if !strings.EqualFold(parsed.Weekday().String()[:3], fields[1]) {
-		return "", time.Time{}, "", "", false
+	return parsed, true
+}
+
+func parseAtQueueSpec(raw string) (queue string, done bool, ok bool) {
+	if isValidAtQueue(raw) {
+		return raw, false, true
 	}
-	return jobID, parsed, queue, user, true
+	if strings.HasSuffix(raw, "(done)") {
+		q := strings.TrimSuffix(raw, "(done)")
+		if isValidAtQueue(q) && q != "=" {
+			return q, true, true
+		}
+	}
+	return "", false, false
+}
+
+func isValidAtTZAbbrev(tok string) bool {
+	if tok == "" || len(tok) > 12 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func isValidAtUsername(user string) bool {
