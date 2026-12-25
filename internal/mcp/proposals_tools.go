@@ -79,17 +79,19 @@ type ProposeJobInput struct {
 
 // ProposeJobOutput is returned when a pending proposal is recorded.
 type ProposeJobOutput struct {
-	SchemaVersion int      `json:"schema_version"`
-	ProposalID    string   `json:"proposal_id"`
-	State         string   `json:"state"`
-	UIStatus      string   `json:"ui_status"`
-	Proposer      string   `json:"proposer"`
-	Target        string   `json:"target"`
-	ContentHash   string   `json:"content_hash"`
-	HumanSchedule string   `json:"human_schedule"`
-	NextRuns      []string `json:"next_runs,omitempty"`
-	FirstInPast   bool     `json:"first_in_past,omitempty"`
-	Notice        string   `json:"notice"`
+	SchemaVersion      int      `json:"schema_version"`
+	ProposalID         string   `json:"proposal_id"`
+	State              string   `json:"state"`
+	UIStatus           string   `json:"ui_status"`
+	Proposer           string   `json:"proposer"`
+	ProposerTrust      string   `json:"proposer_trust"`
+	ProposerUnverified bool     `json:"proposer_unverified"`
+	Target             string   `json:"target"`
+	ContentHash        string   `json:"content_hash"`
+	HumanSchedule      string   `json:"human_schedule"`
+	NextRuns           []string `json:"next_runs,omitempty"`
+	FirstInPast        bool     `json:"first_in_past,omitempty"`
+	Notice             string   `json:"notice"`
 }
 
 // ListProposalsInput filters bounded proposal status read-back.
@@ -100,19 +102,21 @@ type ListProposalsInput struct {
 
 // ProposalSummaryItem is a compact status view of one proposal.
 type ProposalSummaryItem struct {
-	ProposalID   string   `json:"proposal_id"`
-	Title        string   `json:"title"`
-	State        string   `json:"state"`
-	UIStatus     string   `json:"ui_status"`
-	Drift        string   `json:"drift,omitempty"`
-	Target       string   `json:"target"`
-	Proposer     string   `json:"proposer"`
-	Reason       string   `json:"reason,omitempty"`
-	CreatedAt    string   `json:"created_at"`
-	ContentHash  string   `json:"content_hash"`
-	ArtifactIDs  []string `json:"artifact_ids,omitempty"`
-	FailedStep   string   `json:"failed_step,omitempty"`
-	FailureError string   `json:"failure_error,omitempty"`
+	ProposalID         string   `json:"proposal_id"`
+	Title              string   `json:"title"`
+	State              string   `json:"state"`
+	UIStatus           string   `json:"ui_status"`
+	Drift              string   `json:"drift,omitempty"`
+	Target             string   `json:"target"`
+	Proposer           string   `json:"proposer"`
+	ProposerTrust      string   `json:"proposer_trust"`
+	ProposerUnverified bool     `json:"proposer_unverified"`
+	Reason             string   `json:"reason,omitempty"`
+	CreatedAt          string   `json:"created_at"`
+	ContentHash        string   `json:"content_hash"`
+	ArtifactIDs        []string `json:"artifact_ids,omitempty"`
+	FailedStep         string   `json:"failed_step,omitempty"`
+	FailureError       string   `json:"failure_error,omitempty"`
 }
 
 // ListProposalsOutput is the bounded response from list_proposals.
@@ -141,14 +145,7 @@ type GetProposalOutput struct {
 func proposerIdentityFromRequest(req *mcp.CallToolRequest) string {
 	if req != nil && req.Session != nil {
 		if init := req.Session.InitializeParams(); init != nil && init.ClientInfo != nil {
-			name := strings.TrimSpace(core.SanitizeText(init.ClientInfo.Name))
-			ver := strings.TrimSpace(core.SanitizeText(init.ClientInfo.Version))
-			if name != "" {
-				if ver != "" {
-					return "mcp:" + name + "/" + ver
-				}
-				return "mcp:" + name
-			}
+			return core.SanitizeMCPProposerIdentity(init.ClientInfo.Name, init.ClientInfo.Version)
 		}
 	}
 	return "mcp:unknown-client"
@@ -217,17 +214,19 @@ func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest,
 	}
 
 	out := ProposeJobOutput{
-		SchemaVersion: core.CurrentJobSpecSchemaVersion,
-		ProposalID:    prop.ID,
-		State:         string(prop.State),
-		UIStatus:      core.UIStatusLabel(prop.State, core.DriftNone),
-		Proposer:      prop.Proposer,
-		Target:        string(prop.Target),
-		ContentHash:   prop.ContentHash,
-		HumanSchedule: core.HumanScheduleSummary(prop.Job),
-		NextRuns:      runStrs,
-		FirstInPast:   firstInPast,
-		Notice:        "Proposal recorded as pending (waiting on you). Approval requires interactive terminal confirmation in the Crolendar TUI or CLI (a friction guard against casual scripting, not proof of a human; an MCP-only agent cannot approve).",
+		SchemaVersion:      core.CurrentJobSpecSchemaVersion,
+		ProposalID:         prop.ID,
+		State:              string(prop.State),
+		UIStatus:           core.UIStatusLabel(prop.State, core.DriftNone),
+		Proposer:           prop.Proposer,
+		ProposerTrust:      core.ProposerTrustLabel(prop.Proposer),
+		ProposerUnverified: core.ProposerIsSelfAsserted(prop.Proposer),
+		Target:             string(prop.Target),
+		ContentHash:        prop.ContentHash,
+		HumanSchedule:      core.HumanScheduleSummary(prop.Job),
+		NextRuns:           runStrs,
+		FirstInPast:        firstInPast,
+		Notice:             "Proposal recorded as pending (waiting on you). MCP proposer identity is self-asserted, not authenticated. Approval requires interactive terminal confirmation in the Crolendar TUI or CLI (a friction guard against casual scripting, not proof of a human; an MCP-only agent cannot approve).",
 	}
 	return nil, out, nil
 }
@@ -235,16 +234,18 @@ func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest,
 func summarizeProposalWithChecker(ctx context.Context, p core.Proposal, checker *core.DriftChecker) ProposalSummaryItem {
 	drift, _ := checker.Check(ctx, p)
 	item := ProposalSummaryItem{
-		ProposalID:  core.SanitizeText(p.ID),
-		Title:       core.SanitizeText(p.Job.Title),
-		State:       core.SanitizeText(string(p.State)),
-		UIStatus:    core.SanitizeText(core.UIStatusLabel(p.State, drift)),
-		Drift:       core.SanitizeText(string(drift)),
-		Target:      core.SanitizeText(string(p.Target)),
-		Proposer:    core.SanitizeText(p.Proposer),
-		Reason:      core.SanitizeText(p.Reason),
-		CreatedAt:   p.CreatedAt.UTC().Format(time.RFC3339),
-		ContentHash: core.SanitizeText(p.ContentHash),
+		ProposalID:         core.SanitizeText(p.ID),
+		Title:              core.SanitizeText(p.Job.Title),
+		State:              core.SanitizeText(string(p.State)),
+		UIStatus:           core.SanitizeText(core.UIStatusLabel(p.State, drift)),
+		Drift:              core.SanitizeText(string(drift)),
+		Target:             core.SanitizeText(string(p.Target)),
+		Proposer:           core.SanitizeText(p.Proposer),
+		ProposerTrust:      core.ProposerTrustLabel(p.Proposer),
+		ProposerUnverified: core.ProposerIsSelfAsserted(p.Proposer),
+		Reason:             core.SanitizeText(p.Reason),
+		CreatedAt:          p.CreatedAt.UTC().Format(time.RFC3339),
+		ContentHash:        core.SanitizeText(p.ContentHash),
 	}
 	if p.Export != nil {
 		if len(p.Export.ArtifactIDs) > 0 {

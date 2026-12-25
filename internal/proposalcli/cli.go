@@ -198,7 +198,7 @@ func runAuditCLI(prog string, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "Chain status:  OK (no records yet)\n")
 			return 0
 		}
-		fmt.Fprintf(stdout, "Chain status:  OK (%d event(s) across %d file(s), seq %d..%d, orphan_intents=%d)\n",
+		fmt.Fprintf(stdout, "Chain status:  OK (%d event(s) across %d file(s), seq %d..%d, orphan_intents=%d; MCP client_label entries are self-asserted, not authenticated)\n",
 			res.EventsVerified, res.FilesChecked, res.FirstSeq, res.LastSeq, res.OrphanIntents)
 		return 0
 	}
@@ -218,7 +218,7 @@ func runAuditCLI(prog string, args []string, stdout, stderr io.Writer) int {
 	if res.OrphanIntents > 0 {
 		orphanNote = fmt.Sprintf("; WARNING: %d orphan intent record(s) without completion (possible interrupted action)", res.OrphanIntents)
 	}
-	fmt.Fprintf(stdout, "OK: verified %d event(s) across %d file(s) (seq %d..%d, %s%s; local tamper-evidence only, verifies consistency not completeness).\n",
+	fmt.Fprintf(stdout, "OK: verified %d event(s) across %d file(s) (seq %d..%d, %s%s; local tamper-evidence only, verifies consistency not completeness; MCP client_label entries are self-asserted, not authenticated).\n",
 		res.EventsVerified, res.FilesChecked, res.FirstSeq, res.LastSeq, scopeNote, orphanNote)
 	return 0
 }
@@ -288,6 +288,7 @@ func formatApproveConfirmPrompt(prop core.Proposal, prev *core.ProposalPreview, 
 	b.WriteString("Review and confirm approve + export:\n")
 	fmt.Fprintf(&b, "  ID:          %s\n", core.SanitizeText(prop.ID))
 	fmt.Fprintf(&b, "  Title:       %s\n", core.SanitizeText(prop.Job.Title))
+	fmt.Fprintf(&b, "  Proposer:    %s\n", core.FormatProposerDisplay(prop.Proposer))
 	fmt.Fprintf(&b, "  Target:      %s\n", core.SanitizeText(string(prop.Target)))
 	fmt.Fprintf(&b, "  Destination: %s\n", proposalDestinationDisplay(prop, prev, k8sOutFlag))
 	if prop.Target == core.ExportTargetK8sYAML {
@@ -324,6 +325,7 @@ func formatRemoveExportConfirmPrompt(prop core.Proposal, drift core.DriftState, 
 	b.WriteString("Review and confirm remove-export:\n")
 	fmt.Fprintf(&b, "  ID:          %s\n", core.SanitizeText(prop.ID))
 	fmt.Fprintf(&b, "  Title:       %s\n", core.SanitizeText(prop.Job.Title))
+	fmt.Fprintf(&b, "  Proposer:    %s\n", core.FormatProposerDisplay(prop.Proposer))
 	fmt.Fprintf(&b, "  Target:      %s\n", core.SanitizeText(string(prop.Target)))
 	fmt.Fprintf(&b, "  Destination: %s\n", proposalDestinationDisplay(prop, nil, ""))
 	if prop.Target == core.ExportTargetK8sYAML {
@@ -349,6 +351,7 @@ func formatSetK8sOutputConfirmPrompt(prop core.Proposal, newOutPath string) stri
 	b.WriteString("Review and confirm set-k8s-output:\n")
 	fmt.Fprintf(&b, "  ID:          %s\n", core.SanitizeText(prop.ID))
 	fmt.Fprintf(&b, "  Title:       %s\n", core.SanitizeText(prop.Job.Title))
+	fmt.Fprintf(&b, "  Proposer:    %s\n", core.FormatProposerDisplay(prop.Proposer))
 	fmt.Fprintf(&b, "  Target:      %s\n", core.SanitizeText(string(prop.Target)))
 	fmt.Fprintf(&b, "  K8s NS:       %s\n", core.FormatK8sNamespaceDisplay(prop.K8sNamespace))
 	fmt.Fprintf(&b, "  K8s Image:    %s\n", core.FormatK8sImageDisplay(prop.K8sImage))
@@ -423,7 +426,7 @@ func runProposalsList(ctx context.Context, prog string, args []string, stdout, s
 			core.SanitizeText(p.ID),
 			status,
 			core.SanitizeText(string(p.Target)),
-			core.SanitizeText(p.Proposer),
+			core.FormatProposerDisplay(p.Proposer),
 			hashShort,
 			core.SanitizeText(p.Job.Title),
 		)
@@ -535,7 +538,7 @@ func runShowProposalCLI(ctx context.Context, prog string, args []string, stdout,
 		fmt.Fprintf(stdout, "K8sImage: %s\n", core.FormatK8sImageDisplay(prop.K8sImage))
 		fmt.Fprintf(stdout, "Defaults: %s\n", core.K8sManifestDefaultsSummary())
 	}
-	fmt.Fprintf(stdout, "Proposer: %s\n", core.SanitizeText(prop.Proposer))
+	fmt.Fprintf(stdout, "Proposer: %s\n", core.FormatProposerDisplay(prop.Proposer))
 	if prop.Reason != "" {
 		fmt.Fprintf(stdout, "Reason:   %s\n", core.SanitizeText(prop.Reason))
 	}

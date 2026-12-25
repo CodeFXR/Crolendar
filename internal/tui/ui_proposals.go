@@ -858,7 +858,7 @@ func inboxConfirmDriftLayout(m Model, width, height int) (headerLines []string, 
 		p := prev.Proposal
 		appendWrappedPlain(&bodyLines, fmt.Sprintf("ID:          %s   Target: %s", core.SanitizeText(p.ID), core.SanitizeText(string(p.Target))), innerW)
 		appendWrappedPlain(&bodyLines, fmt.Sprintf("Title:       %s", core.SanitizeText(p.Job.Title)), innerW)
-		appendWrappedPlain(&bodyLines, fmt.Sprintf("Proposer:    %s", core.SanitizeText(p.Proposer)), innerW)
+		appendWrappedPlain(&bodyLines, fmt.Sprintf("Proposer:    %s", core.FormatProposerDisplay(p.Proposer)), innerW)
 		appendWrappedPlain(&bodyLines, fmt.Sprintf("Destination: %s", core.SanitizeText(prev.ArtifactTitle)), innerW)
 		if p.Target == core.ExportTargetK8sYAML {
 			appendWrappedPlain(&bodyLines, fmt.Sprintf("K8s NS:      %s", core.FormatK8sNamespaceDisplay(p.K8sNamespace)), innerW)
@@ -1077,8 +1077,8 @@ func renderInboxView(m Model, width, height int) string {
 		}
 
 		var detailLines []string
-		appendWrappedPlain(&detailLines, fmt.Sprintf("ID:       %s   Status: %s   Target: %s", p.ID, statusStr, p.Target), innerW)
-		appendWrappedPlain(&detailLines, fmt.Sprintf("Proposer: %s   Age: %s   Hash: %s...", core.SanitizeText(p.Proposer), formatProposalAge(p.CreatedAt, time.Now()), hashShort), innerW)
+		appendWrappedPlain(&detailLines, fmt.Sprintf("ID:       %s   Status: %s   Target: %s   Hash: %s...", p.ID, statusStr, p.Target, hashShort), innerW)
+		appendWrappedPlain(&detailLines, fmt.Sprintf("Proposer: %s   Age: %s", core.FormatProposerDisplay(p.Proposer), formatProposalAge(p.CreatedAt, time.Now())), innerW)
 		appendWrappedPlain(&detailLines, fmt.Sprintf("Title:       %s", core.SanitizeText(p.Job.Title)), innerW)
 		destDisp := core.SanitizeText(prev.ArtifactTitle)
 		if p.Target == core.ExportTargetK8sYAML && strings.TrimSpace(p.K8sOutputPath) == "" {
@@ -1199,8 +1199,12 @@ func renderInboxView(m Model, width, height int) string {
 				rowStyle = lipgloss.NewStyle().Foreground(white).Bold(true)
 				cursorLineIdx = len(listLines)
 			}
-			row := fmt.Sprintf("%s[%-14s] %-8s %-14s %-7s %s",
-				prefix, status, string(p.Target), truncateWidth(p.Proposer, 14), age, core.SanitizeText(p.Job.Title))
+			proposerLabel := core.SanitizeText(p.Proposer)
+			if core.ProposerIsSelfAsserted(p.Proposer) {
+				proposerLabel = "self-asserted: " + proposerLabel
+			}
+			row := fmt.Sprintf("%s[%-14s] %-8s %-28s %-7s %s",
+				prefix, status, string(p.Target), truncateWidth(proposerLabel, 28), age, core.SanitizeText(p.Job.Title))
 			listLines = append(listLines, rowStyle.Render(truncateWidth(row, innerW)))
 		}
 	}

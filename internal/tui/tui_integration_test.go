@@ -1245,3 +1245,51 @@ func TestPhase5_Item4_K8sDefaultsFlaggedInTUIReviewAndConfirmDrift(t *testing.T)
 		}
 	}
 }
+
+func TestPhase5_Item4_ProposerSelfAssertedLabelInTUIListReviewAndConfirmDrift(t *testing.T) {
+	dir := t.TempDir()
+	store, err := core.NewProposalStore(filepath.Join(dir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prop, err := store.Propose(core.ProposeInput{
+		Title:        "MCP Proposed Job",
+		Command:      "/usr/bin/true",
+		ScheduleKind: core.ScheduleCron,
+		ScheduleExpr: "0 6 * * *",
+		Target:       core.ExportTargetSystemd,
+		Proposer:     "mcp:test-client/1.0.0",
+		Channel:      core.AuditChannelMCP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := core.NewAppState(nil, nil)
+	app.ProposalStore = store
+	m := NewModel(context.Background(), app)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = next.(Model)
+	m.view.state = viewInbox
+	m.view.proposals = []core.Proposal{prop}
+
+	// 1. Inbox list view must visibly mark MCP proposer as self-asserted.
+	listView := renderInboxView(m, 120, 40)
+	if !strings.Contains(strings.ToLower(listView), "self-asserted") {
+		t.Fatalf("TUI inbox list must visibly mark MCP proposer as self-asserted:\n%s", listView)
+	}
+
+	// 2. Inbox review view must include full 'self-asserted, not authenticated' label.
+	m.openProposalReview(0)
+	reviewView := renderInboxView(m, 120, 40)
+	if !strings.Contains(strings.ToLower(reviewView), "self-asserted, not authenticated") {
+		t.Fatalf("TUI inbox review must label MCP proposer as 'self-asserted, not authenticated':\n%s", reviewView)
+	}
+
+	// 3. ConfirmDrift modal must include full 'self-asserted, not authenticated' label.
+	m.view.inboxState = inboxModeConfirmDrift
+	m.view.inboxDriftAction = "export"
+	driftView := renderInboxView(m, 120, 40)
+	if !strings.Contains(strings.ToLower(driftView), "self-asserted, not authenticated") {
+		t.Fatalf("TUI ConfirmDrift must label MCP proposer as 'self-asserted, not authenticated':\n%s", driftView)
+	}
+}

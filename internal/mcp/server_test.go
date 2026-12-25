@@ -3009,3 +3009,162 @@ users:
 		}
 	}
 }
+
+func connectInMemoryWithClientInfo(t *testing.T, srv *Server, name, version string) (*mcp.ClientSession, func()) {
+	t.Helper()
+	t1, t2 := mcp.NewInMemoryTransports()
+	ctx, cancel := context.WithCancel(context.Background())
+	serverSession, err := srv.MCPServer().Connect(ctx, t1, nil)
+	if err != nil {
+		cancel()
+		t.Fatalf("server connect failed: %v", err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: name, Version: version}, nil)
+	clientSession, err := client.Connect(ctx, t2, nil)
+	if err != nil {
+		_ = serverSession.Close()
+		cancel()
+		t.Fatalf("client connect failed: %v", err)
+	}
+	cleanup := func() {
+		_ = clientSession.Close()
+		_ = serverSession.Close()
+		cancel()
+	}
+	return clientSession, cleanup
+}
+
+func TestPhase5_Item4_ProposerIdentityLabelingHostileClientInfoAndAudit(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	propDir := t.TempDir()
+	store, err := core.NewProposalStore(filepath.Join(propDir, "proposals.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Options{
+		Version:       "0.3.0-test",
+		ProposalStore: store,
+		AuditReads:    true,
+	})
+
+	// 1. Real MCP session with standard clientInfo -> MCP output must explicitly label self-asserted, not authenticated.
+	sess, cleanup := connectInMemoryWithClientInfo(t, srv, "test-client", "1.0.0")
+	res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "propose_job",
+		Arguments: map[string]any{
+			"title":    "Honest MCP Proposal",
+			"command":  "/usr/bin/true",
+			"schedule": "0 2 * * *",
+			"target":   "systemd",
+		},
+	})
+	if err != nil || res.IsError {
+		cleanup()
+		t.Fatalf("propose_job failed: err=%v res=%+v", err, res)
+	}
+	rawProp := res.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(rawProp, "mcp:test-client/1.0.0") || !strings.Contains(strings.ToLower(rawProp), "self-asserted, not authenticated") {
+		cleanup()
+		t.Fatalf("propose_job output must preserve mcp:test-client/1.0.0 and explicitly label 'self-asserted, not authenticated':\n%s", rawProp)
+	}
+	listRes, err := sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "list_proposals", Arguments: map[string]any{}})
+	if err != nil || listRes.IsError {
+		cleanup()
+		t.Fatalf("list_proposals failed: err=%v", err)
+	}
+	rawList := listRes.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(strings.ToLower(rawList), "self-asserted, not authenticated") {
+		cleanup()
+		t.Fatalf("list_proposals output must label proposer as 'self-asserted, not authenticated':\n%s", rawList)
+	}
+	var propOut ProposeJobOutput
+	_ = json.Unmarshal([]byte(rawProp), &propOut)
+	getRes, err := sess.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "get_proposal",
+		Arguments: map[string]any{"proposal_id": propOut.ProposalID},
+	})
+	if err != nil || getRes.IsError {
+		cleanup()
+		t.Fatalf("get_proposal failed: err=%v", err)
+	}
+	if !strings.Contains(strings.ToLower(getRes.Content[0].(*mcp.TextContent).Text), "self-asserted, not authenticated") {
+		cleanup()
+		t.Fatalf("get_proposal output must label proposer as 'self-asserted, not authenticated':\n%s", getRes.Content[0].(*mcp.TextContent).Text)
+	}
+	cleanup()
+
+	// 2. Hostile clientInfo matrix: impersonation, separator smuggling, overlong, control/BiDi, 5-shape canaries.
+	hostileCases := []struct {
+		label   string
+		name    string
+		version string
+		forbid  []string
+	}{
+		{"impersonate_user", "user", "", []string{`"proposer":"user"`, `"proposer":"mcp:user"`}},
+		{"impersonate_mcp_user", "mcp:user", "1.0", []string{`"proposer":"mcp:mcp:user"`, `"proposer":"mcp:user"`}},
+		{"separator_smuggling", "a/b:c", "1/2:3", []string{"a/b:c", "1/2:3"}},
+		{"overlong", strings.Repeat("a", 120), strings.Repeat("9", 80), nil},
+		{"control_spoof", "evil\x1b[31m\u202Eclient", "1.0\u202D", []string{"\x1b", "\u202E", "\u202D"}},
+		{"canary_prefix", "ghp_MCPPrefCanary111", "1.0", []string{"MCPPrefCanary111"}},
+		{"canary_embedded", "com.example.sk-MCPEmbCanary222", "1.0", []string{"MCPEmbCanary222"}},
+		{"canary_space", "agent token MCPSpcCanary333", "1.0", []string{"MCPSpcCanary333"}},
+		{"canary_kv", "api_key=ghp_MCPKVCanary444", "1.0", []string{"MCPKVCanary444"}},
+		{"canary_sibling_version", "honest-agent", "1.0.ghp_MCPVerCanary555", []string{"MCPVerCanary555"}},
+	}
+	for _, tc := range hostileCases {
+		hSess, hClean := connectInMemoryWithClientInfo(t, srv, tc.name, tc.version)
+		hRes, err := hSess.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "propose_job",
+			Arguments: map[string]any{
+				"title":    "Hostile " + tc.label,
+				"command":  "/usr/bin/true",
+				"schedule": "0 3 * * *",
+				"target":   "systemd",
+			},
+		})
+		hClean()
+		if err != nil || hRes.IsError {
+			t.Fatalf("hostile case %s propose_job failed: err=%v res=%+v", tc.label, err, hRes)
+		}
+		txt := hRes.Content[0].(*mcp.TextContent).Text
+		var out ProposeJobOutput
+		if err := json.Unmarshal([]byte(txt), &out); err != nil {
+			t.Fatalf("hostile case %s unmarshal failed: %v", tc.label, err)
+		}
+		if !strings.HasPrefix(out.Proposer, "mcp:") {
+			t.Fatalf("hostile case %s proposer must carry mcp: prefix, got %q", tc.label, out.Proposer)
+		}
+		if len(out.Proposer) > 80 {
+			t.Fatalf("hostile case %s proposer exceeds 80-byte bound: len=%d (%q)", tc.label, len(out.Proposer), out.Proposer)
+		}
+		afterPrefix := strings.TrimPrefix(out.Proposer, "mcp:")
+		if strings.Contains(afterPrefix, ":") || strings.Count(afterPrefix, "/") > 1 {
+			t.Fatalf("hostile case %s allowed separator smuggling in proposer %q", tc.label, out.Proposer)
+		}
+		for _, bad := range tc.forbid {
+			if strings.Contains(txt, bad) {
+				t.Fatalf("hostile case %s leaked forbidden string %q in output:\n%s", tc.label, bad, txt)
+			}
+		}
+	}
+
+	// Verify audit log carries client_label_unverified:true and zero canaries.
+	auditPath, err := core.ResolveSecurityAuditPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditRaw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit log failed: %v", err)
+	}
+	auditStr := string(auditRaw)
+	if !strings.Contains(auditStr, `"client_label_unverified":true`) {
+		t.Fatalf("expected client_label_unverified:true in audit log:\n%s", auditStr)
+	}
+	for _, c := range []string{"MCPPrefCanary111", "MCPEmbCanary222", "MCPSpcCanary333", "MCPKVCanary444", "MCPVerCanary555"} {
+		if strings.Contains(auditStr, c) {
+			t.Fatalf("security audit log leaked MCP clientInfo canary %q:\n%s", c, auditStr)
+		}
+	}
+}

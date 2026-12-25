@@ -1135,7 +1135,15 @@ func looksLikeSecretValue(s string) bool {
 	if strings.Contains(s, "://") && strings.Contains(s, "@") {
 		return true
 	}
-	return looksLikeSecretToken(s)
+	if looksLikeSecretToken(s) {
+		return true
+	}
+	for _, tok := range strings.Fields(s) {
+		if looksLikeSecretToken(tok) {
+			return true
+		}
+	}
+	return false
 }
 
 func classifyAuditSinkError(err error) string {

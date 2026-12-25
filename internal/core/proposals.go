@@ -660,6 +660,191 @@ func validateExportCommand(cmd string, target ExportTargetKind) error {
 	return nil
 }
 
+const (
+	ProposerTrustSelfAsserted = "self-asserted, not authenticated"
+	ProposerTrustLocalOSUser  = "local OS user"
+
+	maxMCPClientNameBytes    = 48
+	maxMCPClientVersionBytes = 24
+)
+
+var reservedMCPClientNames = map[string]struct{}{
+	"user":            {},
+	"cli":             {},
+	"tui":             {},
+	"inbox":           {},
+	"local":           {},
+	"human":           {},
+	"operator":        {},
+	"admin":           {},
+	"root":            {},
+	"system":          {},
+	"crolendar":       {},
+	"crolendar-cli":   {},
+	"crolendar-tui":   {},
+	"crolendar-inbox": {},
+	"crolendar-core":  {},
+	"approved":        {},
+	"verified":        {},
+	"authenticated":   {},
+	"trusted":         {},
+}
+
+var mcpClientSecretKeywords = map[string]struct{}{
+	"token":         {},
+	"secret":        {},
+	"password":      {},
+	"passwd":        {},
+	"apikey":        {},
+	"api_key":       {},
+	"api-key":       {},
+	"bearer":        {},
+	"credential":    {},
+	"credentials":   {},
+	"private_key":   {},
+	"private-key":   {},
+	"authorization": {},
+}
+
+// ProposerIsSelfAsserted reports whether a proposal's proposer identity is
+// self-asserted (e.g. MCP clientInfo) rather than a local CLI/TUI "user" action.
+func ProposerIsSelfAsserted(proposer string) bool {
+	return strings.TrimSpace(proposer) != "user"
+}
+
+// ProposerTrustLabel returns an honest trust-level label for display and MCP output.
+func ProposerTrustLabel(proposer string) string {
+	if ProposerIsSelfAsserted(proposer) {
+		return ProposerTrustSelfAsserted
+	}
+	return ProposerTrustLocalOSUser
+}
+
+// FormatProposerDisplay formats a proposer identity for operator review without
+// mutating stored Proposal.Proposer values (preserving hash binding on existing
+// proposals). Self-asserted/MCP proposers carry "(self-asserted, not authenticated)".
+func FormatProposerDisplay(proposer string) string {
+	clean := strings.TrimSpace(SanitizeText(proposer))
+	if clean == "" {
+		return "unknown (" + ProposerTrustSelfAsserted + ")"
+	}
+	if ProposerIsSelfAsserted(clean) {
+		return clean + " (" + ProposerTrustSelfAsserted + ")"
+	}
+	return clean
+}
+
+func mcpClientFieldLooksSecret(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	if looksLikeSecretValue(raw) {
+		return true
+	}
+	fields := strings.Fields(raw)
+	for _, tok := range fields {
+		if strings.Contains(tok, "=") {
+			return true
+		}
+		if looksLikeSecretToken(tok) {
+			return true
+		}
+		if len(fields) > 1 {
+			lower := strings.ToLower(strings.Trim(tok, ":;,()[]{}<>\"'"))
+			if _, ok := mcpClientSecretKeywords[lower]; ok {
+				return true
+			}
+		}
+		if lhs, rhs, hasColon := strings.Cut(tok, ":"); hasColon && rhs != "" {
+			if _, ok := mcpClientSecretKeywords[strings.ToLower(lhs)]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sanitizeMCPClientComponent(raw string, maxBytes int) string {
+	clean := strings.TrimSpace(SanitizeText(raw))
+	if clean == "" {
+		return ""
+	}
+	var b strings.Builder
+	prevDash := false
+	for i := 0; i < len(clean); i++ {
+		c := clean[i]
+		isSafe := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-'
+		if isSafe {
+			b.WriteByte(c)
+			prevDash = (c == '-')
+		} else if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if len(out) > maxBytes {
+		out = strings.TrimRight(out[:maxBytes], "-")
+	}
+	return out
+}
+
+func isReservedMCPClientName(rawTrimmed, cleaned string) bool {
+	candidates := []string{
+		strings.ToLower(rawTrimmed),
+		strings.ToLower(cleaned),
+	}
+	for _, base := range []string{strings.ToLower(rawTrimmed), strings.ToLower(cleaned)} {
+		for _, pfx := range []string{"mcp:", "mcp-", "user:", "user-", "cli:", "tui:", "inbox:", "system:"} {
+			if strings.HasPrefix(base, pfx) {
+				candidates = append(candidates, strings.TrimSpace(strings.TrimPrefix(base, pfx)))
+			}
+		}
+	}
+	for _, cand := range candidates {
+		if _, reserved := reservedMCPClientNames[cand]; reserved {
+			return true
+		}
+	}
+	return false
+}
+
+// SanitizeMCPProposerIdentity builds a bounded, separator-safe, secret-scrubbed
+// MCP proposer label ("mcp:<name>" or "mcp:<name>/<version>") from the
+// unauthenticated MCP initialize clientInfo handshake.
+//   - Neutralizes '/', ':', whitespace, and control/spoof characters inside name/version.
+//   - Distinguishes reserved/impersonation names (e.g. "user", "mcp:user", "root")
+//     with a "claimed-" prefix so they never appear as trusted/local identities.
+//   - Redacts 5-shape secret canaries (prefix, embedded, space-separated, key=value,
+//     and sibling version field) before storage or audit logging.
+func SanitizeMCPProposerIdentity(rawName, rawVersion string) string {
+	if mcpClientFieldLooksSecret(rawName) {
+		return "mcp:redacted-client"
+	}
+	rawTrimmed := strings.TrimSpace(SanitizeText(rawName))
+	name := sanitizeMCPClientComponent(rawName, maxMCPClientNameBytes)
+	if name == "" {
+		return "mcp:unknown-client"
+	}
+	if isReservedMCPClientName(rawTrimmed, name) {
+		name = "claimed-" + name
+		if len(name) > maxMCPClientNameBytes {
+			name = strings.TrimRight(name[:maxMCPClientNameBytes], "-")
+		}
+	}
+	if mcpClientFieldLooksSecret(rawVersion) {
+		return "mcp:" + name
+	}
+	ver := sanitizeMCPClientComponent(rawVersion, maxMCPClientVersionBytes)
+	if ver != "" {
+		return "mcp:" + name + "/" + ver
+	}
+	return "mcp:" + name
+}
+
 func generateProposalID() (string, error) {
 	var raw [6]byte
 	if _, err := rand.Read(raw[:]); err != nil {

@@ -640,3 +640,63 @@ func TestPhase5_Item4_K8sDefaultsFlaggedInCLIReviewAndApprovePrompt(t *testing.T
 		t.Fatalf("explicit namespace/image must NOT be flagged as defaulted:\n%s", out.String())
 	}
 }
+
+func TestPhase5_Item4_ProposerSelfAssertedLabelInCLIAndPreExistingHash(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	propDir := t.TempDir()
+	propPath := filepath.Join(propDir, "proposals.json")
+	k8sOut := filepath.Join(propDir, "preexisting.yaml")
+
+	// Create a pre-change proposal record with stored Proposer="mcp:test-client/1.0.0".
+	store, err := core.NewProposalStore(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prop, err := store.Propose(core.ProposeInput{
+		Title:         "Pre-existing MCP Proposal",
+		Command:       "/usr/bin/true",
+		ScheduleKind:  core.ScheduleCron,
+		ScheduleExpr:  "15 2 * * *",
+		Target:        core.ExportTargetK8sYAML,
+		K8sOutputPath: k8sOut,
+		Proposer:      "mcp:test-client/1.0.0",
+		Channel:       core.AuditChannelMCP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preHash := prop.ContentHash
+
+	var out, errBuf bytes.Buffer
+	// 1. CLI `proposals` list must label MCP proposer as self-asserted, not authenticated.
+	if rc := RunSubcommandWithOptions(context.Background(), "crolendar", "proposals", []string{"--proposals", propPath}, IOOptions{Stdout: &out, Stderr: &errBuf}); rc != 0 {
+		t.Fatalf("proposals failed: rc=%d stderr=%s", rc, errBuf.String())
+	}
+	if !strings.Contains(strings.ToLower(out.String()), "self-asserted, not authenticated") {
+		t.Fatalf("CLI proposals list must label MCP proposer as 'self-asserted, not authenticated':\n%s", out.String())
+	}
+
+	// 2. CLI `show-proposal` must label MCP proposer as self-asserted, not authenticated.
+	out.Reset()
+	errBuf.Reset()
+	if rc := RunSubcommandWithOptions(context.Background(), "crolendar", "show-proposal", []string{"--proposals", propPath, prop.ID}, IOOptions{Stdout: &out, Stderr: &errBuf}); rc != 0 {
+		t.Fatalf("show-proposal failed: rc=%d stderr=%s", rc, errBuf.String())
+	}
+	if !strings.Contains(strings.ToLower(out.String()), "self-asserted, not authenticated") {
+		t.Fatalf("CLI show-proposal must label MCP proposer as 'self-asserted, not authenticated':\n%s", out.String())
+	}
+
+	// 3. CLI `approve` confirm prompt must label MCP proposer AND existing ContentHash verification must succeed.
+	out.Reset()
+	errBuf.Reset()
+	rc := RunSubcommandWithOptions(context.Background(), "crolendar", "approve", []string{
+		"--proposals", propPath, "--hash", preHash, "--k8s-output", k8sOut, prop.ID,
+	}, IOOptions{Stdin: strings.NewReader("yes\n"), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return true }})
+	if rc != 0 {
+		t.Fatalf("approve with pre-existing ContentHash failed: rc=%d stderr=%s", rc, errBuf.String())
+	}
+	if !strings.Contains(strings.ToLower(errBuf.String()), "self-asserted, not authenticated") {
+		t.Fatalf("CLI approve confirm prompt must label MCP proposer as 'self-asserted, not authenticated':\n%s", errBuf.String())
+	}
+}
