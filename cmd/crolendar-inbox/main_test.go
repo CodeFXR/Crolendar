@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"debug/buildinfo"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -146,5 +149,45 @@ func TestCrolendarInboxVersionAndLifecycle(t *testing.T) {
 	}
 	if _, err := os.Stat(k8sOut); !os.IsNotExist(err) {
 		t.Fatalf("expected YAML removed, stat err=%v", err)
+	}
+}
+
+func TestCrolendarInboxBuildInfoNoTUIOrMCPOrK8sOrSigning(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "crolendar-inbox")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
+	cmd := exec.Command("go", "build", "-trimpath", "-o", binPath, ".")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build crolendar-inbox: %v\n%s", err, string(out))
+	}
+
+	info, err := buildinfo.ReadFile(binPath)
+	if err != nil {
+		t.Fatalf("buildinfo.ReadFile(%s) failed: %v", binPath, err)
+	}
+	forbidden := []string{"charmbracelet", "bubbletea", "lipgloss", "bubbles", "modelcontextprotocol", "k8s.io/client-go", "k8s.io/api", "k8s.io/apimachinery", "golang.org/x/crypto"}
+	for _, dep := range info.Deps {
+		lower := strings.ToLower(dep.Path)
+		for _, bad := range forbidden {
+			if strings.Contains(lower, bad) {
+				t.Fatalf("crolendar-inbox build info contains forbidden module %q", dep.Path)
+			}
+		}
+	}
+
+	listCmd := exec.Command("go", "list", "-f", `{{join .Deps "\n"}}`, ".")
+	listOut, err := listCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list deps failed: %v\n%s", err, string(listOut))
+	}
+	for _, pkg := range strings.Split(string(listOut), "\n") {
+		lower := strings.ToLower(strings.TrimSpace(pkg))
+		for _, bad := range append(forbidden, "github.com/codefxr/crolendar/internal/tui", "github.com/codefxr/crolendar/internal/mcp", "github.com/codefxr/crolendar/internal/k8s", "github.com/codefxr/crolendar/internal/sshinit", "github.com/codefxr/crolendar/internal/signing") {
+			if strings.Contains(lower, bad) {
+				t.Fatalf("crolendar-inbox package deps contain forbidden package %q", pkg)
+			}
+		}
 	}
 }

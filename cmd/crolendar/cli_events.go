@@ -158,7 +158,7 @@ func runEventsSubcommandWithOptions(ctx context.Context, args []string, ioOpts e
 			fmt.Fprintf(stderr, "crolendar events error: malformed config %s: %s\n", core.SanitizeText(resolvedCfg), core.FormatSafeError(lErr))
 			return 1
 		}
-		if loaded.HostsCorrupt || loaded.KubeContextCorrupt || loaded.MCPCronTitleModeCorrupt {
+		if bad, reason := loaded.HasCorruptOrRejectedFields(); bad {
 			if auditErr := core.DefaultSecurityAuditLogger().Emit(core.SecurityAuditInput{
 				Event:      core.AuditEventConfigWritePaused,
 				Outcome:    core.AuditOutcomeDenied,
@@ -167,7 +167,7 @@ func runEventsSubcommandWithOptions(ctx context.Context, args []string, ioOpts e
 			}); auditErr != nil {
 				fmt.Fprintf(stderr, "WARNING: security audit write failed (config.write_paused): %s\n", core.FormatSafeError(auditErr))
 			}
-			fmt.Fprintf(stderr, "crolendar events error: malformed config field in %s; fix config file before querying events\n", core.SanitizeText(resolvedCfg))
+			fmt.Fprintf(stderr, "crolendar events error: malformed config (%s) in %s\n", core.SanitizeText(reason), core.SanitizeText(resolvedCfg))
 			return 1
 		}
 		cfgData = loaded

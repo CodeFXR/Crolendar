@@ -533,8 +533,20 @@ func runShowProposalCLI(ctx context.Context, prog string, args []string, stdout,
 	}
 	if *jsonOut {
 		var cfgData core.ConfigData
-		if resolvedCfg, rErr := core.ResolveConfigPath(*cfgPath); rErr == nil {
-			if loaded, _, lErr := core.LoadConfigFull(resolvedCfg); lErr == nil {
+		resolvedCfg, rErr := core.ResolveConfigPath(*cfgPath)
+		if rErr != nil {
+			if strings.TrimSpace(*cfgPath) != "" {
+				fmt.Fprintf(stderr, "%s show-proposal error: %s\n", prog, core.FormatSafeError(rErr))
+				return 1
+			}
+		} else {
+			loaded, _, lErr := core.LoadConfigFull(resolvedCfg)
+			if lErr != nil {
+				if strings.TrimSpace(*cfgPath) != "" {
+					fmt.Fprintf(stderr, "%s show-proposal error: cannot load config (%s)\n", prog, core.FormatSafeError(lErr))
+					return 1
+				}
+			} else {
 				cfgData = loaded
 			}
 		}

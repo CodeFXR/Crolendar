@@ -743,7 +743,7 @@ func sourceHistoryCovered(job core.JobSpec, hist core.HistorySummary) bool {
 		want = "cron"
 	case "anacron":
 		want = "anacron"
-	case "at", "launchd":
+	case "at", "launchd", "periodic":
 		return false
 	case "k8s":
 		want = "kubernetes"

@@ -76,7 +76,7 @@ func TestCrolendarCoreBuildInfoNoTUIOrMCPOrK8s(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildinfo.ReadFile(%s) failed: %v", coreBin, err)
 	}
-	forbidden := []string{"charmbracelet", "bubbletea", "lipgloss", "bubbles", "modelcontextprotocol", "k8s.io/client-go", "k8s.io/api", "k8s.io/apimachinery"}
+	forbidden := []string{"charmbracelet", "bubbletea", "lipgloss", "bubbles", "modelcontextprotocol", "k8s.io/client-go", "k8s.io/api", "k8s.io/apimachinery", "golang.org/x/crypto"}
 	for _, dep := range info.Deps {
 		lower := strings.ToLower(dep.Path)
 		for _, bad := range forbidden {
@@ -93,7 +93,7 @@ func TestCrolendarCoreBuildInfoNoTUIOrMCPOrK8s(t *testing.T) {
 	}
 	for _, pkg := range strings.Split(string(listOut), "\n") {
 		lower := strings.ToLower(strings.TrimSpace(pkg))
-		for _, bad := range append(forbidden, "github.com/codefxr/crolendar/internal/tui", "github.com/codefxr/crolendar/internal/mcp", "github.com/codefxr/crolendar/internal/k8s") {
+		for _, bad := range append(forbidden, "github.com/codefxr/crolendar/internal/tui", "github.com/codefxr/crolendar/internal/mcp", "github.com/codefxr/crolendar/internal/k8s", "github.com/codefxr/crolendar/internal/sshinit", "github.com/codefxr/crolendar/internal/signing") {
 			if strings.Contains(lower, bad) {
 				t.Fatalf("crolendar-core package deps contain forbidden package %q", pkg)
 			}

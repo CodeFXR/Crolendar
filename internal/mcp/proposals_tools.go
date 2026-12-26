@@ -2,8 +2,10 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -183,6 +185,11 @@ func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest,
 		return nil, ProposeJobOutput{}, fmt.Errorf("unsupported schedule_kind %q (allowed: cron, calendar)", core.SanitizeText(in.ScheduleKind))
 	}
 
+	k8sOut := strings.TrimSpace(in.K8sOutputPath)
+	if k8sOut != "" && !filepath.IsAbs(k8sOut) {
+		return nil, ProposeJobOutput{}, errors.New("k8s_output_path rejected: provide an absolute .yaml/.yml path outside sensitive system/user directories (or omit and set interactively via TUI [o] / set-k8s-output)")
+	}
+
 	proposer := proposerIdentityFromRequest(req)
 	prop, err := store.ProposeContext(ctx, core.ProposeInput{
 		Title:         in.Title,
@@ -194,7 +201,7 @@ func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest,
 		Target:        core.ExportTargetKind(strings.TrimSpace(in.Target)),
 		K8sNamespace:  in.K8sNamespace,
 		K8sImage:      in.K8sImage,
-		K8sOutputPath: in.K8sOutputPath,
+		K8sOutputPath: k8sOut,
 		Proposer:      proposer,
 		Channel:       core.AuditChannelMCP,
 		Reason:        in.Reason,
@@ -203,6 +210,9 @@ func (s *Server) handleProposeJob(ctx context.Context, req *mcp.CallToolRequest,
 		fmt.Fprintf(os.Stderr, "crolendar mcp security audit warning: %s\n", core.SanitizeText(w))
 	}
 	if err != nil {
+		if k8sOut != "" && strings.Contains(strings.ToLower(err.Error()), "k8s_output_path") {
+			return nil, ProposeJobOutput{}, errors.New("k8s_output_path rejected: provide an absolute .yaml/.yml path outside sensitive system/user directories (or omit and set interactively via TUI [o] / set-k8s-output)")
+		}
 		return nil, ProposeJobOutput{}, err
 	}
 

@@ -111,6 +111,8 @@ func NewFromConfigWithOptions(version, configPath, jobsPath, proposalsPath strin
 				cfgErr = "config kube_context field is malformed; cluster ignored"
 			} else if data.MCPCronTitleModeCorrupt {
 				cfgErr = "config mcp_cron_title_mode field is malformed; defaulting to program-only cron titles"
+			} else if bad, reason := data.HasCorruptOrRejectedFields(); bad {
+				cfgErr = reason
 			}
 		}
 	}

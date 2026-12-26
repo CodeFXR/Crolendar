@@ -229,6 +229,10 @@ func cronExprToSystemdCalendars(rawExpr, explicitTZ string) ([]string, error) {
 		expr = "0 0 * * *"
 	case "@hourly":
 		expr = "0 * * * *"
+	case "@every_minute":
+		expr = "* * * * *"
+	case "@every_second":
+		return nil, errors.New("@every_second cannot be exported to a minute-resolution OnCalendar timer")
 	case "@reboot":
 		return nil, errors.New("@reboot cannot be represented as a calendar OnCalendar timer")
 	}
@@ -365,6 +369,10 @@ func TranslateScheduleToCron(job JobSpec, now time.Time) (cronExpr string, expli
 			expr = "0 0 * * *"
 		case "@hourly":
 			expr = "0 * * * *"
+		case "@every_minute":
+			expr = "* * * * *"
+		case "@every_second":
+			return "", "", errors.New("@every_second cannot be represented as a 5-field cron expression")
 		}
 		fields := strings.Fields(expr)
 		if len(fields) != 5 {
