@@ -639,7 +639,7 @@ func renderHelpOverlay(availWidth, bodyHeight int) string {
 		row("a / e / d", "Hosts: add / relabel / remove SSH host"),
 		row("r", "Reload local and remote providers"),
 		sectionStyle.Render("Settings & General"),
-		row("Enter / c / x", "Settings: expand/edit, group color, clear override"),
+		row("Enter / c / x", "Settings: toggle/edit, group color, clear override"),
 		row("? / q", "Toggle help / Quit"),
 	}
 

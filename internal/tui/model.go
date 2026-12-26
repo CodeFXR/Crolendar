@@ -118,84 +118,89 @@ type hostExecDoneMsg struct {
 // ViewState holds TUI-only layout, navigation, viewport, and Settings/Hosts edit state,
 // cleanly separated from client-agnostic core.AppState.
 type ViewState struct {
-	state                sessionState
-	width, height        int
-	cursor               time.Time
-	cursorAnchorDay      int
-	focusGrid            bool
-	viewport             viewport.Model
-	ready                bool
-	stickyHeader         string
-	loading              bool
-	loadingRemote        bool
-	loadGen              uint64
-	dataGen              uint64
-	saveGen              uint64
-	cache                *tuiRenderCache
-	input                textinput.Model
-	settingsState        int // 0: Tree, 1: EditAlias, 2: EditColor, 3: EditGroupColor
-	settingsCursor       int
-	settingsExpanded     map[string]bool
-	settingsEditKey      core.JobKey
-	settingsEditGroupKey string
-	settingsInitialAlias string
-	settingsInitialColor string
-	settingsDraftAlias   string
-	settingsError        string
-	settingsNotice       string
-	historyCursor        int
-	historyFailuresOnly  bool
-	alertsCursor         int
-	alertsNotice         string
-	alertsGen            uint64
-	alertsCache          *alertsCollectionCache
-	alertSources         map[string]string
-	hostsState           int // 0: List, 1: AddTarget, 2: AddLabel, 3: AddConfirm, 4: Relabel
-	hostsCursor          int
-	hostsDraftTarget     string
-	hostsDraftLabel      string
-	hostsTesting         bool
-	hostTestGen          uint64
-	hostsTestResult      *core.SSHTestResult
-	hostsInitBusy        bool
-	hostsInitExisting    bool
-	hostsKeyInsp         *sshinit.HostKeyInspection
-	hostsLocalKeys       *sshinit.LocalKeyInfo
-	hostsKeyCursor       int
-	hostsRemoteArch      *sshinit.RemoteArchInfo
-	hostsInitNotice      string
-	hostsInitErr         string
-	hostLastResults      map[string]core.SSHTestResult
-	hostsError           string
-	hostsNotice          string
-	sourceFilter         string // "" means All scheduler sources; otherwise "cron", "systemd", "crolendar", "k8s"
-	hostFilter           string // "" means All hosts (local + remotes/clusters); otherwise "ssh:<host>" or "k8s:<ctx>"
-	namespaceFilter      string // "" means All namespaces; filters inside cluster jobs (U-2)
-	hideSystemDefaults   bool   // toggles visibility of OS-shipped system default timers
-	mcpCronTitleMode     string // controls MCP cron title exposure: program (default), scrubbed, full (THR-02)
-	showHelp             bool
-	showInspector        bool
-	showKubeConfirm      bool
-	inspectorIdx         int
-	proposals            []core.Proposal
-	proposalDrifts       map[string]core.DriftState
-	inboxState           int
-	inboxCursor          int
-	inboxScroll          int
-	inboxWorking         bool
-	inboxPreview         *core.ProposalPreview
-	inboxRemoteSelected  *remoteProposalRow
-	inboxK8sPath         string
-	inboxDraftTitle      string
-	inboxDraftCmd        string
-	inboxDraftSched      string
-	inboxDriftAction     string
-	inboxDriftScroll     int
-	inboxDriftSeen       []bool
-	inboxError           string
-	inboxNotice          string
-	inboxStoreErr        string
-	inboxWarnings        []string
+	state                    sessionState
+	width, height            int
+	cursor                   time.Time
+	cursorAnchorDay          int
+	focusGrid                bool
+	viewport                 viewport.Model
+	ready                    bool
+	stickyHeader             string
+	loading                  bool
+	loadingRemote            bool
+	loadGen                  uint64
+	dataGen                  uint64
+	saveGen                  uint64
+	cache                    *tuiRenderCache
+	input                    textinput.Model
+	settingsState            int // 0: Tree, 1: EditAlias, 2: EditColor, 3: EditGroupColor, 4: EditCentralPubKey
+	settingsCursor           int
+	settingsExpanded         map[string]bool
+	settingsEditKey          core.JobKey
+	settingsEditGroupKey     string
+	settingsInitialAlias     string
+	settingsInitialColor     string
+	settingsDraftAlias       string
+	settingsCentralRotate    bool
+	settingsPendingAuditGen  uint64
+	settingsPendingAuditCode string
+	settingsPendingAuditFP   string
+	settingsPendingAuditPrev core.CentralApprovalConfig
+	settingsError            string
+	settingsNotice           string
+	historyCursor            int
+	historyFailuresOnly      bool
+	alertsCursor             int
+	alertsNotice             string
+	alertsGen                uint64
+	alertsCache              *alertsCollectionCache
+	alertSources             map[string]string
+	hostsState               int // 0: List, 1: AddTarget, 2: AddLabel, 3: AddConfirm, 4: Relabel
+	hostsCursor              int
+	hostsDraftTarget         string
+	hostsDraftLabel          string
+	hostsTesting             bool
+	hostTestGen              uint64
+	hostsTestResult          *core.SSHTestResult
+	hostsInitBusy            bool
+	hostsInitExisting        bool
+	hostsKeyInsp             *sshinit.HostKeyInspection
+	hostsLocalKeys           *sshinit.LocalKeyInfo
+	hostsKeyCursor           int
+	hostsRemoteArch          *sshinit.RemoteArchInfo
+	hostsInitNotice          string
+	hostsInitErr             string
+	hostLastResults          map[string]core.SSHTestResult
+	hostsError               string
+	hostsNotice              string
+	sourceFilter             string // "" means All scheduler sources; otherwise "cron", "systemd", "crolendar", "k8s"
+	hostFilter               string // "" means All hosts (local + remotes/clusters); otherwise "ssh:<host>" or "k8s:<ctx>"
+	namespaceFilter          string // "" means All namespaces; filters inside cluster jobs (U-2)
+	hideSystemDefaults       bool   // toggles visibility of OS-shipped system default timers
+	mcpCronTitleMode         string // controls MCP cron title exposure: program (default), scrubbed, full (THR-02)
+	showHelp                 bool
+	showInspector            bool
+	showKubeConfirm          bool
+	inspectorIdx             int
+	proposals                []core.Proposal
+	proposalDrifts           map[string]core.DriftState
+	inboxState               int
+	inboxCursor              int
+	inboxScroll              int
+	inboxWorking             bool
+	inboxPreview             *core.ProposalPreview
+	inboxRemoteSelected      *remoteProposalRow
+	inboxK8sPath             string
+	inboxDraftTitle          string
+	inboxDraftCmd            string
+	inboxDraftSched          string
+	inboxDriftAction         string
+	inboxDriftScroll         int
+	inboxDriftSeen           []bool
+	inboxError               string
+	inboxNotice              string
+	inboxStoreErr            string
+	inboxWarnings            []string
 }
 
 // Model is the Bubble Tea TUI client wrapping client-agnostic core.AppState
@@ -567,8 +572,12 @@ func (m *Model) syncInputWidth() {
 	if w < 5 {
 		w = 5
 	}
-	if w > 48 {
-		w = 48
+	maxW := 48
+	if m.view.settingsState == settingsModeEditCentralPubKey {
+		maxW = 56
+	}
+	if w > maxW {
+		w = maxW
 	}
 	if m.view.input.Width != w {
 		m.view.input.Width = w
@@ -774,19 +783,42 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.gen < m.view.saveGen {
 			return m, nil
 		}
+		var pendingAuditCode, pendingAuditFP string
+		var pendingAuditPrev core.CentralApprovalConfig
+		hasPendingAudit := m.view.settingsPendingAuditGen != 0 && msg.gen >= m.view.settingsPendingAuditGen
+		if hasPendingAudit {
+			pendingAuditCode = m.view.settingsPendingAuditCode
+			pendingAuditFP = m.view.settingsPendingAuditFP
+			pendingAuditPrev = m.view.settingsPendingAuditPrev
+			m.view.settingsPendingAuditGen = 0
+			m.view.settingsPendingAuditCode = ""
+			m.view.settingsPendingAuditFP = ""
+			m.view.settingsPendingAuditPrev = core.CentralApprovalConfig{}
+		}
 		if msg.err != nil {
+			if hasPendingAudit {
+				m.app.CentralApproval = pendingAuditPrev
+				_ = emitTUICentralApprovalAudit(core.AuditOutcomeFailure, "save_failed", pendingAuditFP)
+			}
 			m.app.ConfigErr = core.SanitizeText(msg.err.Error())
 			m.view.settingsError = "Save failed: " + m.app.ConfigErr
 			m.view.settingsNotice = ""
 			m.view.hostsError = "Save failed: " + m.app.ConfigErr
 			m.view.hostsNotice = ""
 		} else {
+			if hasPendingAudit {
+				_ = emitTUICentralApprovalAudit(core.AuditOutcomeSuccess, pendingAuditCode, pendingAuditFP)
+			}
 			m.app.ConfigErr = ""
 			m.app.ConfigWarnings = nil
 			m.view.settingsError = ""
 			m.view.hostsError = ""
 			if m.view.state == viewSettings {
-				m.view.settingsNotice = "Saved settings"
+				if hasPendingAudit {
+					m.view.settingsNotice = centralApprovalSuccessNotice(pendingAuditCode, pendingAuditFP)
+				} else {
+					m.view.settingsNotice = "Saved settings"
+				}
 			} else if m.view.state == viewHosts && m.view.hostsNotice == "Saving hosts..." {
 				m.view.hostsNotice = "Saved hosts"
 			}
@@ -1207,6 +1239,7 @@ func (m Model) handleSettingsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.view.settingsInitialAlias = ""
 		m.view.settingsInitialColor = ""
 		m.view.settingsDraftAlias = ""
+		m.view.settingsCentralRotate = false
 		m.view.settingsError = ""
 		m.view.input.CharLimit = 48
 		m.view.input.Blur()
@@ -1214,6 +1247,9 @@ func (m Model) handleSettingsInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if msg.Type == tea.KeyEnter {
+		if m.view.settingsState == settingsModeEditCentralPubKey {
+			return m.submitCentralApprovalPubKey()
+		}
 		if m.view.settingsState == settingsModeEditGroupColor {
 			rawVal := strings.TrimSpace(m.view.input.Value())
 			if m.app.GroupOverrides == nil {

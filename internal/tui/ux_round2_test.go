@@ -2,8 +2,11 @@ package tui
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -242,15 +245,15 @@ func TestUXRound2_SettingsCollapsibleTreeGroupColorAndCompactNames(t *testing.T)
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 	m = next.(Model)
 
-	// 1. Open Settings (key '9'): starts collapsed (2 Tool Control toggles + 2 Host rows = 4 rows total).
+	// 1. Open Settings (key '9'): starts collapsed (3 Tool Control toggles + 2 Host rows = 5 rows total).
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'9'}})
 	m = next.(Model)
 	if m.view.state != viewSettings {
 		t.Fatalf("expected viewSettings on key 9, got %v", m.view.state)
 	}
 	rows := m.settingsTreeRows()
-	if len(rows) != 4 {
-		t.Fatalf("expected collapsed Settings tree (2 toggles + 2 hosts = 4 rows), got %d: %+v", len(rows), rows)
+	if len(rows) != 5 {
+		t.Fatalf("expected collapsed Settings tree (3 toggles + 2 hosts = 5 rows), got %d: %+v", len(rows), rows)
 	}
 
 	// 2. Toggle Hide system defaults right on Row 0 -> persists to config.json.
@@ -262,17 +265,17 @@ func TestUXRound2_SettingsCollapsibleTreeGroupColorAndCompactNames(t *testing.T)
 	next, _ = m.Update(saveCmd())
 	m = next.(Model)
 
-	// 3. Navigate to rocky-lab (row 3), expand -> shows cron (1) and systemd (2).
-	m.view.settingsCursor = 3
+	// 3. Navigate to rocky-lab (row 4), expand -> shows cron (1) and systemd (2).
+	m.view.settingsCursor = 4
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 	rows = m.settingsTreeRows()
-	if len(rows) != 6 {
-		t.Fatalf("expected 6 rows after expanding rocky-lab (2 toggles + Local + rocky-lab + cron + systemd), got %d", len(rows))
+	if len(rows) != 7 {
+		t.Fatalf("expected 7 rows after expanding rocky-lab (3 toggles + Local + rocky-lab + cron + systemd), got %d", len(rows))
 	}
 
-	// 4. Select rocky-lab -> systemd (row 5), press 'c', set #22C55E -> all rocky-lab systemd jobs turn green!
-	m.view.settingsCursor = 5
+	// 4. Select rocky-lab -> systemd (row 6), press 'c', set #22C55E -> all rocky-lab systemd jobs turn green!
+	m.view.settingsCursor = 6
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	m = next.(Model)
 	if m.view.settingsState != settingsModeEditGroupColor {
@@ -521,5 +524,160 @@ func TestUX2_DismissalNotPrunedDuringTransientHostOutage(t *testing.T) {
 	m2 = next.(Model)
 	if len(m2.app.DismissedAlerts) != 0 {
 		t.Fatalf("UX-2 expected dismissal pruned once rocky-lab loaded cleanly without warning, got %v", m2.app.DismissedAlerts)
+	}
+}
+
+func TestSettingsCentralApprovalToggleEnableRotateDisableAndFailClosed(t *testing.T) {
+	dir := privateTempDir(t)
+	cfgPath := filepath.Join(dir, "config.json")
+	auditPath := filepath.Join(dir, "security_audit.jsonl")
+	prevLogger := core.SetDefaultSecurityAuditLogger(core.NewSecurityAuditLogger(auditPath))
+	defer core.SetDefaultSecurityAuditLogger(prevLogger)
+
+	store, err := core.NewConfigStore(cfgPath)
+	if err != nil {
+		t.Fatalf("NewConfigStore: %v", err)
+	}
+
+	pub1, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub2, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub1Str := core.FormatEd25519PublicKey(pub1)
+	fp1 := core.Ed25519PublicKeyFingerprint(pub1)
+	pub2Str := core.FormatEd25519PublicKey(pub2)
+	fp2 := core.Ed25519PublicKeyFingerprint(pub2)
+
+	app := core.NewAppState(nil, nil)
+	app.AttachConfigStore(store)
+	m := NewModel(context.Background(), app)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 32})
+	m = next.(Model)
+
+	// Open Settings (key '9') and move to row 2 ("toggle:central_approval").
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'9'}})
+	m = next.(Model)
+	m.view.settingsCursor = 2
+	plain := ansi.Strip(m.View())
+	if !strings.Contains(plain, "[ ] Central signed approval: off (local TTY only)") {
+		t.Fatalf("expected off central signed approval toggle row in Settings:\n%s", plain)
+	}
+
+	// Press Enter -> enters inline pubkey prompt.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if m.view.settingsState != settingsModeEditCentralPubKey {
+		t.Fatalf("expected settingsModeEditCentralPubKey, got %d", m.view.settingsState)
+	}
+
+	// Submitting invalid pubkey with secret canary fails closed without enabling or echoing canary.
+	canary := "ghp_CanaryCentralPubKeyNoEcho9999"
+	m.view.input.SetValue(canary)
+	next, saveCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if saveCmd != nil || m.app.CentralApproval.Enabled {
+		t.Fatalf("expected invalid pubkey to fail closed without enabling/saving")
+	}
+	if m.view.settingsState != settingsModeEditCentralPubKey {
+		t.Fatalf("expected invalid pubkey to stay in edit mode, got %d", m.view.settingsState)
+	}
+	if strings.Contains(m.view.settingsError, canary) {
+		t.Fatalf("expected static error without canary echo, got %q", m.view.settingsError)
+	}
+
+	// Submitting valid pub1 enables atomically, generates SubjectHostID, persists config, and audits.
+	m.view.input.SetValue(pub1Str)
+	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if saveCmd == nil {
+		t.Fatalf("expected valid pubkey enable to enqueue config save")
+	}
+	next, _ = m.Update(saveCmd())
+	m = next.(Model)
+
+	if !m.app.CentralApproval.Enabled || m.app.CentralApproval.PinnedApproverPubKey != pub1Str || m.app.CentralApproval.PinnedApproverKeyFP != fp1 {
+		t.Fatalf("unexpected CentralApproval state after enable: %+v", m.app.CentralApproval)
+	}
+	hostID := m.app.CentralApproval.SubjectHostID
+	if err := core.ValidateSubjectHostID(hostID); err != nil {
+		t.Fatalf("expected valid generated subject_host_id, got %q: %v", hostID, err)
+	}
+	loaded, _, err := core.LoadConfigFull(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFull after enable: %v", err)
+	}
+	if !loaded.CentralApproval.Enabled || loaded.CentralApproval.PinnedApproverKeyFP != fp1 || loaded.CentralApproval.SubjectHostID != hostID {
+		t.Fatalf("persisted config mismatch after enable: %+v", loaded.CentralApproval)
+	}
+	plainOn := ansi.Strip(m.View())
+	if !strings.Contains(plainOn, "[x] Central signed approval: on") {
+		t.Fatalf("expected enabled checkbox row in Settings:\n%s", plainOn)
+	}
+
+	// Press 'p' to rotate pinned pubkey -> pub2, preserving hostID.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	m = next.(Model)
+	if m.view.settingsState != settingsModeEditCentralPubKey || !m.view.settingsCentralRotate {
+		t.Fatalf("expected rotate pubkey edit mode on 'p', got state=%d rotate=%v", m.view.settingsState, m.view.settingsCentralRotate)
+	}
+	m.view.input.SetValue(pub2Str)
+	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if saveCmd == nil {
+		t.Fatalf("expected pubkey rotate to enqueue config save")
+	}
+	next, _ = m.Update(saveCmd())
+	m = next.(Model)
+	if !m.app.CentralApproval.Enabled || m.app.CentralApproval.PinnedApproverKeyFP != fp2 || m.app.CentralApproval.SubjectHostID != hostID {
+		t.Fatalf("unexpected state after rotate: %+v", m.app.CentralApproval)
+	}
+
+	// Press Enter on enabled row -> disables cleanly, clears pin, preserves hostID, persists.
+	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if saveCmd == nil {
+		t.Fatalf("expected disable to enqueue config save")
+	}
+	next, _ = m.Update(saveCmd())
+	m = next.(Model)
+	if m.app.CentralApproval.Enabled || m.app.CentralApproval.PinnedApproverPubKey != "" || m.app.CentralApproval.PinnedApproverKeyFP != "" || m.app.CentralApproval.SubjectHostID != hostID {
+		t.Fatalf("unexpected state after disable: %+v", m.app.CentralApproval)
+	}
+	loadedDisabled, _, err := core.LoadConfigFull(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFull after disable: %v", err)
+	}
+	if loadedDisabled.CentralApproval.Enabled || loadedDisabled.CentralApproval.PinnedApproverPubKey != "" {
+		t.Fatalf("persisted config mismatch after disable: %+v", loadedDisabled.CentralApproval)
+	}
+
+	// Verify audit trail recorded enable, rotate, and disable without canary leakage.
+	auditBytes, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	auditText := string(auditBytes)
+	if strings.Contains(auditText, canary) {
+		t.Fatalf("audit log must never contain rejected pubkey canary")
+	}
+	for _, want := range []string{"central_approval.config_updated", "central_approval_enable", "central_approval_rotate", "central_approval_disable", fp1, fp2} {
+		if !strings.Contains(auditText, want) {
+			t.Fatalf("expected %q in audit log, got:\n%s", want, auditText)
+		}
+	}
+
+	// Fail closed when ConfigLoadFailed is true: must refuse enable without mutating state.
+	m.app.ConfigLoadFailed = true
+	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if saveCmd != nil || m.view.settingsState != settingsModeTree || m.app.CentralApproval.Enabled {
+		t.Fatalf("expected ConfigLoadFailed to fail closed on central approval toggle")
+	}
+	if !strings.Contains(m.view.settingsError, "Fix config error") {
+		t.Fatalf("expected config error refusal message, got %q", m.view.settingsError)
 	}
 }

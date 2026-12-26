@@ -18,6 +18,7 @@ const (
 	settingsModeEditAlias
 	settingsModeEditColor
 	settingsModeEditGroupColor
+	settingsModeEditCentralPubKey
 )
 
 type settingsRowKind int
@@ -91,10 +92,12 @@ func settingsSchedSortRank(name string) int {
 		return 3
 	case "launchd":
 		return 4
-	case core.OwnJobsSource:
+	case "periodic":
 		return 5
-	default:
+	case core.OwnJobsSource:
 		return 6
+	default:
+		return 7
 	}
 }
 
@@ -109,6 +112,11 @@ func (m Model) settingsTreeRows() []settingsRow {
 			kind:  settingsRowToggle,
 			key:   "toggle:mcp_cron_title_mode",
 			label: "MCP cron titles",
+		},
+		{
+			kind:  settingsRowToggle,
+			key:   "toggle:central_approval",
+			label: "Central signed approval",
 		},
 	}
 	if len(m.app.Jobs) == 0 {
@@ -302,10 +310,14 @@ func (m Model) handleSettingsTreeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case " ":
 		switch row.kind {
 		case settingsRowToggle:
-			if row.key == "toggle:mcp_cron_title_mode" {
+			switch row.key {
+			case "toggle:mcp_cron_title_mode":
 				return m.cycleMCPCronTitleModeSetting()
+			case "toggle:central_approval":
+				return m.toggleCentralApprovalSetting()
+			default:
+				return m.toggleSystemDefaultsSetting()
 			}
-			return m.toggleSystemDefaultsSetting()
 		case settingsRowHost, settingsRowGroup:
 			m.ensureSettingsExpandedMap()
 			if m.view.settingsExpanded[row.key] {
@@ -320,10 +332,14 @@ func (m Model) handleSettingsTreeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		switch row.kind {
 		case settingsRowToggle:
-			if row.key == "toggle:mcp_cron_title_mode" {
+			switch row.key {
+			case "toggle:mcp_cron_title_mode":
 				return m.cycleMCPCronTitleModeSetting()
+			case "toggle:central_approval":
+				return m.toggleCentralApprovalSetting()
+			default:
+				return m.toggleSystemDefaultsSetting()
 			}
-			return m.toggleSystemDefaultsSetting()
 		case settingsRowHost, settingsRowGroup:
 			m.ensureSettingsExpandedMap()
 			if m.view.settingsExpanded[row.key] {
@@ -336,6 +352,11 @@ func (m Model) handleSettingsTreeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case settingsRowJob:
 			return m.beginEditSettingsJob(row.jobIdx, false)
+		}
+		return m, nil
+	case "p":
+		if row.kind == settingsRowToggle && row.key == "toggle:central_approval" {
+			return m.beginEditCentralPubKey(m.app.CentralApproval.Enabled)
 		}
 		return m, nil
 	case "c":
@@ -460,6 +481,151 @@ func (m Model) cycleMCPCronTitleModeSetting() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func emitTUICentralApprovalAudit(outcome, reasonCode, fp string) error {
+	return core.DefaultSecurityAuditLogger().Emit(core.SecurityAuditInput{
+		Event:                  core.AuditEventCentralApprovalConfig,
+		Outcome:                outcome,
+		Channel:                core.AuditChannelTUI,
+		TargetRef:              "config:central_approval",
+		ReasonCode:             reasonCode,
+		ApproverKeyFingerprint: fp,
+	})
+}
+
+func centralApprovalSuccessNotice(reasonCode, fp string) string {
+	switch reasonCode {
+	case "central_approval_enable":
+		return fmt.Sprintf("Central signed approval enabled (pinned %s)", core.SanitizeText(fp))
+	case "central_approval_rotate":
+		return fmt.Sprintf("Rotated pinned central approval key (%s)", core.SanitizeText(fp))
+	case "central_approval_disable":
+		return "Central signed approval disabled (local TTY only)"
+	default:
+		return "Saved settings"
+	}
+}
+
+func (m Model) toggleCentralApprovalSetting() (tea.Model, tea.Cmd) {
+	if !m.app.CentralApproval.Enabled {
+		return m.beginEditCentralPubKey(false)
+	}
+	return m.disableCentralApprovalSetting()
+}
+
+func (m Model) beginEditCentralPubKey(rotate bool) (tea.Model, tea.Cmd) {
+	if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
+		m.view.settingsError = "Fix config error before changing central signed approval"
+		m.view.settingsNotice = ""
+		return m, nil
+	}
+	m.view.settingsState = settingsModeEditCentralPubKey
+	m.view.settingsCentralRotate = rotate
+	m.view.settingsError = ""
+	m.view.settingsNotice = ""
+	m.syncInputWidth()
+	m.view.input.CharLimit = 96
+	m.view.input.SetValue("")
+	m.view.input.CursorEnd()
+	return m, m.view.input.Focus()
+}
+
+func (m Model) submitCentralApprovalPubKey() (tea.Model, tea.Cmd) {
+	if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
+		m.view.settingsState = settingsModeTree
+		m.view.settingsCentralRotate = false
+		m.view.settingsError = "Fix config error before changing central signed approval"
+		m.view.settingsNotice = ""
+		m.view.input.CharLimit = 48
+		m.view.input.Blur()
+		return m, nil
+	}
+	rawPub := strings.TrimSpace(m.view.input.Value())
+	if rawPub == "" {
+		m.view.settingsError = "Paste a workstation Ed25519 public key (ed25519:...) from 'crolendar signing-key show'"
+		return m, nil
+	}
+	pub, fp, err := core.ParseEd25519PublicKey(rawPub)
+	if err != nil {
+		m.view.settingsError = core.FormatSafeError(err)
+		return m, nil
+	}
+	hostID := m.app.CentralApproval.SubjectHostID
+	if hostID == "" || core.ValidateSubjectHostID(hostID) != nil {
+		var gErr error
+		hostID, gErr = core.GenerateSubjectHostID()
+		if gErr != nil {
+			m.view.settingsError = core.FormatSafeError(gErr)
+			return m, nil
+		}
+	}
+	candidate := core.CentralApprovalConfig{
+		Enabled:              true,
+		SubjectHostID:        hostID,
+		PinnedApproverPubKey: core.FormatEd25519PublicKey(pub),
+		PinnedApproverKeyFP:  fp,
+	}
+	if _, _, err := core.ValidateCentralApprovalConfig(candidate); err != nil {
+		m.view.settingsError = core.FormatSafeError(err)
+		return m, nil
+	}
+	reason := "central_approval_enable"
+	if m.view.settingsCentralRotate {
+		reason = "central_approval_rotate"
+	}
+	if err := emitTUICentralApprovalAudit(core.AuditOutcomeAttempted, reason, fp); err != nil {
+		m.view.settingsError = "Refusing change: required security audit write failed"
+		return m, nil
+	}
+	prev := m.app.CentralApproval
+	m.app.CentralApproval = candidate
+	m.view.settingsState = settingsModeTree
+	m.view.settingsCentralRotate = false
+	m.view.settingsError = ""
+	m.view.input.CharLimit = 48
+	m.view.input.Blur()
+	if cmd := m.persistConfigIfAllowed(); cmd != nil {
+		m.view.settingsPendingAuditGen = m.view.saveGen
+		m.view.settingsPendingAuditCode = reason
+		m.view.settingsPendingAuditFP = fp
+		m.view.settingsPendingAuditPrev = prev
+		m.view.settingsNotice = "Saving central signed approval..."
+		return m, cmd
+	}
+	_ = emitTUICentralApprovalAudit(core.AuditOutcomeSuccess, reason, fp)
+	m.view.settingsNotice = centralApprovalSuccessNotice(reason, fp)
+	return m, nil
+}
+
+func (m Model) disableCentralApprovalSetting() (tea.Model, tea.Cmd) {
+	if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
+		m.view.settingsError = "Fix config error before disabling central signed approval"
+		m.view.settingsNotice = ""
+		return m, nil
+	}
+	prev := m.app.CentralApproval
+	oldFP := prev.PinnedApproverKeyFP
+	if err := emitTUICentralApprovalAudit(core.AuditOutcomeAttempted, "central_approval_disable", oldFP); err != nil {
+		m.view.settingsError = "Refusing change: required security audit write failed"
+		m.view.settingsNotice = ""
+		return m, nil
+	}
+	m.app.CentralApproval.Enabled = false
+	m.app.CentralApproval.PinnedApproverPubKey = ""
+	m.app.CentralApproval.PinnedApproverKeyFP = ""
+	m.view.settingsError = ""
+	if cmd := m.persistConfigIfAllowed(); cmd != nil {
+		m.view.settingsPendingAuditGen = m.view.saveGen
+		m.view.settingsPendingAuditCode = "central_approval_disable"
+		m.view.settingsPendingAuditFP = oldFP
+		m.view.settingsPendingAuditPrev = prev
+		m.view.settingsNotice = "Disabling central signed approval..."
+		return m, cmd
+	}
+	_ = emitTUICentralApprovalAudit(core.AuditOutcomeSuccess, "central_approval_disable", oldFP)
+	m.view.settingsNotice = centralApprovalSuccessNotice("central_approval_disable", oldFP)
+	return m, nil
+}
+
 func (m Model) beginEditSettingsJob(idx int, colorOnly bool) (tea.Model, tea.Cmd) {
 	if idx < 0 || idx >= len(m.app.Jobs) {
 		return m, nil
@@ -567,6 +733,35 @@ func renderSettingsView(m Model, availWidth, bodyHeight int) string {
 				if isSelected {
 					out = append(out, mutedTextStyle.PaddingLeft(6).Render(truncateWidth(hint, maxLineWidth-6)))
 				}
+			} else if r.key == "toggle:central_approval" {
+				check := "[ ]"
+				desc := "off (local TTY only)"
+				hint := "Enter to enable + pin workstation key ('crolendar signing-key show')."
+				if m.app.CentralApproval.Enabled {
+					check = "[x]"
+					desc = fmt.Sprintf("on (host=%s, pinned=%s)",
+						core.SanitizeText(m.app.CentralApproval.SubjectHostID),
+						core.SanitizeText(m.app.CentralApproval.PinnedApproverKeyFP))
+					hint = "Enter/Space to disable (local TTY only) | p to rotate pinned key"
+				}
+				line := truncateWidth(fmt.Sprintf("%s%s Central signed approval: %s", prefix, check, desc), maxLineWidth)
+				out = append(out, style.Render(line))
+				if isSelected {
+					if m.view.settingsState == settingsModeEditCentralPubKey {
+						detailStyle := lipgloss.NewStyle().PaddingLeft(6).Foreground(mutedGray)
+						promptLabel := "Pin workstation pubkey"
+						if m.view.settingsCentralRotate {
+							promptLabel = "Rotate pinned pubkey"
+						}
+						out = append(out,
+							detailStyle.Render(truncateWidth(promptLabel+" (paste ed25519:... from 'crolendar signing-key show'):", maxLineWidth-6)),
+							detailStyle.Render(ansi.Truncate(fmt.Sprintf("Pubkey: %s", m.view.input.View()), maxLineWidth-6, "")),
+							mutedTextStyle.PaddingLeft(6).Render(truncateWidth("Note: stolen workstation key + PIN grants approval authority until disabled/rotated.", maxLineWidth-6)),
+						)
+					} else {
+						out = append(out, mutedTextStyle.PaddingLeft(6).Render(truncateWidth(hint, maxLineWidth-6)))
+					}
+				}
 			}
 			if isSelected {
 				if m.view.settingsError != "" {
@@ -575,15 +770,8 @@ func renderSettingsView(m Model, availWidth, bodyHeight int) string {
 					out = append(out, okTextStyle.PaddingLeft(6).Render(truncateWidth(m.view.settingsNotice, maxLineWidth-6)))
 				}
 			}
-			if r.key == "toggle:mcp_cron_title_mode" {
-				caLine := "Central signed approval: disabled (local TTY approval only; configure via `crolendar-inbox central-approval enable --pubkey ...`)"
-				if m.app.CentralApproval.Enabled {
-					caLine = fmt.Sprintf("Central signed approval: enabled (host=%s, pinned=%s)",
-						core.SanitizeText(m.app.CentralApproval.SubjectHostID),
-						core.SanitizeText(m.app.CentralApproval.PinnedApproverKeyFP))
-				}
+			if r.key == "toggle:central_approval" {
 				out = append(out,
-					mutedTextStyle.PaddingLeft(2).Render(truncateWidth(caLine, maxLineWidth)),
 					"",
 					mutedTextStyle.PaddingLeft(2).Bold(true).Render("Appearance & Job Overrides"),
 				)

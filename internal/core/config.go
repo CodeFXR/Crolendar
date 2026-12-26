@@ -179,6 +179,7 @@ func (s *ConfigStore) EnqueueFull(gen uint64, data ConfigData) {
 		KubeContext:        strings.TrimSpace(data.KubeContext),
 		HideSystemDefaults: data.HideSystemDefaults,
 		MCPCronTitleMode:   data.MCPCronTitleMode,
+		CentralApproval:    data.CentralApproval,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
