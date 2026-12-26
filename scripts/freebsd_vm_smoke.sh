@@ -150,8 +150,17 @@ Subsystem sftp /usr/libexec/sftp-server
 EOF
 /usr/sbin/sshd -D -e -f "${SSH_DIR}/sshd_config" >"${SSH_DIR}/sshd.log" 2>&1 &
 SSHD_PID=$!
+ROOT_SSH_CFG="/root/.ssh/config"
+if [ -f "${ROOT_SSH_CFG}" ]; then
+  cp "${ROOT_SSH_CFG}" "${TMP_WORK}/root_ssh_config.orig"
+fi
 cleanup_all() {
   kill "${SSHD_PID}" 2>/dev/null || true
+  if [ -f "${TMP_WORK}/root_ssh_config.orig" ]; then
+    cp "${TMP_WORK}/root_ssh_config.orig" "${ROOT_SSH_CFG}" || true
+  else
+    rm -f "${ROOT_SSH_CFG}" || true
+  fi
   restore_etc
 }
 trap cleanup_all EXIT
@@ -186,12 +195,16 @@ fi
 grep -q '"source":"cron"' "${SSH_DUMP}"
 grep -q '"source":"periodic"' "${SSH_DUMP}"
 
+# OpenSSH resolves ~/.ssh/config from passwd pw_dir (/root), not $HOME.
+mkdir -p /root/.ssh
+chmod 0700 /root/.ssh
+cp "${SSH_DIR}/ssh_config" "${ROOT_SSH_CFG}"
+chmod 0600 "${ROOT_SSH_CFG}"
+
 # Also verify workstation `crolendar` consumes the live FreeBSD SSH subject via SSHProvider!
 HOME_WRAP="${TMP_WORK}/home"
-mkdir -p "${HOME_WRAP}/.ssh" "${HOME_WRAP}/.config/crolendar"
-chmod 0700 "${HOME_WRAP}/.ssh" "${HOME_WRAP}/.config/crolendar"
-cp "${SSH_DIR}/ssh_config" "${HOME_WRAP}/.ssh/config"
-chmod 0600 "${HOME_WRAP}/.ssh/config"
+mkdir -p "${HOME_WRAP}/.config/crolendar"
+chmod 0700 "${HOME_WRAP}/.config/crolendar"
 cat > "${HOME_WRAP}/.config/crolendar/config.json" <<EOF
 {
   "version": 2,
