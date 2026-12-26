@@ -307,3 +307,36 @@ func (p *ownTestStubProvider) Name() string { return p.name }
 func (p *ownTestStubProvider) ListJobs(ctx context.Context) (ProviderResult, error) {
 	return ProviderResult{Jobs: p.jobs}, nil
 }
+
+func TestOwnJobsProviderMissingProposalsStoreNoSpuriousWarning(t *testing.T) {
+	dir := make0700Dir(t, t.TempDir(), "fresh")
+	jobsPath := filepath.Join(dir, "jobs.json")
+	proposalsPath := filepath.Join(dir, "proposals.json")
+
+	// Fresh machine: neither jobs.json nor proposals.json exists yet.
+	// OwnJobsProvider must succeed with zero jobs and zero warnings.
+	p := NewOwnJobsProviderWithProposals(jobsPath, proposalsPath)
+	res, err := p.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("OwnJobsProvider.ListJobs on fresh dir failed: %v", err)
+	}
+	if len(res.Jobs) != 0 {
+		t.Fatalf("expected 0 jobs on fresh dir, got %d", len(res.Jobs))
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings when proposals.json does not exist yet, got: %v", res.Warnings)
+	}
+
+	// Corrupt proposals.json must still surface an honest warning.
+	if err := os.WriteFile(proposalsPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resCorrupt, err := p.ListJobs(context.Background())
+	if err != nil {
+		t.Fatalf("OwnJobsProvider.ListJobs on corrupt proposals.json failed: %v", err)
+	}
+	joined := strings.Join(resCorrupt.Warnings, "\n")
+	if !strings.Contains(joined, "proposals store unavailable:") {
+		t.Fatalf("expected honest warning for corrupt proposals.json, got: %v", resCorrupt.Warnings)
+	}
+}

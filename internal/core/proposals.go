@@ -2860,6 +2860,9 @@ func LoadExportedProposalJobsContext(ctx context.Context, proposalsPath string) 
 	}
 	ps, warns, err := readProposalsStrictlyReadOnly(ctx, resolved)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
 		return nil, append(warns, fmt.Sprintf("proposals store unavailable: %s", SanitizeText(err.Error())))
 	}
 	var out []JobSpec
