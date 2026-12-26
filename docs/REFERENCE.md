@@ -133,8 +133,10 @@ crolendar-core --dump
 | `--anacron <mode>` | `auto` or `off` (default: `auto` when `--crontab` is unset; reads `/etc/anacrontab` + `/var/spool/anacron` read-only) |
 | `--anacrontab <path>` | Read an explicit `anacrontab(5)` file path (read-only) |
 | `--at <mode>` | `auto` or `off` (default: `auto` when `--crontab` is unset; runs `atq` only, never `at -c`) |
-| `--launchd <mode>` | `auto` or `off` (default: `auto` on macOS when `--crontab` is unset, `off` on Linux; reads XML/`bplist00` plists read-only) |
+| `--launchd <mode>` | `auto` or `off` (default: `auto` on macOS when `--crontab` is unset, `off` on Linux/FreeBSD; reads XML/`bplist00` plists read-only) |
 | `--launchd-dir <dir>` | Read macOS `launchd` `.plist` files from directory (read-only; repeatable) |
+| `--periodic <mode>` | `auto` or `off` (default: `auto` on FreeBSD when `--crontab` is unset, `off` on Linux/macOS; reads `periodic(8)` scripts and `periodic.conf(5)` read-only) |
+| `--periodic-dir <dir>` | Read FreeBSD `periodic(8)` scripts from directory (read-only; repeatable) |
 | `--ssh <host>` | Remote SSH target (`alias`, hostname, IPv4/IPv6, or `user@host`, repeatable or comma-separated) |
 | `--kube-context <ctx>` | Kubeconfig context name, `auto`, or `off` |
 | `--kubeconfig <path>` | Kubeconfig file path (default: `$KUBECONFIG` or `~/.kube/config`) |
@@ -270,7 +272,7 @@ crolendar audit status
 
 # Query ascending cursor-paginated event stream (runs + proposal lifecycle, plus live source_health)
 crolendar events --since 24h --json
-crolendar events --cursor "<next_cursor>" --title-mode program --anacron off --at off --launchd off --json
+crolendar events --cursor "<next_cursor>" --title-mode program --anacron off --at off --launchd off --periodic off --json
 ```
 
 ---
@@ -278,15 +280,15 @@ crolendar events --cursor "<next_cursor>" --title-mode program --anacron off --a
 <a id="mcp-server-reference"></a>
 ## MCP Server Reference
 
-`crolendar mcp` runs a **stdio-only** Model Context Protocol server scoped strictly to your local user and configured sources (no network listener). Pass `--audit-reads` to opt in to recording read-tool invocations (tool name only, never query text or payloads) in `${XDG_CONFIG_HOME:-~/.config}/crolendar/security_audit.jsonl`, optional `--anacron off` / `--at off` / `--launchd off` to exclude optional local schedulers from `list_sources` and `partial: true` warnings, or repeatable `--launchd-dir <dir>` to inspect specific non-symlink launchd plist directories. Through `crolendar mcp`, an MCP-only agent can inspect schedules and submit **pending** job proposals, but cannot approve, reject, withdraw, export, or execute anything.
+`crolendar mcp` runs a **stdio-only** Model Context Protocol server scoped strictly to your local user and configured sources (no network listener). Pass `--audit-reads` to opt in to recording read-tool invocations (tool name only, never query text or payloads) in `${XDG_CONFIG_HOME:-~/.config}/crolendar/security_audit.jsonl`, optional `--anacron off` / `--at off` / `--launchd off` / `--periodic off` to exclude optional local schedulers from `list_sources` and `partial: true` warnings, or repeatable `--launchd-dir <dir>` / `--periodic-dir <dir>` to inspect specific non-symlink launchd or FreeBSD periodic directories. Through `crolendar mcp`, an MCP-only agent can inspect schedules and submit **pending** job proposals, but cannot approve, reject, withdraw, export, or execute anything.
 
 ### Tools exposed (exact 9 tools)
 
 - `list_sources` — active sources, health (`ok`, `warning`, `partial`, `unavailable`, `error`), `unavailable_sources` on SSH hosts, warnings, and history coverage (`readOnlyHint: true`)
-- `list_jobs` — bounded job list with `source` (`cron`, `systemd`, `anacron`, `at`, `launchd`, `crolendar`, `ssh:<host>`, `k8s:<ctx>`, or tier `local`/`host`/`cluster`), `host`, `cluster`, `namespace`, and `text` filters (`readOnlyHint: true`; local `cron`/`anacron` and fail-closed remote `ssh:` titles + side fields honor `mcp_cron_title_mode` before filtering and output)
+- `list_jobs` — bounded job list with `source` (`cron`, `systemd`, `anacron`, `at`, `launchd`, `periodic`, `crolendar`, `ssh:<host>`, `k8s:<ctx>`, or tier `local`/`host`/`cluster`), `host`, `cluster`, `namespace`, and `text` filters (`readOnlyHint: true`; local `cron`/`anacron` and fail-closed remote `ssh:` titles + side fields honor `mcp_cron_title_mode` before filtering and output)
 - `next_runs` — upcoming chronological occurrences from the core engine (`readOnlyHint: true`)
 - `get_run_history` — recent run outcomes and durations where supported (`readOnlyHint: true`)
-- `explain_job` — deterministic explanation of one job's schedule semantics as computed by Crolendar's engine (Vixie DOM+DOW OR rules, timezone/DST rules noting scheduler differences, inactive/monotonic/hybrid systemd timer states, `anacron` period/delay/spool projection, `at` `atq`-only one-shot semantics, macOS `launchd` `StartCalendarInterval` AND semantics + non-wall-clock triggers + `Disabled` caveat, suspended/K8s policy), up to 5 upcoming runs, and observed run-history health (`readOnlyHint: true`; honors `mcp_cron_title_mode`)
+- `explain_job` — deterministic explanation of one job's schedule semantics as computed by Crolendar's engine (Vixie DOM+DOW OR rules, FreeBSD `@every_second`/`@<seconds>` cron extensions, timezone/DST rules noting scheduler differences, inactive/monotonic/hybrid systemd timer states, `anacron` period/delay/spool projection, `at` `atq`-only one-shot semantics including FreeBSD `atrun(8)` cadence quantization and `(done)` entries, FreeBSD `periodic(8)` crontab-derived schedule and `periodic.conf` disabled/unknown honesty, macOS `launchd` `StartCalendarInterval` AND semantics + non-wall-clock triggers + `Disabled` caveat, suspended/K8s policy), up to 5 upcoming runs, and observed run-history health (`readOnlyHint: true`; honors `mcp_cron_title_mode`)
 - `list_events` — ascending, lossless cursor-paginated (`since` / `cursor` / `next_cursor` / `has_more`; `total_matched` counts remaining matching events after `since`/`cursor`; empty first poll omits `next_cursor` and advances via `since = next_since`) stream of observed job runs and proposal lifecycle events (metadata/hash prefix only, never raw command text; future-dated timestamps excluded with warning), paired with current live `source_health` state (`readOnlyHint: true`; honors `mcp_cron_title_mode` and scrubs secret-like proposal titles when mode != `full`)
 - `propose_job` — create a `pending` proposal in `proposals.json` (no scheduler artifact written; approval requires hash-bound interactive terminal confirmation in TUI Inbox `7` or CLI `crolendar show-proposal` / `crolendar approve --hash`)
 - `list_proposals` / `get_proposal` — read back proposal status (`waiting on you`, `done`, `rejected`, `failed`, `withdrawn`, `drifted`, `missing`, `unknown`) and append-only audit history (`readOnlyHint: true`)
@@ -306,6 +308,7 @@ crolendar events --cursor "<next_cursor>" --title-mode program --anacron off --a
 
 ## Platform Limits
 
-- **Full coverage:** Linux (`amd64` and `arm64`) and Kubernetes `batch/v1`.
-- **macOS (build from source with Go 1.26+):** read-only `launchd` XML/`bplist00` plists (`StartCalendarInterval`, `StartInterval`/`KeepAlive`/`RunAtLoad`, `Disabled`; pure on-demand `WatchPaths`/`QueueDirectories`/socket/XPC jobs omitted), user `crontab`, and `atq` if enabled (no launchd run history or Export Bridge target; published binaries target Linux only).
+- **Linux (`amd64` and `arm64`) and Kubernetes `batch/v1`:** full coverage (`cron`, `systemd` + `journald`, `anacron`, `at` via `atq`, SSH remotes, Export Bridge, `crolendar-inbox`, Kubernetes CronJobs).
+- **FreeBSD (`amd64` and `arm64`, real-install verified on FreeBSD 14.5-RELEASE):** read-only native `cron` (`/etc/crontab` `who` field with optional `:group` and `/login-class`, `/etc/cron.d/*`, `/usr/local/etc/cron.d/*`, user tabs via `crontab -l` and readable `/var/cron/tabs/*`, extensions `@every_minute`, `@every_second`, post-completion `@<seconds>`, `-n`/`-q` flags, `@reboot`), native `at`/`atq` (fixed-argv `atq` only, never `at -c`; execution quantized to `/usr/libexec/atrun` cron cadence, default every 5 minutes), and read-only `periodic(8)` (`/etc/periodic/{daily,weekly,monthly,security}` + `local_periodic` such as `/usr/local/etc/periodic/...`, schedules derived strictly from actual system crontab `periodic` lines — never hardcoded — and `*_enable`/`*_period` resolved statically from `/etc/defaults/periodic.conf`, `/etc/periodic.conf`, `/etc/periodic.conf.local`, and `/usr/local/etc/periodic.conf`, never arming disabled or conditional/unknown scripts), plus remote SSH `crolendar-core --dump` and `crolendar-inbox` (`crontab`/`k8s_yaml` export). `systemd`, `anacron`, and `launchd` report unavailable cleanly. Excluded by lane test: `newsyslog(8)` (log rotation driven by cron, already visible as a cron job), `rc.d(8)` (boot services), `calendar(1)` (personal reminders), `devd(8)` (event daemon), and cross-jail host traversal (inspect jails individually via SSH or inside each jail). Prebuilt FreeBSD `tar.gz` release archives are configured in GoReleaser starting with `v0.4.0` (prior `v0.3.0` releases shipped Linux binaries only; build from source with Go 1.26+ until `v0.4.0` is tagged).
+- **macOS (build from source with Go 1.26+):** read-only `launchd` XML/`bplist00` plists (`StartCalendarInterval`, `StartInterval`/`KeepAlive`/`RunAtLoad`, `Disabled`; pure on-demand `WatchPaths`/`QueueDirectories`/socket/XPC jobs omitted), user `crontab`, and `atq` if enabled (no launchd run history or Export Bridge target).
 - **Windows:** no Windows Task Scheduler support.

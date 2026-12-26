@@ -23,15 +23,15 @@
 
 ---
 
-Crolendar puts scheduled jobs from `cron`, `systemd`, `anacron`, `at`, macOS `launchd`, Kubernetes, and remote SSH hosts onto one terminal timeline, with an interactive hash-bound Export Bridge (`propose -> approve -> create`). See interactive demos and full docs at **[crolendar.codefxr.com](https://crolendar.codefxr.com)**.
+Crolendar puts scheduled jobs from `cron`, `systemd`, `anacron`, `at`, FreeBSD `periodic(8)`, macOS `launchd`, Kubernetes, and remote SSH hosts onto one terminal timeline, with an interactive hash-bound Export Bridge (`propose -> approve -> create`). See interactive demos and full docs at **[crolendar.codefxr.com](https://crolendar.codefxr.com)**.
 
-- **Cron, systemd, anacron, at & launchd** — local crontab (`CRON_TZ`), systemd timers, `anacron` (`anacrontab` + `/var/spool/anacron` projection), one-shot `at` queues (`atq`-only, never `at -c`), and macOS `launchd` XML/binary plists (read-only; never executes `launchctl`, never retains or exposes `Program`, `ProgramArguments`, or `EnvironmentVariables`) with `journald` run history for `cron`, `systemd`, and `anacron`.
+- **Cron, systemd, anacron, at, periodic & launchd** — local crontab (`CRON_TZ`, plus FreeBSD system crontabs and `@every_minute`/`@every_second`/`@<seconds>`/`-n`/`-q`), systemd timers, `anacron` (`anacrontab` + `/var/spool/anacron` projection), one-shot `at` queues (`atq`-only, never `at -c`), FreeBSD `periodic(8)` (read-only scripts + `periodic.conf` + crontab-derived schedules), and macOS `launchd` XML/binary plists (read-only; never executes `launchctl`, never retains or exposes `Program`, `ProgramArguments`, or `EnvironmentVariables`) with `journald` run history for `cron`, `systemd`, and `anacron`.
 - **SSH remotes** — read-only via `crolendar-core --dump` over OpenSSH (`BatchMode=yes`, strict `known_hosts`).
 - **Kubernetes** — read-only `batch/v1` `CronJobs` and `Jobs` via kubeconfig (nothing installed on cluster nodes).
 - **Export Bridge** — hash-bound native `systemd` timers, `crontab` blocks, or local `k8s_yaml` requiring interactive terminal confirmation (`crolendar mcp` cannot approve). No daemon or executor.
 - **MCP server** — stdio-only read tools plus pending-only `propose_job` (`crolendar mcp`).
 
-*Coverage: Linux (`amd64`/`arm64`) and Kubernetes. macOS (build from source with Go 1.26+): read-only `launchd` plists (`StartCalendarInterval`, `StartInterval`/`KeepAlive`/`RunAtLoad`, `Disabled`), `crontab`, and `atq` if enabled (no launchd run history or Export Bridge target). Windows: unsupported.*
+*Coverage: Linux (`amd64`/`arm64`), FreeBSD (`amd64`/`arm64`, real-install verified on FreeBSD 14.5-RELEASE: native `cron`, `at`/`atq`, read-only `periodic(8)`, SSH `crolendar-core`, `crolendar-inbox`; prebuilt FreeBSD tarballs wired starting at `v0.4.0`), Kubernetes, and macOS (build from source with Go 1.26+: read-only `launchd` plists, `crontab`, and `atq` if enabled; no launchd run history or Export Bridge target). Windows: unsupported.*
 
 ---
 
