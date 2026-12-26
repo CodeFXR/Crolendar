@@ -203,7 +203,22 @@ EOF
 chmod 0600 "${HOME_WRAP}/.config/crolendar/config.json"
 EVENTS_JSON="${TMP_WORK}/events.json"
 HOME="${HOME_WRAP}" XDG_CONFIG_HOME="${HOME_WRAP}/.config" "${MAIN_BIN}" events --json --since 24h > "${EVENTS_JSON}"
-grep -Eq '"name":[[:space:]]*"ssh:fbsd-loopback"' "${EVENTS_JSON}"
-grep -Eq '"status":[[:space:]]*"ok"' "${EVENTS_JSON}"
+if grep -Eq '"source":[[:space:]]*"ssh:fbsd-loopback"' "${EVENTS_JSON}"; then
+  echo "FAIL: unexpected source_health error/warning for healthy ssh:fbsd-loopback:" >&2
+  cat "${EVENTS_JSON}" >&2
+  exit 1
+fi
+
+# Verify workstation `crolendar mcp` decodes live FreeBSD SSH subject jobs (cron + periodic)
+# with Branch A remote governance applied end-to-end.
+MCP_OUT="${TMP_WORK}/mcp_out.jsonl"
+(printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"freebsd-smoke","version":"1.0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_jobs","arguments":{"source":"ssh:fbsd-loopback"}}}' ; sleep 3) \
+  | HOME="${HOME_WRAP}" XDG_CONFIG_HOME="${HOME_WRAP}/.config" "${MAIN_BIN}" mcp --anacron off --at off > "${MCP_OUT}"
+grep -q 'ssh:fbsd-loopback' "${MCP_OUT}"
+grep -q 'periodic/daily/400.status-disks' "${MCP_OUT}"
+grep -q 'save-entropy' "${MCP_OUT}"
 
 echo "FREEBSD_VM_SMOKE_PASS"
