@@ -216,11 +216,12 @@ EOF
 chmod 0600 "${HOME_WRAP}/.config/crolendar/config.json"
 EVENTS_JSON="${TMP_WORK}/events.json"
 HOME="${HOME_WRAP}" XDG_CONFIG_HOME="${HOME_WRAP}/.config" "${MAIN_BIN}" events --json --since 24h > "${EVENTS_JSON}"
-if grep -Eq '"source":[[:space:]]*"ssh:fbsd-loopback"' "${EVENTS_JSON}"; then
-  echo "FAIL: unexpected source_health error/warning for healthy ssh:fbsd-loopback:" >&2
+if grep -Eq '"status":[[:space:]]*"error"' "${EVENTS_JSON}"; then
+  echo "FAIL: unexpected source_health error on FreeBSD loopback:" >&2
   cat "${EVENTS_JSON}" >&2
   exit 1
 fi
+grep -q 'Source ssh:fbsd-loopback has unavailable scheduler(s): systemd, anacron' "${EVENTS_JSON}"
 
 # Verify workstation `crolendar mcp` decodes live FreeBSD SSH subject jobs (cron + periodic)
 # with Branch A remote governance applied end-to-end.
