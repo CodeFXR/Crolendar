@@ -12,31 +12,33 @@ Instructions for coding agents working *on* this repository. (For agents *using*
   CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/crolendar-core
   CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/crolendar-inbox
   ```
-  Verify both `crolendar-core` and `crolendar-inbox` stay free of `charmbracelet`, `bubbletea`, `lipgloss`, `bubbles`, `modelcontextprotocol`, `k8s.io`, and `internal/sshinit` (`go version -m` and `go list` are checked in CI).
+  Verify both `crolendar-core` and `crolendar-inbox` stay free of `charmbracelet`, `bubbletea`, `lipgloss`, `bubbles`, `modelcontextprotocol`, `k8s.io`, `golang.org/x/crypto`, `internal/tui`, `internal/mcp`, `internal/k8s`, `internal/sshinit`, and `internal/signing`, and verify `internal/mcp` stays free of `internal/signing` and `golang.org/x/crypto/argon2` (`go version -m`, `go list`, and package tests are checked in CI).
 - **Vet across platforms:**
   ```bash
   go vet ./...
   GOOS=windows go vet ./...
   GOOS=darwin go vet ./...
+  GOOS=freebsd go vet ./...
   ```
 - **Test suite:** `go test -count=1 -race ./...` (must pass across all packages).
 - **Vulnerability scan:** `go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...` (enforced in CI).
-- **Zero-emoji policy:** CI rejects emoji codepoints (`U+1F300..U+1FAFF`, `U+2600..U+27BF`) across all `.go` and `.md` files (except grapheme tests in `internal/tui/ui_test.go`).
+- **Zero-emoji policy:** CI rejects emoji codepoints (`U+1F300..U+1FAFF`, `U+2600..U+27BF`) across all `.go`, `.md`, `.html`, `.css`, `.js`, and `.py` files (except grapheme tests in `internal/tui/ui_test.go`).
 - **Releases:** `.goreleaser.yaml` and `.github/workflows/release.yml` are maintainer-side only. Never create or push tags/releases without explicit user go-ahead.
 
 ## Architecture in Brief
 
-- **One core, many clients:** `internal/core` owns `JobSpec`, schedule parsing/evaluation, config/proposal/own-job stores, local providers, journald history, SSH transport, and the Export Bridge. Clients are thin layers over `core`:
-  - `cmd/crolendar` — workstation CLI entrypoint (`main.go`, `cli_host.go`, `cli_proposals.go`, `cli_events.go`, `cli_skill.go`)
-  - `cmd/crolendar-core` — strictly read-only host-local remote probe (`internal/core` only)
+- **One core, many clients:** `internal/core` owns `JobSpec`, schedule parsing/evaluation, config/proposal/own-job stores, local providers, journald history, SSH transport, signed-approval verification + consumed-nonce ledger, and the Export Bridge. Clients are thin layers over `core`:
+  - `cmd/crolendar` — workstation CLI entrypoint (`main.go`, `cli_host.go`, `cli_proposals.go`, `cli_signing.go`, `cli_events.go`, `cli_skill.go`)
+  - `cmd/crolendar-core` — strictly read-only host-local remote probe (`internal/core` only; zero write path)
   - `cmd/crolendar-inbox` — host-local Export Bridge CLI (`internal/core` + `internal/proposalcli` only)
   - `internal/proposalcli` — shared Export Bridge CLI dispatch consumed by both `cmd/crolendar` and `cmd/crolendar-inbox`
+  - `internal/signing` — workstation-only Argon2id + AES-256-GCM encrypted Ed25519 keystore and PIN lockout store (never imported by `internal/mcp`, `cmd/crolendar-core`, or `cmd/crolendar-inbox`)
   - `internal/tui` — Bubble Tea interactive terminal UI
   - `internal/sshinit` — OpenSSH guided onboarding helpers (`crolendar host init` and TUI Hosts setup; never imported by `crolendar-core` or `crolendar-inbox`)
-  - `internal/mcp` — stdio-only MCP server (9 tools)
+  - `internal/mcp` — stdio-only MCP server (9 tools, zero approval or signing surface)
   - `internal/k8s` — read-only Kubernetes `batch/v1` `CronJobs`/`Jobs` adapter
-- **Single occurrence engine:** `JobSpec` is declarative data evaluated exclusively by `internal/core/schedule.go`. Decision B evaluates occurrences in the job's timezone and projects them into the viewer's timezone.
-- **Isolated providers:** All sources (`cron`, `systemd`, `anacron`, `at`, `launchd`, `crolendar`, `ssh:<host>`, `k8s:<ctx>`) run behind `core.ProviderLoader` with hard per-provider deadlines (`5s`), panic recovery, and last-known retention (`TR-4`) on transient failure. `anacron` reads `anacrontab(5)` + `/var/spool/anacron` strictly read-only (`O_NOFOLLOW|O_NONBLOCK`); `at` runs `atq` ONLY (never `at -c`, checked by package-wide AST guard test in `internal/core`); `launchd` reads XML and `bplist00` plists strictly read-only (`O_NOFOLLOW|O_NONBLOCK`, 256 KiB cap, zero new deps) without executing `launchctl` or reading `Program`/`ProgramArguments`/`EnvironmentVariables`.
+- **Single occurrence engine:** `JobSpec` is declarative data evaluated exclusively by `internal/core/schedule.go`. Schedules are evaluated in the job's timezone and projected into the viewer's timezone.
+- **Isolated providers:** All sources (`cron`, `systemd`, `anacron`, `at`, `launchd`, `periodic`, `crolendar`, `ssh:<host>`, `k8s:<ctx>`) run behind `core.ProviderLoader` with hard per-provider deadlines (`5s`), panic recovery, and last-known retention (`TR-4`) on transient failure. `anacron` reads `anacrontab(5)` + `/var/spool/anacron` strictly read-only (`O_NOFOLLOW|O_NONBLOCK`); `at` runs `atq` ONLY (never `at -c`, checked by package-wide AST guard test in `internal/core`); `periodic` reads FreeBSD `/etc/periodic` + `local_periodic` + `periodic.conf(5)` strictly read-only with crontab-derived schedules and zero `os/exec` (checked by AST guard); `launchd` reads XML and `bplist00` plists strictly read-only (`O_NOFOLLOW|O_NONBLOCK`, 256 KiB cap, zero new deps) without executing `launchctl` or reading `Program`/`ProgramArguments`/`EnvironmentVariables`.
 - **Embedded skill single source of truth:** `skills/crolendar/SKILL.md` is embedded via `//go:embed` in `skills/embed.go` and consumed by `cmd/crolendar/cli_skill.go`. Never duplicate it as a Go string literal.
 
 ## Hard Guardrails — Do Not Cross, Do Not "Improve" Away
@@ -52,4 +54,4 @@ Instructions for coding agents working *on* this repository. (For agents *using*
 
 - **License:** AGPL-3.0 — derivatives stay open.
 - **Verify by execution:** Run `go vet`, `go test -race -count=1 ./...`, and live probes before claiming green. Audit findings carry named IDs (e.g. `EB-1`, `W-2`, `UX-2`).
-- **No overclaiming:** Public docs (`README.md`, `llms.txt`, `skills/crolendar/SKILL.md`, release notes) must state only what is true today and state platform limits plainly (Linux + Kubernetes coverage; macOS read-only `launchd` plists + `crontab` + `atq` if enabled, build from source, no launchd run history or Export Bridge target; no Windows Task Scheduler).
+- **No overclaiming:** Public docs (`README.md`, `llms.txt`, `skills/crolendar/SKILL.md`, release notes) must state only what is true today and state platform limits plainly (Linux + FreeBSD 14.5-RELEASE verified + Kubernetes coverage; macOS read-only `launchd` plists + `crontab` + `atq` if enabled, build from source, no launchd run history or Export Bridge target; no Windows Task Scheduler).

@@ -12,7 +12,7 @@
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Crolendar" />
   <meta property="og:title" content="Crolendar: One calendar for every scheduled job" />
-  <meta property="og:description" content="Multi-host scheduler calendar for Linux and Kubernetes with read-only inspection, hash-bound native scheduler exports, and stdio MCP." />
+  <meta property="og:description" content="Multi-host scheduler calendar for Linux, FreeBSD, and Kubernetes with read-only inspection, hash-bound native scheduler exports, and stdio MCP." />
   <meta property="og:url" content="https://crolendar.codefxr.com/" />
   <meta property="og:image" content="https://crolendar.codefxr.com/assets/og-card.png" />
   <meta property="og:image:width" content="1200" />
@@ -20,7 +20,7 @@
   <meta property="og:image:alt" content="Crolendar terminal timeline showing cron, systemd timers, Kubernetes CronJobs, and remote SSH hosts" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Crolendar: One calendar for every scheduled job" />
-  <meta name="twitter:description" content="Multi-host scheduler calendar for Linux and Kubernetes with read-only inspection, hash-bound native scheduler exports, and stdio MCP." />
+  <meta name="twitter:description" content="Multi-host scheduler calendar for Linux, FreeBSD, and Kubernetes with read-only inspection, hash-bound native scheduler exports, and stdio MCP." />
   <meta name="twitter:image" content="https://crolendar.codefxr.com/assets/og-card.png" />
   <meta name="twitter:image:alt" content="Crolendar terminal timeline showing cron, systemd timers, Kubernetes CronJobs, and remote SSH hosts" />
   <script type="application/ld+json">
@@ -36,8 +36,8 @@
         "@type": "SoftwareApplication",
         "name": "Crolendar",
         "applicationCategory": "DeveloperApplication",
-        "operatingSystem": "Linux",
-        "description": "Terminal timeline for cron, systemd timers with journald history, Kubernetes CronJobs, and remote SSH hosts, with an interactive hash-bound Export Bridge and stdio MCP server.",
+        "operatingSystem": "Linux, FreeBSD",
+        "description": "Terminal timeline for cron, systemd timers with journald history, anacron, at, FreeBSD periodic, Kubernetes CronJobs, and remote SSH hosts, with an interactive hash-bound Export Bridge and stdio MCP server.",
         "url": "https://crolendar.codefxr.com/",
         "downloadUrl": "https://crolendar.codefxr.com/download/",
         "image": "https://crolendar.codefxr.com/assets/og-card.png",
@@ -193,7 +193,7 @@
 
         <h2 id="overview-heading" class="section-title">See every machine in one place.</h2>
         <p class="statement-lead">
-          <strong>Local jobs, remote Linux servers, and Kubernetes clusters share one calendar.</strong>
+          <strong>Local jobs, remote Linux and FreeBSD servers, and Kubernetes clusters share one calendar.</strong>
           Every job stays in its own timezone, and failed runs surface automatically so nothing breaks quietly.
         </p>
 
@@ -201,7 +201,7 @@
           <div class="pillar">
             <h3 class="pillar-title">SSH remotes without stored keys</h3>
             <p class="pillar-desc">
-              Add any remote Linux server in seconds. Your existing SSH keys and host checks handle access, and remote reads stay strictly read-only.
+              Add any remote Linux or FreeBSD server in seconds. Your existing SSH keys and host checks handle access, and remote reads stay strictly read-only.
             </p>
             <div class="cmd-chip">
               <pre class="cmd-chip-pre"><span class="cmd-prompt" aria-hidden="true">$ </span><code>crolendar host init prod-1</code></pre>
@@ -269,9 +269,9 @@
           </svg>
         </div>
 
-        <h2 id="workflow-heading" class="section-title">Propose anywhere. Approve only on the host.</h2>
+        <h2 id="workflow-heading" class="section-title">Propose anywhere. Approve locally or via signed approval.</h2>
         <p class="statement-lead">
-          <strong>An agent or script can record a pending proposal in <code>proposals.json</code>, but nothing writes to your OS scheduler or YAML output until confirmed interactively on the host bound to its SHA-256 content hash.</strong>
+          <strong>An agent or script can record a pending proposal in <code>proposals.json</code>, but nothing writes to your OS scheduler or YAML output until confirmed interactively on the host by default, or verified via opt-in PIN-unlocked Ed25519 signed central approval bound to its SHA-256 content hash.</strong>
           Workstation Inbox pulls bounded status on reload without transmitting commands or hashes.
         </p>
 

@@ -42,9 +42,9 @@ Download packages directly from **[crolendar.codefxr.com/download](https://crole
 
 | Binary | Install on | Role |
 |---|---|---|
-| **`crolendar`** | Workstation | TUI, `--dump`, Kubernetes, Export Bridge, `crolendar mcp` |
-| **`crolendar-core`** | SSH remotes *(optional)* | Host-local read-only `--dump` probe only (jobs + bounded proposal summary) |
-| **`crolendar-inbox`** | Subject servers *(optional)* | Local Export Bridge CLI only (`propose`, `show-proposal`, `approve --hash`, `remove-export`); no TUI, MCP, SSH, or K8s |
+| **`crolendar`** | Workstation | TUI, `--dump`, `events`, `audit`, `host init`, `signing-key`, `approve-remote`, `skill install`, Kubernetes, Export Bridge, `crolendar mcp` |
+| **`crolendar-core`** | SSH remotes *(optional)* | Host-local strictly read-only `--dump` probe only (`cron`, `systemd`, `anacron`, `at`, `periodic`, `launchd`, `journald`, `jobs.json`, bounded proposal summary; zero write path) |
+| **`crolendar-inbox`** | Subject servers *(optional)* | Local Export Bridge CLI (`propose`, `proposals`, `show-proposal`, `set-k8s-output`, `approve --hash`, `approve-signed`, `central-approval`, `reject`, `withdraw`, `remove-export`, `audit verify|status`); no TUI, MCP, SSH, or K8s |
 
 ```bash
 sudo dnf install ./crolendar_0.3.0_linux_amd64.rpm          # Fedora / RHEL
@@ -89,14 +89,14 @@ crolendar show-proposal <proposal-id>
 crolendar approve --hash <content-hash> <proposal-id>
 ```
 
-Full lifecycle (`k8s_yaml`, `reject`, `withdraw`, `remove-export`) and remote subject approval with `crolendar-inbox` (pulled into workstation Inbox `7` on reload, no daemon): [crolendar.codefxr.com/docs/#export-bridge-cli](https://crolendar.codefxr.com/docs/#export-bridge-cli).
+Full lifecycle (`k8s_yaml`, `reject`, `withdraw`, `remove-export`), remote subject approval with `crolendar-inbox` (pulled into workstation Inbox `7` on reload, no daemon), opt-in per-host PIN-unlocked Ed25519 signed central approval (`crolendar signing-key`, `crolendar-inbox central-approval`, `crolendar approve-remote`), `crolendar events`, and hash-chained `crolendar audit verify|status`: [crolendar.codefxr.com/docs/#export-bridge-cli](https://crolendar.codefxr.com/docs/#export-bridge-cli).
 
 ---
 
 <a id="mcp-server"></a>
 ## MCP Server
 
-`crolendar mcp` exposes 9 stdio-only tools (6 read-only inspection/diagnostic/event tools + pending-only `propose_job` and proposal status read-back, zero approval or execution surface). By default, MCP exposes cron job titles in `program`-only mode (command basename + argument count); toggle `MCP cron titles` in TUI Settings (`9`) for `scrubbed` (best-effort) or `full` mode:
+`crolendar mcp` exposes 9 stdio-only tools (6 read-only inspection/diagnostic/event tools + 3 proposal tools: pending-only `propose_job`, `list_proposals`, and `get_proposal`; zero approval, signing, or execution surface). By default, MCP exposes cron job titles in `program`-only mode (command basename + argument count); toggle `MCP cron titles` in TUI Settings (`9`) for `scrubbed` (best-effort) or `full` mode:
 
 ```json
 {
