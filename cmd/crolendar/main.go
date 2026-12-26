@@ -236,6 +236,15 @@ func run() (exitCode int) {
 				if w, ok := p.(core.PreUseScopeWarner); ok {
 					if msg := strings.TrimSpace(core.SanitizeText(w.PreUseScopeWarning())); msg != "" {
 						fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
+						if aErr := core.DefaultSecurityAuditLogger().Emit(core.SecurityAuditInput{
+							Event:      core.AuditEventK8sPreUse,
+							Outcome:    core.AuditOutcomeAttempted,
+							Channel:    core.AuditChannelCLI,
+							TargetRef:  p.Name(),
+							ReasonCode: "scope_warned",
+						}); aErr != nil {
+							fmt.Fprintf(os.Stderr, "warning: security audit write failed (k8s.preuse_decision): %s\n", core.FormatSafeError(aErr))
+						}
 					}
 				}
 			}

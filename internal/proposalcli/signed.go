@@ -161,7 +161,8 @@ func runCentralApprovalCLI(ctx context.Context, prog string, args []string, opts
 		if !requireInteractiveConfirm(prog, "central-approval "+sub, "", "", prompt, opts) {
 			return 1
 		}
-		cfgData.CentralApproval = core.CentralApprovalConfig{
+		prevCA := cfgData.CentralApproval
+		nextCA := core.CentralApprovalConfig{
 			Enabled:              enabled,
 			SubjectHostID:        hostID,
 			PinnedApproverPubKey: rawPub,
@@ -171,7 +172,7 @@ func runCentralApprovalCLI(ctx context.Context, prog string, args []string, opts
 			fmt.Fprintf(opts.Stderr, "%s central-approval %s error: refusing config change because required security audit write failed\n", prog, sub)
 			return 1
 		}
-		if err := core.SaveConfigFull(resolvedCfg, cfgData); err != nil {
+		if _, err := core.UpdateCentralApprovalAtomic(resolvedCfg, prevCA, nextCA); err != nil {
 			_ = emitCentralApprovalConfigAudit(prog, core.AuditOutcomeFailure, "save_failed", fp, opts.Stderr)
 			fmt.Fprintf(opts.Stderr, "%s central-approval %s error: %s\n", prog, sub, core.FormatSafeError(err))
 			return 1
@@ -190,17 +191,19 @@ func runCentralApprovalCLI(ctx context.Context, prog string, args []string, opts
 		if !requireInteractiveConfirm(prog, "central-approval disable", "", "", prompt, opts) {
 			return 1
 		}
-		oldFP := cfgData.CentralApproval.PinnedApproverKeyFP
-		cfgData.CentralApproval.Enabled = false
+		prevCA := cfgData.CentralApproval
+		oldFP := prevCA.PinnedApproverKeyFP
+		nextCA := prevCA
+		nextCA.Enabled = false
 		if *clearPin {
-			cfgData.CentralApproval.PinnedApproverPubKey = ""
-			cfgData.CentralApproval.PinnedApproverKeyFP = ""
+			nextCA.PinnedApproverPubKey = ""
+			nextCA.PinnedApproverKeyFP = ""
 		}
 		if err := emitCentralApprovalConfigAudit(prog, core.AuditOutcomeAttempted, "central_approval_disable", oldFP, opts.Stderr); err != nil {
 			fmt.Fprintf(opts.Stderr, "%s central-approval disable error: refusing config change because required security audit write failed\n", prog)
 			return 1
 		}
-		if err := core.SaveConfigFull(resolvedCfg, cfgData); err != nil {
+		if _, err := core.UpdateCentralApprovalAtomic(resolvedCfg, prevCA, nextCA); err != nil {
 			_ = emitCentralApprovalConfigAudit(prog, core.AuditOutcomeFailure, "save_failed", oldFP, opts.Stderr)
 			fmt.Fprintf(opts.Stderr, "%s central-approval disable error: %s\n", prog, core.FormatSafeError(err))
 			return 1

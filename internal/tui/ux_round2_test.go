@@ -589,14 +589,27 @@ func TestSettingsCentralApprovalToggleEnableRotateDisableAndFailClosed(t *testin
 		t.Fatalf("expected static error without canary echo, got %q", m.view.settingsError)
 	}
 
-	// Submitting valid pub1 enables atomically, generates SubjectHostID, persists config, and audits.
+	// Submitting valid pub1 transitions to fingerprint confirmation (G-M3: paste+Enter NEVER pins directly!).
 	m.view.input.SetValue(pub1Str)
-	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
-	if saveCmd == nil {
-		t.Fatalf("expected valid pubkey enable to enqueue config save")
+	if m.app.CentralApproval.Enabled || m.view.settingsState != settingsModeConfirmCentralApproval {
+		t.Fatalf("G-M3 expected paste+Enter to enter fingerprint confirmation without enabling (state=%d enabled=%v)", m.view.settingsState, m.app.CentralApproval.Enabled)
 	}
-	next, _ = m.Update(saveCmd())
+	confirmPlain := ansi.Strip(m.View())
+	if !strings.Contains(confirmPlain, fp1) || !strings.Contains(confirmPlain, "Type 'yes' to confirm") {
+		t.Fatalf("G-M3 expected confirmation view to display computed SHA-256 fingerprint %s and typed-yes prompt:\n%s", fp1, confirmPlain)
+	}
+	// Wrong confirmation text must fail closed without pinning.
+	m.view.input.SetValue("no")
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if m.app.CentralApproval.Enabled || m.view.settingsState != settingsModeConfirmCentralApproval {
+		t.Fatalf("G-M3 expected non-'yes' confirmation to fail closed without pinning")
+	}
+	// Typing 'yes' + Enter pins synchronously and persists to config.json immediately.
+	m.view.input.SetValue("yes")
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 
 	if !m.app.CentralApproval.Enabled || m.app.CentralApproval.PinnedApproverPubKey != pub1Str || m.app.CentralApproval.PinnedApproverKeyFP != fp1 {
@@ -618,31 +631,75 @@ func TestSettingsCentralApprovalToggleEnableRotateDisableAndFailClosed(t *testin
 		t.Fatalf("expected enabled checkbox row in Settings:\n%s", plainOn)
 	}
 
-	// Press 'p' to rotate pinned pubkey -> pub2, preserving hostID.
+	// G-M2 Revocation durability: simulate external CLI disabling central_approval on disk while TUI holds
+	// stale CentralApproval.Enabled=true; saving an unrelated TUI setting (Hide system defaults) MUST NOT
+	// resurrect the revoked pin on disk!
+	if _, err := core.UpdateCentralApprovalAtomic(cfgPath, loaded.CentralApproval, core.CentralApprovalConfig{
+		Enabled:       false,
+		SubjectHostID: hostID,
+	}); err != nil {
+		t.Fatalf("external disable UpdateCentralApprovalAtomic: %v", err)
+	}
+	m.view.settingsCursor = 0 // Hide system defaults
+	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if saveCmd == nil {
+		t.Fatalf("expected hide_system_defaults toggle to persist config")
+	}
+	next, _ = m.Update(saveCmd())
+	m = next.(Model)
+	afterStaleSave, _, err := core.LoadConfigFull(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfigFull after stale TUI save: %v", err)
+	}
+	if afterStaleSave.CentralApproval.Enabled || afterStaleSave.CentralApproval.PinnedApproverPubKey != "" {
+		t.Fatalf("G-M2 violation: stale TUI save resurrected revoked central_approval on disk: %+v", afterStaleSave.CentralApproval)
+	}
+	if !afterStaleSave.HideSystemDefaults {
+		t.Fatalf("expected unrelated TUI setting hide_system_defaults=true to still persist")
+	}
+	// Re-enable pub1 cleanly via TUI so we can test rotate + disable flows.
+	m.app.CentralApproval = afterStaleSave.CentralApproval
+	m.view.settingsCursor = 2
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	m.view.input.SetValue(pub1Str)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	m.view.input.SetValue("yes")
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if !m.app.CentralApproval.Enabled || m.app.CentralApproval.PinnedApproverKeyFP != fp1 {
+		t.Fatalf("expected re-enable to succeed, got %+v", m.app.CentralApproval)
+	}
+
+	// Press 'p' to rotate pinned pubkey -> pub2 (requires typed 'yes' fingerprint confirmation), preserving hostID.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
 	m = next.(Model)
 	if m.view.settingsState != settingsModeEditCentralPubKey || !m.view.settingsCentralRotate {
 		t.Fatalf("expected rotate pubkey edit mode on 'p', got state=%d rotate=%v", m.view.settingsState, m.view.settingsCentralRotate)
 	}
 	m.view.input.SetValue(pub2Str)
-	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
-	if saveCmd == nil {
-		t.Fatalf("expected pubkey rotate to enqueue config save")
+	if m.view.settingsState != settingsModeConfirmCentralApproval || m.app.CentralApproval.PinnedApproverKeyFP != fp1 {
+		t.Fatalf("G-M3 expected rotate paste+Enter to wait for typed 'yes' confirmation before swapping key")
 	}
-	next, _ = m.Update(saveCmd())
+	m.view.input.SetValue("yes")
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 	if !m.app.CentralApproval.Enabled || m.app.CentralApproval.PinnedApproverKeyFP != fp2 || m.app.CentralApproval.SubjectHostID != hostID {
 		t.Fatalf("unexpected state after rotate: %+v", m.app.CentralApproval)
 	}
 
-	// Press Enter on enabled row -> disables cleanly, clears pin, preserves hostID, persists.
-	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	// Press Enter on enabled row -> requires typed 'yes' confirmation, then disables cleanly & clears pin.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
-	if saveCmd == nil {
-		t.Fatalf("expected disable to enqueue config save")
+	if m.view.settingsState != settingsModeConfirmCentralApproval || !m.view.settingsCentralConfirmDisable || !m.app.CentralApproval.Enabled {
+		t.Fatalf("G-M3 expected disable to require confirmation before mutating state")
 	}
-	next, _ = m.Update(saveCmd())
+	m.view.input.SetValue("yes")
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 	if m.app.CentralApproval.Enabled || m.app.CentralApproval.PinnedApproverPubKey != "" || m.app.CentralApproval.PinnedApproverKeyFP != "" || m.app.CentralApproval.SubjectHostID != hostID {
 		t.Fatalf("unexpected state after disable: %+v", m.app.CentralApproval)
@@ -670,14 +727,18 @@ func TestSettingsCentralApprovalToggleEnableRotateDisableAndFailClosed(t *testin
 		}
 	}
 
-	// Fail closed when ConfigLoadFailed is true: must refuse enable without mutating state.
+	// Fail closed when ConfigLoadFailed is true OR ConfigStore is nil (demo/no-config mode).
 	m.app.ConfigLoadFailed = true
-	next, saveCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
-	if saveCmd != nil || m.view.settingsState != settingsModeTree || m.app.CentralApproval.Enabled {
-		t.Fatalf("expected ConfigLoadFailed to fail closed on central approval toggle")
+	if m.view.settingsState != settingsModeTree || m.app.CentralApproval.Enabled || !strings.Contains(m.view.settingsError, "Fix config error") {
+		t.Fatalf("expected ConfigLoadFailed to fail closed on central approval toggle, got err=%q", m.view.settingsError)
 	}
-	if !strings.Contains(m.view.settingsError, "Fix config error") {
-		t.Fatalf("expected config error refusal message, got %q", m.view.settingsError)
+	m.app.ConfigLoadFailed = false
+	m.app.ConfigStore = nil
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if m.view.settingsState != settingsModeTree || m.app.CentralApproval.Enabled || !strings.Contains(m.view.settingsError, "writable config.json") {
+		t.Fatalf("expected nil ConfigStore to fail closed without false success, got err=%q", m.view.settingsError)
 	}
 }

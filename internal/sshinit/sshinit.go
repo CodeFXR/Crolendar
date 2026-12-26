@@ -1066,6 +1066,10 @@ func inspectLocalKeysWithRunner(ctx context.Context, target string, run CommandR
 // Requires an explicit single public key path (no offer-all fallback) and enforces
 // IdentitiesOnly=yes, StrictHostKeyChecking=yes, UpdateHostKeys=no, and forwarding disabled (TR-1).
 func BuildCopyIDCmd(target string, pubKeyPath string) (*exec.Cmd, error) {
+	return buildCopyIDCmd(target, pubKeyPath, false)
+}
+
+func buildCopyIDCmd(target string, pubKeyPath string, force bool) (*exec.Cmd, error) {
 	cleanTarget := strings.TrimSpace(target)
 	if err := core.ValidateSSHHost(cleanTarget); err != nil {
 		return nil, err
@@ -1077,7 +1081,13 @@ func BuildCopyIDCmd(target string, pubKeyPath string) (*exec.Cmd, error) {
 	if err := validateSafeIdentityPath("identity file path", cleanKey); err != nil {
 		return nil, err
 	}
-	args := []string{
+	var args []string
+	if force {
+		// Agent-only keys write a temporary .pub file without a sibling private
+		// key file; OpenSSH ssh-copy-id requires -f to install a .pub file alone.
+		args = append(args, "-f")
+	}
+	args = append(args,
 		"-i", cleanKey,
 		"-o", "IdentitiesOnly=yes",
 		"-o", "StrictHostKeyChecking=yes",
@@ -1088,7 +1098,7 @@ func BuildCopyIDCmd(target string, pubKeyPath string) (*exec.Cmd, error) {
 		"-o", "ForwardX11=no",
 		"--",
 		cleanTarget,
-	}
+	)
 	cmd := exec.Command("ssh-copy-id", args...)
 	cmd.Env = interactiveSSHEnv()
 	return cmd, nil
@@ -1119,7 +1129,7 @@ func PrepareCopyIDCmd(target string, key LocalKeyCandidate) (*exec.Cmd, func(), 
 		_ = os.RemoveAll(tmpDir)
 		return nil, noop, fmt.Errorf("cannot write temporary public key file: %w", err)
 	}
-	cmd, err := BuildCopyIDCmd(target, pubPath)
+	cmd, err := buildCopyIDCmd(target, pubPath, true)
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, noop, err

@@ -1153,6 +1153,11 @@ func (s *stubPreUseKubeProvider) NeedsPreUseConfirm() bool       { return s.requ
 func (s *stubPreUseKubeProvider) ConfirmPreUse()                 { s.confirmed = true }
 
 func TestPhase5_Item4_TUIKubePreUseConfirmOverlay(t *testing.T) {
+	auditDir := privateTempDir(t)
+	auditPath := filepath.Join(auditDir, "security_audit.jsonl")
+	prevLogger := core.SetDefaultSecurityAuditLogger(core.NewSecurityAuditLogger(auditPath))
+	defer core.SetDefaultSecurityAuditLogger(prevLogger)
+
 	kp := &stubPreUseKubeProvider{
 		warn:    "k8s pre-use scope (context=prod-tui, server=https://127.0.0.1:6443, user=ops-tui, auth=exec plugin (cred.sh)): read-only",
 		require: true,
@@ -1198,6 +1203,17 @@ func TestPhase5_Item4_TUIKubePreUseConfirmOverlay(t *testing.T) {
 	_ = cmd()
 	if kp.fetched != 1 {
 		t.Fatalf("expected exactly 1 fetch after explicit confirmation, got %d", kp.fetched)
+	}
+	// D-M3: Verify scope_warned, tty_declined, and tty_confirmed were all recorded in security_audit.jsonl.
+	auditBytes, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	auditText := string(auditBytes)
+	for _, want := range []string{`"event":"k8s.preuse_decision"`, `"reason_code":"scope_warned"`, `"reason_code":"tty_declined"`, `"reason_code":"tty_confirmed"`} {
+		if !strings.Contains(auditText, want) {
+			t.Fatalf("D-M3 expected %s in audit log, got:\n%s", want, auditText)
+		}
 	}
 }
 

@@ -19,6 +19,7 @@ const (
 	settingsModeEditColor
 	settingsModeEditGroupColor
 	settingsModeEditCentralPubKey
+	settingsModeConfirmCentralApproval
 )
 
 type settingsRowKind int
@@ -509,17 +510,40 @@ func (m Model) toggleCentralApprovalSetting() (tea.Model, tea.Cmd) {
 	if !m.app.CentralApproval.Enabled {
 		return m.beginEditCentralPubKey(false)
 	}
-	return m.disableCentralApprovalSetting()
+	return m.beginDisableCentralApproval()
+}
+
+func (m *Model) resetCentralApprovalDraft() {
+	m.view.settingsState = settingsModeTree
+	m.view.settingsCentralRotate = false
+	m.view.settingsCentralConfirmDisable = false
+	m.view.settingsCentralDraftPub = ""
+	m.view.settingsCentralDraftFP = ""
+	m.view.settingsCentralDraftHostID = ""
+	m.view.settingsCentralExpectedPrev = core.CentralApprovalConfig{}
+	m.view.input.CharLimit = 48
+	m.view.input.Blur()
+}
+
+func (m Model) checkCentralApprovalWritable() string {
+	if m.app.ConfigLoadFailed {
+		return "Fix config error before changing central signed approval"
+	}
+	if m.app.ConfigStore == nil {
+		return "Central signed approval requires a writable config.json (unavailable in demo/no-config mode)"
+	}
+	return ""
 }
 
 func (m Model) beginEditCentralPubKey(rotate bool) (tea.Model, tea.Cmd) {
-	if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
-		m.view.settingsError = "Fix config error before changing central signed approval"
+	if errMsg := m.checkCentralApprovalWritable(); errMsg != "" {
+		m.view.settingsError = errMsg
 		m.view.settingsNotice = ""
 		return m, nil
 	}
 	m.view.settingsState = settingsModeEditCentralPubKey
 	m.view.settingsCentralRotate = rotate
+	m.view.settingsCentralConfirmDisable = false
 	m.view.settingsError = ""
 	m.view.settingsNotice = ""
 	m.syncInputWidth()
@@ -529,14 +553,50 @@ func (m Model) beginEditCentralPubKey(rotate bool) (tea.Model, tea.Cmd) {
 	return m, m.view.input.Focus()
 }
 
-func (m Model) submitCentralApprovalPubKey() (tea.Model, tea.Cmd) {
-	if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
-		m.view.settingsState = settingsModeTree
-		m.view.settingsCentralRotate = false
-		m.view.settingsError = "Fix config error before changing central signed approval"
+func (m Model) beginDisableCentralApproval() (tea.Model, tea.Cmd) {
+	if errMsg := m.checkCentralApprovalWritable(); errMsg != "" {
+		m.view.settingsError = errMsg
 		m.view.settingsNotice = ""
-		m.view.input.CharLimit = 48
-		m.view.input.Blur()
+		return m, nil
+	}
+	diskCfg, _, err := m.app.ConfigStore.LoadFull()
+	if err != nil {
+		m.view.settingsError = "Cannot read config.json: " + core.FormatSafeError(err)
+		m.view.settingsNotice = ""
+		return m, nil
+	}
+	if bad, reason := diskCfg.HasCorruptOrRejectedFields(); bad {
+		m.view.settingsError = core.SanitizeText(reason)
+		m.view.settingsNotice = ""
+		return m, nil
+	}
+	m.app.CentralApproval = diskCfg.CentralApproval
+	if !diskCfg.CentralApproval.Enabled {
+		m.view.settingsError = ""
+		m.view.settingsNotice = "Central signed approval is already disabled on disk"
+		return m, nil
+	}
+	m.view.settingsCentralExpectedPrev = diskCfg.CentralApproval
+	m.view.settingsCentralConfirmDisable = true
+	m.view.settingsCentralRotate = false
+	m.view.settingsCentralDraftPub = diskCfg.CentralApproval.PinnedApproverPubKey
+	m.view.settingsCentralDraftFP = diskCfg.CentralApproval.PinnedApproverKeyFP
+	m.view.settingsCentralDraftHostID = diskCfg.CentralApproval.SubjectHostID
+	m.view.settingsState = settingsModeConfirmCentralApproval
+	m.view.settingsError = ""
+	m.view.settingsNotice = ""
+	m.syncInputWidth()
+	m.view.input.CharLimit = 16
+	m.view.input.SetValue("")
+	m.view.input.CursorEnd()
+	return m, m.view.input.Focus()
+}
+
+func (m Model) submitCentralApprovalPubKey() (tea.Model, tea.Cmd) {
+	if errMsg := m.checkCentralApprovalWritable(); errMsg != "" {
+		m.resetCentralApprovalDraft()
+		m.view.settingsError = errMsg
+		m.view.settingsNotice = ""
 		return m, nil
 	}
 	rawPub := strings.TrimSpace(m.view.input.Value())
@@ -549,7 +609,16 @@ func (m Model) submitCentralApprovalPubKey() (tea.Model, tea.Cmd) {
 		m.view.settingsError = core.FormatSafeError(err)
 		return m, nil
 	}
-	hostID := m.app.CentralApproval.SubjectHostID
+	diskCfg, _, err := m.app.ConfigStore.LoadFull()
+	if err != nil {
+		m.view.settingsError = "Cannot read config.json: " + core.FormatSafeError(err)
+		return m, nil
+	}
+	if bad, reason := diskCfg.HasCorruptOrRejectedFields(); bad && !diskCfg.CentralApprovalCorrupt {
+		m.view.settingsError = core.SanitizeText(reason)
+		return m, nil
+	}
+	hostID := diskCfg.CentralApproval.SubjectHostID
 	if hostID == "" || core.ValidateSubjectHostID(hostID) != nil {
 		var gErr error
 		hostID, gErr = core.GenerateSubjectHostID()
@@ -558,71 +627,101 @@ func (m Model) submitCentralApprovalPubKey() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	}
+	canonicalPub := core.FormatEd25519PublicKey(pub)
 	candidate := core.CentralApprovalConfig{
 		Enabled:              true,
 		SubjectHostID:        hostID,
-		PinnedApproverPubKey: core.FormatEd25519PublicKey(pub),
+		PinnedApproverPubKey: canonicalPub,
 		PinnedApproverKeyFP:  fp,
 	}
 	if _, _, err := core.ValidateCentralApprovalConfig(candidate); err != nil {
 		m.view.settingsError = core.FormatSafeError(err)
 		return m, nil
 	}
-	reason := "central_approval_enable"
-	if m.view.settingsCentralRotate {
-		reason = "central_approval_rotate"
-	}
-	if err := emitTUICentralApprovalAudit(core.AuditOutcomeAttempted, reason, fp); err != nil {
-		m.view.settingsError = "Refusing change: required security audit write failed"
-		return m, nil
-	}
-	prev := m.app.CentralApproval
-	m.app.CentralApproval = candidate
-	m.view.settingsState = settingsModeTree
-	m.view.settingsCentralRotate = false
+
+	// G-M3: Paste + Enter never pins directly; require explicit typed 'yes'
+	// confirmation after displaying the computed SHA-256 fingerprint.
+	m.view.settingsCentralExpectedPrev = diskCfg.CentralApproval
+	m.view.settingsCentralConfirmDisable = false
+	m.view.settingsCentralDraftPub = canonicalPub
+	m.view.settingsCentralDraftFP = fp
+	m.view.settingsCentralDraftHostID = hostID
+	m.view.settingsState = settingsModeConfirmCentralApproval
 	m.view.settingsError = ""
-	m.view.input.CharLimit = 48
-	m.view.input.Blur()
-	if cmd := m.persistConfigIfAllowed(); cmd != nil {
-		m.view.settingsPendingAuditGen = m.view.saveGen
-		m.view.settingsPendingAuditCode = reason
-		m.view.settingsPendingAuditFP = fp
-		m.view.settingsPendingAuditPrev = prev
-		m.view.settingsNotice = "Saving central signed approval..."
-		return m, cmd
-	}
-	_ = emitTUICentralApprovalAudit(core.AuditOutcomeSuccess, reason, fp)
-	m.view.settingsNotice = centralApprovalSuccessNotice(reason, fp)
-	return m, nil
+	m.view.settingsNotice = ""
+	m.syncInputWidth()
+	m.view.input.CharLimit = 16
+	m.view.input.SetValue("")
+	m.view.input.CursorEnd()
+	return m, m.view.input.Focus()
 }
 
-func (m Model) disableCentralApprovalSetting() (tea.Model, tea.Cmd) {
-	if m.app.ConfigStore != nil && m.app.ConfigLoadFailed {
-		m.view.settingsError = "Fix config error before disabling central signed approval"
+func (m Model) confirmCentralApprovalChange() (tea.Model, tea.Cmd) {
+	if errMsg := m.checkCentralApprovalWritable(); errMsg != "" {
+		m.resetCentralApprovalDraft()
+		m.view.settingsError = errMsg
 		m.view.settingsNotice = ""
 		return m, nil
 	}
-	prev := m.app.CentralApproval
-	oldFP := prev.PinnedApproverKeyFP
-	if err := emitTUICentralApprovalAudit(core.AuditOutcomeAttempted, "central_approval_disable", oldFP); err != nil {
+	ans := strings.ToLower(strings.TrimSpace(m.view.input.Value()))
+	if ans != "yes" {
+		m.view.settingsError = "Type 'yes' to confirm (or press Esc to cancel)"
+		return m, nil
+	}
+
+	var nextCfg core.CentralApprovalConfig
+	var reason, auditFP string
+	if m.view.settingsCentralConfirmDisable {
+		reason = "central_approval_disable"
+		auditFP = m.view.settingsCentralExpectedPrev.PinnedApproverKeyFP
+		nextCfg = core.CentralApprovalConfig{
+			Enabled:       false,
+			SubjectHostID: m.view.settingsCentralExpectedPrev.SubjectHostID,
+		}
+	} else {
+		reason = "central_approval_enable"
+		if m.view.settingsCentralRotate {
+			reason = "central_approval_rotate"
+		}
+		auditFP = m.view.settingsCentralDraftFP
+		nextCfg = core.CentralApprovalConfig{
+			Enabled:              true,
+			SubjectHostID:        m.view.settingsCentralDraftHostID,
+			PinnedApproverPubKey: m.view.settingsCentralDraftPub,
+			PinnedApproverKeyFP:  m.view.settingsCentralDraftFP,
+		}
+	}
+
+	if err := emitTUICentralApprovalAudit(core.AuditOutcomeAttempted, reason, auditFP); err != nil {
 		m.view.settingsError = "Refusing change: required security audit write failed"
+		return m, nil
+	}
+	// Synchronous locked compare-and-swap update (G-M2): never coalesced async
+	// and never retried by CloseAndFlush after failure.
+	saved, err := m.app.ConfigStore.UpdateCentralApproval(m.view.settingsCentralExpectedPrev, nextCfg)
+	if err != nil {
+		failAuditWarn := ""
+		if aErr := emitTUICentralApprovalAudit(core.AuditOutcomeFailure, "save_failed", auditFP); aErr != nil {
+			failAuditWarn = " (audit warning: " + core.FormatSafeError(aErr) + ")"
+		}
+		if refreshed, _, rErr := m.app.ConfigStore.LoadFull(); rErr == nil {
+			m.app.CentralApproval = refreshed.CentralApproval
+		}
+		m.resetCentralApprovalDraft()
+		m.view.settingsError = core.FormatSafeError(err) + failAuditWarn
 		m.view.settingsNotice = ""
 		return m, nil
 	}
-	m.app.CentralApproval.Enabled = false
-	m.app.CentralApproval.PinnedApproverPubKey = ""
-	m.app.CentralApproval.PinnedApproverKeyFP = ""
-	m.view.settingsError = ""
-	if cmd := m.persistConfigIfAllowed(); cmd != nil {
-		m.view.settingsPendingAuditGen = m.view.saveGen
-		m.view.settingsPendingAuditCode = "central_approval_disable"
-		m.view.settingsPendingAuditFP = oldFP
-		m.view.settingsPendingAuditPrev = prev
-		m.view.settingsNotice = "Disabling central signed approval..."
-		return m, cmd
+	m.app.CentralApproval = saved
+	m.resetCentralApprovalDraft()
+	notice := centralApprovalSuccessNotice(reason, auditFP)
+	if aErr := emitTUICentralApprovalAudit(core.AuditOutcomeSuccess, reason, auditFP); aErr != nil {
+		m.view.settingsError = "Saved, but security audit completion failed: " + core.FormatSafeError(aErr)
+		m.view.settingsNotice = ""
+		return m, nil
 	}
-	_ = emitTUICentralApprovalAudit(core.AuditOutcomeSuccess, "central_approval_disable", oldFP)
-	m.view.settingsNotice = centralApprovalSuccessNotice("central_approval_disable", oldFP)
+	m.view.settingsError = ""
+	m.view.settingsNotice = notice
 	return m, nil
 }
 
@@ -756,8 +855,31 @@ func renderSettingsView(m Model, availWidth, bodyHeight int) string {
 						out = append(out,
 							detailStyle.Render(truncateWidth(promptLabel+" (paste ed25519:... from 'crolendar signing-key show'):", maxLineWidth-6)),
 							detailStyle.Render(ansi.Truncate(fmt.Sprintf("Pubkey: %s", m.view.input.View()), maxLineWidth-6, "")),
-							mutedTextStyle.PaddingLeft(6).Render(truncateWidth("Note: stolen workstation key + PIN grants approval authority until disabled/rotated.", maxLineWidth-6)),
+							mutedTextStyle.PaddingLeft(6).Render(truncateWidth("Next step displays the computed SHA-256 fingerprint for typed 'yes' confirmation.", maxLineWidth-6)),
 						)
+					} else if m.view.settingsState == settingsModeConfirmCentralApproval {
+						detailStyle := lipgloss.NewStyle().PaddingLeft(6).Foreground(mutedGray)
+						if m.view.settingsCentralConfirmDisable {
+							out = append(out,
+								warnTextStyle.PaddingLeft(6).Bold(true).Render(truncateWidth("Confirm disable central signed approval (immediately rejects signed approvals and clears pin):", maxLineWidth-6)),
+								detailStyle.Render(truncateWidth("Host ID: "+core.SanitizeText(m.view.settingsCentralDraftHostID), maxLineWidth-6)),
+								detailStyle.Render(truncateWidth("Current FP: "+core.SanitizeText(m.view.settingsCentralDraftFP), maxLineWidth-6)),
+								detailStyle.Render(ansi.Truncate(fmt.Sprintf("Type 'yes' to confirm: %s", m.view.input.View()), maxLineWidth-6, "")),
+							)
+						} else {
+							actionTitle := "Confirm enable central signed approval (verify fingerprint matches workstation):"
+							if m.view.settingsCentralRotate {
+								actionTitle = "Confirm rotate pinned workstation key (verify fingerprint matches workstation):"
+							}
+							out = append(out,
+								warnTextStyle.PaddingLeft(6).Bold(true).Render(truncateWidth(actionTitle, maxLineWidth-6)),
+								detailStyle.Render(truncateWidth("Host ID: "+core.SanitizeText(m.view.settingsCentralDraftHostID), maxLineWidth-6)),
+								detailStyle.Render(truncateWidth("Computed FP: "+core.SanitizeText(m.view.settingsCentralDraftFP), maxLineWidth-6)),
+								detailStyle.Render(truncateWidth("Pubkey: "+core.SanitizeText(m.view.settingsCentralDraftPub), maxLineWidth-6)),
+								mutedTextStyle.PaddingLeft(6).Render(truncateWidth("Note: stolen workstation key + PIN grants approval authority until disabled/rotated.", maxLineWidth-6)),
+								detailStyle.Render(ansi.Truncate(fmt.Sprintf("Type 'yes' to confirm: %s", m.view.input.View()), maxLineWidth-6, "")),
+							)
+						}
 					} else {
 						out = append(out, mutedTextStyle.PaddingLeft(6).Render(truncateWidth(hint, maxLineWidth-6)))
 					}

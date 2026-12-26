@@ -157,6 +157,20 @@ func NewFromConfigWithOptions(version, configPath, jobsPath, proposalsPath strin
 	}
 
 	loader := core.NewProviderLoaderWithHistory(providers, core.NewJournalHistoryProvider())
+	preUseWarns := loader.PreUseScopeWarnings()
+	for _, p := range providers {
+		if wp, ok := p.(core.PreUseScopeWarner); ok && strings.TrimSpace(wp.PreUseScopeWarning()) != "" {
+			if auditErr := core.DefaultSecurityAuditLogger().Emit(core.SecurityAuditInput{
+				Event:      core.AuditEventK8sPreUse,
+				Outcome:    core.AuditOutcomeAttempted,
+				Channel:    core.AuditChannelMCP,
+				TargetRef:  p.Name(),
+				ReasonCode: "scope_warned",
+			}); auditErr != nil {
+				cfgWarnings = append(cfgWarnings, fmt.Sprintf("security audit warning (k8s.preuse_decision): %s", core.FormatSafeError(auditErr)))
+			}
+		}
+	}
 	return Options{
 		Version:          version,
 		Loader:           loader,
@@ -164,7 +178,7 @@ func NewFromConfigWithOptions(version, configPath, jobsPath, proposalsPath strin
 		Overrides:        cfgData.Overrides,
 		ConfigHosts:      cfgData.Hosts,
 		ConfigWarnings:   cfgWarnings,
-		PreUseWarnings:   loader.PreUseScopeWarnings(),
+		PreUseWarnings:   preUseWarns,
 		ConfigErr:        cfgErr,
 		ConfigPath:       resolvedCfg,
 		MCPCronTitleMode: cfgData.MCPCronTitleMode,

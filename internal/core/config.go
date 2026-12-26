@@ -147,7 +147,7 @@ func NewConfigStore(path string) (*ConfigStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ConfigStore{path: clean, saveFullFn: SaveConfigFull}, nil
+	return &ConfigStore{path: clean, saveFullFn: SaveConfigPreservingCentralApproval}, nil
 }
 
 // Path returns the resolved absolute config file path.
@@ -190,6 +190,18 @@ func (s *ConfigStore) SaveFull(data ConfigData) error {
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
 	return SaveConfigFull(s.path, data)
+}
+
+// UpdateCentralApproval atomically updates ONLY central_approval on disk under
+// cross-process lock, verifying expectedPrev matches disk (preventing stale UI
+// snapshots from resurrecting a disabled or rotated pin).
+func (s *ConfigStore) UpdateCentralApproval(expectedPrev, next CentralApprovalConfig) (CentralApprovalConfig, error) {
+	if s == nil {
+		return CentralApprovalConfig{}, errors.New("config store unavailable")
+	}
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	return UpdateCentralApprovalAtomic(s.path, expectedPrev, next)
 }
 
 // Enqueue records a newer override snapshot synchronously before an async
@@ -271,7 +283,7 @@ func (s *ConfigStore) flushLocked(gen uint64) error {
 		} else {
 			saveFull := s.saveFullFn
 			if saveFull == nil {
-				saveFull = SaveConfigFull
+				saveFull = SaveConfigPreservingCentralApproval
 			}
 			err = saveFull(s.path, curData)
 		}
@@ -1490,4 +1502,87 @@ func PinWorkstationSubjectHostID(path, host, hostID string) error {
 		}
 	}
 	return SaveConfigFull(cleanPath, cfg)
+}
+
+// SaveConfigPreservingCentralApproval atomically persists general config edits
+// (overrides, group colors, hosts, dismissed alerts, UI toggles) under
+// cross-process file lock while reloading and preserving disk's current
+// central_approval and pinned_subject_host_ids (G-M2: stale TUI snapshots must
+// never resurrect a disabled or rotated central-approval pin).
+func SaveConfigPreservingCentralApproval(path string, data ConfigData) error {
+	cleanPath, err := validateConfigPath(path)
+	if err != nil {
+		return err
+	}
+	unlock, err := acquireProposalsFileLockContext(context.Background(), cleanPath)
+	if err != nil {
+		return fmt.Errorf("acquire config lock: %w", err)
+	}
+	defer unlock()
+
+	merged := data
+	disk, _, loadErr := LoadConfigFull(cleanPath)
+	if loadErr != nil {
+		return loadErr
+	}
+	if disk.CentralApprovalCorrupt {
+		return errors.New("config central_approval on disk is corrupt; refusing overwrite until fixed")
+	}
+	if disk.PinnedSubjectHostIDsCorrupt {
+		return errors.New("config pinned_subject_host_ids on disk is corrupt; refusing overwrite until fixed")
+	}
+	// Disk is authoritative for central_approval revocation/rotation state.
+	merged.CentralApproval = disk.CentralApproval
+	if len(disk.PinnedSubjectHostIDs) > 0 {
+		mergedPins := cloneGroupOverrides(merged.PinnedSubjectHostIDs)
+		if mergedPins == nil {
+			mergedPins = make(map[string]string, len(disk.PinnedSubjectHostIDs))
+		}
+		for k, v := range disk.PinnedSubjectHostIDs {
+			mergedPins[k] = v
+		}
+		merged.PinnedSubjectHostIDs = mergedPins
+	}
+	return SaveConfigFull(cleanPath, merged)
+}
+
+// UpdateCentralApprovalAtomic atomically updates ONLY central_approval inside
+// config.json under cross-process file lock, reloading the current file from
+// disk and verifying expectedPrev matches disk's current CentralApproval so
+// concurrent CLI/TUI edits can never silently resurrect a revoked or rotated pin.
+func UpdateCentralApprovalAtomic(path string, expectedPrev, next CentralApprovalConfig) (CentralApprovalConfig, error) {
+	cleanPath, err := validateConfigPath(path)
+	if err != nil {
+		return CentralApprovalConfig{}, err
+	}
+	if !next.IsZero() {
+		if _, _, err := ValidateCentralApprovalConfig(next); err != nil {
+			return CentralApprovalConfig{}, fmt.Errorf("invalid central_approval config: %w", err)
+		}
+	}
+	unlock, err := acquireProposalsFileLockContext(context.Background(), cleanPath)
+	if err != nil {
+		return CentralApprovalConfig{}, fmt.Errorf("acquire config lock: %w", err)
+	}
+	defer unlock()
+
+	disk, _, loadErr := LoadConfigFull(cleanPath)
+	if loadErr != nil {
+		return CentralApprovalConfig{}, loadErr
+	}
+	if disk.HostsCorrupt || disk.HostsRejected ||
+		disk.KubeContextCorrupt || disk.KubeContextRejected ||
+		disk.HideSystemDefaultsCorrupt || disk.MCPCronTitleModeCorrupt ||
+		disk.GroupOverridesCorrupt || disk.DismissedAlertsCorrupt ||
+		disk.PinnedSubjectHostIDsCorrupt {
+		return CentralApprovalConfig{}, errors.New("config.json contains unrelated corrupt fields; fix config before saving")
+	}
+	if !disk.CentralApprovalCorrupt && disk.CentralApproval != expectedPrev {
+		return CentralApprovalConfig{}, errors.New("central_approval changed on disk since it was loaded; reload and retry")
+	}
+	disk.CentralApproval = next
+	if err := SaveConfigFull(cleanPath, disk); err != nil {
+		return CentralApprovalConfig{}, err
+	}
+	return next, nil
 }

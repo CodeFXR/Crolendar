@@ -200,6 +200,15 @@ func runEventsSubcommandWithOptions(ctx context.Context, args []string, ioOpts e
 	}
 
 	// Pre-use kubeconfig scope warning + interactive TTY confirmation gate (M3 friction guard).
+	emitK8sAudit := func(outcome, targetRef, reason string) error {
+		return core.DefaultSecurityAuditLogger().Emit(core.SecurityAuditInput{
+			Event:      core.AuditEventK8sPreUse,
+			Outcome:    outcome,
+			Channel:    core.AuditChannelCLI,
+			TargetRef:  targetRef,
+			ReasonCode: reason,
+		})
+	}
 	var ttyReader *bufio.Reader
 	for _, p := range providers {
 		cp, ok := p.(core.PreUseConfirmableProvider)
@@ -212,8 +221,18 @@ func runEventsSubcommandWithOptions(ctx context.Context, args []string, ioOpts e
 		}
 		fmt.Fprintf(stderr, "warning: %s\n", warn)
 		extraWarnings = append(extraWarnings, warn)
+		if aErr := emitK8sAudit(core.AuditOutcomeAttempted, p.Name(), "scope_warned"); aErr != nil {
+			aWarn := fmt.Sprintf("security audit warning (k8s.preuse_decision): %s", core.FormatSafeError(aErr))
+			fmt.Fprintf(stderr, "warning: %s\n", aWarn)
+			extraWarnings = append(extraWarnings, aWarn)
+		}
 		if !isTTY() {
 			cp.SetRequirePreUseConfirm(true)
+			if aErr := emitK8sAudit(core.AuditOutcomeDenied, p.Name(), "non_tty_denied"); aErr != nil {
+				aWarn := fmt.Sprintf("security audit warning (k8s.preuse_decision): %s", core.FormatSafeError(aErr))
+				fmt.Fprintf(stderr, "warning: %s\n", aWarn)
+				extraWarnings = append(extraWarnings, aWarn)
+			}
 			continue
 		}
 		if ttyReader == nil {
@@ -223,9 +242,21 @@ func runEventsSubcommandWithOptions(ctx context.Context, args []string, ioOpts e
 		line, _ := ttyReader.ReadString('\n')
 		ans := strings.ToLower(strings.TrimSpace(line))
 		if ans == "y" || ans == "yes" {
-			cp.ConfirmPreUse()
+			if aErr := emitK8sAudit(core.AuditOutcomeSuccess, p.Name(), "tty_confirmed"); aErr != nil {
+				cp.SetRequirePreUseConfirm(true)
+				aWarn := fmt.Sprintf("refusing Kubernetes fetch: required security audit write failed (%s)", core.FormatSafeError(aErr))
+				fmt.Fprintf(stderr, "warning: %s\n", aWarn)
+				extraWarnings = append(extraWarnings, aWarn)
+			} else {
+				cp.ConfirmPreUse()
+			}
 		} else {
 			cp.SetRequirePreUseConfirm(true)
+			if aErr := emitK8sAudit(core.AuditOutcomeDenied, p.Name(), "tty_declined"); aErr != nil {
+				aWarn := fmt.Sprintf("security audit warning (k8s.preuse_decision): %s", core.FormatSafeError(aErr))
+				fmt.Fprintf(stderr, "warning: %s\n", aWarn)
+				extraWarnings = append(extraWarnings, aWarn)
+			}
 		}
 	}
 

@@ -326,7 +326,7 @@ func (s *AppState) RebuildProviders() error {
 	prevConfirmed := make(map[string]bool)
 	for _, pp := range prevProviders {
 		if cp, ok := pp.(PreUseConfirmableProvider); ok && !cp.NeedsPreUseConfirm() {
-			prevConfirmed[pp.Name()] = true
+			prevConfirmed[pp.Name()+"\x00"+cp.PreUseScopeWarning()] = true
 		}
 		switch p := pp.(type) {
 		case *CronProvider:
@@ -346,7 +346,7 @@ func (s *AppState) RebuildProviders() error {
 	for _, np := range providers {
 		if s.RequireKubePreUseConfirm {
 			if cp, ok := np.(PreUseConfirmableProvider); ok {
-				if prevConfirmed[np.Name()] {
+				if prevConfirmed[np.Name()+"\x00"+cp.PreUseScopeWarning()] {
 					cp.ConfirmPreUse()
 				} else {
 					cp.SetRequirePreUseConfirm(true)

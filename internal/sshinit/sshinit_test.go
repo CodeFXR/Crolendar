@@ -525,8 +525,17 @@ func TestPhase5_Item4_InspectLocalKeysMultiIdentityCanariesAndPrepareCopyID(t *t
 			tmpPub = cmd.Args[idx+1]
 		}
 	}
-	if iCount != 1 || tmpPub == "" || !strings.Contains(strings.Join(cmd.Args, " "), "-o IdentitiesOnly=yes") {
-		t.Fatalf("PrepareCopyIDCmd(agent-only) missing single -i or IdentitiesOnly=yes: %v", cmd.Args)
+	if iCount != 1 || tmpPub == "" || !strings.Contains(strings.Join(cmd.Args, " "), "-o IdentitiesOnly=yes") || !strings.Contains(strings.Join(cmd.Args, " "), " -f ") {
+		t.Fatalf("PrepareCopyIDCmd(agent-only) missing -f, single -i, or IdentitiesOnly=yes: %v", cmd.Args)
+	}
+	// File-backed local key must NOT pass -f (its sibling private key is on disk).
+	cmdFile, cleanupFile, err := PrepareCopyIDCmd("ops@192.168.1.50", info.Keys[0])
+	if err != nil {
+		t.Fatalf("PrepareCopyIDCmd(file-backed) failed: %v", err)
+	}
+	cleanupFile()
+	if strings.Contains(" "+strings.Join(cmdFile.Args, " ")+" ", " -f ") {
+		t.Fatalf("PrepareCopyIDCmd(file-backed) should not pass -f: %v", cmdFile.Args)
 	}
 	rawTmp, err := os.ReadFile(tmpPub)
 	if err != nil {

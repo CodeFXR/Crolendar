@@ -196,6 +196,9 @@ func boundedKubeLoadingRules(kubeconfigPath string) (*clientcmd.ClientConfigLoad
 		if info.IsDir() {
 			continue
 		}
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("refusing non-regular kubeconfig file")
+		}
 		if info.Size() > maxKubeconfigFileBytes {
 			return nil, fmt.Errorf("kubeconfig file exceeds %d-byte limit", maxKubeconfigFileBytes)
 		}
