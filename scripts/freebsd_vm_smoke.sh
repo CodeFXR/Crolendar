@@ -194,7 +194,7 @@ cp "${SSH_DIR}/ssh_config" "${HOME_WRAP}/.ssh/config"
 chmod 0600 "${HOME_WRAP}/.ssh/config"
 cat > "${HOME_WRAP}/.config/crolendar/config.json" <<EOF
 {
-  "schema_version": 1,
+  "version": 2,
   "hosts": [
     {"target": "fbsd-loopback", "label": "FreeBSD VM"}
   ]
