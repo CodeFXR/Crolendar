@@ -22,7 +22,7 @@ Kubernetes clusters need nothing installed on cluster nodes.
 ### Workstation (`crolendar`) — tarball, packages, Go install, and verification
 
 ```bash
-VERSION=0.3.0
+VERSION=0.4.0
 ARCH=amd64    # amd64 or arm64
 
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar_${VERSION}_linux_${ARCH}.tar.gz"
@@ -46,27 +46,29 @@ crolendar --version
 Linux packages are also published for `crolendar` (`.deb`, `.rpm`, `.apk`, and Arch `.pkg.tar.zst` via `sudo pacman -U "crolendar_${VERSION}_linux_${ARCH}.pkg.tar.zst"`), or build from source with Go 1.26+:
 
 ```bash
-go install github.com/CodeFXR/Crolendar/cmd/crolendar@v0.3.0
+go install github.com/CodeFXR/Crolendar/cmd/crolendar@v0.4.0
 ```
+
+Prebuilt FreeBSD `amd64`/`arm64` static `.tar.gz` archives (`crolendar`, `crolendar-core`, `crolendar-inbox`) are published alongside Linux packages in GitHub Releases (replace `_linux_` with `_freebsd_` above, or use `fetch` on FreeBSD; `sha256sum -c -` verifies against `checksums.txt`). On macOS, build from source with Go 1.26+ (`go install github.com/CodeFXR/Crolendar/cmd/crolendar@v0.4.0`).
 
 ### Remote SSH host (`crolendar-core` and optional `crolendar-inbox`) — headless one-liners, tarballs, and packages
 
 Quick SHA-256 verified one-liner for monitor-only headless Linux servers (auto-detects `amd64` / `arm64`, installs to `/usr/local/bin/crolendar-core`):
 
 ```bash
-(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.3.0/crolendar-core_0.3.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.3.0/checksums.txt" && grep -F "crolendar-core_0.3.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-core_0.3.0_linux_${ARCH}.tar.gz" crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)
+(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.4.0/crolendar-core_0.4.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.4.0/checksums.txt" && grep -F "crolendar-core_0.4.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-core_0.4.0_linux_${ARCH}.tar.gz" crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)
 ```
 
 Optional SHA-256 verified one-liner for subject servers that also propose and approve jobs locally (`/usr/local/bin/crolendar-inbox`):
 
 ```bash
-(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.3.0/crolendar-inbox_0.3.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.3.0/checksums.txt" && grep -F "crolendar-inbox_0.3.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-inbox_0.3.0_linux_${ARCH}.tar.gz" crolendar-inbox && sudo install -m 0755 crolendar-inbox /usr/local/bin/crolendar-inbox)
+(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.4.0/crolendar-inbox_0.4.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.4.0/checksums.txt" && grep -F "crolendar-inbox_0.4.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-inbox_0.4.0_linux_${ARCH}.tar.gz" crolendar-inbox && sudo install -m 0755 crolendar-inbox /usr/local/bin/crolendar-inbox)
 ```
 
 Or install step-by-step with Cosign verification:
 
 ```bash
-VERSION=0.3.0
+VERSION=0.4.0
 ARCH=amd64    # amd64 or arm64
 
 curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v${VERSION}/crolendar-core_${VERSION}_linux_${ARCH}.tar.gz"
@@ -309,6 +311,6 @@ crolendar events --cursor "<next_cursor>" --title-mode program --anacron off --a
 ## Platform Limits
 
 - **Linux (`amd64` and `arm64`) and Kubernetes `batch/v1`:** full coverage (`cron`, `systemd` + `journald`, `anacron`, `at` via `atq`, SSH remotes, Export Bridge, `crolendar-inbox`, Kubernetes CronJobs).
-- **FreeBSD (`amd64` and `arm64`, real-install verified on FreeBSD 14.5-RELEASE):** read-only native `cron` (`/etc/crontab` `who` field with optional `:group` and `/login-class`, `/etc/cron.d/*`, `/usr/local/etc/cron.d/*`, user tabs via `crontab -l` and readable `/var/cron/tabs/*` — note `/var/cron/tabs` is normally `0700 root:wheel`, so non-root users see only their own crontab plus system crontabs while running as `root` exposes other users' tab commands into `Title`, still governed by `mcp_cron_title_mode`, extensions `@every_minute`, `@every_second`, post-completion `@<seconds>`, `-n`/`-q` flags, `@reboot`), native `at`/`atq` (fixed-argv `atq` only, never `at -c`; execution quantized to `/usr/libexec/atrun` cron cadence, default every 5 minutes), and read-only `periodic(8)` (`/etc/periodic/{daily,weekly,monthly,security}` + `local_periodic` such as `/usr/local/etc/periodic/...`, schedules derived strictly from actual system crontab `periodic` lines — never hardcoded — and `*_enable`/`*_period` resolved statically from `/etc/defaults/periodic.conf`, `/etc/periodic.conf`, `/etc/periodic.conf.local`, and `/usr/local/etc/periodic.conf`, never arming disabled or conditional/unknown scripts), plus remote SSH `crolendar-core --dump` and `crolendar-inbox` (`crontab`/`k8s_yaml` export; `--target systemd` is Linux-only). `systemd`, `anacron`, and `launchd` report unavailable cleanly. Out of scope: `newsyslog(8)` (log rotation driven by cron, already visible as a cron job), `rc.d(8)` (boot services), `calendar(1)` (personal reminders), `devd(8)` (event daemon), and cross-jail host traversal (inspect jails individually via SSH or inside each jail). Prebuilt FreeBSD `tar.gz` release archives are configured in GoReleaser starting with `v0.4.0` (prior `v0.3.0` releases shipped Linux binaries only; build from source with Go 1.26+ until `v0.4.0` is tagged).
+- **FreeBSD (`amd64` and `arm64`, real-install verified on FreeBSD 14.5-RELEASE):** read-only native `cron` (`/etc/crontab` `who` field with optional `:group` and `/login-class`, `/etc/cron.d/*`, `/usr/local/etc/cron.d/*`, user tabs via `crontab -l` and readable `/var/cron/tabs/*` — note `/var/cron/tabs` is normally `0700 root:wheel`, so non-root users see only their own crontab plus system crontabs while running as `root` exposes other users' tab commands into `Title`, still governed by `mcp_cron_title_mode`, extensions `@every_minute`, `@every_second`, post-completion `@<seconds>`, `-n`/`-q` flags, `@reboot`), native `at`/`atq` (fixed-argv `atq` only, never `at -c`; execution quantized to `/usr/libexec/atrun` cron cadence, default every 5 minutes), and read-only `periodic(8)` (`/etc/periodic/{daily,weekly,monthly,security}` + `local_periodic` such as `/usr/local/etc/periodic/...`, schedules derived strictly from actual system crontab `periodic` lines — never hardcoded — and `*_enable`/`*_period` resolved statically from `/etc/defaults/periodic.conf`, `/etc/periodic.conf`, `/etc/periodic.conf.local`, and `/usr/local/etc/periodic.conf`, never arming disabled or conditional/unknown scripts), plus remote SSH `crolendar-core --dump` and `crolendar-inbox` (`crontab`/`k8s_yaml` export; `--target systemd` is Linux-only). `systemd`, `anacron`, and `launchd` report unavailable cleanly. Out of scope: `newsyslog(8)` (log rotation driven by cron, already visible as a cron job), `rc.d(8)` (boot services), `calendar(1)` (personal reminders), `devd(8)` (event daemon), and cross-jail host traversal (inspect jails individually via SSH or inside each jail). Prebuilt FreeBSD `amd64` and `arm64` `.tar.gz` release archives (`crolendar`, `crolendar-core`, `crolendar-inbox`) are published in GitHub Releases (`v0.4.0+`) alongside Go 1.26+ source builds.
 - **macOS (build from source with Go 1.26+):** read-only `launchd` XML/`bplist00` plists (`StartCalendarInterval`, `StartInterval`/`KeepAlive`/`RunAtLoad`, `Disabled`; pure on-demand `WatchPaths`/`QueueDirectories`/socket/XPC jobs omitted), user `crontab`, and `atq` if enabled (no launchd run history or Export Bridge target).
 - **Windows:** no Windows Task Scheduler support.

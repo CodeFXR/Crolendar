@@ -6,7 +6,7 @@ Security fixes are provided for the latest release line on `main`.
 
 | Version | Supported |
 |---|---|
-| `v0.3.x` (latest) | Yes |
+| `v0.4.x` (latest) | Yes |
 | Older releases / pre-releases / snapshots | No |
 
 ## Reporting a Vulnerability

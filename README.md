@@ -8,7 +8,7 @@
   <p>
     <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square" alt="Go 1.26+" />
     <img src="https://img.shields.io/badge/License-AGPL--3.0-00ADD8?style=flat-square" alt="AGPL-3.0 License" />
-    <img src="https://img.shields.io/badge/Version-v0.3.0-00ADD8?style=flat-square" alt="v0.3.0" />
+    <img src="https://img.shields.io/badge/Version-v0.4.0-00ADD8?style=flat-square" alt="v0.4.0" />
   </p>
 
   <p>
@@ -31,7 +31,7 @@ Crolendar puts scheduled jobs from `cron`, `systemd`, `anacron`, `at`, FreeBSD `
 - **Export Bridge** — hash-bound native `systemd` timers, `crontab` blocks, or local `k8s_yaml` requiring interactive terminal confirmation (`crolendar mcp` cannot approve). No daemon or executor.
 - **MCP server** — stdio-only read tools plus pending-only `propose_job` (`crolendar mcp`).
 
-*Coverage: Linux (`amd64`/`arm64`), FreeBSD (`amd64`/`arm64`, real-install verified on FreeBSD 14.5-RELEASE: native `cron`, `at`/`atq`, read-only `periodic(8)`, SSH `crolendar-core`, `crolendar-inbox`; prebuilt FreeBSD tarballs wired starting at `v0.4.0`), Kubernetes, and macOS (build from source with Go 1.26+: read-only `launchd` plists, `crontab`, and `atq` if enabled; no launchd run history or Export Bridge target). Windows: unsupported.*
+*Coverage: Linux (`amd64`/`arm64`), FreeBSD (`amd64`/`arm64`, real-install verified on FreeBSD 14.5-RELEASE: native `cron`, `at`/`atq`, read-only `periodic(8)`, SSH `crolendar-core`, `crolendar-inbox`; prebuilt FreeBSD `.tar.gz` archives published in Releases), Kubernetes, and macOS (build from source with Go 1.26+: read-only `launchd` plists, `crontab`, and `atq` if enabled; no launchd run history or Export Bridge target). Windows: unsupported.*
 
 ---
 
@@ -47,16 +47,16 @@ Download packages directly from **[crolendar.codefxr.com/download](https://crole
 | **`crolendar-inbox`** | Subject servers *(optional)* | Local Export Bridge CLI (`propose`, `proposals`, `show-proposal`, `set-k8s-output`, `approve --hash`, `approve-signed`, `central-approval`, `reject`, `withdraw`, `remove-export`, `audit verify|status`); no TUI, MCP, SSH, or K8s |
 
 ```bash
-sudo dnf install ./crolendar_0.3.0_linux_amd64.rpm          # Fedora / RHEL
-sudo dpkg -i ./crolendar_0.3.0_linux_amd64.deb              # Ubuntu / Debian
-sudo pacman -U ./crolendar_0.3.0_linux_amd64.pkg.tar.zst    # Arch
-go install github.com/CodeFXR/Crolendar/cmd/crolendar@v0.3.0 # Go 1.26+
+sudo dnf install ./crolendar_0.4.0_linux_amd64.rpm          # Fedora / RHEL
+sudo dpkg -i ./crolendar_0.4.0_linux_amd64.deb              # Ubuntu / Debian
+sudo pacman -U ./crolendar_0.4.0_linux_amd64.pkg.tar.zst    # Arch
+go install github.com/CodeFXR/Crolendar/cmd/crolendar@v0.4.0 # Go 1.26+
 ```
 
 Headless SSH server (`crolendar-core`, Linux `amd64`/`arm64`, SHA-256 verified):
 
 ```bash
-(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.3.0/crolendar-core_0.3.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.3.0/checksums.txt" && grep -F "crolendar-core_0.3.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-core_0.3.0_linux_${ARCH}.tar.gz" crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)
+(d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && cd "$d" && ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.4.0/crolendar-core_0.4.0_linux_${ARCH}.tar.gz" && curl -fsSLO "https://github.com/CodeFXR/Crolendar/releases/download/v0.4.0/checksums.txt" && grep -F "crolendar-core_0.4.0_linux_${ARCH}.tar.gz" checksums.txt | sha256sum -c - && tar -xzf "crolendar-core_0.4.0_linux_${ARCH}.tar.gz" crolendar-core && sudo install -m 0755 crolendar-core /usr/local/bin/crolendar-core)
 ```
 
 Tarball installs, SHA-256 checksums, and Cosign verification: [crolendar.codefxr.com/docs/#install-and-verification](https://crolendar.codefxr.com/docs/#install-and-verification).

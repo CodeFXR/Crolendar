@@ -339,8 +339,8 @@ func TestFormatCoreInstallInfo(t *testing.T) {
 	}
 
 	arm := FormatCoreInstallInfo("Linux aarch64", "dev+abc1234")
-	if arm.Arch != "arm64" || !strings.Contains(arm.InstallCmd, "crolendar-core_0.3.0_linux_arm64.tar.gz") {
-		t.Fatalf("expected arm64 fallback version 0.3.0, got %+v", arm)
+	if arm.Arch != "arm64" || !strings.Contains(arm.InstallCmd, "crolendar-core_0.4.0_linux_arm64.tar.gz") {
+		t.Fatalf("expected arm64 fallback version 0.4.0, got %+v", arm)
 	}
 
 	fbsdAmd := FormatCoreInstallInfo("FreeBSD amd64\n", "0.4.0")
@@ -366,7 +366,7 @@ func TestFormatCoreInstallInfo(t *testing.T) {
 func TestAuditR2_F2_DetectRemoteArchEnforcesUpdateHostKeysNo(t *testing.T) {
 	var gotName string
 	var gotArgs []string
-	info := detectRemoteArchWithRunner(context.Background(), "prod-1", "0.3.0", func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, []byte, int, error) {
+	info := detectRemoteArchWithRunner(context.Background(), "prod-1", "0.4.0", func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, []byte, int, error) {
 		gotName = name
 		gotArgs = append([]string(nil), args...)
 		return []byte("Linux x86_64\n"), nil, 0, nil

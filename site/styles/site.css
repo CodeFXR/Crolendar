@@ -2837,11 +2837,6 @@ code:not(.code-pre code):not(.cmd-chip-pre code) {
     padding: var(--space-6);
   }
 
-  .dl-card:nth-child(4),
-  .dl-card:nth-child(5) {
-    grid-column: span 3;
-  }
-
   .scope-strip {
     flex-direction: row;
     align-items: baseline;

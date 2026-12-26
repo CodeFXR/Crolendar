@@ -2,7 +2,7 @@
 
 > One calendar for scheduled jobs across cron, systemd timers, anacron, at (`atq`-only), FreeBSD periodic(8) (read-only), macOS launchd plists (read-only), Kubernetes CronJobs, local own jobs, and remote SSH hosts (with journald run history), with an interactive hash-bound Export Bridge and stdio MCP server.
 
-Crolendar ships static Linux and FreeBSD (`amd64` and `arm64`, FreeBSD tarballs wired starting at `v0.4.0`) binaries written in Go and licensed under AGPL-3.0:
+Crolendar ships static Linux and FreeBSD (`amd64` and `arm64`) binaries written in Go and licensed under AGPL-3.0:
 
 - `crolendar` — workstation binary containing the terminal UI, `--dump`, `events`, `audit verify|status`, `signing-key`, `approve-remote`, `central-approval`, `approve-signed`, SSH client, Kubernetes `batch/v1` client, Export Bridge CLI/TUI, `crolendar host init`, `crolendar skill install`, and stdio MCP server (`crolendar mcp`, 9 tools, opt-in `--audit-reads`).
 - `crolendar-core` — strictly read-only remote SSH host probe containing host-local `--dump` and `--version` only (`cron`, `systemd`, `anacron`, `at`, `periodic`, `launchd`, `journald`, `jobs.json`, bounded command-free/hash-free proposal summaries; no TUI, no MCP, no Kubernetes, no write path).
@@ -22,4 +22,4 @@ Limits: supported coverage is Linux (`amd64`/`arm64`), FreeBSD (`amd64`/`arm64`,
 
 ## Releases
 
-- [GitHub Releases](https://github.com/CodeFXR/Crolendar/releases): Linux `amd64` and `arm64` tarballs, `.deb`, `.rpm`, `.apk`, `.pkg.tar.zst` packages, SHA-256 `checksums.txt`, and Cosign Sigstore bundle (`checksums.txt.sigstore.json`).
+- [GitHub Releases](https://github.com/CodeFXR/Crolendar/releases): Linux `amd64`/`arm64` tarballs and `.deb`/`.rpm`/`.apk`/`.pkg.tar.zst` packages, FreeBSD `amd64`/`arm64` `.tar.gz` tarballs, SHA-256 `checksums.txt`, and Cosign Sigstore bundle (`checksums.txt.sigstore.json`).
