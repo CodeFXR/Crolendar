@@ -208,3 +208,86 @@ func TestPhase5_Item5_WorkstationKeystoreArgon2LockoutRotationAndPINHygiene(t *t
 		}
 	}
 }
+
+func TestPreV040_KeystoreUpperKDFBoundsInitNoOverwriteAndRequiredAudit(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	keyDir := t.TempDir()
+	keyPath := filepath.Join(keyDir, DefaultKeyFilename)
+
+	ks, err := NewEncryptedKeyStore(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := "StrongKeystorePIN#12"
+	if _, err := ks.InitKey([]byte(pin), false); err != nil {
+		t.Fatalf("InitKey: %v", err)
+	}
+
+	// 1. Existing key with overly permissive mode 0644 MUST NOT be silently overwritten by InitKey(rotate=false).
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.InitKey([]byte(pin), false); err == nil {
+		t.Fatal("InitKey(rotate=false) must fail closed when existing signing_key.enc is unreadable/bad-mode")
+	}
+	if err := os.Chmod(keyPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Unbounded Argon2id KDF memory in tampered signing_key.enc must be rejected immediately.
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := strings.Replace(string(raw), `"kdf_memory_kib": 65536`, `"kdf_memory_kib": 4294967295`, 1)
+	if tampered == string(raw) {
+		t.Fatal("failed to tamper kdf_memory_kib in test fixture")
+	}
+	if err := os.WriteFile(keyPath, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.Status(); err == nil || !strings.Contains(err.Error(), "unsafe KDF parameters") {
+		t.Fatalf("expected unsafe KDF parameters refusal on huge kdf_memory_kib, got %v", err)
+	}
+	if err := os.WriteFile(keyPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. D-M1: Sabotaged security_audit.jsonl (0644) refuses unaudited signing & rotation (fail-closed),
+	//    while wrong-PIN unlock STILL increments lockout counter and surfaces audit warning!
+	auditPath, _ := core.ResolveSecurityAuditPath("")
+	if err := os.Chmod(auditPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(auditPath, 0o600) }()
+
+	if _, err := ks.InitKey([]byte("NewRotatePIN#3456"), true); err == nil {
+		t.Fatal("D-M1: expected InitKey(rotate=true) to fail closed when required audit sink is unwritable/bad-mode")
+	}
+	hostID, _ := core.GenerateSubjectHostID()
+	propHash := strings.Repeat("b", 64)
+	if _, err := ks.SignApproval(context.Background(), SignRequest{
+		SubjectHostID: hostID,
+		ProposalID:    "p-11223344",
+		ContentHash:   propHash,
+	}, func(string) ([]byte, error) { return []byte(pin), nil }); err == nil {
+		t.Fatal("D-M1: expected SignApproval to fail closed when required audit sink is bad-mode")
+	}
+	// Wrong PIN must STILL persist lockout counter AND accumulate audit warning (never silent discard!).
+	if _, err := ks.SignApproval(context.Background(), SignRequest{
+		SubjectHostID: hostID,
+		ProposalID:    "p-11223344",
+		ContentHash:   propHash,
+	}, func(string) ([]byte, error) { return []byte("WrongPIN#999999"), nil }); err == nil {
+		t.Fatal("expected wrong PIN to fail")
+	}
+	warns := ks.ConsumeAuditWarnings()
+	if len(warns) == 0 {
+		t.Fatal("D-M1: expected keystore to surface audit warning on unlock_failed when audit sink is broken")
+	}
+	st, err := ks.Status()
+	if err != nil || st.FailedAttempts != 1 {
+		t.Fatalf("expected lockout counter to increment to 1 despite broken audit sink, got st=%+v err=%v", st, err)
+	}
+}

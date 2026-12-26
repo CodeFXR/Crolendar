@@ -42,6 +42,12 @@ const (
 	Argon2Threads   uint8  = 4
 	Argon2KeyLen    uint32 = 32
 
+	// Upper bounds on Argon2id KDF parameters parsed from signing_key.enc
+	// to prevent OOM/CPU denial-of-service from a tampered key file.
+	MaxArgon2Time      uint32 = 16
+	MaxArgon2MemoryKiB uint32 = 512 * 1024
+	MaxArgon2Threads   uint8  = 16
+
 	// MinPINLength enforces minimum operator PIN length (owner decision 2026-12-25).
 	MinPINLength = 8
 	// MaxPINLength bounds PIN length to prevent DoS allocations.
@@ -176,10 +182,31 @@ func ValidatePIN(pin []byte) error {
 // and its persistent lockout counter. It is strictly workstation-only and must
 // never be imported by internal/mcp, cmd/crolendar-core, or cmd/crolendar-inbox.
 type EncryptedKeyStore struct {
-	keyPath     string
-	lockoutPath string
-	auditLogger *core.SecurityAuditLogger
-	nowFn       func() time.Time
+	keyPath       string
+	lockoutPath   string
+	auditLogger   *core.SecurityAuditLogger
+	nowFn         func() time.Time
+	auditWarnings []string
+}
+
+// ConsumeAuditWarnings returns and clears any accumulated security audit warnings
+// emitted during non-blocking failure/completion paths so CLI callers surface them.
+func (s *EncryptedKeyStore) ConsumeAuditWarnings() []string {
+	if s == nil || len(s.auditWarnings) == 0 {
+		return nil
+	}
+	out := append([]string(nil), s.auditWarnings...)
+	s.auditWarnings = nil
+	return out
+}
+
+func (s *EncryptedKeyStore) recordAuditWarning(msg string) {
+	if s == nil || msg == "" {
+		return
+	}
+	if len(s.auditWarnings) < 16 {
+		s.auditWarnings = append(s.auditWarnings, msg)
+	}
 }
 
 // NewEncryptedKeyStore creates a workstation signing keystore at keyPath (or
@@ -238,7 +265,9 @@ func (s *EncryptedKeyStore) readKeyFile() (encryptedKeyFile, bool, error) {
 	if kf.Version != KeyStoreVersion || kf.Algorithm != "ed25519" || kf.KDF != "argon2id" {
 		return encryptedKeyFile{}, true, errors.New("signing key file has unsupported version or algorithm")
 	}
-	if kf.KDFTime < 1 || kf.KDFMemoryKiB < 16*1024 || kf.KDFThreads < 1 {
+	if kf.KDFTime < 1 || kf.KDFTime > MaxArgon2Time ||
+		kf.KDFMemoryKiB < 16*1024 || kf.KDFMemoryKiB > MaxArgon2MemoryKiB ||
+		kf.KDFThreads < 1 || kf.KDFThreads > MaxArgon2Threads {
 		return encryptedKeyFile{}, true, errors.New("signing key file has unsafe KDF parameters")
 	}
 	_, fp, err := core.ParseEd25519PublicKey(kf.PublicKey)
@@ -340,9 +369,20 @@ func (s *EncryptedKeyStore) InitKey(pin []byte, rotate bool) (KeyStatus, error) 
 	}
 	defer unlock()
 
-	_, exists, _ := s.readKeyFile()
+	_, exists, readErr := s.readKeyFile()
+	if readErr != nil && !rotate {
+		return KeyStatus{}, fmt.Errorf("cannot verify existing signing key file (use 'crolendar signing-key rotate' to replace): %w", readErr)
+	}
 	if exists && !rotate {
 		return KeyStatus{}, errors.New("workstation signing key already exists; use 'crolendar signing-key rotate' to replace it with a new key pair")
+	}
+	wasLockedOut := false
+	if rotate {
+		if prevKF, prevExists, prevErr := s.readKeyFile(); prevErr == nil && prevExists {
+			if prevLF, _, lfErr := s.readLockoutFile(prevKF.Fingerprint); lfErr != nil || prevLF.LockedOut || prevLF.FailedAttempts >= prevLF.MaxAttempts {
+				wasLockedOut = true
+			}
+		}
 	}
 
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -396,7 +436,40 @@ func (s *EncryptedKeyStore) InitKey(pin []byte, rotate bool) (KeyStatus, error) 
 		return KeyStatus{}, err
 	}
 	rawKey = append(rawKey, '\n')
+	ev := core.AuditEventSigningKeyCreated
+	reasonCode := "signing_key_init"
+	if rotate && (exists || readErr != nil) {
+		ev = core.AuditEventSigningKeyRotated
+		if wasLockedOut {
+			reasonCode = "rotate_while_locked"
+		} else {
+			reasonCode = "signing_key_rotate"
+		}
+	}
+	// Branch A intent-first fail-closed: refuse unaudited workstation signing key
+	// creation or rotation when the required security audit sink cannot be written.
+	if aErr := s.audit().Emit(core.SecurityAuditInput{
+		Event:                  ev,
+		Outcome:                core.AuditOutcomeAttempted,
+		Channel:                core.AuditChannelCLI,
+		TargetRef:              "signing_key:workstation",
+		ReasonCode:             reasonCode,
+		ApproverKeyFingerprint: fp,
+	}); aErr != nil {
+		return KeyStatus{}, fmt.Errorf("refusing signing key %s because required security audit write failed: %s", reasonCode, core.FormatSafeError(aErr))
+	}
+
 	if err := writePrivateFileAtomic(s.keyPath, rawKey); err != nil {
+		if aErr := s.audit().Emit(core.SecurityAuditInput{
+			Event:                  ev,
+			Outcome:                core.AuditOutcomeFailure,
+			Channel:                core.AuditChannelCLI,
+			TargetRef:              "signing_key:workstation",
+			ReasonCode:             "key_write_failed",
+			ApproverKeyFingerprint: fp,
+		}); aErr != nil {
+			s.recordAuditWarning(fmt.Sprintf("security audit warning (%s): %s", ev, core.FormatSafeError(aErr)))
+		}
 		return KeyStatus{}, fmt.Errorf("persist encrypted signing key: %w", err)
 	}
 
@@ -408,20 +481,29 @@ func (s *EncryptedKeyStore) InitKey(pin []byte, rotate bool) (KeyStatus, error) 
 		LockedOut:      false,
 	}
 	if err := s.writeLockoutFile(lf); err != nil {
+		if aErr := s.audit().Emit(core.SecurityAuditInput{
+			Event:                  ev,
+			Outcome:                core.AuditOutcomeFailure,
+			Channel:                core.AuditChannelCLI,
+			TargetRef:              "signing_key:workstation",
+			ReasonCode:             "lockout_write_failed",
+			ApproverKeyFingerprint: fp,
+		}); aErr != nil {
+			s.recordAuditWarning(fmt.Sprintf("security audit warning (%s): %s", ev, core.FormatSafeError(aErr)))
+		}
 		return KeyStatus{}, fmt.Errorf("persist signing lockout state: %w", err)
 	}
 
-	ev := core.AuditEventSigningKeyCreated
-	if rotate && exists {
-		ev = core.AuditEventSigningKeyRotated
-	}
-	_ = s.audit().Emit(core.SecurityAuditInput{
+	if aErr := s.audit().Emit(core.SecurityAuditInput{
 		Event:                  ev,
 		Outcome:                core.AuditOutcomeSuccess,
 		Channel:                core.AuditChannelCLI,
 		TargetRef:              "signing_key:workstation",
+		ReasonCode:             reasonCode,
 		ApproverKeyFingerprint: fp,
-	})
+	}); aErr != nil {
+		s.recordAuditWarning(fmt.Sprintf("security audit warning (%s): %s", ev, core.FormatSafeError(aErr)))
+	}
 
 	return KeyStatus{
 		Exists:         true,
@@ -474,6 +556,15 @@ func (s *EncryptedKeyStore) SignApproval(ctx context.Context, req SignRequest, r
 
 	kf, exists, err := s.readKeyFile()
 	if err != nil {
+		if aErr := s.audit().Emit(core.SecurityAuditInput{
+			Event:      core.AuditEventSigningUnlockFailed,
+			Outcome:    core.AuditOutcomeDenied,
+			Channel:    core.AuditChannelCLI,
+			TargetRef:  "signing_key:workstation",
+			ReasonCode: "key_file_corrupt",
+		}); aErr != nil {
+			s.recordAuditWarning(fmt.Sprintf("security audit warning (signing.unlock_failed): %s", core.FormatSafeError(aErr)))
+		}
 		return core.SignedApproval{}, err
 	}
 	if !exists {
@@ -481,17 +572,29 @@ func (s *EncryptedKeyStore) SignApproval(ctx context.Context, req SignRequest, r
 	}
 	lf, _, err := s.readLockoutFile(kf.Fingerprint)
 	if err != nil {
+		if aErr := s.audit().Emit(core.SecurityAuditInput{
+			Event:                  core.AuditEventSigningUnlockFailed,
+			Outcome:                core.AuditOutcomeDenied,
+			Channel:                core.AuditChannelCLI,
+			TargetRef:              "signing_key:workstation",
+			ReasonCode:             "lockout_state_corrupt",
+			ApproverKeyFingerprint: kf.Fingerprint,
+		}); aErr != nil {
+			s.recordAuditWarning(fmt.Sprintf("security audit warning (signing.unlock_failed): %s", core.FormatSafeError(aErr)))
+		}
 		return core.SignedApproval{}, err
 	}
 	if lf.LockedOut || lf.FailedAttempts >= lf.MaxAttempts {
-		_ = s.audit().Emit(core.SecurityAuditInput{
+		if aErr := s.audit().Emit(core.SecurityAuditInput{
 			Event:                  core.AuditEventSigningLockedOut,
 			Outcome:                core.AuditOutcomeDenied,
 			Channel:                core.AuditChannelCLI,
 			TargetRef:              "signing_key:workstation",
-			ReasonCode:             "key_locked_out",
+			ReasonCode:             fmt.Sprintf("key_locked_out_%d_of_%d", lf.FailedAttempts, lf.MaxAttempts),
 			ApproverKeyFingerprint: kf.Fingerprint,
-		})
+		}); aErr != nil {
+			s.recordAuditWarning(fmt.Sprintf("security audit warning (signing.locked_out): %s", core.FormatSafeError(aErr)))
+		}
 		return core.SignedApproval{}, errors.New("workstation signing key is locked out after failed PIN attempts; run 'crolendar signing-key rotate' to create a new signing key and re-pin its public key on subject hosts")
 	}
 
@@ -511,23 +614,27 @@ func (s *EncryptedKeyStore) SignApproval(ctx context.Context, req SignRequest, r
 		if wErr := s.writeLockoutFile(lf); wErr != nil {
 			return fmt.Errorf("failed to persist PIN lockout counter: %w", wErr)
 		}
-		_ = s.audit().Emit(core.SecurityAuditInput{
+		if aErr := s.audit().Emit(core.SecurityAuditInput{
 			Event:                  core.AuditEventSigningUnlockFailed,
 			Outcome:                core.AuditOutcomeDenied,
 			Channel:                core.AuditChannelCLI,
 			TargetRef:              "signing_key:workstation",
-			ReasonCode:             "invalid_pin",
+			ReasonCode:             fmt.Sprintf("invalid_pin_attempt_%d_of_%d", lf.FailedAttempts, lf.MaxAttempts),
 			ApproverKeyFingerprint: kf.Fingerprint,
-		})
+		}); aErr != nil {
+			s.recordAuditWarning(fmt.Sprintf("security audit warning (signing.unlock_failed): %s", core.FormatSafeError(aErr)))
+		}
 		if lf.LockedOut {
-			_ = s.audit().Emit(core.SecurityAuditInput{
+			if aErr := s.audit().Emit(core.SecurityAuditInput{
 				Event:                  core.AuditEventSigningLockedOut,
 				Outcome:                core.AuditOutcomeDenied,
 				Channel:                core.AuditChannelCLI,
 				TargetRef:              "signing_key:workstation",
-				ReasonCode:             "max_attempts_reached",
+				ReasonCode:             fmt.Sprintf("max_attempts_reached_%d_of_%d", lf.FailedAttempts, lf.MaxAttempts),
 				ApproverKeyFingerprint: kf.Fingerprint,
-			})
+			}); aErr != nil {
+				s.recordAuditWarning(fmt.Sprintf("security audit warning (signing.locked_out): %s", core.FormatSafeError(aErr)))
+			}
 			return errors.New("invalid signing PIN; workstation signing key is now locked out (run 'crolendar signing-key rotate' and re-pin the new public key on subject hosts)")
 		}
 		remaining := lf.MaxAttempts - lf.FailedAttempts
@@ -570,6 +677,16 @@ func (s *EncryptedKeyStore) SignApproval(ctx context.Context, req SignRequest, r
 	defer clear(priv)
 	pub := priv.Public().(ed25519.PublicKey)
 	if core.FormatEd25519PublicKey(pub) != kf.PublicKey || core.Ed25519PublicKeyFingerprint(pub) != kf.Fingerprint {
+		if aErr := s.audit().Emit(core.SecurityAuditInput{
+			Event:                  core.AuditEventSigningUnlockFailed,
+			Outcome:                core.AuditOutcomeDenied,
+			Channel:                core.AuditChannelCLI,
+			TargetRef:              "signing_key:workstation",
+			ReasonCode:             "pubkey_metadata_mismatch",
+			ApproverKeyFingerprint: kf.Fingerprint,
+		}); aErr != nil {
+			s.recordAuditWarning(fmt.Sprintf("security audit warning (signing.unlock_failed): %s", core.FormatSafeError(aErr)))
+		}
 		return core.SignedApproval{}, errors.New("decrypted signing key does not match recorded public key metadata")
 	}
 
@@ -605,19 +722,38 @@ func (s *EncryptedKeyStore) SignApproval(ctx context.Context, req SignRequest, r
 	if err != nil {
 		return core.SignedApproval{}, err
 	}
-	sig := ed25519.Sign(priv, canonical)
-	sa.Signature = base64.StdEncoding.EncodeToString(sig)
-
-	_ = s.audit().Emit(core.SecurityAuditInput{
+	targetRef := "host:" + sa.SubjectHostID + "/proposal:" + sa.ProposalID
+	// Branch A intent-first fail-closed: refuse to produce a signed approval
+	// when the required security audit sink cannot record the signing attempt.
+	if aErr := s.audit().Emit(core.SecurityAuditInput{
 		Event:                  core.AuditEventSigningApprovalSigned,
-		Outcome:                core.AuditOutcomeSuccess,
+		Outcome:                core.AuditOutcomeAttempted,
 		Channel:                core.AuditChannelCLI,
-		TargetRef:              "proposal:" + sa.ProposalID,
+		TargetRef:              targetRef,
 		ForceDrift:             sa.ForceDrift,
 		ContentHashPrefix:      sa.ContentHash,
 		ProposalHash:           sa.ContentHash,
 		ApproverKeyFingerprint: kf.Fingerprint,
 		ApprovalExpiresAt:      sa.ExpiresAt,
-	})
+	}); aErr != nil {
+		return core.SignedApproval{}, fmt.Errorf("refusing to sign approval because required security audit write failed: %s", core.FormatSafeError(aErr))
+	}
+
+	sig := ed25519.Sign(priv, canonical)
+	sa.Signature = base64.StdEncoding.EncodeToString(sig)
+
+	if aErr := s.audit().Emit(core.SecurityAuditInput{
+		Event:                  core.AuditEventSigningApprovalSigned,
+		Outcome:                core.AuditOutcomeSuccess,
+		Channel:                core.AuditChannelCLI,
+		TargetRef:              targetRef,
+		ForceDrift:             sa.ForceDrift,
+		ContentHashPrefix:      sa.ContentHash,
+		ProposalHash:           sa.ContentHash,
+		ApproverKeyFingerprint: kf.Fingerprint,
+		ApprovalExpiresAt:      sa.ExpiresAt,
+	}); aErr != nil {
+		s.recordAuditWarning(fmt.Sprintf("security audit warning (signing.approval_signed): %s", core.FormatSafeError(aErr)))
+	}
 	return sa, nil
 }

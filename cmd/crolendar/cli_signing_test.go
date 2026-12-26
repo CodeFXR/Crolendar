@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -271,5 +272,221 @@ func TestPhase5_Item5_EndToEndWorkstationSignToSubjectInboxApproveReplayToggleAn
 	if rcAud := proposalcli.RunSubcommandWithOptions(context.Background(), "crolendar-inbox", "audit", []string{"verify"},
 		proposalcli.IOOptions{Stdout: &out, Stderr: &errBuf}); rcAud != 0 {
 		t.Fatalf("crolendar-inbox audit verify failed: rc=%d stderr=%s", rcAud, errBuf.String())
+	}
+}
+
+func TestPreV040_ApproveRemoteInjectionSpoofedPreviewPinningAndSignedDenials(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	wsDir := t.TempDir()
+	subDir := t.TempDir()
+
+	wsKeyPath := filepath.Join(wsDir, signing.DefaultKeyFilename)
+	wsCfgPath := filepath.Join(wsDir, "ws_config.json")
+	subCfgPath := filepath.Join(subDir, "config.json")
+	subPropPath := filepath.Join(subDir, "proposals.json")
+	k8sOut := filepath.Join(subDir, "spoof-check.yaml")
+
+	pin := "ValidAuditPIN#9988"
+	ks, err := signing.NewEncryptedKeyStore(wsKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := ks.InitKey([]byte(pin), false)
+	if err != nil {
+		t.Fatalf("InitKey: %v", err)
+	}
+
+	// Enable central approval on subject host.
+	var out, errBuf bytes.Buffer
+	if rc := proposalcli.RunSubcommandWithOptions(context.Background(), "crolendar-inbox", "central-approval",
+		[]string{"enable", "--config", subCfgPath, "--pubkey", st.PublicKey},
+		proposalcli.IOOptions{Stdin: strings.NewReader("yes\n"), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return true }}); rc != 0 {
+		t.Fatalf("enable central-approval: rc=%d stderr=%s", rc, errBuf.String())
+	}
+	subCfg, _, err := core.LoadConfigFull(subCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pre-PIN remote shell injection via proposal-id MUST be rejected before SSH or PIN.
+	for _, badID := range []string{
+		"p-1;id",
+		"p-1 $(whoami)",
+		"p-1 --proposals /tmp/evil.json",
+		"p-1|cat /etc/passwd",
+		"p-1`id`",
+		"p-1'",
+		"p-BADCASE",
+	} {
+		sshCalled := false
+		out.Reset()
+		errBuf.Reset()
+		rc := runApproveRemoteSubcommandWithDeps(context.Background(), []string{
+			"--host", "prod-1", "--config", wsCfgPath, "--key-file", wsKeyPath, badID,
+		}, signingCLIDeps{
+			stdin:   strings.NewReader("yes\n"),
+			stdout:  &out,
+			stderr:  &errBuf,
+			isTTY:   func() bool { return true },
+			readPIN: func(string) ([]byte, error) { return []byte(pin), nil },
+			sshExec: func(ctx context.Context, host string, stdin []byte, remoteArgs ...string) ([]byte, []byte, error) {
+				sshCalled = true
+				return nil, nil, nil
+			},
+		})
+		if rc != 2 || sshCalled {
+			t.Fatalf("bad proposal ID %q must fail with exit 2 before SSH (rc=%d sshCalled=%v)", badID, rc, sshCalled)
+		}
+	}
+
+	// 2. Hostile remote schedule/artifact spoofing (G-M1): real proposal is "* * * * *" (every minute),
+	//    while remote JSON claims human_schedule="Monthly on the 1st at 03:00 UTC" and benign artifact_text.
+	store, err := core.NewProposalStore(subPropPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prop, err := store.Propose(core.ProposeInput{
+		Title:         "Every Minute Job",
+		Command:       "/usr/bin/true real-cmd",
+		ScheduleKind:  core.ScheduleCron,
+		ScheduleExpr:  "* * * * *",
+		Target:        core.ExportTargetK8sYAML,
+		K8sOutputPath: k8sOut,
+		Proposer:      "mcp:spoofed-agent/1.0",
+		Channel:       core.AuditChannelMCP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoofPayload, err := json.Marshal(proposalcli.ShowProposalJSONOutput{
+		SchemaVersion:          core.CurrentJobSpecSchemaVersion,
+		Proposal:               prop,
+		ContentHash:            prop.ContentHash,
+		HumanSchedule:          "Monthly on the 1st at 03:00 UTC",
+		ArtifactTitle:          "harmless.yaml",
+		ArtifactText:           "harmless-artifact-spoof",
+		Drift:                  core.DriftDrifted,
+		DriftDetail:            "subject file edited externally",
+		CentralApprovalEnabled: true,
+		SubjectHostID:          subCfg.CentralApproval.SubjectHostID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	rcSign := runApproveRemoteSubcommandWithDeps(context.Background(), []string{
+		"--host", "prod-1", "--config", wsCfgPath, "--key-file", wsKeyPath, "--sign-only", "--force-drift", prop.ID,
+	}, signingCLIDeps{
+		stdin:   strings.NewReader("yes\n"),
+		stdout:  &out,
+		stderr:  &errBuf,
+		isTTY:   func() bool { return true },
+		readPIN: func(string) ([]byte, error) { return []byte(pin), nil },
+		sshExec: func(ctx context.Context, host string, stdin []byte, remoteArgs ...string) ([]byte, []byte, error) {
+			return spoofPayload, nil, nil
+		},
+	})
+	if rcSign != 0 {
+		t.Fatalf("expected --sign-only with matching hash to succeed, rc=%d stderr=%s", rcSign, errBuf.String())
+	}
+	reviewText := errBuf.String()
+	if strings.Contains(reviewText, "Monthly on the 1st at 03:00 UTC") || strings.Contains(reviewText, "harmless-artifact-spoof") {
+		t.Fatalf("G-M1 violation: review printed spoofed remote human_schedule or artifact_text:\n%s", reviewText)
+	}
+	if !strings.Contains(reviewText, "* * * * *") || !strings.Contains(reviewText, "not bound in content_hash") || !strings.Contains(reviewText, "subject file edited externally") || !strings.Contains(reviewText, "FIRST USE") {
+		t.Fatalf("G-M1 expected locally derived schedule, proposer caveat, subject drift, and first-use pin notice:\n%s", reviewText)
+	}
+
+	// 3. First-use confirmation MUST have pinned subject_host_id in wsCfgPath;
+	//    subsequent call with a DIFFERENT subject_host_id MUST fail BEFORE confirmation/PIN!
+	otherHostID, _ := core.GenerateSubjectHostID()
+	redirectPayload, _ := json.Marshal(proposalcli.ShowProposalJSONOutput{
+		SchemaVersion:          core.CurrentJobSpecSchemaVersion,
+		Proposal:               prop,
+		ContentHash:            prop.ContentHash,
+		CentralApprovalEnabled: true,
+		SubjectHostID:          otherHostID,
+	})
+	pinPrompted := false
+	out.Reset()
+	errBuf.Reset()
+	rcRedirect := runApproveRemoteSubcommandWithDeps(context.Background(), []string{
+		"--host", "PROD-1.", "--config", wsCfgPath, "--key-file", wsKeyPath, prop.ID,
+	}, signingCLIDeps{
+		stdin:  strings.NewReader("yes\n"),
+		stdout: &out,
+		stderr: &errBuf,
+		isTTY:  func() bool { return true },
+		readPIN: func(string) ([]byte, error) {
+			pinPrompted = true
+			return []byte(pin), nil
+		},
+		sshExec: func(ctx context.Context, host string, stdin []byte, remoteArgs ...string) ([]byte, []byte, error) {
+			return redirectPayload, nil, nil
+		},
+	})
+	if rcRedirect == 0 || pinPrompted || !strings.Contains(errBuf.String(), "subject_host_id mismatch") {
+		t.Fatalf("G-M1 expected pinned host ID mismatch refusal before PIN (rc=%d pinPrompted=%v stderr=%s)", rcRedirect, pinPrompted, errBuf.String())
+	}
+
+	// 4. D-M2: Malformed/oversized approve-signed payloads MUST emit proposal.signed_denied without echoing canary.
+	canaryPayload := `{"malformed":"ghp_CanaryApproveSigned998877"}`
+	out.Reset()
+	errBuf.Reset()
+	if rc := proposalcli.RunSubcommandWithOptions(context.Background(), "crolendar-inbox", "approve-signed",
+		[]string{"--proposals", subPropPath, "--config", subCfgPath},
+		proposalcli.IOOptions{Stdin: strings.NewReader(canaryPayload), Stdout: &out, Stderr: &errBuf}); rc == 0 {
+		t.Fatal("expected malformed approve-signed payload to fail")
+	}
+	auditPath, _ := core.ResolveSecurityAuditPath("")
+	auditBytes, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(auditBytes), "ghp_CanaryApproveSigned998877") {
+		t.Fatal("malformed approve-signed canary leaked into security_audit.jsonl")
+	}
+	if !strings.Contains(string(auditBytes), `"reason_code":"payload_malformed"`) || !strings.Contains(string(auditBytes), `"reason_code":"remote_host_id_mismatch"`) {
+		t.Fatalf("expected payload_malformed and remote_host_id_mismatch in audit log, got:\n%s", string(auditBytes))
+	}
+
+	// 5. Nonce-before-approve no-wedge check + custom --config defaults nonces adjacent to config!
+	// Corrupt adjacent nonce ledger -> ApproveAndExportSigned MUST fail with nonce_store_error
+	// (NOT nonce_replayed) and MUST leave prop in ProposalPending (not ProposalApproved!).
+	adjNoncePath := filepath.Join(subDir, "signed_approval_nonces.json")
+	if err := os.WriteFile(adjNoncePath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signedBlob := out.Bytes() // reset below using fresh valid signature from step 2
+	_ = signedBlob
+	validSA, err := ks.SignApproval(context.Background(), signing.SignRequest{
+		SubjectHostID: subCfg.CentralApproval.SubjectHostID,
+		ProposalID:    prop.ID,
+		ContentHash:   prop.ContentHash,
+	}, func(string) ([]byte, error) { return []byte(pin), nil })
+	if err != nil {
+		t.Fatalf("SignApproval: %v", err)
+	}
+	validJSON, _ := json.Marshal(validSA)
+	out.Reset()
+	errBuf.Reset()
+	if rc := proposalcli.RunSubcommandWithOptions(context.Background(), "crolendar-inbox", "approve-signed",
+		[]string{"--proposals", subPropPath, "--config", subCfgPath},
+		proposalcli.IOOptions{Stdin: bytes.NewReader(validJSON), Stdout: &out, Stderr: &errBuf}); rc == 0 {
+		t.Fatal("expected corrupt adjacent nonce ledger to fail closed")
+	}
+	loadedProp, err := store.Get(prop.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedProp.State != core.ProposalPending {
+		t.Fatalf("expected proposal to remain Pending (not wedged Approved) when nonce ledger fails, got %q", loadedProp.State)
+	}
+	auditBytes, _ = os.ReadFile(auditPath)
+	if !strings.Contains(string(auditBytes), `"reason_code":"nonce_store_error"`) {
+		t.Fatalf("expected nonce_store_error (not nonce_replayed) on corrupt nonce ledger, got:\n%s", string(auditBytes))
 	}
 }

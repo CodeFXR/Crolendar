@@ -31,6 +31,7 @@ type AppState struct {
 	HideSystemDefaults       bool
 	MCPCronTitleMode         string
 	CentralApproval          CentralApprovalConfig
+	PinnedSubjectHostIDs     map[string]string
 	KubeConfigPath           string
 	K8sFactory               KubeProviderFactory
 	LocalCrontabPath         string
@@ -139,6 +140,7 @@ func (s *AppState) AttachConfigStoreWithChannel(store *ConfigStore, channel stri
 	normTitleMode, _ := NormalizeMCPCronTitleMode(data.MCPCronTitleMode)
 	s.MCPCronTitleMode = normTitleMode
 	s.CentralApproval = data.CentralApproval
+	s.PinnedSubjectHostIDs = cloneGroupOverrides(data.PinnedSubjectHostIDs)
 	if data.HostsRejected {
 		// Keep valid hosts & overrides loaded in memory, but pause disk writes
 		// so rejected entries in the user's config file are never silently clobbered.
@@ -181,6 +183,11 @@ func (s *AppState) AttachConfigStoreWithChannel(store *ConfigStore, channel stri
 		s.ConfigErr = "config central_approval field is malformed or incomplete; fix config file before saving"
 		return
 	}
+	if data.PinnedSubjectHostIDsCorrupt {
+		s.ConfigLoadFailed = true
+		s.ConfigErr = "config pinned_subject_host_ids field is malformed; fix config file before saving"
+		return
+	}
 	s.ConfigLoadFailed = false
 	s.ConfigErr = ""
 }
@@ -190,14 +197,15 @@ func (s *AppState) AttachConfigStoreWithChannel(store *ConfigStore, channel stri
 // atomic ConfigStore writes. Ephemeral flags are excluded.
 func (s AppState) ConfigSnapshot() ConfigData {
 	return ConfigData{
-		Overrides:          cloneOverrides(s.Overrides),
-		GroupOverrides:     cloneGroupOverrides(s.GroupOverrides),
-		DismissedAlerts:    cloneStrings(s.DismissedAlerts),
-		Hosts:              cloneHosts(s.ConfigHosts),
-		KubeContext:        s.ConfigKubeContext,
-		HideSystemDefaults: s.HideSystemDefaults,
-		MCPCronTitleMode:   s.MCPCronTitleMode,
-		CentralApproval:    s.CentralApproval,
+		Overrides:            cloneOverrides(s.Overrides),
+		GroupOverrides:       cloneGroupOverrides(s.GroupOverrides),
+		DismissedAlerts:      cloneStrings(s.DismissedAlerts),
+		Hosts:                cloneHosts(s.ConfigHosts),
+		KubeContext:          s.ConfigKubeContext,
+		HideSystemDefaults:   s.HideSystemDefaults,
+		MCPCronTitleMode:     s.MCPCronTitleMode,
+		CentralApproval:      s.CentralApproval,
+		PinnedSubjectHostIDs: cloneGroupOverrides(s.PinnedSubjectHostIDs),
 	}
 }
 

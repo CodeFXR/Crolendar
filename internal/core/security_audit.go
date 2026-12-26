@@ -93,6 +93,7 @@ const (
 	AuditEventSigningApprovalSigned   = "signing.approval_signed"
 	AuditEventCentralApprovalConfig   = "central_approval.config_updated"
 	AuditEventSignedApprovalDenied    = "proposal.signed_denied"
+	AuditEventK8sPreUse               = "k8s.preuse_decision"
 )
 
 type auditEventPolicy struct {
@@ -118,13 +119,14 @@ var securityAuditCatalog = map[string]auditEventPolicy{
 	AuditEventConfigWritePaused:       {AuditRequired: true, DefaultSeverity: AuditSeverityWarn},
 	AuditEventSSHPollFailed:           {AuditRequired: true, DefaultSeverity: AuditSeverityWarn},
 	AuditEventMCPToolCalled:           {AuditRequired: false, DefaultSeverity: AuditSeverityInfo},
-	AuditEventSigningKeyCreated:       {AuditRequired: false, DefaultSeverity: AuditSeverityInfo},
-	AuditEventSigningKeyRotated:       {AuditRequired: false, DefaultSeverity: AuditSeverityWarn},
-	AuditEventSigningUnlockFailed:     {AuditRequired: false, DefaultSeverity: AuditSeverityWarn},
-	AuditEventSigningLockedOut:        {AuditRequired: false, DefaultSeverity: AuditSeverityError},
-	AuditEventSigningApprovalSigned:   {AuditRequired: false, DefaultSeverity: AuditSeverityInfo},
+	AuditEventSigningKeyCreated:       {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
+	AuditEventSigningKeyRotated:       {AuditRequired: true, DefaultSeverity: AuditSeverityWarn},
+	AuditEventSigningUnlockFailed:     {AuditRequired: true, DefaultSeverity: AuditSeverityWarn},
+	AuditEventSigningLockedOut:        {AuditRequired: true, DefaultSeverity: AuditSeverityError},
+	AuditEventSigningApprovalSigned:   {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
 	AuditEventCentralApprovalConfig:   {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
-	AuditEventSignedApprovalDenied:    {AuditRequired: false, DefaultSeverity: AuditSeverityWarn},
+	AuditEventSignedApprovalDenied:    {AuditRequired: true, DefaultSeverity: AuditSeverityWarn},
+	AuditEventK8sPreUse:               {AuditRequired: true, DefaultSeverity: AuditSeverityInfo},
 }
 
 // SecurityAuditRecord is the strictly allowlisted, versioned Wave 0 security

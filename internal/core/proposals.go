@@ -645,6 +645,24 @@ func validateStoredProposal(p Proposal) error {
 	return nil
 }
 
+// ValidateProposalID validates a proposal identifier (1..64 lowercase
+// alphanumeric/hyphen characters starting and ending with alphanumeric).
+func ValidateProposalID(id string) error {
+	return validateProposalID(id)
+}
+
+// OpenRegularFileReadOnly opens a regular file strictly read-only with
+// O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC on Unix (refusing symlinks, FIFOs, and dirs).
+func OpenRegularFileReadOnly(path string) (*os.File, error) {
+	return openRegularFileReadOnly(path)
+}
+
+// RejectDuplicateJSONKeys scans a bounded JSON payload and rejects any object
+// containing duplicate keys at any depth up to maxDepth.
+func RejectDuplicateJSONKeys(data []byte, maxDepth int) error {
+	return rejectDuplicateJSONKeys(data, maxDepth)
+}
+
 func validateProposalID(id string) error {
 	if len(id) == 0 || len(id) > maxProposalIDLen {
 		return fmt.Errorf("proposal id must be 1..%d characters", maxProposalIDLen)
@@ -2435,7 +2453,7 @@ func (s *ProposalStore) ApproveAndExportSigned(ctx context.Context, cfg CentralA
 		if validateProposalID(propID) == nil {
 			targetRef = "proposal:" + propID
 		}
-		_ = s.emitAuditNonRequired(SecurityAuditInput{
+		if aErr := s.emitAuditNonRequired(SecurityAuditInput{
 			Event:                  AuditEventSignedApprovalDenied,
 			Outcome:                AuditOutcomeDenied,
 			Channel:                AuditChannelInbox,
@@ -2444,7 +2462,9 @@ func (s *ProposalStore) ApproveAndExportSigned(ctx context.Context, cfg CentralA
 			ForceDrift:             sa.ForceDrift,
 			ApproverKeyFingerprint: fp,
 			ApprovalExpiresAt:      exp,
-		})
+		}); aErr != nil {
+			s.recordAuditWarning(fmt.Sprintf("security audit warning (proposal.signed_denied): %s", FormatSafeError(aErr)))
+		}
 	}
 
 	if cfgCorrupt {
@@ -2499,7 +2519,11 @@ func (s *ProposalStore) ApproveAndExportSigned(ctx context.Context, cfg CentralA
 		}
 		// Check replay BEFORE mutating proposal state or exporting.
 		if err := nonceStore.CheckUnseen(ctx, sa.Nonce, now); err != nil {
-			emitDenied("nonce_replayed", p.ID, pinnedFP, expStr)
+			if errors.Is(err, ErrSignedNonceReplayed) {
+				emitDenied("nonce_replayed", p.ID, pinnedFP, expStr)
+			} else {
+				emitDenied("nonce_store_error", p.ID, pinnedFP, expStr)
+			}
 			return err
 		}
 
@@ -2510,17 +2534,37 @@ func (s *ProposalStore) ApproveAndExportSigned(ctx context.Context, cfg CentralA
 				drift, _ := CheckDrift(ctx, *p, opts)
 				allowReexport = drift == DriftMissing
 			}
+			if !allowReexport {
+				emitDenied("already_exported", p.ID, pinnedFP, expStr)
+				return fmt.Errorf("proposal %s is already exported (EB-15)", p.ID)
+			}
+		} else if p.State != ProposalPending && p.State != ProposalExportFailed {
+			emitDenied("invalid_state", p.ID, pinnedFP, expStr)
+			return fmt.Errorf("cannot approve proposal %s in state %q (EB-15)", p.ID, p.State)
 		}
+		if p.Target == ExportTargetK8sYAML && strings.TrimSpace(p.K8sOutputPath) == "" {
+			emitDenied("missing_k8s_output", p.ID, pinnedFP, expStr)
+			return fmt.Errorf("proposal %s requires a confirmed k8s_output_path before approval (set via TUI [o] or `crolendar set-k8s-output`; EB-2/EB-13)", p.ID)
+		}
+
+		// Durably record consumed nonce BEFORE mutating proposals.json or
+		// executing export so a nonce-write failure never wedges the proposal
+		// in ProposalApproved and a partial/failed export can never be replayed.
+		if err := nonceStore.RecordConsumed(ctx, sa.Nonce, expiresAt, now); err != nil {
+			if errors.Is(err, ErrSignedNonceReplayed) {
+				emitDenied("nonce_replayed", p.ID, pinnedFP, expStr)
+			} else {
+				emitDenied("nonce_record_failed", p.ID, pinnedFP, expStr)
+			}
+			return err
+		}
+
 		if !allowReexport {
 			if err := s.approveLocked(ps, idx, approver, sa.ContentHash); err != nil {
 				return err
 			}
-		}
-		// Durably record consumed nonce BEFORE executing export so even a
-		// partial/failed export can never be replayed with the same signature.
-		if err := nonceStore.RecordConsumed(ctx, sa.Nonce, expiresAt, now); err != nil {
-			emitDenied("nonce_record_failed", p.ID, pinnedFP, expStr)
-			return err
+		} else {
+			p.ApprovedBy = approver.Actor()
 		}
 		updated, err = s.exportLocked(ctx, ps, idx, approver, opts)
 		return err

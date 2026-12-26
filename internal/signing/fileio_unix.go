@@ -12,17 +12,44 @@ import (
 	"time"
 )
 
-func openPrivateFileReadOnly(path string, maxBytes int64) ([]byte, error) {
-	dir := filepath.Dir(path)
+func checkSigningDirSafe(dir string) error {
 	dirInfo, err := os.Lstat(dir)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		return nil, errors.New("signing directory is a symlink or not a directory")
+		return errors.New("signing directory is a symlink or not a directory")
 	}
 	if dirInfo.Mode().Perm()&0o002 != 0 {
-		return nil, errors.New("refusing world-writable signing directory")
+		return errors.New("refusing world-writable signing directory")
+	}
+	if sys, ok := dirInfo.Sys().(*syscall.Stat_t); ok {
+		if int(sys.Uid) != os.Geteuid() {
+			return errors.New("refusing signing directory not owned by invoking user")
+		}
+		if dirInfo.Mode().Perm()&0o020 != 0 {
+			ownGroup := int(sys.Gid) == os.Getegid()
+			if !ownGroup {
+				if groups, gErr := os.Getgroups(); gErr == nil {
+					for _, g := range groups {
+						if g == int(sys.Gid) {
+							ownGroup = true
+							break
+						}
+					}
+				}
+			}
+			if !ownGroup {
+				return errors.New("refusing group-writable signing directory owned by another group")
+			}
+		}
+	}
+	return nil
+}
+
+func openPrivateFileReadOnly(path string, maxBytes int64) ([]byte, error) {
+	if err := checkSigningDirSafe(filepath.Dir(path)); err != nil {
+		return nil, err
 	}
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
@@ -65,15 +92,8 @@ func writePrivateFileAtomic(path string, data []byte) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	dirInfo, err := os.Lstat(dir)
-	if err != nil {
+	if err := checkSigningDirSafe(dir); err != nil {
 		return err
-	}
-	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		return errors.New("refusing symlink or non-directory signing parent")
-	}
-	if dirInfo.Mode().Perm()&0o002 != 0 {
-		return errors.New("refusing world-writable signing parent directory")
 	}
 	if existing, err := os.Lstat(path); err == nil {
 		if existing.Mode()&os.ModeSymlink != 0 || !existing.Mode().IsRegular() {
@@ -129,6 +149,9 @@ func acquirePrivateFileLock(path string) (func(), error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	if err := checkSigningDirSafe(dir); err != nil {
+		return nil, err
+	}
 	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open signing lock: %w", err)
@@ -142,6 +165,10 @@ func acquirePrivateFileLock(path string) (func(), error) {
 	if st.Mode().Perm()&0o077 != 0 {
 		_ = f.Close()
 		return nil, errors.New("refusing overly permissive signing lock file")
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok && int(sys.Uid) != os.Geteuid() {
+		_ = f.Close()
+		return nil, errors.New("refusing signing lock file not owned by invoking user")
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {

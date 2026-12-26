@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+// ErrSignedNonceReplayed is returned when a signed-approval nonce has already
+// been recorded in the persistent replay ledger.
+var ErrSignedNonceReplayed = errors.New("signed approval nonce already consumed (replay refused)")
+
 const (
 	signedNonceStoreSchemaVersion = 1
 	signedNonceFilename           = "signed_approval_nonces.json"
@@ -159,7 +163,7 @@ func (s *SignedNonceStore) CheckUnseen(ctx context.Context, nonce string, now ti
 	}
 	for _, entry := range kept {
 		if entry.Nonce == nonce {
-			return errors.New("signed approval nonce already consumed (replay refused)")
+			return ErrSignedNonceReplayed
 		}
 	}
 	if len(kept) >= maxConsumedNonces {
@@ -198,7 +202,7 @@ func (s *SignedNonceStore) RecordConsumed(ctx context.Context, nonce string, exp
 	}
 	for _, entry := range kept {
 		if entry.Nonce == nonce {
-			return errors.New("signed approval nonce already consumed (replay refused)")
+			return ErrSignedNonceReplayed
 		}
 	}
 	if len(kept) >= maxConsumedNonces {

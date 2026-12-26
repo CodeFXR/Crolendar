@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -45,35 +46,67 @@ type HostConfig struct {
 
 // ConfigData represents the full persisted Crolendar configuration (overrides + group colors + SSH hosts + optional K8s context + UI preferences + dismissed alerts + optional central approval settings).
 type ConfigData struct {
-	Overrides                 map[JobKey]JobOverride
-	GroupOverrides            map[string]string
-	DismissedAlerts           []string
-	Hosts                     []HostConfig
-	KubeContext               string
-	HideSystemDefaults        bool
-	MCPCronTitleMode          string
-	CentralApproval           CentralApprovalConfig
-	HostsCorrupt              bool // true when a malformed hosts field was encountered (empty hosts + pause disk writes: HM-2)
-	HostsRejected             bool // true when any host entry failed ValidateSSHHost (rejected safely + pause disk writes so file is never clobbered)
-	KubeContextCorrupt        bool // true when a malformed/duplicate kube_context field was encountered
-	KubeContextRejected       bool // true when kube_context failed ValidateKubeContext
-	HideSystemDefaultsCorrupt bool // true when a malformed/duplicate hide_system_defaults field was encountered
-	MCPCronTitleModeCorrupt   bool // true when a malformed/duplicate/unknown mcp_cron_title_mode field was encountered
-	GroupOverridesCorrupt     bool // true when a malformed/duplicate group_overrides field was encountered
-	DismissedAlertsCorrupt    bool // true when a malformed/duplicate dismissed_alerts field was encountered
-	CentralApprovalCorrupt    bool // true when central_approval is malformed, duplicate, or enabled without pinned key/host ID (HM-2)
+	Overrides                   map[JobKey]JobOverride
+	GroupOverrides              map[string]string
+	DismissedAlerts             []string
+	Hosts                       []HostConfig
+	KubeContext                 string
+	HideSystemDefaults          bool
+	MCPCronTitleMode            string
+	CentralApproval             CentralApprovalConfig
+	PinnedSubjectHostIDs        map[string]string
+	HostsCorrupt                bool // true when a malformed hosts field was encountered (empty hosts + pause disk writes: HM-2)
+	HostsRejected               bool // true when any host entry failed ValidateSSHHost (rejected safely + pause disk writes so file is never clobbered)
+	KubeContextCorrupt          bool // true when a malformed/duplicate kube_context field was encountered
+	KubeContextRejected         bool // true when kube_context failed ValidateKubeContext
+	HideSystemDefaultsCorrupt   bool // true when a malformed/duplicate hide_system_defaults field was encountered
+	MCPCronTitleModeCorrupt     bool // true when a malformed/duplicate/unknown mcp_cron_title_mode field was encountered
+	GroupOverridesCorrupt       bool // true when a malformed/duplicate group_overrides field was encountered
+	DismissedAlertsCorrupt      bool // true when a malformed/duplicate dismissed_alerts field was encountered
+	CentralApprovalCorrupt      bool // true when central_approval is malformed, duplicate, or enabled without pinned key/host ID (HM-2)
+	PinnedSubjectHostIDsCorrupt bool // true when pinned_subject_host_ids is malformed, duplicate, or contains invalid entries (HM-2)
+}
+
+// HasCorruptOrRejectedFields reports whether any persisted config field was
+// malformed or rejected during decode, along with a plain-English reason.
+func (d ConfigData) HasCorruptOrRejectedFields() (bool, string) {
+	switch {
+	case d.HostsCorrupt:
+		return true, "config hosts field is malformed; fix config file before saving"
+	case d.HostsRejected:
+		return true, "config contains invalid ssh host entry; fix config file before saving"
+	case d.KubeContextCorrupt:
+		return true, "config kube_context field is malformed; fix config file before saving"
+	case d.KubeContextRejected:
+		return true, "config contains invalid kube_context entry; fix config file before saving"
+	case d.HideSystemDefaultsCorrupt:
+		return true, "config hide_system_defaults field is malformed; fix config file before saving"
+	case d.MCPCronTitleModeCorrupt:
+		return true, "config mcp_cron_title_mode field is malformed; fix config file before saving"
+	case d.GroupOverridesCorrupt:
+		return true, "config group_overrides field is malformed; fix config file before saving"
+	case d.DismissedAlertsCorrupt:
+		return true, "config dismissed_alerts field is malformed; fix config file before saving"
+	case d.CentralApprovalCorrupt:
+		return true, "config central_approval field is malformed or incomplete; fix config file before saving"
+	case d.PinnedSubjectHostIDsCorrupt:
+		return true, "config pinned_subject_host_ids field is malformed; fix config file before saving"
+	default:
+		return false, ""
+	}
 }
 
 type configFileData struct {
-	Version            int                    `json:"version"`
-	Overrides          []configOverrideEntry  `json:"overrides"`
-	GroupOverrides     map[string]string      `json:"group_overrides,omitempty"`
-	DismissedAlerts    []string               `json:"dismissed_alerts,omitempty"`
-	Hosts              []HostConfig           `json:"hosts,omitempty"`
-	KubeContext        string                 `json:"kube_context,omitempty"`
-	HideSystemDefaults bool                   `json:"hide_system_defaults,omitempty"`
-	MCPCronTitleMode   string                 `json:"mcp_cron_title_mode,omitempty"`
-	CentralApproval    *CentralApprovalConfig `json:"central_approval,omitempty"`
+	Version              int                    `json:"version"`
+	Overrides            []configOverrideEntry  `json:"overrides"`
+	GroupOverrides       map[string]string      `json:"group_overrides,omitempty"`
+	DismissedAlerts      []string               `json:"dismissed_alerts,omitempty"`
+	Hosts                []HostConfig           `json:"hosts,omitempty"`
+	KubeContext          string                 `json:"kube_context,omitempty"`
+	HideSystemDefaults   bool                   `json:"hide_system_defaults,omitempty"`
+	MCPCronTitleMode     string                 `json:"mcp_cron_title_mode,omitempty"`
+	CentralApproval      *CentralApprovalConfig `json:"central_approval,omitempty"`
+	PinnedSubjectHostIDs map[string]string      `json:"pinned_subject_host_ids,omitempty"`
 }
 
 type configOverrideEntry struct {
@@ -172,14 +205,15 @@ func (s *ConfigStore) EnqueueFull(gen uint64, data ConfigData) {
 		return
 	}
 	snap := ConfigData{
-		Overrides:          cloneOverrides(data.Overrides),
-		GroupOverrides:     cloneGroupOverrides(data.GroupOverrides),
-		DismissedAlerts:    cloneStrings(data.DismissedAlerts),
-		Hosts:              cloneHosts(data.Hosts),
-		KubeContext:        strings.TrimSpace(data.KubeContext),
-		HideSystemDefaults: data.HideSystemDefaults,
-		MCPCronTitleMode:   data.MCPCronTitleMode,
-		CentralApproval:    data.CentralApproval,
+		Overrides:            cloneOverrides(data.Overrides),
+		GroupOverrides:       cloneGroupOverrides(data.GroupOverrides),
+		DismissedAlerts:      cloneStrings(data.DismissedAlerts),
+		Hosts:                cloneHosts(data.Hosts),
+		KubeContext:          strings.TrimSpace(data.KubeContext),
+		HideSystemDefaults:   data.HideSystemDefaults,
+		MCPCronTitleMode:     data.MCPCronTitleMode,
+		CentralApproval:      data.CentralApproval,
+		PinnedSubjectHostIDs: cloneGroupOverrides(data.PinnedSubjectHostIDs),
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -480,6 +514,9 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	var centralApproval CentralApprovalConfig
 	hasCentralApproval := false
 	centralApprovalCorrupt := false
+	pinnedSubjectHostIDs := make(map[string]string)
+	hasPinnedSubjectHostIDs := false
+	pinnedSubjectHostIDsCorrupt := false
 	seenHosts := make(map[string]struct{})
 	processed := 0
 	capWarned := false
@@ -881,6 +918,61 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 			}
 			centralApproval = ca
 
+		case "pinned_subject_host_ids":
+			if hasPinnedSubjectHostIDs {
+				pinnedSubjectHostIDsCorrupt = true
+				pinnedSubjectHostIDs = make(map[string]string)
+				addWarn("config contains duplicate pinned_subject_host_ids field; disk writes paused until fixed")
+				if err := skipJSONValue(dec); err != nil {
+					return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
+				}
+				continue
+			}
+			hasPinnedSubjectHostIDs = true
+			var rawPins json.RawMessage
+			if err := dec.Decode(&rawPins); err != nil {
+				return ConfigData{}, nil, fmt.Errorf("invalid config pinned_subject_host_ids JSON syntax: %w", err)
+			}
+			trimmedPins := bytes.TrimSpace(rawPins)
+			if bytes.Equal(trimmedPins, []byte("null")) {
+				continue
+			}
+			if err := rejectDuplicateJSONKeys(trimmedPins, 4); err != nil {
+				pinnedSubjectHostIDsCorrupt = true
+				pinnedSubjectHostIDs = make(map[string]string)
+				addWarn("config pinned_subject_host_ids contains duplicate keys; disk writes paused until fixed")
+				continue
+			}
+			var rawMap map[string]string
+			if err := json.Unmarshal(trimmedPins, &rawMap); err != nil {
+				pinnedSubjectHostIDsCorrupt = true
+				pinnedSubjectHostIDs = make(map[string]string)
+				addWarn("config pinned_subject_host_ids field is malformed; disk writes paused until fixed")
+				continue
+			}
+			if len(rawMap) > maxSSHHosts*4 {
+				pinnedSubjectHostIDsCorrupt = true
+				pinnedSubjectHostIDs = make(map[string]string)
+				addWarn("config pinned_subject_host_ids exceeds entry cap; disk writes paused until fixed")
+				continue
+			}
+			for hostKey, hostID := range rawMap {
+				normHost := NormalizePinnedHostKey(hostKey)
+				if normHost == "" || ValidateSSHHost(normHost) != nil || ValidateSubjectHostID(hostID) != nil {
+					pinnedSubjectHostIDsCorrupt = true
+					pinnedSubjectHostIDs = make(map[string]string)
+					addWarn("config pinned_subject_host_ids contains invalid host or subject_host_id; disk writes paused until fixed")
+					break
+				}
+				if prev, dup := pinnedSubjectHostIDs[normHost]; dup && prev != hostID {
+					pinnedSubjectHostIDsCorrupt = true
+					pinnedSubjectHostIDs = make(map[string]string)
+					addWarn("config pinned_subject_host_ids contains conflicting host entries; disk writes paused until fixed")
+					break
+				}
+				pinnedSubjectHostIDs[normHost] = hostID
+			}
+
 		default:
 			if err := skipJSONValue(dec); err != nil {
 				return ConfigData{}, nil, fmt.Errorf("invalid config JSON: %w", err)
@@ -922,27 +1014,32 @@ func decodeConfigJSON(data []byte) (ConfigData, []string, error) {
 	if centralApprovalCorrupt {
 		centralApproval = CentralApprovalConfig{}
 	}
+	if pinnedSubjectHostIDsCorrupt {
+		pinnedSubjectHostIDs = make(map[string]string)
+	}
 	if suppressed > 0 {
 		warnings = append(warnings, formatSuppressedWarnings(suppressed))
 	}
 	return ConfigData{
-		Overrides:                 overrides,
-		GroupOverrides:            groupOverrides,
-		DismissedAlerts:           dismissedAlerts,
-		Hosts:                     hosts,
-		KubeContext:               kubeContext,
-		HideSystemDefaults:        hideSystemDefaults,
-		MCPCronTitleMode:          mcpCronTitleMode,
-		CentralApproval:           centralApproval,
-		HostsCorrupt:              hostsCorrupt,
-		HostsRejected:             hostsRejected,
-		KubeContextCorrupt:        kubeContextCorrupt,
-		KubeContextRejected:       kubeContextRejected,
-		HideSystemDefaultsCorrupt: hideSystemDefaultsCorrupt,
-		MCPCronTitleModeCorrupt:   mcpCronTitleModeCorrupt,
-		GroupOverridesCorrupt:     groupOverridesCorrupt,
-		DismissedAlertsCorrupt:    dismissedAlertsCorrupt,
-		CentralApprovalCorrupt:    centralApprovalCorrupt,
+		Overrides:                   overrides,
+		GroupOverrides:              groupOverrides,
+		DismissedAlerts:             dismissedAlerts,
+		Hosts:                       hosts,
+		KubeContext:                 kubeContext,
+		HideSystemDefaults:          hideSystemDefaults,
+		MCPCronTitleMode:            mcpCronTitleMode,
+		CentralApproval:             centralApproval,
+		PinnedSubjectHostIDs:        pinnedSubjectHostIDs,
+		HostsCorrupt:                hostsCorrupt,
+		HostsRejected:               hostsRejected,
+		KubeContextCorrupt:          kubeContextCorrupt,
+		KubeContextRejected:         kubeContextRejected,
+		HideSystemDefaultsCorrupt:   hideSystemDefaultsCorrupt,
+		MCPCronTitleModeCorrupt:     mcpCronTitleModeCorrupt,
+		GroupOverridesCorrupt:       groupOverridesCorrupt,
+		DismissedAlertsCorrupt:      dismissedAlertsCorrupt,
+		CentralApprovalCorrupt:      centralApprovalCorrupt,
+		PinnedSubjectHostIDsCorrupt: pinnedSubjectHostIDsCorrupt,
 	}, warnings, nil
 }
 
@@ -1115,16 +1212,28 @@ func SaveConfigFull(path string, data ConfigData) error {
 		caCopy := data.CentralApproval
 		cleanCA = &caCopy
 	}
+	var cleanPins map[string]string
+	if len(data.PinnedSubjectHostIDs) > 0 {
+		cleanPins = make(map[string]string, len(data.PinnedSubjectHostIDs))
+		for k, v := range data.PinnedSubjectHostIDs {
+			normHost := NormalizePinnedHostKey(k)
+			if normHost == "" || ValidateSSHHost(normHost) != nil || ValidateSubjectHostID(v) != nil {
+				return errors.New("cannot persist invalid pinned_subject_host_ids entry")
+			}
+			cleanPins[normHost] = v
+		}
+	}
 	payload := configFileData{
-		Version:            currentConfigVersion,
-		Overrides:          entries,
-		GroupOverrides:     cleanGroups,
-		DismissedAlerts:    cleanDismissed,
-		Hosts:              cleanHosts,
-		KubeContext:        cleanKubeCtx,
-		HideSystemDefaults: data.HideSystemDefaults,
-		MCPCronTitleMode:   cleanTitleMode,
-		CentralApproval:    cleanCA,
+		Version:              currentConfigVersion,
+		Overrides:            entries,
+		GroupOverrides:       cleanGroups,
+		DismissedAlerts:      cleanDismissed,
+		Hosts:                cleanHosts,
+		KubeContext:          cleanKubeCtx,
+		HideSystemDefaults:   data.HideSystemDefaults,
+		MCPCronTitleMode:     cleanTitleMode,
+		CentralApproval:      cleanCA,
+		PinnedSubjectHostIDs: cleanPins,
 	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -1263,4 +1372,122 @@ func randomTempSuffix() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf[:]), nil
+}
+
+// NormalizePinnedHostKey normalizes an SSH target string for workstation-side
+// subject_host_id pinning (trims whitespace and trailing DNS dot, lowercases
+// hostname portion while preserving optional user@ case).
+func NormalizePinnedHostKey(target string) string {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return ""
+	}
+	if at := strings.LastIndexByte(t, '@'); at >= 0 {
+		user := t[:at]
+		host := strings.TrimSuffix(strings.ToLower(t[at+1:]), ".")
+		if user == "" || host == "" {
+			return ""
+		}
+		return user + "@" + host
+	}
+	return strings.TrimSuffix(strings.ToLower(t), ".")
+}
+
+func sshTargetHostPart(target string) string {
+	norm := NormalizePinnedHostKey(target)
+	if at := strings.LastIndexByte(norm, '@'); at >= 0 {
+		return norm[at+1:]
+	}
+	return norm
+}
+
+// LookupPinnedSubjectHostID resolves any workstation-pinned subject_host_id
+// for host across both Hosts[].SubjectHostID and PinnedSubjectHostIDs.
+// Fails closed if conflicting pins exist for equivalent spellings of the host.
+func LookupPinnedSubjectHostID(cfg ConfigData, host string) (string, error) {
+	normTarget := NormalizePinnedHostKey(host)
+	normHost := sshTargetHostPart(host)
+	if normTarget == "" || normHost == "" {
+		return "", errors.New("invalid SSH host target")
+	}
+	found := ""
+	record := func(id string) error {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return nil
+		}
+		if err := ValidateSubjectHostID(id); err != nil {
+			return err
+		}
+		if found != "" && found != id {
+			return errors.New("conflicting pinned subject_host_id entries for target in workstation config.json")
+		}
+		found = id
+		return nil
+	}
+	for _, hc := range cfg.Hosts {
+		if hc.SubjectHostID == "" {
+			continue
+		}
+		if NormalizePinnedHostKey(hc.Target) == normTarget || sshTargetHostPart(hc.Target) == normHost {
+			if err := record(hc.SubjectHostID); err != nil {
+				return "", err
+			}
+		}
+	}
+	for k, v := range cfg.PinnedSubjectHostIDs {
+		if NormalizePinnedHostKey(k) == normTarget || sshTargetHostPart(k) == normHost {
+			if err := record(v); err != nil {
+				return "", err
+			}
+		}
+	}
+	return found, nil
+}
+
+// PinWorkstationSubjectHostID atomically records a subject_host_id pin for
+// host inside workstation config.json under cross-process file lock, preserving
+// disk's current central_approval and all other fields.
+func PinWorkstationSubjectHostID(path, host, hostID string) error {
+	cleanPath, err := validateConfigPath(path)
+	if err != nil {
+		return err
+	}
+	normTarget := NormalizePinnedHostKey(host)
+	if normTarget == "" || ValidateSSHHost(normTarget) != nil {
+		return errors.New("invalid SSH host target for subject_host_id pin")
+	}
+	if err := ValidateSubjectHostID(hostID); err != nil {
+		return err
+	}
+	unlock, err := acquireProposalsFileLockContext(context.Background(), cleanPath)
+	if err != nil {
+		return fmt.Errorf("acquire config lock: %w", err)
+	}
+	defer unlock()
+
+	cfg, _, err := LoadConfigFull(cleanPath)
+	if err != nil {
+		return err
+	}
+	if bad, reason := cfg.HasCorruptOrRejectedFields(); bad {
+		return errors.New(reason)
+	}
+	existing, err := LookupPinnedSubjectHostID(cfg, host)
+	if err != nil {
+		return err
+	}
+	if existing != "" && existing != hostID {
+		return errors.New("refusing to overwrite existing pinned subject_host_id with a different ID")
+	}
+	if cfg.PinnedSubjectHostIDs == nil {
+		cfg.PinnedSubjectHostIDs = make(map[string]string)
+	}
+	cfg.PinnedSubjectHostIDs[normTarget] = hostID
+	for i := range cfg.Hosts {
+		if NormalizePinnedHostKey(cfg.Hosts[i].Target) == normTarget && cfg.Hosts[i].SubjectHostID == "" {
+			cfg.Hosts[i].SubjectHostID = hostID
+		}
+	}
+	return SaveConfigFull(cleanPath, cfg)
 }

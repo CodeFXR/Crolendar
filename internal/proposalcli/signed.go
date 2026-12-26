@@ -6,7 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -229,8 +229,19 @@ func runApproveSignedCLI(ctx context.Context, prog string, args []string, opts I
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(opts.Stderr, "usage: %s approve-signed [--proposals path] [--config path] [--file path|-]\n", prog)
+		fmt.Fprintf(opts.Stderr, "usage: %s approve-signed [--proposals path] [--config path] [--nonces path] [--file path|-]\n", prog)
 		return 2
+	}
+
+	emitSignedDeniedCLI := func(reasonCode string) {
+		if aErr := core.DefaultSecurityAuditLogger().Emit(core.SecurityAuditInput{
+			Event:      core.AuditEventSignedApprovalDenied,
+			Outcome:    core.AuditOutcomeDenied,
+			Channel:    auditChannelForProg(prog),
+			ReasonCode: reasonCode,
+		}); aErr != nil && opts.Stderr != nil {
+			fmt.Fprintf(opts.Stderr, "WARNING: security audit write failed (proposal.signed_denied): %s\n", core.FormatSafeError(aErr))
+		}
 	}
 
 	var raw []byte
@@ -238,8 +249,9 @@ func runApproveSignedCLI(ctx context.Context, prog string, args []string, opts I
 	if strings.TrimSpace(*filePath) == "" || strings.TrimSpace(*filePath) == "-" {
 		raw, readErr = io.ReadAll(io.LimitReader(opts.Stdin, maxSignedApprovalInputBytes+1))
 	} else {
-		f, err := os.Open(strings.TrimSpace(*filePath))
+		f, err := core.OpenRegularFileReadOnly(strings.TrimSpace(*filePath))
 		if err != nil {
+			emitSignedDeniedCLI("file_open_failed")
 			fmt.Fprintf(opts.Stderr, "%s approve-signed error: cannot open signed approval file\n", prog)
 			return 1
 		}
@@ -247,27 +259,32 @@ func runApproveSignedCLI(ctx context.Context, prog string, args []string, opts I
 		_ = f.Close()
 	}
 	if readErr != nil {
+		emitSignedDeniedCLI("payload_read_failed")
 		fmt.Fprintf(opts.Stderr, "%s approve-signed error: cannot read signed approval payload\n", prog)
 		return 1
 	}
 	if len(raw) > maxSignedApprovalInputBytes {
+		emitSignedDeniedCLI("payload_oversized")
 		fmt.Fprintf(opts.Stderr, "%s approve-signed error: signed approval payload exceeds %d-byte limit\n", prog, maxSignedApprovalInputBytes)
 		return 1
 	}
 
 	sa, err := core.DecodeSignedApproval(raw)
 	if err != nil {
+		emitSignedDeniedCLI("payload_malformed")
 		fmt.Fprintf(opts.Stderr, "%s approve-signed error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 
 	resolvedCfg, err := core.ResolveConfigPath(*cfgPath)
 	if err != nil {
+		emitSignedDeniedCLI("config_path_invalid")
 		fmt.Fprintf(opts.Stderr, "%s approve-signed error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 	cfgData, warns, cfgErr := core.LoadConfigFull(resolvedCfg)
 	if cfgErr != nil {
+		emitSignedDeniedCLI("config_load_failed")
 		fmt.Fprintf(opts.Stderr, "%s approve-signed error: cannot load config (%s)\n", prog, core.FormatSafeError(cfgErr))
 		return 1
 	}
@@ -277,12 +294,18 @@ func runApproveSignedCLI(ctx context.Context, prog string, args []string, opts I
 
 	store, err := core.NewProposalStore(*propPath)
 	if err != nil {
+		emitSignedDeniedCLI("proposal_store_unavailable")
 		fmt.Fprintf(opts.Stderr, "%s approve-signed error: %s\n", prog, core.FormatSafeError(err))
 		return 1
 	}
 
+	effectiveNoncesPath := strings.TrimSpace(*noncesPath)
+	if effectiveNoncesPath == "" && strings.TrimSpace(*cfgPath) != "" {
+		effectiveNoncesPath = filepath.Join(filepath.Dir(resolvedCfg), "signed_approval_nonces.json")
+	}
+
 	prop, err := store.ApproveAndExportSigned(ctx, cfgData.CentralApproval, cfgData.CentralApprovalCorrupt, sa, core.ExportOptions{
-		NonceStorePath: strings.TrimSpace(*noncesPath),
+		NonceStorePath: effectiveNoncesPath,
 	})
 	surfaceStoreAuditWarning(store, opts.Stderr)
 	if err != nil {
